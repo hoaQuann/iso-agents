@@ -1,0 +1,55 @@
+# Cấu hình chiến lược phân bổ mô hình (Model Routing) cho Gemini API
+provider: google_genai
+
+tiers:
+  gemini_pro:
+    model_env: GEMINI_MODEL_PRO
+    default_model: gemini-2.5-pro
+    temperature: 0.2
+    max_output_tokens: 8192
+    use_cases:
+      - Lập kế hoạch tích hợp IMS & Ma trận lược bỏ trùng lặp
+      - Soạn thảo Sổ tay, Quy trình kỹ thuật, Hồ sơ Hợp chuẩn/Hợp quy
+      - Kiểm duyệt chéo QA & Visual Critic
+
+  gemini_flash:
+    model_env: GEMINI_MODEL_FLASH
+    default_model: gemini-2.5-flash
+    temperature: 0.1
+    max_output_tokens: 4096
+    use_cases:
+      - Tiếp nhận & bóc tách thông tin khách hàng
+      - Đọc sơ đồ cây Google Drive & định tuyến RAG
+      - Soạn biểu mẫu nhanh & kiểm tra cú pháp
+
+  gemini_vision:
+    model_env: GEMINI_MODEL_FLASH
+    default_model: gemini-2.5-flash
+    temperature: 0.0
+    max_output_tokens: 4096
+    use_cases:
+      - Scan PDF sơ đồ cơ cấu tổ chức thành cây phân cấp JSON
+      - Scan hình ảnh lưu đồ sản xuất thành chuỗi công đoạn
+      - Kiểm tra trực quan Banner Header/Footer và bố cục trang
+
+  gemini_embedding:
+    model_env: GEMINI_MODEL_EMBEDDING
+    default_model: gemini-embedding-001
+    dimensions: 768
+
+agent_routing:
+  intake_agent: gemini_flash
+  boss_agent: gemini_pro
+  drive_router_agent: gemini_flash
+  specialist_iso: gemini_pro
+  specialist_productivity: gemini_pro
+  specialist_conformity: gemini_pro
+  specialist_training: gemini_flash
+  formatter_agent: gemini_flash
+  qa_critic_agent: gemini_pro
+
+guardrails:
+  max_retries_per_doc: 3
+  max_agent_iterations: 8
+  max_total_tokens_per_run: 400000
+  request_timeout_seconds: 120

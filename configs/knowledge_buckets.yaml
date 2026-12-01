@@ -1,0 +1,54 @@
+# Kiến trúc 6 Kho Tri Thức Phân Luồng (Partitioned Agentic RAG)
+# Mỗi kho được tách namespace độc lập để Gemini gọi chính xác 1 hoặc nhiều kho song song
+
+retrieval_defaults:
+  vector_weight: 0.6
+  bm25_weight: 0.4
+  initial_top_k: 12
+  rerank_top_k: 5
+  min_relevance_score: 0.25
+  chunk_size_chars: 1200
+  chunk_overlap_chars: 200
+
+buckets:
+  kb_iso_standards:
+    name: "Kho Tiêu chuẩn Hệ thống Quản lý Tiên tiến (ISO / HACCP)"
+    source_dir: knowledge_base/01_iso_standards
+    description: "Yêu cầu điều khoản, hướng dẫn áp dụng và mẫu cấu trúc cho ISO 9001, 14001, 45001, 22000, HACCP, 17025, 27001, 50001, IATF 16949..."
+    metadata_fields: [standard_code, version, clause, doc_type, industry]
+    trigger_keywords: [ISO, 9001, 14001, 45001, 22000, HACCP, 17025, 27001, 50001, điều khoản, sổ tay, quy trình]
+
+  kb_productivity_tools:
+    name: "Kho Công cụ Cải tiến Năng suất Chất lượng (NSCL)"
+    source_dir: knowledge_base/02_productivity_tools
+    description: "Phương pháp, biểu mẫu, tiêu chí chấm điểm và quy trình triển khai 5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, 7 QC Tools."
+    metadata_fields: [tool_name, doc_type, department_scope]
+    trigger_keywords: [5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, năng suất, cải tiến, lãng phí, QC Tools]
+
+  kb_conformity_regulations:
+    name: "Kho Hợp chuẩn (TCVN) & Hợp quy (QCVN)"
+    source_dir: knowledge_base/03_conformity_regulations
+    description: "Văn bản pháp lý chứng nhận/công bố hợp chuẩn hợp quy (Thông tư 28/2012, 02/2017/TT-BKHCN), phương thức đánh giá PT1-PT8, tiêu chuẩn TCVN và quy chuẩn QCVN theo nhóm sản phẩm."
+    metadata_fields: [regulation_type, standard_code, product_group, assessment_method]
+    trigger_keywords: [hợp chuẩn, hợp quy, TCVN, QCVN, công bố, phương thức, PT1, PT5, PT7, thử nghiệm, CR, CS]
+
+  kb_training_audit:
+    name: "Kho Đào tạo Nhận thức & Đánh giá Nội bộ"
+    source_dir: knowledge_base/04_training_audit
+    description: "Chương trình đào tạo nhận thức chung, đào tạo đánh giá viên nội bộ theo ISO 19011:2018, ngân hàng câu hỏi kiểm tra, mẫu kế hoạch/checklist/báo cáo đánh giá nội bộ."
+    metadata_fields: [training_type, target_standard, audience, doc_type]
+    trigger_keywords: [đào tạo, nhận thức, đánh giá nội bộ, ISO 19011, học viên, bài kiểm tra, chứng nhận, điểm danh, checklist]
+
+  kb_doc_control_and_ims:
+    name: "Kho Quy tắc Kiểm soát Tài liệu & Tích hợp Hệ thống (IMS / HLS)"
+    source_dir: knowledge_base/05_doc_control_and_ims
+    description: "Bảng ánh xạ Cấu trúc Bậc cao (HLS / Annex SL), quy tắc đặt mã hiệu tài liệu, ma trận quyết định Gộp - Lược bỏ - Giữ riêng khi triển khai đa hệ thống."
+    metadata_fields: [rule_category, hls_clause, merge_policy]
+    trigger_keywords: [tích hợp, IMS, HLS, Annex SL, trùng lặp, lược bỏ, mã hiệu, kiểm soát tài liệu, kiểm soát hồ sơ]
+
+  kb_formatting_tcvn6909:
+    name: "Kho Quy chuẩn Trình bày & Mã hóa TCVN 6909:2001"
+    source_dir: knowledge_base/06_formatting_tcvn6909
+    description: "Chuẩn bộ mã ký tự tiếng Việt 16-bit TCVN 6909:2001, chuẩn căn lề A4, phân cấp đề mục A./I./1./a., quy tắc Page Break / Landscape Section Break và mẫu Banner Header/Footer."
+    metadata_fields: [standard_code, rule_type]
+    trigger_keywords: [TCVN 6909, font, lề, margin, banner, header, footer, đề mục, landscape, phụ lục]

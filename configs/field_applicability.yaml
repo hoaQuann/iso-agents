@@ -1,0 +1,153 @@
+# Ma trận áp dụng trường dữ liệu theo từng loại tài liệu (Field Applicability Matrix)
+# Giải quyết nguyên tắc: Không phải tài liệu nào cũng dùng đủ toàn bộ các trường đầu vào
+
+document_types:
+  decision:
+    label: "Quyết định ban hành / Thành lập Ban ISO"
+    required_fields:
+      - company_full_name
+      - tax_code
+      - hq_address
+      - scopes
+      - management_systems
+    optional_fields:
+      - execution_addresses
+      - org_tree
+    not_applicable_fields:
+      - production_flowchart
+      - factory_area_m2
+      - trainees
+      - training_dates
+
+  ims_manual:
+    label: "Sổ tay Hệ thống Quản lý / Sổ tay Tích hợp (IMS)"
+    required_fields:
+      - company_full_name
+      - tax_code
+      - hq_address
+      - execution_addresses
+      - scopes
+      - management_systems
+      - employee_count
+      - department_count
+      - org_tree
+    optional_fields:
+      - factory_addresses
+      - factory_area_m2
+      - production_flowchart
+      - productivity_tools
+    not_applicable_fields:
+      - trainees
+      - training_dates
+
+  procedure_common:
+    label: "Quy trình dùng chung (Kiểm soát TL/HS, Đánh giá nội bộ, Xem xét LĐ, HĐKP)"
+    required_fields:
+      - company_full_name
+      - management_systems
+      - org_tree
+    optional_fields:
+      - execution_addresses
+      - scopes
+    not_applicable_fields:
+      - tax_code
+      - factory_area_m2
+      - production_flowchart
+      - trainees
+      - training_dates
+
+  procedure_production:
+    label: "Quy trình Sản xuất / Kiểm soát chất lượng / HACCP / Môi trường / ATVSLĐ"
+    required_fields:
+      - company_full_name
+      - execution_addresses
+      - scopes
+      - org_tree
+    optional_fields:
+      - factory_addresses
+      - factory_area_m2
+      - production_flowchart
+      - employee_count
+    not_applicable_fields:
+      - trainees
+      - training_dates
+
+  productivity_tool:
+    label: "Tài liệu Công cụ Cải tiến Năng suất Chất lượng (5S, Kaizen, Lean, KPI, MFCA...)"
+    required_fields:
+      - company_full_name
+      - execution_addresses
+      - productivity_tools
+      - org_tree
+    optional_fields:
+      - factory_area_m2
+      - employee_count
+      - production_flowchart
+    not_applicable_fields:
+      - tax_code
+      - trainees
+      - training_dates
+
+  conformity_dossier:
+    label: "Hồ sơ Chứng nhận / Công bố Hợp chuẩn (TCVN) & Hợp quy (QCVN)"
+    required_fields:
+      - company_full_name
+      - tax_code
+      - hq_address
+      - execution_addresses
+      - conformity_standards
+    optional_fields:
+      - factory_addresses
+      - production_flowchart
+      - scopes
+    not_applicable_fields:
+      - employee_count
+      - department_count
+      - trainees
+      - training_dates
+
+  training_material:
+    label: "Chương trình / Tài liệu Đào tạo Nhận thức & Chuyên đề"
+    required_fields:
+      - company_full_name
+      - execution_addresses
+      - training_contents
+    optional_fields:
+      - management_systems
+      - productivity_tools
+      - conformity_standards
+      - training_dates     # Cho phép để trống -> tự chèn placeholder ngày
+    not_applicable_fields:
+      - tax_code
+      - factory_area_m2
+      - production_flowchart
+
+  training_attendance_and_record:
+    label: "Danh sách Học viên, Biên bản Đào tạo & Bài kiểm tra"
+    required_fields:
+      - company_full_name
+      - execution_addresses
+      - trainees
+      - training_contents
+    optional_fields:
+      - training_dates     # Cho phép để trống -> tự chèn "Ngày .... tháng .... năm 20...."
+      - org_tree
+    not_applicable_fields:
+      - tax_code
+      - factory_area_m2
+      - production_flowchart
+
+  internal_audit_pack:
+    label: "Kế hoạch, Checklist & Báo cáo Đánh giá Nội bộ"
+    required_fields:
+      - company_full_name
+      - execution_addresses
+      - scopes
+      - management_systems
+      - org_tree
+    optional_fields:
+      - trainees
+      - training_dates
+      - employee_count
+    not_applicable_fields:
+      - factory_area_m2

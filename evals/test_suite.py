@@ -1,0 +1,320 @@
+"""Bộ kiểm thử tự động toàn diện (Evals & Verification Suite) cho ISO Agent Platform."""
+
+from __future__ import annotations
+
+import unicodedata
+from pathlib import Path
+
+import fitz
+import pytest
+from docx import Document
+from docx.enum.section import WD_ORIENT
+from docx.enum.table import WD_TABLE_ALIGNMENT
+from docx.enum.text import WD_LINE_SPACING
+from fastapi.testclient import TestClient
+
+from api.main import app
+from src.core.skill_loader import SkillRegistry
+from src.core.state import (
+    BannerMetadata,
+    CompanyProfile,
+    ConformityStandardItem,
+    ConformityType,
+    DeliverableMode,
+    DocumentAST,
+    DocumentBlock,
+    DocumentTable,
+    IntegrationPreference,
+    ScopeInfo,
+    TraineeItem,
+)
+from src.formatting.org_chart_renderer import render_org_tree_png
+from src.formatting.tcvn6909_docx_engine import TCVN6909DocxEngine, audit_docx_xml_compliance
+from src.formatting.tcvn6909_validator import normalize_tcvn6909, validate_tcvn6909
+from src.graphs.main_workflow import ISOAgentOrchestrator
+from src.knowledge.ingestion import ingest_all_knowledge_buckets
+from src.knowledge.rag_pipeline import PartitionedAgenticRAG
+from src.protocols.mcp_client import DriveMCPClient
+from src.tools.multimodal_parsers import parse_org_chart_pdf
+
+
+def _sample_complex_profile() -> CompanyProfile:
+    """Hồ sơ thử nghiệm phức hợp: 2 ISO (IMS) + 2 NSCL + 2 Hợp chuẩn/Hợp quy + Cả 2 nhánh đầu ra + Trống ngày đào tạo."""
+    return CompanyProfile(
+        company_full_name="Công ty Cổ phần Sản xuất Công nghiệp Minh Phát",
+        tax_code="0109876543",
+        hq_address="Số 25 Đường Nguyễn Trãi, Quận Thanh Xuân, Thành phố Hà Nội",
+        factory_addresses=["Lô CN-04, Khu công nghiệp Quang Minh, Huyện Mê Linh, Thành phố Hà Nội"],
+        use_hq_as_execution=False,
+        use_factory_as_execution=True,
+        scopes=ScopeInfo(
+            assessment_scope="Sản xuất cấu kiện kim loại và vật liệu xây dựng phục vụ công trình dân dụng",
+        ),
+        management_systems=["ISO 9001:2015", "ISO 14001:2015"],
+        productivity_tools=["5S", "Kaizen"],
+        conformity_standards=[
+            ConformityStandardItem(
+                conformity_type=ConformityType.HOP_QUY,
+                standard_code="QCVN 16:2023/BXD",
+                product_scope="Cấu kiện kim loại xây dựng",
+                assessment_method="Phương thức 5 (PT5)",
+            ),
+            ConformityStandardItem(
+                conformity_type=ConformityType.HOP_CHUAN,
+                standard_code="TCVN 7570:2006",
+                product_scope="Cốt liệu cho bê tông và vữa",
+                assessment_method="Phương thức 5 (PT5)",
+            ),
+        ],
+        integration_preference=IntegrationPreference.AUTO_INTEGRATE,
+        deliverable_modes=[DeliverableMode.CONSULTING_DOCS, DeliverableMode.TRAINING_AUDIT],
+        employee_count=85,
+        department_count=5,
+        departments_raw=[
+            "Phòng Hành chính - Nhân sự",
+            "Phòng Kế hoạch - Kinh doanh",
+            "Phòng Kỹ thuật - Công nghệ",
+            "Phân xưởng Sản xuất",
+            "Phòng Quản lý Chất lượng (QA/QC)",
+        ],
+        factory_area_m2=3200.0,
+        trainees=[
+            TraineeItem(full_name="Nguyễn Văn An", position="Trưởng phòng QA/QC", department="Phòng Quản lý Chất lượng (QA/QC)"),
+            TraineeItem(full_name="Trần Thị Bình", position="Quản đốc", department="Phân xưởng Sản xuất"),
+        ],
+        training_contents=["Đào tạo nhận thức chung ISO 9001 & 14001", "Đào tạo Đánh giá viên nội bộ ISO 19011"],
+        training_dates=None,  # Bỏ trống để kiểm chứng placeholder tự động
+    )
+
+
+def test_tcvn6909_charset_validator_and_normalizer() -> None:
+    vi_nfc = "Tiêu chuẩn Việt Nam TCVN 6909:2001 — Bộ mã kí tự tiếng Việt 16-bit: Ă, Â, Đ, Ê, Ô, Ơ, Ư, ệ, ữ, “chuẩn”."
+    res_ok = validate_tcvn6909(vi_nfc)
+    assert res_ok.valid is True
+    assert res_ok.has_uncomposed_combining_marks is False
+
+    # Tạo chuỗi NFD lỗi dấu tổ hợp rời và kiểm tra validator phát hiện + normalizer sửa sạch
+    vi_nfd = unicodedata.normalize("NFD", "Đánh giá nội bộ hệ thống quản lý chất lượng")
+    res_bad = validate_tcvn6909(vi_nfd)
+    assert res_bad.valid is False
+    assert res_bad.has_uncomposed_combining_marks is True
+
+    fixed = normalize_tcvn6909(vi_nfd)
+    assert validate_tcvn6909(fixed).valid is True
+    assert fixed == "Đánh giá nội bộ hệ thống quản lý chất lượng"
+
+
+def test_tcvn6909_docx_engine_layout_numbering_landscape_and_banners(tmp_path: Path) -> None:
+    ast = DocumentAST(
+        doc_code="ST-IMS-TEST",
+        doc_title="Sổ tay kiểm thử định dạng chuẩn TCVN 6909:2001",
+        doc_type="ims_manual",
+        banner=BannerMetadata(
+            company_name="Công ty Cổ phần Sản xuất Công nghiệp Minh Phát",
+            company_short_name="MINHPHAT",
+            document_title="Sổ tay Hệ thống Quản lý Tích hợp",
+            doc_code="ST-IMS-TEST",
+        ),
+        blocks=[
+            DocumentBlock(block_type="heading", level=1, text="Mục đích và phạm vi áp dụng"),
+            DocumentBlock(block_type="heading", level=2, text="Phạm vi triển khai tại nhà xưởng"),
+            DocumentBlock(block_type="heading", level=3, text="Yêu cầu chung về kiểm soát"),
+            DocumentBlock(block_type="heading", level=4, text="Trách nhiệm cập nhật hồ sơ"),
+            DocumentBlock(block_type="paragraph", text="Đoạn văn bản nội dung chuẩn phải giữ left=0, right=0, spacing before/after 6pt và line spacing single."),
+            DocumentBlock(block_type="bullet_list", items=["Mục gạch đầu dòng thứ nhất", "Mục gạch đầu dòng thứ hai"]),
+            DocumentBlock(block_type="heading", level=1, text="Phụ lục: Bảng ma trận nhiều cột", page_break_before=True),
+            DocumentBlock(
+                block_type="table",
+                table=DocumentTable(
+                    caption="Bảng ma trận 8 cột tự chuyển Landscape bằng Section Break",
+                    headers=["STT", "Cột 2", "Cột 3", "Cột 4", "Cột 5", "Cột 6", "Cột 7", "Cột 8"],
+                    rows=[["1", "A", "B", "C", "D", "E", "F", "G"]],
+                    prefer_landscape=True,
+                ),
+            ),
+            DocumentBlock(block_type="paragraph", text="Đoạn kết luận sau bảng phải tự động quay về hướng trang Portrait."),
+        ],
+    )
+
+    out_docx = tmp_path / "test_tcvn6909.docx"
+    TCVN6909DocxEngine().render(ast, out_docx)
+    assert out_docx.exists()
+
+    # 1. Kiểm định ngược XML compliance
+    issues = audit_docx_xml_compliance(out_docx, doc_code="ST-IMS-TEST")
+    assert issues == [], f"Phát hiện lỗi XML/TCVN 6909: {issues}"
+
+    # 2. Xác minh chi tiết từng thông số người dùng yêu cầu
+    doc = Document(str(out_docx))
+    # Phải có 3 section: Portrait -> Landscape (bảng 8 cột) -> Portrait (đoạn kết)
+    assert len(doc.sections) == 3
+    assert doc.sections[0].orientation == WD_ORIENT.PORTRAIT
+    assert doc.sections[1].orientation == WD_ORIENT.LANDSCAPE
+    assert doc.sections[2].orientation == WD_ORIENT.PORTRAIT
+
+    for sec in doc.sections:
+        assert abs(sec.top_margin.inches - 0.79) < 0.02
+        assert abs(sec.bottom_margin.inches - 0.79) < 0.02
+        assert abs(sec.left_margin.inches - 1.18) < 0.02
+        assert abs(sec.right_margin.inches - 0.59) < 0.02
+        assert abs(sec.gutter.inches - 0.0) < 0.01
+        assert sec.header.tables[0].alignment == WD_TABLE_ALIGNMENT.CENTER
+        assert sec.footer.tables[0].alignment == WD_TABLE_ALIGNMENT.CENTER
+
+    # Kiểm tra đánh đề mục đúng nguyên tắc A. -> I. -> 1. -> a. -> B.
+    texts = [p.text for p in doc.paragraphs if p.text.strip()]
+    assert any(t.startswith("A. MỤC ĐÍCH") for t in texts)
+    assert any(t.startswith("I. Phạm vi triển khai") for t in texts)
+    assert any(t.startswith("1. Yêu cầu chung") for t in texts)
+    assert any(t.startswith("a. Trách nhiệm cập nhật") for t in texts)
+    assert any(t.startswith("B. PHỤ LỤC:") for t in texts)
+
+    # Kiểm tra đoạn văn Body: left=0, right=0, before=6pt, after=6pt, single
+    body_p = next(p for p in doc.paragraphs if "Đoạn văn bản nội dung chuẩn" in p.text)
+    assert body_p.paragraph_format.left_indent.inches == 0.0
+    assert body_p.paragraph_format.right_indent.inches == 0.0
+    assert body_p.paragraph_format.space_before.pt == 6.0
+    assert body_p.paragraph_format.space_after.pt == 6.0
+    assert body_p.paragraph_format.line_spacing_rule == WD_LINE_SPACING.SINGLE
+
+
+def test_ten_markdown_skills_registry() -> None:
+    registry = SkillRegistry()
+    all_skills = registry.list_all()
+    assert len(all_skills) == 10
+    for idx in range(1, 11):
+        sk = registry.get(f"SK-{idx:02d}")
+        assert sk.instructions_md.strip()
+        assert sk.owner_agent
+        assert "[SKILL METADATA]" in sk.build_system_prompt()
+
+
+def test_partitioned_rag_multi_bucket_routing(tmp_path: Path) -> None:
+    db_file = tmp_path / "rag_test.db"
+    counts = ingest_all_knowledge_buckets(db_path=db_file, clear_existing=True)
+    assert len(counts) == 6
+    assert all(c > 0 for c in counts.values())
+
+    rag = PartitionedAgenticRAG(db_path=db_file)
+    hits_ims = rag.multi_bucket_search(
+        "tích hợp IMS lược bỏ trùng lặp điều khoản 7.5 và hợp quy PT5",
+        buckets=["kb_doc_control_and_ims", "kb_conformity_regulations"],
+        top_k_per_bucket=2,
+    )
+    returned_buckets = {h.bucket for h in hits_ims}
+    assert "kb_doc_control_and_ims" in returned_buckets
+    assert "kb_conformity_regulations" in returned_buckets
+
+
+def test_drive_tree_first_and_multimodal_org_pdf(tmp_path: Path) -> None:
+    # 1. Google Drive Tree-First
+    drive = DriveMCPClient()
+    tree = drive.get_directory_tree(max_depth=5)
+    assert tree["total_nodes"] > 0
+    assert "ST-IMS-01" in tree["ascii_tree"]
+
+    matches = drive.search_tree_nodes(tree["nodes"], keywords=["IMS", "So_Tay"], top_k=2)
+    assert len(matches) >= 1
+    inspected = drive.fetch_and_inspect_template(matches[0]["id"])
+    assert inspected["exists"] is True
+    assert any("MẪU ABC" in name.upper() for name in inspected["legacy_company_names"])
+
+    # 2. Tạo file PDF sơ đồ phòng ban giả lập -> Scan thành OrgTree nhiều cấp -> Vẽ ảnh PNG
+    pdf_path = tmp_path / "co_cau_to_chuc.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text(
+        (50, 60),
+        "SO DO CO CAU TO CHUC\n"
+        "Ban Giam doc\n"
+        "1. Phong Hanh chinh - Nhan su (10 NS)\n"
+        "2. Phong Ky thuat - San xuat (45 NS)\n"
+        "   - To Gia cong Co khi (25 NS)\n"
+        "   - To Lap rap (20 NS)\n"
+        "3. Phong Quan ly Chat luong QA/QC (12 NS)\n",
+        fontsize=12,
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    org_tree = parse_org_chart_pdf(pdf_path)
+    assert len(org_tree.nodes) >= 5
+    assert any(n.level == 2 for n in org_tree.nodes)
+
+    png_path = render_org_tree_png(org_tree, tmp_path / "org_chart.png")
+    assert png_path.exists() and png_path.stat().st_size > 1000
+
+
+def test_full_six_agent_langgraph_workflow_with_hitl_and_qa() -> None:
+    profile = _sample_complex_profile()
+    orch = ISOAgentOrchestrator()
+
+    # Pha 1: Dừng tại HITL #1
+    res1 = orch.create_plan_hitl1(profile)
+    assert res1["status"] == "awaiting-hitl-1"
+    plan = res1["master_plan"]
+    assert plan.is_integrated_ims is True
+    assert len(plan.deduplicated_items) >= 2  # Đã lược bỏ quy trình trùng lặp ISO 14001
+    # Tách riêng 2 hồ sơ Hợp chuẩn / Hợp quy
+    conf_docs = [d for d in plan.documents if d.doc_type == "conformity_dossier"]
+    assert len(conf_docs) == 2
+
+    # Pha 2: Phê duyệt HITL #1 -> Chạy trọn luồng tạo file Word & kiểm định QA 3 tầng
+    res2 = orch.approve_and_execute(res1["task_id"])
+    assert res2["status"] == "completed"
+    assert res2["qa_passed_all"] is True
+    assert len(res2["rendered_files"]) == len(plan.documents)
+
+    # Xác minh placeholder ngày đào tạo khi bỏ trống & không sót tên DN mẫu cũ
+    tr_doc_path = Path(res2["rendered_files"]["DT-ISO-02"])
+    assert tr_doc_path.exists()
+    tr_doc = Document(str(tr_doc_path))
+    tr_full = "\n".join(p.text for p in tr_doc.paragraphs)
+    assert "Ngày .... tháng .... năm 20...." in tr_full
+    assert "MẪU ABC" not in tr_full.upper()
+
+
+def test_fastapi_endpoints_and_a2a_card() -> None:
+    client = TestClient(app)
+
+    assert client.get("/health").status_code == 200
+    card = client.get("/.well-known/agent.json").json()
+    assert card["name"] == "ISO Agent Platform"
+    assert len(card["skills"]) == 10
+
+    assert len(client.get("/api/v1/skills").json()) == 10
+    assert client.get("/api/v1/drive/tree").json()["total_nodes"] > 0
+
+    profile = _sample_complex_profile()
+    plan_resp = client.post("/api/v1/plan", json={"profile": profile.model_dump(mode="json")})
+    assert plan_resp.status_code == 200
+    task_id = plan_resp.json()["task_id"]
+
+    exec_resp = client.post(f"/api/v1/execute/{task_id}")
+    assert exec_resp.status_code == 200
+    assert exec_resp.json()["qa_passed_all"] is True
+
+    zip_resp = client.get(f"/api/v1/download/{task_id}/bundle.zip")
+    assert zip_resp.status_code == 200
+    assert len(zip_resp.content) > 5000
+
+
+def test_streamlit_ui_headless_apptest() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    ui_path = Path(__file__).resolve().parents[1] / "ui" / "app.py"
+    at = AppTest.from_file(str(ui_path), default_timeout=25).run()
+    assert not at.exception, f"Streamlit UI lỗi khi tải trang: {at.exception}"
+
+    # Bấm Bước 1: Lập kế hoạch tích hợp IMS (HITL #1)
+    at.button(key="btn_run_plan").click().run(timeout=25)
+    assert not at.exception, f"Streamlit UI lỗi ở Bước 1 HITL #1: {at.exception}"
+    assert at.session_state["plan_state"] is not None
+    assert at.session_state["plan_state"]["status"] == "awaiting-hitl-1"
+
+    # Bấm Bước 2: Phê duyệt HITL #1 & Sản xuất trọn bộ file Word chuẩn TCVN 6909:2001
+    at.button(key="btn_approve_exec").click().run(timeout=30)
+    assert not at.exception, f"Streamlit UI lỗi ở Bước 2 HITL #2: {at.exception}"
+    assert at.session_state["exec_state"] is not None
+    assert at.session_state["exec_state"]["qa_passed_all"] is True
+    assert len(at.session_state["exec_state"]["rendered_files"]) >= 7

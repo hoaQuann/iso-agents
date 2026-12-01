@@ -1,0 +1,29 @@
+# Cấu hình MCP Servers (Lớp 5 - Chuẩn kết nối Agent <-> Công cụ / Google Drive)
+servers:
+  google_drive_iso:
+    description: "MCP Server truy cập kho mẫu Google Drive theo cơ chế Tree-First (đọc cây trước, lấy file sau)"
+    transport: stdio
+    command: uv
+    args:
+      - run
+      - python
+      - -m
+      - src.protocols.gdrive_mcp_server
+    capabilities:
+      tools:
+        - drive_get_directory_tree
+        - drive_search_tree_nodes
+        - drive_fetch_and_inspect_template
+        - drive_upload_deliverables
+      resources:
+        - gdrive://tree/index
+    security:
+      template_scope: read_only
+      output_scope: dedicated_project_folder_only
+      tree_cache_ttl_seconds: 600
+      supported_extensions:
+        - .docx
+        - .xlsx
+        - .pdf
+        - .md
+        - .txt

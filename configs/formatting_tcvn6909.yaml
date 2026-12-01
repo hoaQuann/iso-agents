@@ -1,0 +1,102 @@
+# Quy chuẩn trích xuất & định dạng văn bản chuẩn TCVN 6909:2001
+standard:
+  charset_standard: "TCVN 6909:2001"
+  unicode_normalization: "NFC"
+  strict_vietnamese_16bit: true
+  reject_legacy_encodings: true   # Phát hiện & cảnh báo/chuyển đổi TCVN3 (ABC), VNI-Windows
+
+typography:
+  font_name: "Times New Roman"
+  body_size_pt: 13                # Có thể chỉnh sang 12 nếu muốn gọn hơn cho bảng nhiều cột
+  heading_1_size_pt: 14
+  heading_2_size_pt: 13
+  heading_3_size_pt: 13
+  heading_4_size_pt: 13
+  table_size_pt: 11
+  banner_title_size_pt: 11
+  banner_meta_size_pt: 9.5
+  footer_size_pt: 9.5
+
+page_setup:
+  paper_size: "A4"
+  width_in: 8.27
+  height_in: 11.69
+  margin_top_in: 0.79
+  margin_bottom_in: 0.79
+  margin_left_in: 1.18
+  margin_right_in: 0.59
+  gutter_in: 0.0
+  default_orientation: "portrait"
+  # Tự động chuyển Landscape bằng Section Break CHỈ KHI bảng vượt ngưỡng dưới đây:
+  landscape_trigger:
+    min_columns_for_landscape: 7
+    max_portrait_table_width_in: 6.50
+    always_return_to_portrait_after_table: true
+
+paragraph:
+  body_left_indent_in: 0.0
+  body_right_indent_in: 0.0
+  body_first_line_indent_in: 0.0
+  space_before_pt: 6.0
+  space_after_pt: 6.0
+  line_spacing: "single"          # Luôn là single (1.0)
+  body_alignment: "justify"
+
+breaks:
+  page_break_before_major_sections: true
+  page_break_keywords:
+    - "PHỤ LỤC"
+    - "BIỂU MẪU KÈM THEO"
+    - "MỤC LỤC"
+    - "THEO DÕI TÌNH TRẠNG SỬA ĐỔI"
+  section_break_policy: "landscape_table_only"
+
+numbering_hierarchy:
+  # Bắt buộc tuân thủ: A. -> I. -> 1. -> a. -> bullet (-)
+  level_1:
+    pattern: "UPPER_ALPHA_DOT"    # A., B., C., D.
+    uppercase_text: true
+    bold: true
+    italic: false
+    left_indent_in: 0.0
+    hanging_indent_in: 0.25
+  level_2:
+    pattern: "UPPER_ROMAN_DOT"    # I., II., III., IV.
+    uppercase_text: false
+    bold: true
+    italic: false
+    left_indent_in: 0.20
+    hanging_indent_in: 0.30
+  level_3:
+    pattern: "ARABIC_DOT"         # 1., 2., 3.
+    uppercase_text: false
+    bold: true
+    italic: false
+    left_indent_in: 0.40
+    hanging_indent_in: 0.25
+  level_4:
+    pattern: "LOWER_ALPHA_DOT"    # a., b., c.
+    uppercase_text: false
+    bold: false
+    italic: false
+    left_indent_in: 0.60
+    hanging_indent_in: 0.25
+  bullet_level_5:
+    symbol: "-"
+    bold: false
+    italic: false
+    left_indent_in: 0.80
+    hanging_indent_in: 0.20
+
+banner:
+  centered: true
+  lock_to_printable_width: true
+  # Portrait printable width = 8.27 - 1.18 - 0.59 = 6.50 in
+  # Landscape printable width = 11.69 - 1.18 - 0.59 = 9.92 in
+  header_column_ratios: [0.20, 0.52, 0.28]   # [Logo/Viết tắt | Tên CT + Tên TL | Mã số/Lần BH/Ngày HL/Trang]
+  footer_column_ratios: [0.55, 0.45]         # [Tình trạng kiểm soát | Phạm vi/Mã tài liệu]
+  border_color_hex: "1F4E79"
+  accent_fill_hex: "EAF1F8"
+  header_distance_in: 0.35
+  footer_distance_in: 0.35
+  default_control_notice: "Tài liệu kiểm soát nội bộ — Không sao chép khi chưa được phê duyệt"
