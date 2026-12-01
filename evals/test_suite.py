@@ -11,7 +11,6 @@ os.environ["ISO_AGENT_DRY_RUN"] = "true"
 os.environ["DATABASE_URL"] = ""
 os.environ["POSTGRES_URL"] = ""
 
-import pymupdf
 import pytest
 from docx import Document
 from docx.enum.section import WD_ORIENT
@@ -212,6 +211,36 @@ def test_partitioned_rag_multi_bucket_routing(tmp_path: Path) -> None:
     assert "kb_conformity_regulations" in returned_buckets
 
 
+def _write_minimal_pdf(output_path: Path, lines: list[str]) -> None:
+    """Tạo file PDF chuẩn hợp lệ bằng thuần Python (không cần PyMuPDF) để kiểm thử pypdf."""
+    escaped = [ln.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)") for ln in lines]
+    stream_cmds = ["BT", "/F1 12 Tf", "50 760 Td", "16 TL"]
+    for idx, line in enumerate(escaped):
+        stream_cmds.append(f"({line}) Tj" if idx == 0 else f"T* ({line}) Tj")
+    stream_cmds.append("ET")
+    stream_bytes = ("\n".join(stream_cmds) + "\n").encode("latin-1")
+
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii") + stream_bytes + b"endstream\nendobj\n",
+    ]
+
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objects:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    output_path.write_bytes(bytes(buf))
+
+
 def test_drive_tree_first_and_multimodal_org_pdf(tmp_path: Path) -> None:
     # 1. Google Drive Tree-First
     drive = DriveMCPClient()
@@ -227,21 +256,18 @@ def test_drive_tree_first_and_multimodal_org_pdf(tmp_path: Path) -> None:
 
     # 2. Tạo file PDF sơ đồ phòng ban giả lập -> Scan thành OrgTree nhiều cấp -> Vẽ ảnh PNG
     pdf_path = tmp_path / "co_cau_to_chuc.pdf"
-    doc = pymupdf.open()
-    page = doc.new_page()
-    page.insert_text(
-        (50, 60),
-        "SO DO CO CAU TO CHUC\n"
-        "Ban Giam doc\n"
-        "1. Phong Hanh chinh - Nhan su (10 NS)\n"
-        "2. Phong Ky thuat - San xuat (45 NS)\n"
-        "   - To Gia cong Co khi (25 NS)\n"
-        "   - To Lap rap (20 NS)\n"
-        "3. Phong Quan ly Chat luong QA/QC (12 NS)\n",
-        fontsize=12,
+    _write_minimal_pdf(
+        pdf_path,
+        [
+            "SO DO CO CAU TO CHUC",
+            "Ban Giam doc",
+            "1. Phong Hanh chinh - Nhan su (10 NS)",
+            "2. Phong Ky thuat - San xuat (45 NS)",
+            "   - To Gia cong Co khi (25 NS)",
+            "   - To Lap rap (20 NS)",
+            "3. Phong Quan ly Chat luong QA/QC (12 NS)",
+        ],
     )
-    doc.save(str(pdf_path))
-    doc.close()
 
     org_tree = parse_org_chart_pdf(pdf_path)
     assert len(org_tree.nodes) >= 5
@@ -285,9 +311,12 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
 
     client = TestClient(vercel_app)
 
-    assert client.get("/health").status_code == 200
+    health_resp = client.get("/health")
+    assert health_resp.status_code == 200
+    assert "capabilities" in health_resp.json()
     assert client.get("/").status_code == 200
     assert client.get("/styles.css").status_code == 200
+    assert client.get("/config.js").status_code == 200
     assert client.get("/app.js").status_code == 200
 
     card = client.get("/.well-known/agent.json").json()
@@ -377,6 +406,7 @@ def test_persistent_memory_across_serverless_cold_start(tmp_path: Path) -> None:
 
 
 def test_streamlit_ui_headless_apptest() -> None:
+    pytest.importorskip("streamlit")
     from streamlit.testing.v1 import AppTest
 
     ui_path = Path(__file__).resolve().parents[1] / "ui" / "app.py"

@@ -29,6 +29,13 @@
         <div id="healthBadges" class="status-stack">
           <span class="pill pill-muted">Đang kiểm tra kết nối...</span>
         </div>
+        <details class="backend-config-box">
+          <summary>Kết nối Backend Docker (Cloud Run / Railway / Render)</summary>
+          <div class="backend-config-inner">
+            <input id="backendUrlInput" type="text" placeholder="https://iso-backend.a.run.app (trống = cùng origin)" />
+            <button type="button" id="btnSaveBackendUrl" class="btn btn-secondary btn-sm full-width">Lưu & kết nối lại</button>
+          </div>
+        </details>
       </div>
     </aside>
 
@@ -328,6 +335,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
     </main>
   </div>
 
+  <script src="/config.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

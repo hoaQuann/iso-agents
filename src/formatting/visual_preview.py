@@ -47,10 +47,13 @@ def render_docx_preview_images(docx_path: str | Path, output_dir: str | Path, ma
     if not pdf_path.exists():
         return []
 
-    import fitz  # PyMuPDF
+    try:
+        import pymupdf  # type: ignore
+    except ImportError:
+        return []
 
     images: list[str] = []
-    with fitz.open(str(pdf_path)) as pdf:
+    with pymupdf.open(str(pdf_path)) as pdf:
         for idx, page in enumerate(pdf):
             if idx >= max_pages:
                 break

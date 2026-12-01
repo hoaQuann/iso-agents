@@ -5,16 +5,50 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-from rank_bm25 import BM25Okapi
 
 from src.core.llm_router import GeminiRouter, get_gemini_router
 from src.core.settings import load_yaml_config
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.ingestion import ingest_all_knowledge_buckets, init_rag_schema
+
+
+class _PurePythonBM25:
+    """Thuật toán Okapi BM25 thuần Python (không kéo thêm numpy ~60MB trên Vercel)."""
+
+    def __init__(self, corpus: list[list[str]], k1: float = 1.5, b: float = 0.75) -> None:
+        self.corpus = corpus
+        self.k1 = k1
+        self.b = b
+        self.n_docs = len(corpus)
+        self.doc_freqs = [Counter(doc) for doc in corpus]
+        self.doc_lens = [len(doc) for doc in corpus]
+        self.avgdl = (sum(self.doc_lens) / self.n_docs) if self.n_docs else 1.0
+        df: Counter[str] = Counter()
+        for freq_map in self.doc_freqs:
+            for term in freq_map:
+                df[term] += 1
+        self.idf = {
+            term: math.log(1.0 + (self.n_docs - freq + 0.5) / (freq + 0.5))
+            for term, freq in df.items()
+        }
+
+    def get_scores(self, query_tokens: list[str]) -> list[float]:
+        scores: list[float] = []
+        for freq_map, dl in zip(self.doc_freqs, self.doc_lens):
+            score = 0.0
+            for q in query_tokens:
+                tf = freq_map.get(q, 0)
+                if tf == 0:
+                    continue
+                idf = self.idf.get(q, 0.0)
+                denom = tf + self.k1 * (1.0 - self.b + self.b * (dl / (self.avgdl or 1.0)))
+                score += idf * (tf * (self.k1 + 1.0)) / (denom or 1.0)
+            scores.append(score)
+        return scores
 
 
 def _tokenize_vi(text: str) -> list[str]:
@@ -143,7 +177,7 @@ class PartitionedAgenticRAG:
             return []
 
         corpus_tokens = [_tokenize_vi(r["content"] + " " + r["source_file"]) for r in records]
-        bm25 = BM25Okapi(corpus_tokens)
+        bm25 = _PurePythonBM25(corpus_tokens)
         q_tokens = _tokenize_vi(query)
         raw_bm25 = bm25.get_scores(q_tokens) if q_tokens else [0.0] * len(records)
         max_bm25 = max(raw_bm25) if len(raw_bm25) > 0 and max(raw_bm25) > 0 else 1.0

@@ -33,10 +33,10 @@ def inspect_template_file(file_path: str | Path) -> dict[str, Any]:
                 lines.append(" | ".join(c.text.strip() for c in row.cells))
         raw_text = "\n".join(lines)
     elif suffix == ".pdf":
-        import fitz
+        from pypdf import PdfReader
 
-        with fitz.open(str(path)) as pdf:
-            raw_text = "\n".join(page.get_text("text") for page in pdf)
+        reader = PdfReader(str(path))
+        raw_text = "\n".join(page.extract_text() or "" for page in reader.pages)
     elif suffix == ".xlsx":
         import openpyxl
 

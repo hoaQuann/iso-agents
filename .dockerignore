@@ -1,0 +1,17 @@
+.git/
+.gitignore
+.venv/
+__pycache__/
+*.py[cod]
+.env
+secrets/
+data/
+outputs/
+evals/
+ui/
+.pytest_cache/
+.streamlit/
+vercel.json
+vercel.proxy.example.json
+.vercelignore
+DEPLOY_VERCEL.md

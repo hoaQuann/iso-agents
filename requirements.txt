@@ -1,20 +1,18 @@
-# Danh sách thư viện tinh gọn riêng cho Vercel Python Serverless Function (< 250MB)
-# KHÔNG đưa streamlit, pandas, pyarrow, onnxruntime, pywin32 vào file này để tránh vượt giới hạn dung lượng Vercel
-fastapi>=0.115.0
+# Đồng bộ 1-1 với core dependencies siêu gọn trong pyproject.toml (< 120 MB giải nén trên Vercel)
+google-genai>=1.0.0
 pydantic>=2.7.0
 pydantic-settings>=2.2.0
 pyyaml>=6.0.1
-python-multipart>=0.0.9
-sse-starlette>=2.1.0
-httpx>=0.27.0
-google-genai>=1.0.0
 langgraph>=0.2.0
 langchain-core>=0.3.0
 python-docx>=1.1.2
 openpyxl>=3.1.2
-pymupdf>=1.24.0
+pypdf>=5.0.0
 pillow>=10.3.0
-rank-bm25>=0.2.2
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9
+sse-starlette>=2.1.0
+httpx>=0.27.0
 psycopg[binary]>=3.2.0
-google-api-python-client>=2.140.0
 google-auth>=2.30.0

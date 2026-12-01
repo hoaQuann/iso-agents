@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: iso-agent-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_MODEL_PRO
+        value: gemini-2.5-pro
+      - key: GEMINI_MODEL_FLASH
+        value: gemini-2.5-flash
+      - key: GDRIVE_AUTH_MODE
+        value: local

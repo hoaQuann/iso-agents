@@ -32,12 +32,30 @@ def _read_document_text(file_path: Path) -> str:
         return normalize_tcvn6909("\n".join(parts))
 
     if suffix == ".pdf":
-        import pymupdf
+        # Ưu tiên Docling (nếu bật trên Docker Backend nặng) -> PyMuPDF -> pypdf
+        try:
+            from docling.document_converter import DocumentConverter  # type: ignore
 
-        parts = []
-        with pymupdf.open(str(file_path)) as pdf:
-            for page in pdf:
-                parts.append(page.get_text("text"))
+            conv = DocumentConverter().convert(str(file_path))
+            md_text = conv.document.export_to_markdown()
+            if md_text and md_text.strip():
+                return normalize_tcvn6909(md_text)
+        except Exception:
+            pass
+
+        try:
+            import pymupdf  # type: ignore
+
+            with pymupdf.open(str(file_path)) as pdf:
+                parts = [page.get_text("text") for page in pdf]
+            return normalize_tcvn6909("\n".join(parts))
+        except Exception:
+            pass
+
+        from pypdf import PdfReader
+
+        reader = PdfReader(str(file_path))
+        parts = [page.extract_text() or "" for page in reader.pages]
         return normalize_tcvn6909("\n".join(parts))
 
     if suffix == ".xlsx":

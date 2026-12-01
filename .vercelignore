@@ -1,12 +1,32 @@
+# Vercel CHỈ deploy Frontend tĩnh (public/) — loại bỏ toàn bộ Python/Docker để build trong ~3 giây, 0 MB Lambda!
+# Backend Python dung lượng cao được deploy riêng bằng Dockerfile lên Google Cloud Run / Railway / Render.
+api/
+src/
+configs/
+skills/
+knowledge_base/
+sample_drive_templates/
+ui/
+evals/
 .venv/
 __pycache__/
 *.py[cod]
 .env
+.env.example
 secrets/
 data/
 outputs/
-ui/
-evals/
 .pytest_cache/
-docker-compose.yml
 .streamlit/
+pyproject.toml
+uv.lock
+requirements.txt
+Dockerfile
+.dockerignore
+docker-compose.yml
+railway.json
+render.yaml
+vercel.proxy.example.json
+README.md
+DEPLOY_VERCEL.md
+DEPLOY_SPLIT_ARCHITECTURE.md

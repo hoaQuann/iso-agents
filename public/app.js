@@ -24,8 +24,26 @@ const state = {
   uploadedFlowchartPath: null,
 };
 
+function getApiBase() {
+  const paramUrl = new URLSearchParams(window.location.search).get("backend");
+  if (paramUrl !== null) {
+    const cleanParam = paramUrl.trim().replace(/\/+$/, "");
+    localStorage.setItem("iso_backend_url", cleanParam);
+    return cleanParam;
+  }
+  const saved = (localStorage.getItem("iso_backend_url") || "").trim().replace(/\/+$/, "");
+  if (saved) return saved;
+  const cfg = (window.ISO_AGENT_CONFIG && window.ISO_AGENT_CONFIG.API_BASE_URL) || "";
+  return String(cfg).trim().replace(/\/+$/, "");
+}
+
+function apiUrl(path) {
+  const base = getApiBase();
+  return base ? `${base}${path}` : path;
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(path, options);
+  const res = await fetch(apiUrl(path), options);
   if (!res.ok) {
     let detail = res.statusText;
     try {
@@ -94,16 +112,28 @@ function addTraineeRow(data = {}) {
  * ============================================================================ */
 
 async function loadHealth() {
+  const wrap = document.getElementById("healthBadges");
   try {
     const h = await api("/health");
     const dbBadge = h.storage_mode === "postgresql"
-      ? `<span class="pill pill-ok">DB: PostgreSQL Cloud (Bền vững)</span>`
+      ? `<span class="pill pill-ok">DB: PostgreSQL Cloud</span>`
       : `<span class="pill pill-warn">DB: ${escapeHtml(h.storage_mode)}</span>`;
     const llmBadge = h.dry_run_mode
-      ? `<span class="pill pill-warn">LLM: Dry-Run (Chưa có Key)</span>`
-      : `<span class="pill pill-ok">LLM: Gemini API Live</span>`;
-    document.getElementById("healthBadges").innerHTML = `${dbBadge} ${llmBadge}`;
-  } catch (_) {}
+      ? `<span class="pill pill-warn">LLM: Dry-Run</span>`
+      : `<span class="pill pill-ok">LLM: Gemini Live</span>`;
+    const caps = h.capabilities || {};
+    const visBadge = caps.libreoffice_visual_qa
+      ? `<span class="pill pill-ok">Visual QA: LibreOffice ON</span>`
+      : `<span class="pill pill-muted">Visual QA: XML Only</span>`;
+    const doclingBadge = caps.docling ? `<span class="pill pill-ok">Docling ON</span>` : "";
+    wrap.innerHTML = `${dbBadge} ${llmBadge} ${visBadge} ${doclingBadge}`;
+    return true;
+  } catch (_) {
+    wrap.innerHTML = `<span class="pill pill-warn">Chưa kết nối Backend Docker</span>`;
+    document.getElementById("sessionList").innerHTML =
+      `<div class="empty-hint">Chưa kết nối tới Backend Docker. Hãy mở mục <strong>Kết nối Backend Docker</strong> bên dưới để dán URL Cloud Run / Railway / Render hoặc cấu hình <code>vercel.json</code>.</div>`;
+    return false;
+  }
 }
 
 async function refreshSessionList(selectSessionId = null) {
@@ -362,7 +392,7 @@ function renderHitlPlan(taskId, plan, generatedDocs = []) {
     .map((d) => {
       const done = doneMap.get(d.doc_code);
       const statusCell = done
-        ? `<a class="btn btn-success btn-sm" href="/api/v1/download/${taskId}/doc/${encodeURIComponent(d.doc_code)}">Tải .docx (${done.qa_passed ? "QA Đạt" : "Cảnh báo"})</a>`
+        ? `<a class="btn btn-success btn-sm" href="${apiUrl(`/api/v1/download/${taskId}/doc/${encodeURIComponent(d.doc_code)}`)}">Tải .docx (${done.qa_passed ? "QA Đạt" : "Cảnh báo"})</a>`
         : `<span class="pill pill-info" id="doc-status-${escapeHtml(d.doc_code)}">Chờ phê duyệt</span>`;
       return `
         <tr>
@@ -389,7 +419,7 @@ function renderHitlPlan(taskId, plan, generatedDocs = []) {
 
   const zipBtn = document.getElementById("btnDownloadZip");
   if (generatedDocs.length > 0) {
-    zipBtn.href = `/api/v1/download/${taskId}/bundle.zip`;
+    zipBtn.href = apiUrl(`/api/v1/download/${taskId}/bundle.zip`);
     zipBtn.classList.remove("hidden");
   } else {
     zipBtn.classList.add("hidden");
@@ -451,13 +481,13 @@ async function runStep2PerDocExecution() {
 
       if (cell) {
         const qaOk = res.qa_report && res.qa_report.passed;
-        cell.outerHTML = `<a class="btn btn-success btn-sm" href="/api/v1/download/${state.activeTaskId}/doc/${encodeURIComponent(d.doc_code)}">Tải .docx (${qaOk ? "QA Đạt" : "Cảnh báo"})</a>`;
+        cell.outerHTML = `<a class="btn btn-success btn-sm" href="${apiUrl(`/api/v1/download/${state.activeTaskId}/doc/${encodeURIComponent(d.doc_code)}`)}">Tải .docx (${qaOk ? "QA Đạt" : "Cảnh báo"})</a>`;
       }
     }
 
     text.textContent = `Hoàn tất ${completed}/${docs.length} tài liệu Word chuẩn TCVN 6909:2001 và đã lưu bền vững vào DB!`;
     const zipBtn = document.getElementById("btnDownloadZip");
-    zipBtn.href = `/api/v1/download/${state.activeTaskId}/bundle.zip`;
+    zipBtn.href = apiUrl(`/api/v1/download/${state.activeTaskId}/bundle.zip`);
     zipBtn.classList.remove("hidden");
     await openSession(state.activeSessionId, true);
   } catch (err) {
@@ -652,5 +682,21 @@ document.addEventListener("DOMContentLoaded", async () => {
       .join("");
   };
 
-  await Promise.all([loadHealth(), loadKnowledgeTab(), refreshSessionList()]);
+  const backendInput = document.getElementById("backendUrlInput");
+  if (backendInput) {
+    backendInput.value = getApiBase();
+    document.getElementById("btnSaveBackendUrl").onclick = async () => {
+      const clean = backendInput.value.trim().replace(/\/+$/, "");
+      localStorage.setItem("iso_backend_url", clean);
+      const ok = await loadHealth();
+      if (ok) {
+        await Promise.all([loadKnowledgeTab(), refreshSessionList()]);
+      }
+    };
+  }
+
+  const healthy = await loadHealth();
+  if (healthy) {
+    await Promise.all([loadKnowledgeTab(), refreshSessionList()]);
+  }
 });

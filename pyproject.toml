@@ -1,9 +1,10 @@
 [project]
 name = "iso-agent-platform"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hệ thống Multi-Agent AI soạn thảo tài liệu, báo cáo, hồ sơ chuẩn ISO / NSCL / Hợp chuẩn - Hợp quy / Đào tạo theo kiến trúc 6 lớp và chuẩn TCVN 6909:2001"
 readme = "README.md"
 requires-python = ">=3.11"
+# Core dependencies được giữ SIÊU GỌN (< 120 MB giải nén) để deploy mượt trên Vercel Python Serverless (limit 500 MB)
 dependencies = [
     "google-genai>=1.0.0",
     "pydantic>=2.7.0",
@@ -13,28 +14,39 @@ dependencies = [
     "langchain-core>=0.3.0",
     "python-docx>=1.1.2",
     "openpyxl>=3.1.2",
-    "pymupdf>=1.24.0",
+    "pypdf>=5.0.0",
     "pillow>=10.3.0",
     "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.30.0",
+    "uvicorn>=0.30.0",
     "python-multipart>=0.0.9",
     "sse-starlette>=2.1.0",
-    "rank-bm25>=0.2.2",
     "httpx>=0.27.0",
-    "mcp>=1.2.0",
-    "streamlit>=1.40.0",
+    "psycopg[binary]>=3.2.0",
+    "google-auth>=2.30.0",
 ]
 
 [project.optional-dependencies]
-gdrive = [
+# Bộ gói đầy đủ dung lượng cao dành cho Backend Docker (Google Cloud Run / Railway / Render)
+docker-full = [
+    "pymupdf>=1.24.0",
+    "langfuse>=2.50.0",
     "google-api-python-client>=2.140.0",
+]
+# Cài thêm trên máy tính nếu muốn dùng giao diện Streamlit cục bộ: uv sync --extra local-ui
+local-ui = [
+    "streamlit>=1.40.0",
+]
+# Cài thêm nếu chạy standalone stdio MCP server hoặc OAuth2 desktop flow
+mcp-stdio = [
+    "mcp>=1.2.0",
     "google-auth-oauthlib>=1.2.0",
     "google-auth-httplib2>=0.2.0",
 ]
+# Cài thêm nếu chạy Visual Preview PDF->PNG cục bộ hoặc Qdrant/Docling Production
 rag-prod = [
     "qdrant-client>=1.11.0",
-    "psycopg[binary]>=3.2.0",
     "pgvector>=0.3.0",
+    "pymupdf>=1.24.0",
     "docling>=2.0.0",
 ]
 observability = [
@@ -51,6 +63,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src", "api", "ui"]
+
+[tool.vercel]
+entrypoint = "api.index:app"
 
 [tool.pytest.ini_options]
 testpaths = ["evals"]

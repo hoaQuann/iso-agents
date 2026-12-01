@@ -20,20 +20,22 @@ def parse_org_chart_pdf(pdf_path: str | Path, router: GeminiRouter | None = None
 
     llm = router or get_gemini_router()
 
-    import fitz
+    from pypdf import PdfReader
 
     extracted_lines: list[str] = []
-    page_images: list[tuple[bytes, str]] = []
-    with fitz.open(str(path)) as pdf:
-        for idx, page in enumerate(pdf):
-            txt = normalize_tcvn6909(page.get_text("text"))
+    try:
+        reader = PdfReader(str(path))
+        for page in reader.pages:
+            txt = normalize_tcvn6909(page.extract_text() or "")
             if txt.strip():
                 extracted_lines.extend(txt.splitlines())
-            if idx < 3:  # Tối đa 3 trang đầu cho Gemini Vision scan sơ đồ nhánh
-                pix = page.get_pixmap(dpi=150)
-                page_images.append((pix.tobytes("png"), "image/png"))
+    except Exception:
+        pass
 
-    # Ưu tiên gọi Gemini Vision Structured Output nếu có API Key thật (tự fallback khi mất mạng)
+    # Gemini hỗ trợ đọc trực tiếp file PDF gốc (application/pdf) không cần convert ảnh bằng PyMuPDF
+    pdf_attachments: list[tuple[bytes, str]] = [(path.read_bytes(), "application/pdf")]
+
+    # Ưu tiên gọi Gemini Vision/PDF Structured Output nếu có API Key thật (tự fallback khi mất mạng)
     if not llm.is_dry_run:
         prompt = (
             "Hãy đọc hình ảnh/PDF sơ đồ cơ cấu tổ chức hoặc danh sách phòng ban này và xây dựng "
@@ -49,7 +51,7 @@ def parse_org_chart_pdf(pdf_path: str | Path, router: GeminiRouter | None = None
                 prompt,
                 OrgTree,
                 tier="gemini_vision",
-                attachments=page_images,
+                attachments=pdf_attachments,
             )
             if parsed is not None and parsed.nodes:
                 parsed.source_file = path.name

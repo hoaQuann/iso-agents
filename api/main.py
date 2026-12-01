@@ -83,7 +83,14 @@ class ChatRequest(BaseModel):
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    import importlib.util
+
+    from src.formatting.visual_preview import find_libreoffice
+
     settings = get_settings()
+    libreoffice_ok = find_libreoffice() is not None
+    pymupdf_ok = importlib.util.find_spec("pymupdf") is not None
+    docling_ok = importlib.util.find_spec("docling") is not None
     return {
         "status": "ok",
         "dry_run_mode": settings.effective_dry_run,
@@ -91,6 +98,11 @@ def health() -> dict[str, Any]:
         "is_vercel": settings.is_vercel,
         "gdrive_mode": settings.gdrive_auth_mode,
         "rag_backend": settings.rag_backend,
+        "capabilities": {
+            "libreoffice_visual_qa": libreoffice_ok,
+            "pymupdf": pymupdf_ok,
+            "docling": docling_ok,
+        },
     }
 
 
@@ -419,5 +431,9 @@ if _PUBLIC_DIR.exists():
     @app.get("/app.js", include_in_schema=False)
     def serve_web_js() -> FileResponse:
         return FileResponse(str(_PUBLIC_DIR / "app.js"), media_type="application/javascript")
+
+    @app.get("/config.js", include_in_schema=False)
+    def serve_web_config_js() -> FileResponse:
+        return FileResponse(str(_PUBLIC_DIR / "config.js"), media_type="application/javascript")
 
     app.mount("/static", StaticFiles(directory=str(_PUBLIC_DIR)), name="static")
