@@ -2,5 +2,27 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "outputDirectory": "public",
-  "cleanUrls": true
+  "cleanUrls": true,
+  "rewrites": [
+    {
+      "source": "/api/:path*",
+      "destination": "https://iso-agent-backend.onrender.com/api/:path*"
+    },
+    {
+      "source": "/.well-known/:path*",
+      "destination": "https://iso-agent-backend.onrender.com/.well-known/:path*"
+    },
+    {
+      "source": "/health",
+      "destination": "https://iso-agent-backend.onrender.com/health"
+    },
+    {
+      "source": "/docs",
+      "destination": "https://iso-agent-backend.onrender.com/docs"
+    },
+    {
+      "source": "/openapi.json",
+      "destination": "https://iso-agent-backend.onrender.com/openapi.json"
+    }
+  ]
 }
