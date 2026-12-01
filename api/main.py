@@ -22,10 +22,15 @@ from src.core.settings import PROJECT_ROOT, get_settings
 from src.core.skill_loader import get_skill_registry
 from src.core.state import CompanyProfile
 from src.graphs.main_workflow import get_orchestrator
-from src.knowledge.ingestion import ingest_all_knowledge_buckets, ingest_single_file_to_bucket
+from src.knowledge.ingestion import (
+    ingest_all_knowledge_buckets,
+    ingest_single_file_to_bucket,
+    sync_drive_folder_to_rag,
+)
 from src.knowledge.memory import ClientMemoryStore
 from src.knowledge.persistent_store import get_web_memory_store
 from src.knowledge.rag_pipeline import get_rag_pipeline
+from src.knowledge.staging_memory import get_staging_store
 from src.protocols.a2a_server import build_agent_card
 from src.protocols.mcp_client import DriveMCPClient
 from src.tools.multimodal_parsers import (
@@ -74,6 +79,23 @@ class RenameConversationRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str
     buckets: list[str] | None = None
+
+
+class DriveSyncRequest(BaseModel):
+    folder_link_or_id: str = ""
+    override_bucket: str | None = None
+    force_resync: bool = False
+    max_depth: int = 5
+
+
+class StagingDecisionItem(BaseModel):
+    candidate_id: str
+    decision: str  # "approve" | "reject"
+    target_bucket: str | None = None
+
+
+class StagingReviewRequest(BaseModel):
+    decisions: list[StagingDecisionItem]
 
 
 # ==============================================================================
@@ -207,8 +229,46 @@ def list_client_long_term_memory(q: str = "", limit: int = 15) -> list[dict[str,
 
 
 @app.get("/api/v1/drive/tree")
-def get_drive_tree(max_depth: int = 5) -> dict[str, Any]:
-    return DriveMCPClient().get_directory_tree(max_depth=max_depth)
+def get_drive_tree(max_depth: int = 5, folder_link_or_id: str = "") -> dict[str, Any]:
+    return DriveMCPClient().get_directory_tree(max_depth=max_depth, folder_id_override=folder_link_or_id)
+
+
+@app.post("/api/v1/rag/sync-from-drive")
+def sync_rag_from_google_drive(req: DriveSyncRequest) -> dict[str, Any]:
+    """Dán link hoặc Folder ID Google Drive -> Tự duyệt cây thư mục, phân loại khoa học & nạp bền vững vào 6 kho RAG."""
+    try:
+        return sync_drive_folder_to_rag(
+            folder_link_or_id=req.folder_link_or_id,
+            override_bucket=req.override_bucket or None,
+            force_resync=req.force_resync,
+            max_depth=req.max_depth,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Lỗi đồng bộ Google Drive -> RAG: {exc}") from exc
+
+
+# ==============================================================================
+# 7-DAY SCIENTIFIC KNOWLEDGE STAGING BUFFER (TỔNG HỢP TẠM 1 TUẦN & DUYỆT NẠP RAG)
+# ==============================================================================
+
+
+@app.get("/api/v1/staging/digest")
+def get_staging_weekly_digest(warn_before_hours: int = 48) -> dict[str, Any]:
+    """Lấy bản tóm tắt toàn bộ tri thức đang lưu tạm 7 ngày (cảnh báo mục sắp hết hạn <= 48h)."""
+    return get_staging_store().build_weekly_digest(warn_before_hours=warn_before_hours)
+
+
+@app.get("/api/v1/staging/items")
+def list_staging_items(status: str = "pending", warn_before_hours: int = 48, limit: int = 100) -> list[dict[str, Any]]:
+    return get_staging_store().list_items(status=status, warn_before_hours=warn_before_hours, limit=limit)
+
+
+@app.post("/api/v1/staging/review")
+def review_staging_candidates(req: StagingReviewRequest) -> dict[str, Any]:
+    """Người dùng chỉ định mục nào được lưu vĩnh viễn vào Kho RAG (approve) và mục nào loại bỏ (reject)."""
+    if not req.decisions:
+        raise HTTPException(status_code=400, detail="Chưa có quyết định duyệt nào được gửi.")
+    return get_staging_store().review_candidates([d.model_dump() for d in req.decisions])
 
 
 @app.get("/api/v1/rag/buckets")

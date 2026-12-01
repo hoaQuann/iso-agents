@@ -138,6 +138,234 @@ def init_rag_schema(db: DualDatabaseAdapter) -> None:
             """
         )
         cur.execute("CREATE INDEX IF NOT EXISTS idx_rag_bucket ON rag_chunks(bucket)")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drive_sync_registry (
+                drive_file_id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                bucket TEXT NOT NULL,
+                content_sha256 TEXT NOT NULL,
+                chunks_count INTEGER NOT NULL DEFAULT 0,
+                synced_at TEXT NOT NULL
+            )
+            """
+        )
+
+
+def classify_document_to_bucket(
+    *,
+    path_hint: str = "",
+    file_name: str = "",
+    text_preview: str = "",
+) -> str:
+    """Phân loại khoa học tự động 1 tài liệu vào đúng 1 trong 6 kho tri thức RAG dựa trên cấu trúc thư mục + nội dung."""
+    path_low = f"{path_hint} {file_name}".lower()
+    content_low = text_preview[:2500].lower()
+
+    # Tầng 1: Ưu tiên khớp chính xác nhánh thư mục / tên mã tài liệu theo ngữ nghĩa (không khớp cứng số thứ tự thư mục)
+    path_rules: list[tuple[str, tuple[str, ...]]] = [
+        ("kb_formatting_tcvn6909", ("6909", "tcvn6909", "tcvn_6909", "banner", "trinh_bay", "formatting", "dinh_dang")),
+        ("kb_training_audit", ("dao_tao", "training", "19011", "danh_gia_noi_bo", "hoc_vien", "diem_danh", "dt-iso")),
+        ("kb_conformity_regulations", ("hop_chuan", "hop_quy", "qcvn", "cong_bo", "hs-hchq", "pt5", "pt7", "tt28", "tt02")),
+        ("kb_productivity_tools", ("cong_cu_nscl", "nscl", "5s", "kaizen", "lean", "kpi", "mfca", "tpm", "six_sigma", "qt-nscl")),
+        ("kb_doc_control_and_ims", ("he_thong_ims", "doc_control", "ims", "hls", "annex_sl", "tich_hop", "kiem_soat_tai_lieu", "st-ims", "qt-ims")),
+        ("kb_iso_standards", ("iso_standards", "iso_9001", "iso_14001", "iso_45001", "iso_22000", "9001", "14001", "45001", "22000", "haccp", "17025", "27001", "50001", "iatf", "qt-sx")),
+    ]
+    for bucket_id, tokens in path_rules:
+        if any(tok in path_low for tok in tokens):
+            return bucket_id
+
+    # Tầng 2: Chấm điểm theo trigger_keywords trong configs/knowledge_buckets.yaml trên nội dung văn bản
+    kb_cfg = load_yaml_config("knowledge_buckets.yaml")
+    best_bucket = "kb_iso_standards"
+    best_score = 0
+    combined = f"{path_low} {content_low}"
+    for bucket_id, info in kb_cfg.get("buckets", {}).items():
+        kws = info.get("trigger_keywords", [])
+        score = sum(2 if str(kw).lower() in path_low else 1 for kw in kws if str(kw).lower() in combined)
+        if score > best_score:
+            best_score = score
+            best_bucket = bucket_id
+    return best_bucket
+
+
+def ingest_text_to_bucket(
+    *,
+    raw_text: str,
+    source_name: str,
+    bucket_id: str,
+    extra_metadata: dict[str, Any] | None = None,
+    db: DualDatabaseAdapter | None = None,
+    router: GeminiRouter | None = None,
+) -> int:
+    """Chuẩn hóa TCVN 6909:2001, cắt chunk, tạo embedding và nạp trực tiếp 1 chuỗi văn bản vào kho RAG đích."""
+    kb_cfg = load_yaml_config("knowledge_buckets.yaml")
+    if bucket_id not in kb_cfg.get("buckets", {}):
+        raise ValueError(f"Kho tri thức '{bucket_id}' không hợp lệ.")
+    defaults = kb_cfg.get("retrieval_defaults", {})
+    chunk_size = int(defaults.get("chunk_size_chars", 1200))
+    overlap = int(defaults.get("chunk_overlap_chars", 200))
+
+    adapter = db or DualDatabaseAdapter()
+    init_rag_schema(adapter)
+    llm_router = router or get_gemini_router()
+
+    clean_text = normalize_tcvn6909(raw_text)
+    chunks = _chunk_text(clean_text, chunk_size=chunk_size, overlap=overlap)
+    if not chunks:
+        return 0
+
+    embeddings = llm_router.embed_texts(chunks)
+    # Xóa chunk cũ cùng (bucket, source_file) nếu cập nhật lại tài liệu trùng tên
+    adapter.execute("DELETE FROM rag_chunks WHERE bucket = ? AND source_file = ?", (bucket_id, source_name))
+
+    base_meta: dict[str, Any] = {
+        "bucket": bucket_id,
+        "source_file": source_name,
+        **(extra_metadata or {}),
+    }
+    for idx, (chunk_text, emb) in enumerate(zip(chunks, embeddings)):
+        cid = hashlib.sha1(f"{bucket_id}:{source_name}:{idx}:{chunk_text[:80]}".encode("utf-8")).hexdigest()[:20]
+        meta = {**base_meta, "chunk_index": idx}
+        adapter.execute(
+            """
+            INSERT INTO rag_chunks
+            (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chunk_id) DO UPDATE SET
+                content = excluded.content,
+                metadata_json = excluded.metadata_json,
+                embedding_json = excluded.embedding_json
+            """,
+            (
+                cid,
+                bucket_id,
+                source_name,
+                idx,
+                chunk_text,
+                json.dumps(meta, ensure_ascii=False),
+                json.dumps(emb),
+            ),
+        )
+    return len(chunks)
+
+
+def sync_drive_folder_to_rag(
+    folder_link_or_id: str = "",
+    *,
+    override_bucket: str | None = None,
+    force_resync: bool = False,
+    max_depth: int = 5,
+    db: DualDatabaseAdapter | None = None,
+    router: GeminiRouter | None = None,
+) -> dict[str, Any]:
+    """Đọc toàn bộ sơ đồ cây thư mục Google Drive (từ link/Folder ID) -> Tự phân loại & nạp bền vững vào 6 kho RAG."""
+    from datetime import datetime
+    from src.protocols.mcp_client import DriveMCPClient
+
+    adapter = db or DualDatabaseAdapter()
+    init_rag_schema(adapter)
+    llm_router = router or get_gemini_router()
+    drive = DriveMCPClient()
+
+    tree = drive.get_directory_tree(max_depth=max_depth, folder_id_override=folder_link_or_id)
+    file_nodes = [n for n in tree.get("nodes", []) if n.get("kind") == "file"]
+
+    synced_files: list[dict[str, Any]] = []
+    skipped_files: list[dict[str, Any]] = []
+    failed_files: list[dict[str, Any]] = []
+    chunks_per_bucket: dict[str, int] = {}
+
+    for node in file_nodes:
+        fid = str(node["id"])
+        rel_path = str(node.get("path", node.get("name", "")))
+        fname = str(node.get("name", fid))
+        try:
+            local_file = drive.download_file_to_local(fid)
+            if local_file is None or not Path(local_file).exists():
+                skipped_files.append({"file": rel_path, "reason": "Định dạng không hỗ trợ trích xuất văn bản"})
+                continue
+
+            raw_text = _read_document_text(Path(local_file))
+            if not raw_text.strip():
+                skipped_files.append({"file": rel_path, "reason": "File không có nội dung văn bản"})
+                continue
+
+            content_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+            target_bucket = override_bucket or classify_document_to_bucket(
+                path_hint=rel_path,
+                file_name=fname,
+                text_preview=raw_text[:2500],
+            )
+
+            existing = adapter.fetchone(
+                "SELECT bucket, content_sha256, chunks_count FROM drive_sync_registry WHERE drive_file_id = ?",
+                (fid,),
+            )
+            if (
+                not force_resync
+                and existing is not None
+                and str(existing[0]) == target_bucket
+                and str(existing[1]) == content_hash
+            ):
+                skipped_files.append({"file": rel_path, "bucket": target_bucket, "reason": "Không thay đổi (đã đồng bộ trước đó)"})
+                continue
+
+            # Nếu file đổi kho -> xóa bản cũ ở kho cũ
+            if existing is not None and str(existing[0]) != target_bucket:
+                adapter.execute(
+                    "DELETE FROM rag_chunks WHERE bucket = ? AND source_file = ?",
+                    (str(existing[0]), rel_path),
+                )
+
+            added = ingest_text_to_bucket(
+                raw_text=raw_text,
+                source_name=rel_path,
+                bucket_id=target_bucket,
+                extra_metadata={
+                    "origin": "google_drive_sync",
+                    "drive_file_id": fid,
+                    "drive_path": rel_path,
+                },
+                db=adapter,
+                router=llm_router,
+            )
+
+            now = datetime.now().isoformat(timespec="seconds")
+            adapter.execute(
+                """
+                INSERT INTO drive_sync_registry
+                (drive_file_id, file_path, bucket, content_sha256, chunks_count, synced_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(drive_file_id) DO UPDATE SET
+                    file_path = excluded.file_path,
+                    bucket = excluded.bucket,
+                    content_sha256 = excluded.content_sha256,
+                    chunks_count = excluded.chunks_count,
+                    synced_at = excluded.synced_at
+                """,
+                (fid, rel_path, target_bucket, content_hash, added, now),
+            )
+
+            chunks_per_bucket[target_bucket] = chunks_per_bucket.get(target_bucket, 0) + added
+            synced_files.append({"file": rel_path, "bucket": target_bucket, "chunks_added": added})
+        except Exception as exc:
+            failed_files.append({"file": rel_path, "error": str(exc)})
+
+    return {
+        "status": "completed",
+        "drive_mode": tree.get("mode", "local"),
+        "root": tree.get("root", ""),
+        "total_scanned_files": len(file_nodes),
+        "synced_count": len(synced_files),
+        "skipped_count": len(skipped_files),
+        "failed_count": len(failed_files),
+        "chunks_per_bucket": chunks_per_bucket,
+        "synced_files": synced_files,
+        "skipped_files": skipped_files,
+        "failed_files": failed_files,
+        "ascii_tree": tree.get("ascii_tree", ""),
+    }
 
 
 def ingest_single_file_to_bucket(

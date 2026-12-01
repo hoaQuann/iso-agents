@@ -387,7 +387,54 @@ body {
 .pill-muted { background: rgba(255,255,255,0.12); color: #cbd5e1; }
 .pill-ok { background: #dcfce7; color: #166534; }
 .pill-warn { background: #fef3c7; color: #92400e; }
+.pill-danger { background: #fee2e2; color: #991b1b; }
 .pill-info { background: #dbeafe; color: #1e40af; }
+
+.staging-alert {
+  background: #fffbeb;
+  border-bottom: 1px solid #f59e0b;
+  color: #92400e;
+  padding: 9px 20px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.staging-item-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  background: #f8fafc;
+}
+.staging-item-box.urgent {
+  border-color: #f59e0b;
+  background: #fffbeb;
+}
+.staging-item-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.staging-item-controls {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.staging-item-controls select {
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  background: #fff;
+}
 
 .code-preview {
   background: #0f172a;

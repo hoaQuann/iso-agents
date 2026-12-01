@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,23 @@ from src.tools.office_tools import inspect_template_file
 SUPPORTED_EXTS = {".docx", ".xlsx", ".pdf", ".md", ".txt"}
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
+
+
+def extract_gdrive_folder_id(link_or_id: str) -> str:
+    """Trích xuất Google Drive Folder ID từ đường dẫn chia sẻ hoặc chuỗi ID thuần."""
+    raw = (link_or_id or "").strip()
+    if not raw:
+        return ""
+    # Dạng: https://drive.google.com/drive/folders/<ID>?usp=sharing hoặc /drive/u/0/folders/<ID>
+    m_folder = re.search(r"/folders/([a-zA-Z0-9_-]{10,})", raw)
+    if m_folder:
+        return m_folder.group(1)
+    # Dạng: https://drive.google.com/open?id=<ID>
+    m_id = re.search(r"[?&]id=([a-zA-Z0-9_-]{10,})", raw)
+    if m_id:
+        return m_id.group(1)
+    # Dạng local::<path> hoặc ID thuần
+    return raw.strip("/")
 
 
 @dataclass
@@ -87,10 +105,14 @@ class GoogleDriveTreeService:
 
         return {"Authorization": f"Bearer {creds.token}"}
 
-    def get_directory_tree(self, max_depth: int = 5) -> dict[str, Any]:
+    def get_directory_tree(self, max_depth: int = 5, *, folder_id_override: str = "") -> dict[str, Any]:
         """Bước 1 (BẮT BUỘC): Đọc toàn bộ sơ đồ cây thư mục mẫu trước khi lấy bất kỳ file nào."""
-        if self.settings.gdrive_auth_mode.lower() in ("oauth2", "service_account") and self.settings.gdrive_root_folder_id:
-            return self._scan_remote_gdrive_tree(self.settings.gdrive_root_folder_id, max_depth=max_depth)
+        override_id = extract_gdrive_folder_id(folder_id_override)
+        target_folder_id = override_id or self.settings.gdrive_root_folder_id
+        if self.settings.gdrive_auth_mode.lower() in ("oauth2", "service_account") and target_folder_id:
+            return self._scan_remote_gdrive_tree(target_folder_id, max_depth=max_depth)
+        if override_id and Path(override_id).exists() and Path(override_id).is_dir():
+            return self._scan_local_mirror_tree(Path(override_id), max_depth=max_depth)
         return self._scan_local_mirror_tree(self.settings.resolved_local_drive_dir, max_depth=max_depth)
 
     def _scan_local_mirror_tree(self, root_dir: Path, max_depth: int = 5) -> dict[str, Any]:
@@ -223,12 +245,12 @@ class GoogleDriveTreeService:
         scored.sort(key=lambda x: x[0], reverse=True)
         return [n for _, n in scored[:top_k]]
 
-    def fetch_and_inspect_template(self, file_id: str) -> dict[str, Any]:
-        """Bước 3: Tải & phân tích cấu trúc file mẫu theo file_id đã chọn từ sơ đồ cây."""
+    def download_file_to_local(self, file_id: str) -> Path | None:
+        """Tải (hoặc trỏ đường dẫn cục bộ) 1 tệp từ Google Drive về máy/tmp để phục vụ nạp RAG hoặc đọc mẫu."""
         if file_id.startswith("local::"):
             rel = file_id.removeprefix("local::")
             local_path = self.settings.resolved_local_drive_dir / rel
-            return inspect_template_file(local_path)
+            return local_path if local_path.exists() else None
 
         headers = self._get_auth_headers()
         cache_dir = self.settings.resolved_output_dir / "_template_cache"
@@ -253,12 +275,24 @@ class GoogleDriveTreeService:
                     params={"mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
                 )
                 target = cache_dir / f"{Path(name).stem}.xlsx"
+            elif mime.startswith("application/vnd.google-apps."):
+                # Bỏ qua các định dạng Google Forms / Slides / Shortcuts không trích xuất văn bản trực tiếp
+                return None
             else:
+                if Path(name).suffix.lower() not in SUPPORTED_EXTS:
+                    return None
                 dl_resp = client.get(f"{DRIVE_API_BASE}/files/{file_id}", params={"alt": "media"})
                 target = cache_dir / name
 
             dl_resp.raise_for_status()
             target.write_bytes(dl_resp.content)
+        return target
+
+    def fetch_and_inspect_template(self, file_id: str) -> dict[str, Any]:
+        """Bước 3: Tải & phân tích cấu trúc file mẫu theo file_id đã chọn từ sơ đồ cây."""
+        target = self.download_file_to_local(file_id)
+        if target is None:
+            return {"exists": False, "path": file_id, "text": "", "legacy_company_names": [], "placeholders": []}
         return inspect_template_file(target)
 
     def upload_deliverables(self, local_files: list[str], project_folder_name: str) -> list[str]:

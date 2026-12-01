@@ -278,10 +278,13 @@ function renderChatMessages(messages) {
       const factSaved = (m.metadata && m.metadata.fact_saved)
         ? `<div class="pill pill-ok" style="margin-top:6px;">Đã lưu vào trí nhớ dài hạn</div>`
         : "";
+      const stagedList = (m.metadata && Array.isArray(m.metadata.staged_candidates) && m.metadata.staged_candidates.length)
+        ? `<div class="pill pill-info" style="margin-top:6px; margin-left:4px;">Đã đưa vào Bộ nhớ tạm 7 ngày (${escapeHtml(m.metadata.staged_candidates.map((x) => x.suggested_bucket.replace("kb_", "")).join(", "))})</div>`
+        : "";
       return `
         <div class="msg-row ${roleClass}">
           <div class="msg-meta">${escapeHtml(who)} • ${(m.created_at || "").replace("T", " ").slice(0, 19)}</div>
-          <div class="msg-bubble">${escapeHtml(m.content)}${cites}${factSaved}</div>
+          <div class="msg-bubble">${escapeHtml(m.content)}${cites}${factSaved}${stagedList}</div>
         </div>`;
     })
     .join("");
@@ -305,7 +308,7 @@ async function sendChatMessage(e) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: text, buckets: buckets.length ? buckets : null }),
     });
-    await openSession(state.activeSessionId, true);
+    await Promise.all([openSession(state.activeSessionId, true), loadStagingDigest()]);
   } catch (err) {
     alert("Lỗi gửi tin nhắn: " + err.message);
   } finally {
@@ -519,18 +522,30 @@ async function runStep2PerDocExecution() {
  * 4. KNOWLEDGE HUB (DRIVE TREE, 6 BUCKETS RAG, SKILLS & LONG-TERM MEMORY)
  * ============================================================================ */
 
+let cachedBucketEntries = [];
+
 async function loadKnowledgeTab() {
   const [tree, bucketsInfo] = await Promise.all([api("/api/v1/drive/tree"), api("/api/v1/rag/buckets")]);
   document.getElementById("driveMeta").textContent = `Chế độ: ${tree.mode} • Tổng số nút: ${tree.total_nodes}`;
   document.getElementById("driveTreePre").textContent = tree.ascii_tree || "(Trống)";
 
   const sel = document.getElementById("ragUploadBucket");
+  const syncSel = document.getElementById("driveSyncBucketOverride");
   const chips = document.getElementById("chatBucketChips");
   const entries = Object.entries(bucketsInfo.buckets || {});
+  cachedBucketEntries = entries;
 
   sel.innerHTML = entries
     .map(([id, info]) => `<option value="${id}">${id} — ${escapeHtml(info.name)} (${(bucketsInfo.stats || {})[id] || 0} chunks)</option>`)
     .join("");
+
+  if (syncSel) {
+    syncSel.innerHTML =
+      `<option value="">Tự động phân loại khoa học vào 6 kho (Khuyên dùng)</option>` +
+      entries
+        .map(([id, info]) => `<option value="${id}">Ép nạp toàn bộ vào: ${id} — ${escapeHtml(info.name)}</option>`)
+        .join("");
+  }
 
   chips.innerHTML = "";
   for (const [id] of entries) {
@@ -548,6 +563,169 @@ async function loadKnowledgeTab() {
       }
     };
     chips.appendChild(btn);
+  }
+
+  await loadStagingDigest();
+}
+
+async function loadStagingDigest() {
+  try {
+    const digest = await api("/api/v1/staging/digest?warn_before_hours=48");
+    const banner = document.getElementById("stagingAlertBanner");
+    const bannerText = document.getElementById("stagingAlertText");
+    const tabBtn = document.getElementById("tabBtnKnowledge");
+
+    if (tabBtn) {
+      tabBtn.textContent = digest.total_pending > 0
+        ? `3. Drive, RAG & Bộ nhớ tạm (${digest.total_pending})`
+        : "3. Drive, RAG & Bộ nhớ tạm 7 ngày";
+    }
+
+    if (digest.expiring_soon_count > 0) {
+      banner.classList.remove("hidden");
+      bannerText.textContent =
+        `CẢNH BÁO HẾT HẠN 7 NGÀY: Có ${digest.expiring_soon_count}/${digest.total_pending} tri thức trong Bộ nhớ tạm sắp hết hạn (<48h). Mời bạn duyệt mục nào Lưu vào Kho RAG / Loại bỏ!`;
+    } else if (digest.total_pending > 0) {
+      banner.classList.remove("hidden");
+      bannerText.textContent =
+        `Bộ nhớ tạm 7 ngày đang có ${digest.total_pending} tri thức đã được AI tổng hợp & phân loại khoa học chờ bạn xem tóm tắt và phê duyệt.`;
+    } else {
+      banner.classList.add("hidden");
+    }
+
+    const metaEl = document.getElementById("stagingDigestMeta");
+    const listEl = document.getElementById("stagingReviewList");
+    if (!metaEl || !listEl) return;
+
+    if (!digest.items || !digest.items.length) {
+      metaEl.textContent = "Hiện chưa có mục tri thức nào đang chờ duyệt trong Bộ nhớ tạm 7 ngày. AI sẽ tự động tổng hợp các kiến thức hữu ích sau mỗi lượt trò chuyện.";
+      listEl.innerHTML = "";
+      return;
+    }
+
+    metaEl.textContent =
+      `Bản tóm tắt: ${digest.total_pending} tri thức đang chờ duyệt (${digest.expiring_soon_count} mục sắp hết hạn <= 48 giờ). Hãy chọn "Lưu vào Kho RAG" hoặc "Loại bỏ" cho từng mục rồi bấm Áp dụng quyết định duyệt.`;
+
+    const bucketOpts = cachedBucketEntries.length
+      ? cachedBucketEntries
+      : [
+          ["kb_iso_standards", { name: "Kho 1: Tiêu chuẩn ISO/HACCP" }],
+          ["kb_productivity_tools", { name: "Kho 2: Công cụ NSCL" }],
+          ["kb_conformity_regulations", { name: "Kho 3: Hợp chuẩn / Hợp quy" }],
+          ["kb_training_audit", { name: "Kho 4: Đào tạo & Đánh giá nội bộ" }],
+          ["kb_doc_control_and_ims", { name: "Kho 5: Kiểm soát TL & Tích hợp IMS" }],
+          ["kb_formatting_tcvn6909", { name: "Kho 6: Chuẩn TCVN 6909:2001" }],
+        ];
+
+    listEl.innerHTML = digest.items
+      .map((it) => {
+        const expPill = it.expiring_soon
+          ? `<span class="pill pill-danger">SẮP HẾT HẠN — còn ${it.hours_remaining}h</span>`
+          : `<span class="pill pill-info">Còn ${it.days_remaining} ngày (${it.hours_remaining}h)</span>`;
+        const bSelHtml = bucketOpts
+          .map(([bid, binfo]) => `<option value="${bid}" ${bid === it.suggested_bucket ? "selected" : ""}>${bid} — ${escapeHtml(binfo.name)}</option>`)
+          .join("");
+        return `
+          <div class="staging-item-box ${it.expiring_soon ? "urgent" : ""}" data-cid="${escapeHtml(it.candidate_id)}">
+            <div class="staging-item-head">
+              <div>
+                <strong>[${escapeHtml(it.candidate_id)}] ${escapeHtml(it.title)}</strong>
+                <div class="hint-text">Phân loại khoa học: <strong>${escapeHtml(it.category_label)}</strong> • Độ tin cậy: ${Math.round(it.confidence_score * 100)}% • Phiên: <code>${escapeHtml(it.session_id)}</code></div>
+              </div>
+              <div>${expPill}</div>
+            </div>
+            <div class="hint-text" style="color:#1e293b; white-space:pre-wrap; margin-top:6px;">${escapeHtml(it.synthesized_content)}</div>
+            <div class="staging-item-controls">
+              <label class="label-small">Kho RAG đích:</label>
+              <select class="stg-bucket">${bSelHtml}</select>
+              <label class="label-small">Quyết định:</label>
+              <select class="stg-decision">
+                <option value="skip">Để lại xem sau</option>
+                <option value="approve">Lưu vĩnh viễn vào Kho RAG</option>
+                <option value="reject">Không lưu (Loại bỏ)</option>
+              </select>
+            </div>
+          </div>`;
+      })
+      .join("");
+  } catch (_) {}
+}
+
+async function runSyncDriveToRag() {
+  const btn = document.getElementById("btnSyncDriveToRag");
+  const statusEl = document.getElementById("driveSyncStatus");
+  const resBox = document.getElementById("driveSyncResultBox");
+  btn.disabled = true;
+  statusEl.textContent = "Đang đọc sơ đồ cây Google Drive, tự phân loại 6 kho & nạp vào Supabase...";
+  resBox.classList.add("hidden");
+
+  try {
+    const link = document.getElementById("driveSyncLinkInput").value.trim();
+    const overrideBucket = document.getElementById("driveSyncBucketOverride").value || null;
+    const force = document.getElementById("driveSyncForce").checked;
+
+    const res = await api("/api/v1/rag/sync-from-drive", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        folder_link_or_id: link,
+        override_bucket: overrideBucket,
+        force_resync: force,
+      }),
+    });
+
+    statusEl.textContent =
+      `Hoàn tất! Đã quét ${res.total_scanned_files} file → Nạp mới/cập nhật: ${res.synced_count} • Bỏ qua (không đổi): ${res.skipped_count} • Lỗi: ${res.failed_count}.`;
+
+    const rowsHtml = (res.synced_files || [])
+      .map(
+        (f) =>
+          `<tr><td>${escapeHtml(f.file)}</td><td><span class="pill pill-ok">${escapeHtml(f.bucket)}</span></td><td>${f.chunks_added} chunks</td></tr>`
+      )
+      .join("");
+    resBox.innerHTML = rowsHtml
+      ? `<table class="data-table"><thead><tr><th>File trên Google Drive</th><th>Kho RAG đã phân loại</th><th>Kết quả nạp</th></tr></thead><tbody>${rowsHtml}</tbody></table>`
+      : `<div class="hint-text">Tất cả các file đều đã đồng bộ sẵn trước đó (không có file thay đổi mới).</div>`;
+    resBox.classList.remove("hidden");
+    await loadKnowledgeTab();
+  } catch (err) {
+    statusEl.textContent = "Lỗi đồng bộ Google Drive: " + err.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function submitStagingDecisions() {
+  const boxes = document.querySelectorAll("#stagingReviewList .staging-item-box");
+  const decisions = [];
+  boxes.forEach((box) => {
+    const cid = box.dataset.cid;
+    const decision = box.querySelector(".stg-decision").value;
+    const target_bucket = box.querySelector(".stg-bucket").value;
+    if (decision === "approve" || decision === "reject") {
+      decisions.push({ candidate_id: cid, decision, target_bucket });
+    }
+  });
+  if (!decisions.length) {
+    alert("Bạn hãy chọn 'Lưu vĩnh viễn vào Kho RAG' hoặc 'Không lưu (Loại bỏ)' cho ít nhất 1 mục.");
+    return;
+  }
+  const btn = document.getElementById("btnSubmitStagingReview");
+  const statusEl = document.getElementById("stagingReviewStatus");
+  btn.disabled = true;
+  try {
+    const res = await api("/api/v1/staging/review", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decisions }),
+    });
+    statusEl.textContent =
+      `Đã áp dụng quyết định! Lưu vào Kho RAG: ${res.approved_count} mục (+${res.total_chunks_added} chunks trên Supabase) • Loại bỏ: ${res.rejected_count} mục.`;
+    await loadKnowledgeTab();
+  } catch (err) {
+    statusEl.textContent = "Lỗi áp dụng quyết định duyệt: " + err.message;
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -622,6 +800,17 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnApproveExecute").onclick = runStep2PerDocExecution;
   document.getElementById("chatForm").onsubmit = sendChatMessage;
   document.getElementById("btnRefreshDrive").onclick = loadKnowledgeTab;
+  document.getElementById("btnSyncDriveToRag").onclick = runSyncDriveToRag;
+  document.getElementById("btnRefreshStaging").onclick = loadStagingDigest;
+  document.getElementById("btnSubmitStagingReview").onclick = submitStagingDecisions;
+  document.getElementById("btnApproveAllStaging").onclick = () => {
+    document.querySelectorAll("#stagingReviewList .stg-decision").forEach((s) => {
+      s.value = "approve";
+    });
+  };
+  document.getElementById("btnOpenStagingReview").onclick = () => {
+    document.querySelector('.tab-btn[data-tab="knowledge"]').click();
+  };
 
   document.getElementById("btnNewSession").onclick = async () => {
     const created = await api("/api/v1/conversations", {

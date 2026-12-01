@@ -12,6 +12,7 @@ from src.core.state import CompanyProfile, MasterDocumentPlan
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
 from src.knowledge.rag_pipeline import PartitionedAgenticRAG, get_rag_pipeline
+from src.knowledge.staging_memory import KnowledgeStagingStore, get_staging_store
 from src.protocols.mcp_client import DriveMCPClient
 
 
@@ -102,11 +103,13 @@ def run_chat_with_memory(
     selected_buckets: list[str] | None = None,
     store: PersistentWebMemoryStore | None = None,
     rag: PartitionedAgenticRAG | None = None,
+    staging: KnowledgeStagingStore | None = None,
     router: GeminiRouter | None = None,
 ) -> dict[str, Any]:
-    """Xử lý 1 lượt trò chuyện có đầy đủ trí nhớ phiên (DB), trí nhớ dài hạn khách hàng và 6 kho RAG."""
+    """Xử lý 1 lượt trò chuyện có đầy đủ trí nhớ phiên (DB), trí nhớ dài hạn, 6 kho RAG và Bộ nhớ tạm 7 ngày."""
     mem = store or get_web_memory_store()
     rag_engine = rag or get_rag_pipeline()
+    staging_store = staging or get_staging_store()
     llm = router or get_gemini_router()
     skill = get_skill_registry().get("SK-11")
 
@@ -187,7 +190,24 @@ def run_chat_with_memory(
             drive_tree_preview=drive_tree_preview,
         )
 
-    # 5. Lưu phản hồi của AI vào DB (đảm bảo bền vững khi reload/đổi máy)
+    # 5. Tự động tổng hợp & phân loại khoa học tri thức hữu ích đưa vào Bộ nhớ tạm 7 ngày (chưa đẩy thẳng vào RAG)
+    staged_candidates = staging_store.extract_and_stage_from_chat(
+        session_id=session_id,
+        user_message=clean_msg,
+        assistant_reply=reply_text,
+        router=llm,
+    )
+
+    # 6. Kiểm tra Bộ nhớ tạm 7 ngày: nếu có mục sắp hết hạn (<= 48h) -> chủ động nhắc kèm bản tóm tắt hỏi người dùng duyệt!
+    digest = staging_store.build_weekly_digest(warn_before_hours=48)
+    if digest["expiring_soon_count"] > 0:
+        reply_text = (
+            f"{reply_text}\n\n---\n"
+            f"{digest['digest_markdown']}\n"
+            "*(Vào mục **Duyệt Bộ nhớ Tạm 7 ngày** trên thanh cảnh báo hoặc Tab 3 để tích chọn mục Lưu vào Kho RAG / Loại bỏ.)*"
+        )
+
+    # 7. Lưu phản hồi của AI vào DB (đảm bảo bền vững khi reload/đổi máy)
     assistant_rec = mem.append_message(
         session_id,
         role="assistant",
@@ -197,6 +217,9 @@ def run_chat_with_memory(
             "routed_buckets": routed_buckets,
             "citations": [f"[{h['bucket']}] {h['source_file']}" for h in rag_dicts[:4]],
             "fact_saved": fact or "",
+            "staged_candidates": staged_candidates,
+            "staging_pending_count": digest["total_pending"],
+            "staging_expiring_soon_count": digest["expiring_soon_count"],
         },
     )
 
@@ -207,4 +230,9 @@ def run_chat_with_memory(
         "routed_buckets": routed_buckets,
         "citations": [f"[{h['bucket']}] {h['source_file']}" for h in rag_dicts[:4]],
         "memory_fact_saved": fact,
+        "staged_candidates": staged_candidates,
+        "staging_summary": {
+            "total_pending": digest["total_pending"],
+            "expiring_soon_count": digest["expiring_soon_count"],
+        },
     }

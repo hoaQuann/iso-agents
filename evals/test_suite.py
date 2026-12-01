@@ -183,11 +183,11 @@ def test_tcvn6909_docx_engine_layout_numbering_landscape_and_banners(tmp_path: P
     assert body_p.paragraph_format.line_spacing_rule == WD_LINE_SPACING.SINGLE
 
 
-def test_eleven_markdown_skills_registry() -> None:
+def test_twelve_markdown_skills_registry() -> None:
     registry = SkillRegistry()
     all_skills = registry.list_all()
-    assert len(all_skills) == 11
-    for idx in range(1, 12):
+    assert len(all_skills) == 12
+    for idx in range(1, 13):
         sk = registry.get(f"SK-{idx:02d}")
         assert sk.instructions_md.strip()
         assert sk.owner_agent
@@ -321,9 +321,9 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
 
     card = client.get("/.well-known/agent.json").json()
     assert card["name"] == "ISO Agent Platform"
-    assert len(card["skills"]) == 11
+    assert len(card["skills"]) == 12
 
-    assert len(client.get("/api/v1/skills").json()) == 11
+    assert len(client.get("/api/v1/skills").json()) == 12
     assert client.get("/api/v1/drive/tree").json()["total_nodes"] > 0
 
     # 1. Tạo phiên trò chuyện bền vững & kiểm chứng trí nhớ hội thoại nhiều lượt
@@ -364,13 +364,117 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
     assert zip_resp.status_code == 200
     assert len(zip_resp.content) > 5000
 
-    # 4. Khôi phục toàn bộ phiên sau F5 / reload
+    # 4. Khôi phục toàn bộ phiên sau F5 / reload & kiểm tra API đồng bộ Drive + Bộ nhớ tạm 7 ngày
     detail = client.get(f"/api/v1/conversations/{sid}").json()
     assert len(detail["messages"]) >= 5
     assert len(detail["generated_documents"]) >= 1
 
+    sync_resp = client.post("/api/v1/rag/sync-from-drive", json={"folder_link_or_id": ""})
+    assert sync_resp.status_code == 200
+    assert sync_resp.json()["total_scanned_files"] >= 6
+
+    digest_resp = client.get("/api/v1/staging/digest")
+    assert digest_resp.status_code == 200
+    assert digest_resp.json()["total_pending"] >= 1
+
     # Dọn phiên test
     assert client.delete(f"/api/v1/conversations/{sid}").status_code == 200
+
+
+def test_drive_link_extract_and_sync_to_six_rag_buckets(tmp_path: Path) -> None:
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import sync_drive_folder_to_rag
+    from src.tools.drive_tree_tools import extract_gdrive_folder_id
+
+    # 1. Trích xuất Folder ID từ mọi dạng link chia sẻ Google Drive
+    assert extract_gdrive_folder_id("https://drive.google.com/drive/folders/1AbCdEfGhIjKlMnOpQr?usp=sharing") == "1AbCdEfGhIjKlMnOpQr"
+    assert extract_gdrive_folder_id("https://drive.google.com/drive/u/0/folders/1XyZ9876543210abcd") == "1XyZ9876543210abcd"
+    assert extract_gdrive_folder_id("https://drive.google.com/open?id=1OpenLinkId1234567") == "1OpenLinkId1234567"
+
+    # 2. Đồng bộ cây mẫu vào DB mới -> kiểm tra phân loại vào nhiều kho & chống nạp trùng ở lần chạy 2
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "drive_sync.db")
+    first = sync_drive_folder_to_rag("", db=db)
+    assert first["synced_count"] >= 6
+    assert len(first["chunks_per_bucket"]) >= 4
+    assert "kb_conformity_regulations" in first["chunks_per_bucket"]
+    assert "kb_productivity_tools" in first["chunks_per_bucket"]
+    assert "kb_training_audit" in first["chunks_per_bucket"]
+
+    second = sync_drive_folder_to_rag("", db=db)
+    assert second["synced_count"] == 0
+    assert second["skipped_count"] == first["total_scanned_files"]
+
+
+def test_seven_day_knowledge_staging_expiry_digest_and_review(tmp_path: Path) -> None:
+    from datetime import datetime, timedelta
+
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "staging_7d.db")
+    staging = KnowledgeStagingStore(adapter=db)
+    base_time = datetime(2026, 12, 1, 10, 0, 0)
+
+    # 1. Câu xã giao KHÔNG được đưa vào bộ nhớ tạm
+    ignored = staging.extract_and_stage_from_chat(
+        session_id="SES-1",
+        user_message="Xin chào",
+        assistant_reply="Chào bạn!",
+        now=base_time,
+    )
+    assert ignored == []
+
+    # 2. Kiến thức chuyên môn được tự động phân loại & lưu tạm đúng 7 ngày
+    s1 = staging.extract_and_stage_from_chat(
+        session_id="SES-1",
+        user_message="Quy tắc công bố hợp quy QCVN 16 theo phương thức 5 cần thử nghiệm mẫu điển hình và đánh giá quá trình sản xuất",
+        assistant_reply="Theo Thông tư 02/2017/TT-BKHCN, Phương thức 5 kết hợp thử nghiệm mẫu điển hình và đánh giá quá trình sản xuất định kỳ.",
+        now=base_time,
+    )
+    s2 = staging.extract_and_stage_from_chat(
+        session_id="SES-1",
+        user_message="Tiêu chí chấm điểm 5S và Kaizen cho phân xưởng cơ khí cần tách riêng khu vực thẻ đỏ",
+        assistant_reply="Thực hành 5S S1-S5 gắn thẻ đỏ Red Tag và phiếu cải tiến Kaizen trước-sau giúp giảm lãng phí thao tác.",
+        now=base_time,
+    )
+    s3 = staging.extract_and_stage_from_chat(
+        session_id="SES-1",
+        user_message="Quy trình đào tạo đánh giá viên nội bộ ISO 19011 phải có 7 nguyên tắc đánh giá và bài kiểm tra cuối khóa",
+        assistant_reply="ISO 19011 quy định 7 nguyên tắc đánh giá dựa trên bằng chứng và tiếp cận theo rủi ro.",
+        now=base_time,
+    )
+    assert len(s1) == 1 and s1[0]["suggested_bucket"] == "kb_conformity_regulations"
+    assert len(s2) == 1 and s2[0]["suggested_bucket"] == "kb_productivity_tools"
+    assert len(s3) == 1 and s3[0]["suggested_bucket"] == "kb_training_audit"
+
+    # 3. Giả lập Ngày thứ 6 (còn 24 giờ trước hạn 7 ngày) -> phải bật cảnh báo sắp hết hạn + bản tóm tắt
+    day_6 = base_time + timedelta(days=6)
+    digest_d6 = staging.build_weekly_digest(warn_before_hours=48, now=day_6)
+    assert digest_d6["total_pending"] == 3
+    assert digest_d6["expiring_soon_count"] == 3
+    assert "CẢNH BÁO SẮP HẾT HẠN 7 NGÀY" in digest_d6["digest_markdown"]
+
+    # 4. Người dùng duyệt: Lưu s1 vào RAG, Loại bỏ s2, bỏ mặc s3 quá 7 ngày
+    rev = staging.review_candidates(
+        [
+            {"candidate_id": s1[0]["candidate_id"], "decision": "approve", "target_bucket": "kb_conformity_regulations"},
+            {"candidate_id": s2[0]["candidate_id"], "decision": "reject"},
+        ]
+    )
+    assert rev["approved_count"] == 1
+    assert rev["rejected_count"] == 1
+    assert rev["total_chunks_added"] >= 1
+
+    # Kiểm chứng s1 đã thực sự nằm trong kho RAG và truy xuất được!
+    rag = PartitionedAgenticRAG(db=db)
+    hits = rag.search_bucket("kb_conformity_regulations", "Phương thức 5 thử nghiệm mẫu điển hình QCVN 16", top_k=3)
+    assert any(f"curated_{s1[0]['candidate_id']}.md" == h.source_file for h in hits)
+
+    # 5. Giả lập Ngày thứ 8 (quá 7 ngày) -> mục s3 chưa duyệt tự động chuyển 'expired'
+    day_8 = base_time + timedelta(days=8)
+    digest_d8 = staging.build_weekly_digest(now=day_8)
+    assert digest_d8["total_pending"] == 0
+    assert digest_d8["newly_expired_count"] == 1
 
 
 def test_persistent_memory_across_serverless_cold_start(tmp_path: Path) -> None:
