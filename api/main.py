@@ -85,6 +85,7 @@ class ChatRequest(BaseModel):
 def health() -> dict[str, Any]:
     import importlib.util
 
+    from src.core.llm_router import get_gemini_router
     from src.formatting.visual_preview import find_libreoffice
 
     settings = get_settings()
@@ -94,6 +95,7 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "dry_run_mode": settings.effective_dry_run,
+        "gemini_auth_mode": get_gemini_router().auth_mode,
         "storage_mode": settings.storage_mode,
         "is_vercel": settings.is_vercel,
         "gdrive_mode": settings.gdrive_auth_mode,

@@ -111,29 +111,47 @@ function addTraineeRow(data = {}) {
  * 1. HEALTH, SESSIONS & PERSISTENT MEMORY SYNC
  * ============================================================================ */
 
-async function loadHealth() {
+async function loadHealth(retryOnWake = true) {
   const wrap = document.getElementById("healthBadges");
-  try {
-    const h = await api("/health");
-    const dbBadge = h.storage_mode === "postgresql"
-      ? `<span class="pill pill-ok">DB: PostgreSQL Cloud</span>`
-      : `<span class="pill pill-warn">DB: ${escapeHtml(h.storage_mode)}</span>`;
-    const llmBadge = h.dry_run_mode
-      ? `<span class="pill pill-warn">LLM: Dry-Run</span>`
-      : `<span class="pill pill-ok">LLM: Gemini Live</span>`;
-    const caps = h.capabilities || {};
-    const visBadge = caps.libreoffice_visual_qa
-      ? `<span class="pill pill-ok">Visual QA: LibreOffice ON</span>`
-      : `<span class="pill pill-muted">Visual QA: XML Only</span>`;
-    const doclingBadge = caps.docling ? `<span class="pill pill-ok">Docling ON</span>` : "";
-    wrap.innerHTML = `${dbBadge} ${llmBadge} ${visBadge} ${doclingBadge}`;
-    return true;
-  } catch (_) {
-    wrap.innerHTML = `<span class="pill pill-warn">Chưa kết nối Backend Docker</span>`;
-    document.getElementById("sessionList").innerHTML =
-      `<div class="empty-hint">Chưa kết nối tới Backend Docker. Hãy mở mục <strong>Kết nối Backend Docker</strong> bên dưới để dán URL Cloud Run / Railway / Render hoặc cấu hình <code>vercel.json</code>.</div>`;
-    return false;
+  wrap.innerHTML = `<span class="pill pill-muted">Đang kết nối Backend Docker...</span>`;
+
+  for (let attempt = 1; attempt <= (retryOnWake ? 3 : 1); attempt++) {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 25000);
+      const res = await fetch(apiUrl("/health"), { signal: ctrl.signal });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const h = await res.json();
+
+      const dbBadge = h.storage_mode === "postgresql"
+        ? `<span class="pill pill-ok">DB: Supabase/Postgres Cloud</span>`
+        : `<span class="pill pill-warn">DB: ${escapeHtml(h.storage_mode)}</span>`;
+      const llmLabel = h.dry_run_mode
+        ? "LLM: Dry-Run"
+        : (h.gemini_auth_mode === "vertex_express" ? "LLM: Vertex Express Live" : "LLM: Gemini Live");
+      const llmBadge = h.dry_run_mode
+        ? `<span class="pill pill-warn">${llmLabel}</span>`
+        : `<span class="pill pill-ok">${llmLabel}</span>`;
+      const caps = h.capabilities || {};
+      const visBadge = caps.libreoffice_visual_qa
+        ? `<span class="pill pill-ok">Visual QA: LibreOffice ON</span>`
+        : `<span class="pill pill-muted">QA: XML + TCVN 6909</span>`;
+      const doclingBadge = caps.docling ? `<span class="pill pill-ok">Docling ON</span>` : "";
+      wrap.innerHTML = `${dbBadge} ${llmBadge} ${visBadge} ${doclingBadge}`;
+      return true;
+    } catch (_) {
+      if (retryOnWake && attempt < 3) {
+        wrap.innerHTML = `<span class="pill pill-warn">Đang đánh thức Render Free (${attempt}/3)...</span>`;
+        await new Promise((r) => setTimeout(r, 3500));
+      }
+    }
   }
+
+  wrap.innerHTML = `<span class="pill pill-warn">Chưa kết nối Backend Docker</span>`;
+  document.getElementById("sessionList").innerHTML =
+    `<div class="empty-hint">Chưa kết nối tới Backend Docker. Hãy mở mục <strong>Kết nối Backend Docker</strong> bên dưới để dán URL Render (<code>https://iso-agent-backend.onrender.com</code>) hoặc cập nhật <code>vercel.json</code>.</div>`;
+  return false;
 }
 
 async function refreshSessionList(selectSessionId = null) {

@@ -3,7 +3,8 @@ services:
     name: iso-agent-backend
     runtime: docker
     dockerfilePath: ./Dockerfile
-    plan: starter
+    plan: free
+    region: singapore
     healthCheckPath: /health
     envVars:
       - key: GEMINI_API_KEY

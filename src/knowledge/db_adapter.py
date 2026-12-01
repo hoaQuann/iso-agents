@@ -43,7 +43,18 @@ class DualDatabaseAdapter:
         if self.is_postgres:
             import psycopg  # type: ignore
 
-            conn = psycopg.connect(self.database_url, autocommit=False)
+            conn_url = self.database_url
+            # Tự động bật sslmode=require cho Supabase / Neon nếu chuỗi URI chưa khai báo sslmode
+            if (
+                "sslmode=" not in conn_url.lower()
+                and "localhost" not in conn_url.lower()
+                and "127.0.0.1" not in conn_url.lower()
+            ):
+                sep = "&" if "?" in conn_url else "?"
+                conn_url = f"{conn_url}{sep}sslmode=require"
+
+            # prepare_threshold=None bắt buộc cho Supabase Transaction Pooler (PgBouncer cổng 6543)
+            conn = psycopg.connect(conn_url, autocommit=False, prepare_threshold=None)
             try:
                 yield conn
                 conn.commit()

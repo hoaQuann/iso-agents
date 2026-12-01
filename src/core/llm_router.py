@@ -30,11 +30,24 @@ class GeminiRouter:
     def is_dry_run(self) -> bool:
         return self.settings.effective_dry_run
 
+    @property
+    def auth_mode(self) -> str:
+        if self.is_dry_run:
+            return "dry_run"
+        if self.settings.gemini_api_key.strip().startswith("AQ."):
+            return "vertex_express"
+        return "ai_studio"
+
     def _get_client(self) -> Any:
         if self._client is None:
             from google import genai  # type: ignore
 
-            self._client = genai.Client(api_key=self.settings.gemini_api_key)
+            key = self.settings.gemini_api_key.strip()
+            # Tự động nhận diện khóa Vertex AI Express Mode (bắt đầu bằng "AQ.") so với AI Studio ("AIza...")
+            if key.startswith("AQ."):
+                self._client = genai.Client(vertexai=True, api_key=key)
+            else:
+                self._client = genai.Client(api_key=key)
         return self._client
 
     def resolve_model_name(self, tier: str) -> str:
