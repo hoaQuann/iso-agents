@@ -1,7 +1,8 @@
-"""Lớp 2: Đồ thị Điều phối Đa Tác Nhân bằng LangGraph (StateGraph + Checkpointer + HITL #1/#2 + QA Reflection Loop)."""
+"""Lớp 2: Đồ thị Điều phối Đa Tác Nhân LangGraph tích hợp Trí Nhớ Bền Vững trên Web & Chạy từng tài liệu chống Timeout Vercel."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -14,8 +15,9 @@ from src.agents.formatter_agent import run_formatter_agent
 from src.agents.intake_agent import run_intake_agent
 from src.agents.qa_critic_agent import run_qa_critic_agent
 from src.agents.specialist_agents import run_specialist_agents
-from src.core.state import CompanyProfile, HandoffMessage, ISOAgentGraphState
+from src.core.state import CompanyProfile, HandoffMessage, ISOAgentGraphState, MasterDocumentPlan
 from src.knowledge.memory import ClientMemoryStore
+from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
 from src.protocols.mcp_client import DriveMCPClient
 
 
@@ -42,7 +44,6 @@ def _after_qa(state: ISOAgentGraphState) -> str:
 
 
 def _run_finalize_node(state: ISOAgentGraphState) -> dict[str, Any]:
-    """Lưu lịch sử dự án vào Long-term Memory và chuẩn bị phát hành (đẩy Google Drive nếu cấu hình)."""
     task_id = state["task_id"]
     profile = state["company_profile"]
     rendered = state.get("rendered_files", {})
@@ -52,13 +53,15 @@ def _run_finalize_node(state: ISOAgentGraphState) -> dict[str, Any]:
     project_folder = f"{task_id}_{profile.company_short_name}"
     uploaded = drive.upload_deliverables(list(rendered.values()), project_folder_name=project_folder)
 
-    memory = ClientMemoryStore()
-    memory.save_project(
-        task_id=task_id,
-        profile=profile,
-        status="completed" if state.get("qa_passed_all") else "completed-with-warnings",
-        output_dir=out_dir,
-    )
+    try:
+        ClientMemoryStore().save_project(
+            task_id=task_id,
+            profile=profile,
+            status="completed" if state.get("qa_passed_all") else "completed-with-warnings",
+            output_dir=out_dir,
+        )
+    except Exception:
+        pass
 
     return {
         "uploaded_drive_links": uploaded,
@@ -70,7 +73,7 @@ def _run_finalize_node(state: ISOAgentGraphState) -> dict[str, Any]:
                 to_agent="user",
                 skill_used="SK-10",
                 status="completed",
-                summary_vi=f"Hoàn tất quy trình! Đã xuất {len(rendered)} tài liệu chuẩn TCVN 6909:2001 tại '{out_dir}'.",
+                summary_vi=f"Hoàn tất quy trình! Đã xuất {len(rendered)} tài liệu chuẩn TCVN 6909:2001.",
                 artifacts=list(rendered.values()),
             )
         ],
@@ -107,22 +110,51 @@ def build_iso_workflow_graph(checkpointer: Any | None = None) -> Any:
 
 
 class ISOAgentOrchestrator:
-    """Lớp điều khiển cấp cao phục vụ cả FastAPI, Streamlit UI và kiểm thử tự động."""
+    """Điều phối cấp cao tương thích cả Local (SQLite) lẫn Vercel Serverless (Cloud PostgreSQL)."""
 
-    def __init__(self) -> None:
+    def __init__(self, web_store: PersistentWebMemoryStore | None = None) -> None:
         self.checkpointer = MemorySaver()
         self.graph = build_iso_workflow_graph(checkpointer=self.checkpointer)
+        self.store = web_store or get_web_memory_store()
         self._sessions: dict[str, dict[str, Any]] = {}
+
+    def _persist_artifacts_to_db(self, session_id: str, state: dict[str, Any]) -> None:
+        """Lưu toàn bộ file .docx đã sinh vào DB để tải về bất cứ lúc nào (ngay cả sau khi Vercel /tmp bị xóa)."""
+        task_id = str(state.get("task_id", ""))
+        rendered = state.get("rendered_files", {})
+        asts = state.get("drafted_asts", {})
+        qa_reports = state.get("qa_reports", {})
+
+        for doc_code, fpath_str in rendered.items():
+            p = Path(fpath_str)
+            if not p.exists():
+                continue
+            ast = asts.get(doc_code)
+            subfolder = ast.output_subfolder if ast is not None else ""
+            qa = qa_reports.get(doc_code)
+            qa_ok = qa.passed if qa is not None else True
+            self.store.save_generated_docx(
+                session_id=session_id,
+                task_id=task_id,
+                doc_code=doc_code,
+                file_path=p,
+                subfolder=subfolder,
+                qa_passed=qa_ok,
+            )
 
     def create_plan_hitl1(
         self,
         profile: CompanyProfile,
         *,
         task_id: str | None = None,
+        session_id: str | None = None,
         hitl_1_feedback: str = "",
     ) -> dict[str, Any]:
-        """Pha 1 (Chạy Intake -> Boss -> Dừng tại HITL #1 để người dùng duyệt kế hoạch IMS)."""
+        """Pha 1 (Intake -> Boss -> HITL #1) kèm lưu bền vững vào PersistentWebMemoryStore."""
         tid = task_id or f"ISO-{uuid4().hex[:8].upper()}"
+        sid = session_id or f"SES-{tid}"
+        self.store.ensure_session(sid, title=profile.company_full_name[:55])
+
         initial_state: ISOAgentGraphState = {
             "task_id": tid,
             "company_profile": profile,
@@ -133,9 +165,40 @@ class ISOAgentOrchestrator:
             "handoff_log": [],
         }
         config = {"configurable": {"thread_id": tid}}
-        result = self.graph.invoke(initial_state, config=config)
-        self._sessions[tid] = dict(result)
-        return dict(result)
+        result = dict(self.graph.invoke(initial_state, config=config))
+        result["session_id"] = sid
+        self._sessions[tid] = result
+        self.store.save_workflow_state(sid, result)
+
+        # Ghi mốc HITL #1 vào lịch sử trò chuyện để trợ lý luôn nhớ ngữ cảnh
+        plan: MasterDocumentPlan | None = result.get("master_plan")
+        if plan is not None:
+            self.store.append_message(
+                sid,
+                role="assistant",
+                agent_name="boss_agent",
+                content=(
+                    f"[HITL #1 — Mã `{tid}`] {plan.summary_vi}\n"
+                    f"Danh mục dự kiến: {', '.join(d.doc_code for d in plan.documents)}."
+                ),
+                metadata={"event": "hitl_1_plan", "task_id": tid},
+            )
+        return result
+
+    def _resolve_task_state(self, task_id: str, updated_state: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
+        """Khôi phục state từ RAM hoặc từ PostgreSQL/SQLite (đảm bảo chạy xuyên các Serverless Instance trên Vercel)."""
+        if updated_state and "company_profile" in updated_state:
+            sid = str(updated_state.get("session_id") or f"SES-{task_id}")
+            return sid, dict(updated_state)
+        if task_id in self._sessions and "company_profile" in self._sessions[task_id]:
+            st = dict(self._sessions[task_id])
+            return str(st.get("session_id") or f"SES-{task_id}"), st
+        loaded = self.store.load_workflow_state_by_task(task_id)
+        if loaded is not None:
+            sid, st = loaded
+            st["session_id"] = sid
+            return sid, st
+        raise KeyError(f"Không tìm thấy phiên làm việc task_id='{task_id}'.")
 
     def approve_and_execute(
         self,
@@ -143,36 +206,120 @@ class ISOAgentOrchestrator:
         *,
         updated_state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Pha 2 (Sau khi người dùng phê duyệt HITL #1 -> Chạy Drive/RAG Router -> Specialists -> Formatter -> QA -> Finalize)."""
-        base = dict(updated_state or self._sessions.get(task_id, {}))
-        if not base or "company_profile" not in base:
-            raise KeyError(f"Không tìm thấy phiên làm việc task_id='{task_id}'.")
-
+        """Pha 2 (Batch): Phê duyệt HITL #1 -> Sản xuất toàn bộ hồ sơ -> Lưu file .docx bền vững vào DB."""
+        sid, base = self._resolve_task_state(task_id, updated_state=updated_state)
         base["hitl_1_approved"] = True
-        # Gọi trực tiếp từ drive_router -> specialists -> formatter -> qa_critic -> finalize trên cùng StateGraph
         config = {"configurable": {"thread_id": f"{task_id}-exec"}}
-        result = self.graph.invoke(base, config=config)
-        self._sessions[task_id] = dict(result)
-        return dict(result)
+        result = dict(self.graph.invoke(base, config=config))
+        result["session_id"] = sid
 
-    def run_end_to_end(self, profile: CompanyProfile, *, task_id: str | None = None) -> dict[str, Any]:
-        """Chạy trọn luồng tự động (tự phê duyệt HITL #1) cho kịch bản batch/test."""
-        tid = task_id or f"ISO-{uuid4().hex[:8].upper()}"
-        initial_state: ISOAgentGraphState = {
-            "task_id": tid,
-            "company_profile": profile,
+        self._sessions[task_id] = result
+        self._persist_artifacts_to_db(sid, result)
+        self.store.save_workflow_state(sid, result)
+
+        self.store.append_message(
+            sid,
+            role="assistant",
+            agent_name="qa_critic_agent",
+            content=(
+                f"[HITL #2 — Mã `{task_id}`] Đã hoàn tất sản xuất {len(result.get('rendered_files', {}))} tài liệu Word chuẩn TCVN 6909:2001. "
+                f"Kiểm định QA 3 tầng: {'ĐẠT 100%' if result.get('qa_passed_all') else 'Cần rà soát cảnh báo'}."
+            ),
+            metadata={"event": "hitl_2_complete", "task_id": task_id},
+        )
+        return result
+
+    def execute_single_document(self, task_id: str, doc_code: str) -> dict[str, Any]:
+        """Chạy riêng lẻ 1 mã tài liệu (Drive/RAG -> Specialist -> Formatter TCVN 6909 -> QA 3 tầng -> Lưu DB).
+        Thiết kế chuyên biệt để Web UI gọi từng tài liệu trên Vercel Free Plan không bao giờ bị Timeout!
+        """
+        sid, base = self._resolve_task_state(task_id)
+        plan: MasterDocumentPlan = base["master_plan"]
+        target_doc = next((d for d in plan.documents if d.doc_code == doc_code), None)
+        if target_doc is None:
+            raise KeyError(f"Không tìm thấy mã tài liệu '{doc_code}' trong kế hoạch '{task_id}'.")
+
+        # Chạy mini-pipeline đúng 1 tài liệu
+        sub_plan = plan.model_copy(deep=True)
+        sub_plan.documents = [target_doc]
+
+        sub_state: ISOAgentGraphState = {
+            "task_id": task_id,
+            "company_profile": base["company_profile"],
+            "drive_tree_text": base.get("drive_tree_text", ""),
+            "drive_tree_nodes": base.get("drive_tree_nodes", []),
+            "master_plan": sub_plan,
             "hitl_1_approved": True,
             "retry_count": 0,
             "max_retries": 3,
             "handoff_log": [],
         }
-        config = {"configurable": {"thread_id": tid}}
-        result = self.graph.invoke(initial_state, config=config)
-        self._sessions[tid] = dict(result)
-        return dict(result)
+
+        # 1. Drive/RAG router -> 2. Specialist -> 3. Formatter -> 4. QA (tối đa 3 vòng)
+        upd_route = run_drive_rag_router_agent(sub_state)
+        sub_state.update(upd_route)  # type: ignore[arg-type]
+
+        for _ in range(3):
+            upd_spec = run_specialist_agents(sub_state)
+            sub_state.update(upd_spec)  # type: ignore[arg-type]
+            upd_fmt = run_formatter_agent(sub_state)
+            sub_state.update(upd_fmt)  # type: ignore[arg-type]
+            upd_qa = run_qa_critic_agent(sub_state)
+            sub_state.update(upd_qa)  # type: ignore[arg-type]
+            if sub_state.get("qa_passed_all"):
+                break
+
+        # Hợp nhất kết quả 1 tài liệu vào state tổng của phiên và lưu bền vững vào DB
+        base.setdefault("template_contexts", {}).update(sub_state.get("template_contexts", {}))
+        base.setdefault("rag_contexts", {}).update(sub_state.get("rag_contexts", {}))
+        base.setdefault("drafted_asts", {}).update(sub_state.get("drafted_asts", {}))
+        base.setdefault("rendered_files", {}).update(sub_state.get("rendered_files", {}))
+        base.setdefault("qa_reports", {}).update(sub_state.get("qa_reports", {}))
+        base["output_directory"] = sub_state.get("output_directory", base.get("output_directory", ""))
+        base["hitl_1_approved"] = True
+
+        # Cập nhật trạng thái tổng
+        all_codes = {d.doc_code for d in plan.documents}
+        done_codes = set(base["rendered_files"].keys())
+        base["qa_passed_all"] = all(
+            rep.passed for rep in base["qa_reports"].values()
+        ) and done_codes.issuperset(all_codes)
+        base["status"] = "completed" if done_codes.issuperset(all_codes) else "working"
+
+        self._sessions[task_id] = base
+        self._persist_artifacts_to_db(sid, sub_state)  # type: ignore[arg-type]
+        self.store.save_workflow_state(sid, base)
+
+        qa_rep = sub_state["qa_reports"][doc_code]
+        return {
+            "task_id": task_id,
+            "session_id": sid,
+            "doc_code": doc_code,
+            "qa_report": qa_rep.model_dump(mode="json"),
+            "completed_count": len(done_codes),
+            "total_count": len(all_codes),
+            "all_done": done_codes.issuperset(all_codes),
+        }
+
+    def run_end_to_end(
+        self,
+        profile: CompanyProfile,
+        *,
+        task_id: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        plan_res = self.create_plan_hitl1(profile, task_id=task_id, session_id=session_id)
+        return self.approve_and_execute(plan_res["task_id"], updated_state=plan_res)
 
     def get_session(self, task_id: str) -> dict[str, Any] | None:
-        return self._sessions.get(task_id)
+        if task_id in self._sessions:
+            return self._sessions[task_id]
+        loaded = self.store.load_workflow_state_by_task(task_id)
+        if loaded is not None:
+            sid, st = loaded
+            st["session_id"] = sid
+            return st
+        return None
 
 
 _DEFAULT_ORCHESTRATOR: ISOAgentOrchestrator | None = None

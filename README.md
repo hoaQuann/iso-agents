@@ -5,7 +5,9 @@ Hệ thống Multi-Agent AI xây dựng theo **Kiến trúc 6 Lớp (Code-Based 
 ## 1. Cấu trúc dự án
 
 - `configs/` — Cấu hình Model Routing, 6 Kho tri thức RAG, Chuẩn trình bày TCVN 6909:2001, Ma trận trường dữ liệu và MCP Server.
-- `skills/` — 10 tệp Skills Markdown (`01` → `10`) hướng dẫn chi tiết từng Agent đi luồng, gọi tool, định tuyến kho RAG và bàn giao giữa các Agent.
+- `skills/` — 11 tệp Skills Markdown (`01` → `11`, bao gồm Trợ lý Trò chuyện có Trí nhớ `SK-11`) hướng dẫn chi tiết từng Agent đi luồng, gọi tool, định tuyến kho RAG và bàn giao giữa các Agent.
+- `public/` — Giao diện Web App SPA chạy trực tiếp trên **Vercel CDN** (Sidebar lịch sử phiên trò chuyện bền vững, Chat có trí nhớ, Biểu mẫu 3 khối + HITL chạy từng tài liệu chống timeout, tải `.docx`/`.zip` từ DB).
+- `vercel.json`, `api/index.py`, `requirements.txt`, `DEPLOY_VERCEL.md` — Bộ cấu hình sẵn sàng đẩy **GitHub → Vercel** kết nối Cloud PostgreSQL (Neon/Supabase).
 - `knowledge_base/` — 6 thư mục nguồn phân luồng để nạp (ingest) khung hồ sơ tài liệu ISO / NSCL / Hợp chuẩn-Hợp quy / Đào tạo vào kho RAG.
 - `src/core/` — Pydantic Schemas (`CompanyProfile`, `OrgTree`, `DocumentAST`), Gemini Router, Skill Loader, Guardrails (chống template leakage & kiểm mã TCVN 6909:2001).
 - `src/formatting/` — Bộ kiểm duyệt ký tự 16-bit TCVN 6909:2001, Engine dựng Word (`.docx`) chuẩn A4/lề/spacing/4 cấp đề mục/Landscape Section/Banner căn giữa, và trình vẽ sơ đồ cây tổ chức.

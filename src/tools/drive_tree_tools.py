@@ -56,10 +56,17 @@ class GoogleDriveTreeService:
         if mode == "service_account":
             from google.oauth2 import service_account  # type: ignore
 
-            creds = service_account.Credentials.from_service_account_file(
-                self.settings.gdrive_service_account_path,
-                scopes=["https://www.googleapis.com/auth/drive"],
-            )
+            if self.settings.gdrive_service_account_json.strip():
+                info = json.loads(self.settings.gdrive_service_account_json)
+                creds = service_account.Credentials.from_service_account_info(
+                    info,
+                    scopes=["https://www.googleapis.com/auth/drive"],
+                )
+            else:
+                creds = service_account.Credentials.from_service_account_file(
+                    self.settings.gdrive_service_account_path,
+                    scopes=["https://www.googleapis.com/auth/drive"],
+                )
         else:
             from google.auth.transport.requests import Request  # type: ignore
             from google.oauth2.credentials import Credentials  # type: ignore

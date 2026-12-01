@@ -16,18 +16,27 @@ def _load_vietnamese_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFo
             "C:/Windows/Fonts/timesbd.ttf",
             "C:/Windows/Fonts/arialbd.ttf",
             "C:/Windows/Fonts/seguisb.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
         ]
         if bold
         else [
             "C:/Windows/Fonts/times.ttf",
             "C:/Windows/Fonts/arial.ttf",
             "C:/Windows/Fonts/segoeui.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         ]
     )
     for path in candidates:
         if Path(path).exists():
             return ImageFont.truetype(path, size=size)
-    return ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def _wrap_text(text: str, max_chars: int = 20) -> list[str]:

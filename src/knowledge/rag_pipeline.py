@@ -1,11 +1,10 @@
-"""Partitioned Agentic RAG Pipeline: Định tuyến đa kho + Hybrid Search (Vector + BM25) + Reranking + Grading."""
+"""Partitioned Agentic RAG Pipeline (hỗ trợ cả SQLite cục bộ và PostgreSQL trên Vercel): Hybrid Search (Vector + BM25) + Rerank."""
 
 from __future__ import annotations
 
 import json
 import math
 import re
-import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,7 +12,8 @@ from typing import Any
 from rank_bm25 import BM25Okapi
 
 from src.core.llm_router import GeminiRouter, get_gemini_router
-from src.core.settings import get_settings, load_yaml_config
+from src.core.settings import load_yaml_config
+from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.ingestion import ingest_all_knowledge_buckets, init_rag_schema
 
 
@@ -55,27 +55,36 @@ class RetrievedChunk:
 class PartitionedAgenticRAG:
     """Bộ truy xuất RAG phân 6 kho độc lập, cho phép LLM gọi 1 hoặc nhiều kho song song cho tài liệu tích hợp IMS."""
 
-    def __init__(self, db_path: Path | None = None, router: GeminiRouter | None = None) -> None:
-        self.settings = get_settings()
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        db: DualDatabaseAdapter | None = None,
+        router: GeminiRouter | None = None,
+    ) -> None:
         self.kb_cfg = load_yaml_config("knowledge_buckets.yaml")
         self.defaults = self.kb_cfg.get("retrieval_defaults", {})
-        self.db_path = db_path or self.settings.resolved_sqlite_path
+        self.db = db or (DualDatabaseAdapter(database_url="", sqlite_path=db_path) if db_path else DualDatabaseAdapter())
         self.router = router or get_gemini_router()
         self._ensure_seeded()
 
     def _ensure_seeded(self) -> None:
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(str(self.db_path)) as conn:
-            init_rag_schema(conn)
-            count = conn.execute("SELECT COUNT(*) FROM rag_chunks").fetchone()[0]
+        init_rag_schema(self.db)
+        row = self.db.fetchone("SELECT COUNT(*) FROM rag_chunks")
+        count = int(row[0]) if row else 0
         if count == 0:
-            ingest_all_knowledge_buckets(db_path=self.db_path, router=self.router, clear_existing=False)
+            ingest_all_knowledge_buckets(db=self.db, router=self.router, clear_existing=False)
 
     def list_buckets(self) -> dict[str, dict[str, Any]]:
         return dict(self.kb_cfg.get("buckets", {}))
 
+    def bucket_stats(self) -> dict[str, int]:
+        rows = self.db.fetchall("SELECT bucket, COUNT(*) FROM rag_chunks GROUP BY bucket")
+        counts = {b: 0 for b in self.kb_cfg.get("buckets", {})}
+        for bkt, cnt in rows:
+            counts[str(bkt)] = int(cnt)
+        return counts
+
     def route_buckets_for_query(self, query: str) -> list[str]:
-        """Tự động gợi ý các kho tri thức cần gọi dựa trên từ khóa nghiệp vụ & cấu hình phân luồng."""
         q_lower = query.lower()
         selected: list[str] = []
         for bucket_id, info in self.kb_cfg.get("buckets", {}).items():
@@ -92,17 +101,14 @@ class PartitionedAgenticRAG:
         top_k: int | None = None,
         metadata_filter: dict[str, str] | None = None,
     ) -> list[RetrievedChunk]:
-        """Hybrid Search (Vector + BM25) giới hạn nghiêm ngặt trong đúng 1 kho tri thức (namespace)."""
         final_top_k = top_k or int(self.defaults.get("rerank_top_k", 5))
         vec_w = float(self.defaults.get("vector_weight", 0.6))
         bm25_w = float(self.defaults.get("bm25_weight", 0.4))
 
-        with sqlite3.connect(str(self.db_path)) as conn:
-            rows = conn.execute(
-                "SELECT chunk_id, bucket, source_file, content, metadata_json, embedding_json FROM rag_chunks WHERE bucket = ?",
-                (bucket,),
-            ).fetchall()
-
+        rows = self.db.fetchall(
+            "SELECT chunk_id, bucket, source_file, content, metadata_json, embedding_json FROM rag_chunks WHERE bucket = ?",
+            (bucket,),
+        )
         if not rows:
             return []
 
@@ -136,20 +142,17 @@ class PartitionedAgenticRAG:
         if not records:
             return []
 
-        # 1. BM25 Keyword Score
         corpus_tokens = [_tokenize_vi(r["content"] + " " + r["source_file"]) for r in records]
         bm25 = BM25Okapi(corpus_tokens)
         q_tokens = _tokenize_vi(query)
         raw_bm25 = bm25.get_scores(q_tokens) if q_tokens else [0.0] * len(records)
         max_bm25 = max(raw_bm25) if len(raw_bm25) > 0 and max(raw_bm25) > 0 else 1.0
 
-        # 2. Vector Semantic Score
         q_emb = self.router.embed_texts([query])[0]
         scored: list[RetrievedChunk] = []
         for rec, b_score in zip(records, raw_bm25):
             v_score = max(0.0, _cosine_similarity(q_emb, rec["embedding"]))
             norm_b = float(b_score) / float(max_bm25) if max_bm25 > 0 else 0.0
-            # Rerank boost khi khớp chính xác cụm mã tiêu chuẩn (VD: ISO 9001, QCVN, TCVN 6909)
             exact_boost = 0.0
             for tok in q_tokens:
                 if len(tok) >= 4 and tok in rec["content"].lower():
@@ -176,7 +179,6 @@ class PartitionedAgenticRAG:
         *,
         top_k_per_bucket: int = 3,
     ) -> list[RetrievedChunk]:
-        """Truy vấn đồng thời nhiều kho tri thức (hỗ trợ tài liệu tích hợp IMS & kết hợp NSCL/Hợp chuẩn)."""
         target_buckets = buckets or self.route_buckets_for_query(query)
         merged: list[RetrievedChunk] = []
         seen_ids: set[str] = set()
@@ -187,7 +189,6 @@ class PartitionedAgenticRAG:
                     seen_ids.add(h.chunk_id)
                     merged.append(h)
 
-        # Grading & Fallback: Nếu điểm cao nhất quá thấp -> mở rộng từ khóa và thử lại 1 lần
         min_score = float(self.defaults.get("min_relevance_score", 0.25))
         if merged and merged[0].score < min_score:
             expanded = f"{query} hướng dẫn áp dụng yêu cầu tài liệu biểu mẫu"

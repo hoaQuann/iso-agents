@@ -1,4 +1,4 @@
-"""Lớp 1 & 5: FastAPI Backend mở REST API, Upload PDF/Ảnh, HITL Resume, SSE Streaming & A2A AgentCard."""
+"""Lớp 1 & 5: FastAPI Backend cho cả Local & Vercel Serverless — Persistent Conversation Memory, Chat RAG, HITL, Per-Doc Execution & A2A."""
 
 from __future__ import annotations
 
@@ -7,20 +7,24 @@ import zipfile
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
-from src.core.settings import get_settings
+from src.agents.chat_memory_agent import run_chat_with_memory
+from src.core.settings import PROJECT_ROOT, get_settings
 from src.core.skill_loader import get_skill_registry
 from src.core.state import CompanyProfile
 from src.graphs.main_workflow import get_orchestrator
-from src.knowledge.ingestion import ingest_all_knowledge_buckets
+from src.knowledge.ingestion import ingest_all_knowledge_buckets, ingest_single_file_to_bucket
 from src.knowledge.memory import ClientMemoryStore
+from src.knowledge.persistent_store import get_web_memory_store
 from src.knowledge.rag_pipeline import get_rag_pipeline
 from src.protocols.a2a_server import build_agent_card
 from src.protocols.mcp_client import DriveMCPClient
@@ -33,8 +37,8 @@ from src.tools.multimodal_parsers import (
 
 app = FastAPI(
     title="ISO Agent Platform API",
-    version="0.1.0",
-    description="API Điều phối Multi-Agent AI soạn thảo hồ sơ ISO / NSCL / Hợp chuẩn - Hợp quy / Đào tạo chuẩn TCVN 6909:2001.",
+    version="0.2.0",
+    description="Multi-Agent AI Hồ sơ ISO / NSCL / Hợp chuẩn-Hợp quy / Đào tạo chuẩn TCVN 6909:2001 với Trí nhớ bền vững trên Web & Vercel.",
 )
 
 app.add_middleware(
@@ -53,7 +57,28 @@ class RAGSearchRequest(BaseModel):
 
 class PlanRequest(BaseModel):
     profile: CompanyProfile
+    session_id: str | None = None
     hitl_1_feedback: str = ""
+
+
+class CreateConversationRequest(BaseModel):
+    title: str = "Phiên tư vấn ISO mới"
+    company_name: str = ""
+    tax_code: str = ""
+
+
+class RenameConversationRequest(BaseModel):
+    title: str
+
+
+class ChatRequest(BaseModel):
+    message: str
+    buckets: list[str] | None = None
+
+
+# ==============================================================================
+# HEALTH, A2A AGENT CARD & METADATA
+# ==============================================================================
 
 
 @app.get("/health")
@@ -62,6 +87,8 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "dry_run_mode": settings.effective_dry_run,
+        "storage_mode": settings.storage_mode,
+        "is_vercel": settings.is_vercel,
         "gdrive_mode": settings.gdrive_auth_mode,
         "rag_backend": settings.rag_backend,
     }
@@ -69,7 +96,6 @@ def health() -> dict[str, Any]:
 
 @app.get("/.well-known/agent.json")
 def a2a_agent_card() -> dict[str, Any]:
-    """Công khai AgentCard chuẩn A2A Protocol."""
     settings = get_settings()
     return build_agent_card(base_url=f"http://{settings.api_host}:{settings.api_port}")
 
@@ -86,22 +112,121 @@ def list_skills() -> list[dict[str, Any]]:
             "allowed_tools": s.allowed_tools,
             "knowledge_buckets": s.knowledge_buckets,
             "handoff_targets": s.handoff_targets,
+            "instructions_md": s.instructions_md,
         }
         for s in registry.list_all()
     ]
 
 
+# ==============================================================================
+# PERSISTENT WEB CONVERSATION MEMORY & CHAT API
+# ==============================================================================
+
+
+@app.get("/api/v1/conversations")
+def list_conversations(limit: int = 30) -> list[dict[str, Any]]:
+    """Liệt kê toàn bộ các phiên trò chuyện đã lưu bền vững (PostgreSQL trên Vercel / SQLite local)."""
+    return get_web_memory_store().list_sessions(limit=limit)
+
+
+@app.post("/api/v1/conversations")
+def create_conversation(req: CreateConversationRequest) -> dict[str, Any]:
+    return get_web_memory_store().create_session(
+        title=req.title,
+        company_name=req.company_name,
+        tax_code=req.tax_code,
+    )
+
+
+@app.get("/api/v1/conversations/{session_id}")
+def get_conversation_detail(session_id: str) -> dict[str, Any]:
+    """Khôi phục trọn vẹn phiên: lịch sử trò chuyện, trạng thái HITL, hồ sơ công ty và danh sách file Word đã xuất."""
+    store = get_web_memory_store()
+    ses = store.get_session(session_id)
+    if ses is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy phiên '{session_id}'.")
+    messages = store.get_messages(session_id, limit=150)
+    active_task = ses.get("active_task_id", "")
+    docs = store.list_generated_docs(active_task) if active_task else []
+    return {
+        "session": ses,
+        "messages": messages,
+        "generated_documents": docs,
+    }
+
+
+@app.patch("/api/v1/conversations/{session_id}")
+def rename_conversation(session_id: str, req: RenameConversationRequest) -> dict[str, Any]:
+    store = get_web_memory_store()
+    if store.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy phiên '{session_id}'.")
+    store.rename_session(session_id, req.title)
+    return {"status": "renamed", "session_id": session_id, "title": req.title}
+
+
+@app.delete("/api/v1/conversations/{session_id}")
+def delete_conversation(session_id: str) -> dict[str, Any]:
+    get_web_memory_store().delete_session(session_id)
+    return {"status": "deleted", "session_id": session_id}
+
+
+@app.post("/api/v1/conversations/{session_id}/chat")
+def chat_in_conversation(session_id: str, req: ChatRequest) -> dict[str, Any]:
+    """Trò chuyện với ISO Agent có trí nhớ ngắn hạn + dài hạn + truy xuất 6 kho RAG phân luồng."""
+    if not req.message.strip():
+        raise HTTPException(status_code=400, detail="Nội dung tin nhắn không được để trống.")
+    return run_chat_with_memory(
+        session_id=session_id,
+        user_message=req.message,
+        selected_buckets=req.buckets,
+    )
+
+
+@app.get("/api/v1/memory/clients")
+def list_client_long_term_memory(q: str = "", limit: int = 15) -> list[dict[str, Any]]:
+    return get_web_memory_store().get_client_memory(query_key=q, limit=limit)
+
+
+# ==============================================================================
+# GOOGLE DRIVE TREE-FIRST & 6-BUCKET PARTITIONED RAG
+# ==============================================================================
+
+
 @app.get("/api/v1/drive/tree")
 def get_drive_tree(max_depth: int = 5) -> dict[str, Any]:
-    """Đọc sơ đồ cây thư mục Google Drive (Tree-First)."""
     return DriveMCPClient().get_directory_tree(max_depth=max_depth)
+
+
+@app.get("/api/v1/rag/buckets")
+def list_rag_buckets() -> dict[str, Any]:
+    rag = get_rag_pipeline()
+    return {
+        "buckets": rag.list_buckets(),
+        "stats": rag.bucket_stats(),
+    }
 
 
 @app.post("/api/v1/rag/ingest")
 def trigger_rag_ingest() -> dict[str, Any]:
-    """Nạp lại toàn bộ 6 kho tri thức phân luồng từ thư mục knowledge_base/."""
     counts = ingest_all_knowledge_buckets(clear_existing=True)
     return {"status": "ingested", "chunks_per_bucket": counts}
+
+
+@app.post("/api/v1/rag/upload")
+async def upload_knowledge_doc(
+    bucket: str = Form(...),
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    """Cho phép tải thêm khung hồ sơ tài liệu trực tiếp từ Web UI vào 1 trong 6 kho RAG bền vững."""
+    upload_dir = get_settings().resolved_output_dir / "_rag_uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    target = upload_dir / (file.filename or f"{uuid4().hex[:8]}.md")
+    target.write_bytes(await file.read())
+    try:
+        chunks_added = ingest_single_file_to_bucket(target, bucket_id=bucket)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"status": "ingested", "bucket": bucket, "file_name": target.name, "chunks_added": chunks_added}
 
 
 @app.post("/api/v1/rag/search")
@@ -115,9 +240,13 @@ def rag_search(req: RAGSearchRequest) -> dict[str, Any]:
     }
 
 
+# ==============================================================================
+# MULTIMODAL UPLOADS (PDF ORG CHART, FLOWCHART IMAGE, EXCEL TRAINEES)
+# ==============================================================================
+
+
 @app.post("/api/v1/upload/org-pdf")
 async def upload_org_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
-    """Tải PDF cơ cấu tổ chức -> scan thành cây phân cấp phòng ban (OrgTree JSON)."""
     upload_dir = get_settings().resolved_output_dir / "_uploads"
     upload_dir.mkdir(parents=True, exist_ok=True)
     target = upload_dir / f"{uuid4().hex[:8]}_{file.filename or 'org_chart.pdf'}"
@@ -132,7 +261,6 @@ async def upload_org_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
 
 @app.post("/api/v1/upload/flowchart-image")
 async def upload_flowchart_image(file: UploadFile = File(...)) -> dict[str, Any]:
-    """Tải hình ảnh Lưu đồ sản xuất -> trích xuất công đoạn bằng Gemini Vision."""
     upload_dir = get_settings().resolved_output_dir / "_uploads"
     upload_dir.mkdir(parents=True, exist_ok=True)
     target = upload_dir / f"{uuid4().hex[:8]}_{file.filename or 'flowchart.png'}"
@@ -143,7 +271,6 @@ async def upload_flowchart_image(file: UploadFile = File(...)) -> dict[str, Any]
 
 @app.post("/api/v1/upload/trainees")
 async def upload_trainees(file: UploadFile = File(...)) -> dict[str, Any]:
-    """Tải Excel/CSV danh sách học viên."""
     upload_dir = get_settings().resolved_output_dir / "_uploads"
     upload_dir.mkdir(parents=True, exist_ok=True)
     target = upload_dir / f"{uuid4().hex[:8]}_{file.filename or 'trainees.xlsx'}"
@@ -152,13 +279,23 @@ async def upload_trainees(file: UploadFile = File(...)) -> dict[str, Any]:
     return {"saved_path": str(target), "count": len(trainees), "trainees": [t.model_dump() for t in trainees]}
 
 
+# ==============================================================================
+# MULTI-AGENT WORKFLOW: HITL #1 -> BATCH OR PER-DOC ANTI-TIMEOUT EXECUTION -> DOWNLOAD
+# ==============================================================================
+
+
 @app.post("/api/v1/plan")
 def create_plan(req: PlanRequest) -> dict[str, Any]:
-    """Pha 1: Chạy Intake + Boss Agent lập kế hoạch tích hợp IMS & dừng tại HITL #1."""
+    """Pha 1: Chạy Intake + Boss Agent lập kế hoạch tích hợp IMS & dừng tại HITL #1 (lưu vào DB)."""
     orch = get_orchestrator()
-    res = orch.create_plan_hitl1(req.profile, hitl_1_feedback=req.hitl_1_feedback)
+    res = orch.create_plan_hitl1(
+        req.profile,
+        session_id=req.session_id,
+        hitl_1_feedback=req.hitl_1_feedback,
+    )
     return {
         "task_id": res["task_id"],
+        "session_id": res.get("session_id"),
         "status": res.get("status"),
         "validation_errors": res.get("validation_errors", []),
         "drive_tree_text": res.get("drive_tree_text", ""),
@@ -169,7 +306,7 @@ def create_plan(req: PlanRequest) -> dict[str, Any]:
 
 @app.post("/api/v1/execute/{task_id}")
 def approve_and_execute(task_id: str) -> dict[str, Any]:
-    """Pha 2: Phê duyệt HITL #1 -> Chạy trọn luồng Drive Router, Specialists song song, Formatter TCVN 6909 & QA Critic."""
+    """Pha 2 (Batch): Phê duyệt HITL #1 & xuất toàn bộ bộ hồ sơ."""
     orch = get_orchestrator()
     try:
         res = orch.approve_and_execute(task_id)
@@ -178,19 +315,30 @@ def approve_and_execute(task_id: str) -> dict[str, Any]:
 
     return {
         "task_id": res["task_id"],
+        "session_id": res.get("session_id"),
         "status": res.get("status"),
         "qa_passed_all": res.get("qa_passed_all", False),
         "retry_count": res.get("retry_count", 0),
         "output_directory": res.get("output_directory", ""),
         "rendered_files": res.get("rendered_files", {}),
+        "generated_documents": get_web_memory_store().list_generated_docs(task_id),
         "qa_reports": {k: v.model_dump() for k, v in res.get("qa_reports", {}).items()},
         "handoff_log": [m.model_dump() for m in res.get("handoff_log", [])],
     }
 
 
+@app.post("/api/v1/execute/{task_id}/doc/{doc_code}")
+def execute_single_doc_vercel_safe(task_id: str, doc_code: str) -> dict[str, Any]:
+    """Pha 2 (Chống Timeout Vercel): Xuất từng mã tài liệu 1 và lưu trực tiếp vào PostgreSQL/SQLite."""
+    orch = get_orchestrator()
+    try:
+        return orch.execute_single_document(task_id, doc_code)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @app.get("/api/v1/stream/{task_id}")
 async def stream_task_events(task_id: str) -> EventSourceResponse:
-    """SSE Streaming nhật ký tương tác (Handoff Log) của từng Agent."""
     orch = get_orchestrator()
     session = orch.get_session(task_id)
     if not session:
@@ -198,28 +346,52 @@ async def stream_task_events(task_id: str) -> EventSourceResponse:
 
     async def event_gen():
         for msg in session.get("handoff_log", []):
-            yield {"event": "handoff", "data": json.dumps(msg.model_dump(), ensure_ascii=False)}
+            payload = msg.model_dump() if hasattr(msg, "model_dump") else msg
+            yield {"event": "handoff", "data": json.dumps(payload, ensure_ascii=False)}
         yield {"event": "done", "data": json.dumps({"status": session.get("status", "unknown")})}
 
     return EventSourceResponse(event_gen())
 
 
+@app.get("/api/v1/download/{task_id}/doc/{doc_code}")
+def download_single_docx(task_id: str, doc_code: str) -> Response:
+    """Tải 1 file Word (.docx) trực tiếp từ DB bền vững (hoạt động kể cả sau khi Vercel /tmp bị xóa)."""
+    item = get_web_memory_store().get_generated_docx_bytes(task_id, doc_code)
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy file '{doc_code}' cho task '{task_id}'.")
+    file_name, _, data = item
+    encoded_name = quote(file_name)
+    return Response(
+        content=data,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
+    )
+
+
 @app.get("/api/v1/download/{task_id}/bundle.zip")
 def download_zip_bundle(task_id: str) -> StreamingResponse:
-    """Nén toàn bộ bộ tài liệu .docx chuẩn TCVN 6909:2001 thành 1 file ZIP để tải về."""
-    orch = get_orchestrator()
-    session = orch.get_session(task_id)
-    if not session or not session.get("rendered_files"):
-        raise HTTPException(status_code=404, detail="Chưa có tài liệu xuất bản cho phiên này.")
-
+    """Nén toàn bộ file .docx từ DB bền vững (hoặc đĩa cục bộ) thành 1 file ZIP."""
+    db_files = get_web_memory_store().get_all_generated_docx_for_task(task_id)
     buf = BytesIO()
-    out_root = Path(session.get("output_directory", ""))
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for fpath_str in session["rendered_files"].values():
-            p = Path(fpath_str)
-            if p.exists():
-                arc = str(p.relative_to(out_root)) if out_root and p.is_relative_to(out_root) else p.name
-                zf.write(p, arcname=arc)
+
+    if db_files:
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for file_name, subfolder, raw_bytes in db_files:
+                arc = f"{subfolder}/{file_name}" if subfolder else file_name
+                zf.writestr(arc, raw_bytes)
+    else:
+        orch = get_orchestrator()
+        session = orch.get_session(task_id)
+        if not session or not session.get("rendered_files"):
+            raise HTTPException(status_code=404, detail="Chưa có tài liệu xuất bản cho phiên này.")
+        out_root = Path(session.get("output_directory", ""))
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fpath_str in session["rendered_files"].values():
+                p = Path(fpath_str)
+                if p.exists():
+                    arc = str(p.relative_to(out_root)) if out_root and p.is_relative_to(out_root) else p.name
+                    zf.write(p, arcname=arc)
+
     buf.seek(0)
     return StreamingResponse(
         buf,
@@ -231,3 +403,21 @@ def download_zip_bundle(task_id: str) -> StreamingResponse:
 @app.get("/api/v1/projects")
 def list_recent_projects() -> list[dict[str, Any]]:
     return ClientMemoryStore().list_recent_projects(limit=20)
+
+
+# Phục vụ giao diện Web App tĩnh (public/) khi chạy local qua uvicorn (trên Vercel do CDN phục vụ trực tiếp)
+_PUBLIC_DIR = PROJECT_ROOT / "public"
+if _PUBLIC_DIR.exists():
+    @app.get("/", include_in_schema=False)
+    def serve_web_root() -> FileResponse:
+        return FileResponse(str(_PUBLIC_DIR / "index.html"))
+
+    @app.get("/styles.css", include_in_schema=False)
+    def serve_web_css() -> FileResponse:
+        return FileResponse(str(_PUBLIC_DIR / "styles.css"), media_type="text/css")
+
+    @app.get("/app.js", include_in_schema=False)
+    def serve_web_js() -> FileResponse:
+        return FileResponse(str(_PUBLIC_DIR / "app.js"), media_type="application/javascript")
+
+    app.mount("/static", StaticFiles(directory=str(_PUBLIC_DIR)), name="static")

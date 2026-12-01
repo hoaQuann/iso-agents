@@ -1,0 +1,210 @@
+"""Agent 7: Conversational Memory Agent (Skill SK-11) — Trợ lý trò chuyện Web có trí nhớ ngắn hạn + dài hạn + 6 kho RAG."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from src.core.guardrails import sanitize_prompt_input
+from src.core.llm_router import GeminiRouter, get_gemini_router
+from src.core.skill_loader import get_skill_registry
+from src.core.state import CompanyProfile, MasterDocumentPlan
+from src.formatting.tcvn6909_validator import normalize_tcvn6909
+from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
+from src.knowledge.rag_pipeline import PartitionedAgenticRAG, get_rag_pipeline
+from src.protocols.mcp_client import DriveMCPClient
+
+
+def _extract_memorable_fact(user_message: str) -> str | None:
+    """Phát hiện các câu chứa thông tin/ưu tiên bền vững để tự lưu vào trí nhớ dài hạn."""
+    triggers = ("ghi nhớ", "nhớ giúp", "lưu ý", "luôn dùng", "mặc định", "ưu tiên", "xưởng", "phạm vi", "mã số thuế", "mst")
+    low = user_message.lower()
+    if any(t in low for t in triggers) and len(user_message.strip()) >= 12:
+        return user_message.strip()[:260]
+    return None
+
+
+def _build_offline_memory_reply(
+    *,
+    user_message: str,
+    history: list[dict[str, Any]],
+    profile: CompanyProfile | None,
+    plan: MasterDocumentPlan | None,
+    long_term_facts: list[str],
+    rag_hits: list[dict[str, Any]],
+    drive_tree_preview: str,
+) -> str:
+    """Phản hồi thông minh có trí nhớ ngay cả khi chạy chế độ dry-run (chưa gắn GEMINI_API_KEY)."""
+    low = user_message.lower()
+    lines: list[str] = []
+
+    # 1. Nếu người dùng hỏi lại trí nhớ / ngữ cảnh phiên trước
+    if any(k in low for k in ("nhớ", "vừa nói", "lịch sử", "thông tin công ty", "tóm tắt", "mã số thuế", "mst", "địa chỉ", "phạm vi")):
+        if profile is not None:
+            lines.append(f"Tôi vẫn ghi nhớ đầy đủ hồ sơ của **{profile.company_full_name}** (MST: `{profile.tax_code}`):")
+            lines.append(f"- **Trụ sở chính:** {profile.hq_address}")
+            lines.append(f"- **Địa chỉ thực hiện (ĐG/ĐT/TV):** {'; '.join(profile.execution_addresses)}")
+            lines.append(f"- **Phạm vi:** {profile.scopes.certification_scope}")
+            if profile.management_systems:
+                lines.append(f"- **Hệ thống quản lý:** {', '.join(profile.management_systems)}")
+            if profile.productivity_tools:
+                lines.append(f"- **Công cụ NSCL:** {', '.join(profile.productivity_tools)}")
+            if profile.conformity_standards:
+                conf_str = ", ".join(f"{c.standard_code} ({c.conformity_type.value})" for c in profile.conformity_standards)
+                lines.append(f"- **Hợp chuẩn / Hợp quy:** {conf_str}")
+        else:
+            prev_user_msgs = [m["content"] for m in history if m["role"] == "user"][:-1]
+            if prev_user_msgs:
+                lines.append("Tôi vẫn lưu đầy đủ nội dung các lượt trò chuyện trước trong phiên này:")
+                for idx, pm in enumerate(prev_user_msgs[-5:], start=1):
+                    lines.append(f"{idx}. {pm[:160]}")
+            else:
+                lines.append("Phiên trò chuyện này đã được kích hoạt bộ nhớ bền vững. Hiện chưa có hồ sơ công ty nào được nhập trong phiên — bạn có thể điền ở tab **Biểu mẫu 3 Khối** hoặc gửi thông tin trực tiếp tại đây.")
+
+        if long_term_facts:
+            lines.append("\n**Các ghi nhớ dài hạn đã lưu:**")
+            for f in long_term_facts[-5:]:
+                lines.append(f"- {f}")
+
+    # 2. Nếu hỏi về cây Google Drive
+    if any(k in low for k in ("drive", "cây thư mục", "mẫu nào", "file mẫu")) and drive_tree_preview:
+        lines.append("\n**Sơ đồ cây kho mẫu Google Drive hiện có:**")
+        lines.append(f"```text\n{drive_tree_preview[:1000]}\n```")
+
+    # 3. Nếu hỏi về kế hoạch tài liệu hiện tại
+    if plan is not None and any(k in low for k in ("kế hoạch", "danh mục", "tài liệu", "tích hợp", "lược bỏ", "ims")):
+        lines.append(f"\n**Kế hoạch hồ sơ hiện tại ({len(plan.documents)} tài liệu):** {plan.summary_vi}")
+        for d in plan.documents[:8]:
+            lines.append(f"- `{d.doc_code}` — {d.doc_title} (`{d.action}`)")
+
+    # 4. Bổ sung tri thức truy xuất từ 6 kho RAG phân luồng
+    if rag_hits:
+        buckets_used = list(dict.fromkeys(h["bucket"] for h in rag_hits))
+        lines.append(f"\n**Tri thức đối chiếu từ kho RAG phân luồng** (`{', '.join(buckets_used)}`):")
+        for hit in rag_hits[:3]:
+            snippet = re.sub(r"\s+", " ", hit["content"]).strip()[:280]
+            lines.append(f"- **[{hit['bucket']} / {hit['source_file']}]**: {snippet}...")
+
+    if not lines:
+        prev_count = max(0, len(history) - 1)
+        lines.append(
+            f"Đã ghi nhận yêu cầu của bạn vào bộ nhớ phiên (tổng {prev_count} lượt trước đó đã được lưu bền vững). "
+            "Để AI trả lời chuyên sâu bằng mô hình ngôn ngữ Gemini, hãy điền `GEMINI_API_KEY` vào cấu hình môi trường (`.env` hoặc Vercel Environment Variables)."
+        )
+
+    return normalize_tcvn6909("\n".join(lines))
+
+
+def run_chat_with_memory(
+    session_id: str,
+    user_message: str,
+    *,
+    selected_buckets: list[str] | None = None,
+    store: PersistentWebMemoryStore | None = None,
+    rag: PartitionedAgenticRAG | None = None,
+    router: GeminiRouter | None = None,
+) -> dict[str, Any]:
+    """Xử lý 1 lượt trò chuyện có đầy đủ trí nhớ phiên (DB), trí nhớ dài hạn khách hàng và 6 kho RAG."""
+    mem = store or get_web_memory_store()
+    rag_engine = rag or get_rag_pipeline()
+    llm = router or get_gemini_router()
+    skill = get_skill_registry().get("SK-11")
+
+    clean_msg = normalize_tcvn6909(sanitize_prompt_input(user_message.strip()))
+    mem.ensure_session(session_id)
+
+    # 1. Lưu tin nhắn của người dùng vào DB trước (đảm bảo không bao giờ mất)
+    user_rec = mem.append_message(session_id, role="user", content=clean_msg)
+
+    # 2. Đọc lịch sử hội thoại + trạng thái workflow + trí nhớ dài hạn
+    history = mem.get_messages(session_id, limit=24)
+    wf_state = mem.load_workflow_state_by_session(session_id)
+    profile: CompanyProfile | None = wf_state.get("company_profile")
+    plan: MasterDocumentPlan | None = wf_state.get("master_plan")
+
+    # Cập nhật ghi nhớ dài hạn nếu người dùng đưa ra quy tắc/thông tin cần nhớ
+    fact = _extract_memorable_fact(clean_msg)
+    company_key_name = profile.company_full_name if profile else f"Phiên {session_id}"
+    company_tax = profile.tax_code if profile else session_id
+    if fact:
+        mem.upsert_client_memory(company_name=company_key_name, tax_code=company_tax, new_facts=[fact])
+
+    lt_records = mem.get_client_memory(company_tax if profile else "", limit=5)
+    long_term_facts: list[str] = []
+    for rec in lt_records:
+        for f in rec.get("learned_facts", []):
+            if f not in long_term_facts:
+                long_term_facts.append(f)
+
+    # 3. Truy xuất đa kho RAG phân luồng
+    routed_buckets = selected_buckets or rag_engine.route_buckets_for_query(clean_msg)
+    rag_chunks = rag_engine.multi_bucket_search(clean_msg, buckets=routed_buckets, top_k_per_bucket=2)
+    rag_dicts = [c.to_dict() for c in rag_chunks]
+
+    # Đọc sơ đồ cây Drive nếu người dùng hỏi về file mẫu
+    drive_tree_preview = ""
+    if any(k in clean_msg.lower() for k in ("drive", "cây thư mục", "file mẫu", "mẫu nào", "template")):
+        drive_tree_preview = DriveMCPClient().get_directory_tree(max_depth=4).get("ascii_tree", "")
+
+    # 4. Sinh câu trả lời bằng Gemini Pro (nếu có API key) hoặc bộ tổng hợp có trí nhớ
+    if not llm.is_dry_run:
+        history_block = "\n".join(
+            f"- [{m['role'].upper()}{'/' + m['agent_name'] if m['agent_name'] else ''}]: {m['content'][:500]}"
+            for m in history[-16:]
+        )
+        profile_block = profile.model_dump_json(indent=2) if profile else "(Chưa nhập biểu mẫu doanh nghiệp)"
+        plan_block = plan.summary_vi if plan else "(Chưa lập kế hoạch tài liệu)"
+        facts_block = "\n".join(f"- {f}" for f in long_term_facts[-10:]) if long_term_facts else "(Chưa có)"
+        rag_block = "\n\n".join(
+            f"[{h['bucket']} | {h['source_file']}]\n{h['content'][:650]}" for h in rag_dicts[:5]
+        )
+
+        prompt = (
+            f"### LỊCH SỬ TRÒ CHUYỆN CỦA PHIÊN `{session_id}` (Gần nhất):\n{history_block}\n\n"
+            f"### HỒ SƠ DOANH NGHIỆP ĐANG LÀM VIỆC:\n{profile_block}\n\n"
+            f"### KẾ HOẠCH HỒ SƠ HIỆN TẠI:\n{plan_block}\n\n"
+            f"### TRÍ NHỚ DÀI HẠN ĐÃ HỌC:\n{facts_block}\n\n"
+            f"### TRI THỨC ĐỐI CHIẾU TỪ KHO RAG ({', '.join(routed_buckets)}):\n{rag_block}\n\n"
+            + (f"### SƠ ĐỒ CÂY GOOGLE DRIVE:\n{drive_tree_preview[:1500]}\n\n" if drive_tree_preview else "")
+            + f"### CÂU HỎI / YÊU CẦU MỚI NHẤT CỦA NGƯỜI DÙNG:\n{clean_msg}\n\n"
+            "Hãy trả lời ngắn gọn, chính xác, giữ trọn ngữ cảnh các lượt trước, trích nguồn rõ ràng bằng tiếng Việt chuẩn TCVN 6909:2001."
+        )
+        reply_text = normalize_tcvn6909(
+            llm.generate_text(
+                prompt,
+                system_instruction=skill.build_system_prompt(),
+                tier=skill.model_tier,
+            )
+        )
+    else:
+        reply_text = _build_offline_memory_reply(
+            user_message=clean_msg,
+            history=history,
+            profile=profile,
+            plan=plan,
+            long_term_facts=long_term_facts,
+            rag_hits=rag_dicts,
+            drive_tree_preview=drive_tree_preview,
+        )
+
+    # 5. Lưu phản hồi của AI vào DB (đảm bảo bền vững khi reload/đổi máy)
+    assistant_rec = mem.append_message(
+        session_id,
+        role="assistant",
+        agent_name="chat_memory_agent",
+        content=reply_text,
+        metadata={
+            "routed_buckets": routed_buckets,
+            "citations": [f"[{h['bucket']}] {h['source_file']}" for h in rag_dicts[:4]],
+            "fact_saved": fact or "",
+        },
+    )
+
+    return {
+        "session_id": session_id,
+        "user_message": user_rec,
+        "assistant_message": assistant_rec,
+        "routed_buckets": routed_buckets,
+        "citations": [f"[{h['bucket']}] {h['source_file']}" for h in rag_dicts[:4]],
+        "memory_fact_saved": fact,
+    }

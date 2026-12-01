@@ -33,7 +33,7 @@ def parse_org_chart_pdf(pdf_path: str | Path, router: GeminiRouter | None = None
                 pix = page.get_pixmap(dpi=150)
                 page_images.append((pix.tobytes("png"), "image/png"))
 
-    # Ưu tiên gọi Gemini Vision Structured Output nếu có API Key thật
+    # Ưu tiên gọi Gemini Vision Structured Output nếu có API Key thật (tự fallback khi mất mạng)
     if not llm.is_dry_run:
         prompt = (
             "Hãy đọc hình ảnh/PDF sơ đồ cơ cấu tổ chức hoặc danh sách phòng ban này và xây dựng "
@@ -44,15 +44,18 @@ def parse_org_chart_pdf(pdf_path: str | Path, router: GeminiRouter | None = None
             "- level 2 trở lên: Các Tổ / Bộ phận / Phân xưởng trực thuộc từng Phòng/Khối.\n"
             f"Văn bản trích xuất sơ bộ từ PDF:\n{chr(10).join(extracted_lines[:120])}"
         )
-        parsed = llm.generate_structured(
-            prompt,
-            OrgTree,
-            tier="gemini_vision",
-            attachments=page_images,
-        )
-        if parsed is not None and parsed.nodes:
-            parsed.source_file = path.name
-            return parsed
+        try:
+            parsed = llm.generate_structured(
+                prompt,
+                OrgTree,
+                tier="gemini_vision",
+                attachments=page_images,
+            )
+            if parsed is not None and parsed.nodes:
+                parsed.source_file = path.name
+                return parsed
+        except Exception:
+            pass
 
     # Bộ phân tích cây tất định (Fallback khi chạy offline / PDF dạng văn bản phân cấp)
     return _parse_org_tree_from_text_lines(extracted_lines, source_file=path.name)
@@ -160,15 +163,18 @@ def extract_production_flowchart(image_path: str | Path, router: GeminiRouter | 
             "Với mỗi công đoạn, nêu rõ: step_no, name, responsible_department (nếu có), inputs, outputs, "
             "và các điểm kiểm soát chất lượng / an toàn / môi trường (control_points)."
         )
-        parsed = llm.generate_structured(
-            prompt,
-            ProductionFlow,
-            tier="gemini_vision",
-            attachments=[(path.read_bytes(), mime)],
-        )
-        if parsed is not None and parsed.steps:
-            parsed.source_image_path = str(path)
-            return parsed
+        try:
+            parsed = llm.generate_structured(
+                prompt,
+                ProductionFlow,
+                tier="gemini_vision",
+                attachments=[(path.read_bytes(), mime)],
+            )
+            if parsed is not None and parsed.steps:
+                parsed.source_image_path = str(path)
+                return parsed
+        except Exception:
+            pass
 
     # Fallback khi chạy offline (giữ tham chiếu ảnh gốc để chèn vào Sổ tay/Quy trình)
     return ProductionFlow(

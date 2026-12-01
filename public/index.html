@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ISO Agent Platform — Multi-Agent Hồ Sơ ISO & Trí Nhớ Bền Vững (TCVN 6909:2001)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- SIDEBAR: LỊCH SỬ PHIÊN TRÒ CHUYỆN BỀN VỮNG -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">ISO</div>
+        <div>
+          <h1>ISO Agent Platform</h1>
+          <p>Gemini API • TCVN 6909:2001</p>
+        </div>
+      </div>
+
+      <button id="btnNewSession" class="btn btn-primary full-width">+ Phiên tư vấn mới</button>
+
+      <div class="sidebar-section-label">Lịch sử hội thoại & dự án đã lưu</div>
+      <div id="sessionList" class="session-list">
+        <div class="empty-hint">Đang tải bộ nhớ phiên...</div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div id="healthBadges" class="status-stack">
+          <span class="pill pill-muted">Đang kiểm tra kết nối...</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- MAIN WORKSPACE -->
+    <main class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h2 id="activeSessionTitle">Phiên tư vấn ISO</h2>
+          <span id="activeSessionMeta" class="meta-text">Bộ nhớ đồng bộ tự động</span>
+        </div>
+        <nav class="tabs" role="tablist">
+          <button class="tab-btn active" data-tab="chat">1. Trò chuyện (Có trí nhớ)</button>
+          <button class="tab-btn" data-tab="builder">2. Biểu mẫu 3 Khối & HITL</button>
+          <button class="tab-btn" data-tab="knowledge">3. Google Drive & 6 Kho RAG</button>
+          <button class="tab-btn" data-tab="skills">4. 11 Skills & Trí nhớ dài hạn</button>
+        </nav>
+      </header>
+
+      <!-- TAB 1: CHAT CÓ TRÍ NHỚ BỀN VỮNG -->
+      <section id="tab-chat" class="tab-panel active">
+        <div class="chat-layout">
+          <div class="chat-bucket-bar">
+            <span class="label-small">Phân luồng kho RAG (bỏ trống = AI tự định tuyến):</span>
+            <div id="chatBucketChips" class="chip-row"></div>
+          </div>
+          <div id="chatMessages" class="chat-messages">
+            <div class="empty-chat">
+              <h3>Trợ lý ISO AI có trí nhớ dài hạn</h3>
+              <p>Mọi tin nhắn, hồ sơ doanh nghiệp, kế hoạch IMS và file Word đã xuất đều được lưu bền vững theo từng phiên. Bạn có thể hỏi về điều khoản ISO, tích hợp IMS, QCVN/TCVN, hoặc nhắc lại thông tin đã trao đổi ở các lượt trước.</p>
+            </div>
+          </div>
+          <form id="chatForm" class="chat-input-bar">
+            <textarea id="chatInput" rows="2" placeholder="Nhập câu hỏi ISO, yêu cầu ghi nhớ thông tin doanh nghiệp hoặc hỏi về bộ hồ sơ đang soạn..."></textarea>
+            <button type="submit" id="btnSendChat" class="btn btn-primary">Gửi</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 2: BIỂU MẪU 3 KHỐI + HITL #1 + XUẤT FILE TCVN 6909:2001 -->
+      <section id="tab-builder" class="tab-panel">
+        <div class="builder-scroll">
+          <!-- KHỐI A -->
+          <div class="card">
+            <h3>Khối A — Thông tin định danh & địa điểm doanh nghiệp</h3>
+            <div class="grid-2">
+              <div class="field">
+                <label>Tên đầy đủ công ty *</label>
+                <input id="fCompanyName" type="text" value="Công ty Cổ phần Sản xuất Công nghiệp Minh Phát" />
+              </div>
+              <div class="field">
+                <label>Mã số thuế *</label>
+                <input id="fTaxCode" type="text" value="0109876543" />
+              </div>
+              <div class="field">
+                <label>Địa chỉ trụ sở chính *</label>
+                <input id="fHqAddr" type="text" value="Số 25 Đường Nguyễn Trãi, Quận Thanh Xuân, Thành phố Hà Nội" />
+              </div>
+              <div class="field">
+                <label>Địa chỉ nhà xưởng (nhiều xưởng cách nhau bằng dấu `;`)</label>
+                <input id="fFactoryAddr" type="text" value="Lô CN-04, Khu công nghiệp Quang Minh, Huyện Mê Linh, Thành phố Hà Nội" />
+              </div>
+            </div>
+
+            <div class="sub-box">
+              <div class="sub-box-title">Địa chỉ đánh giá – đào tạo – tư vấn (Địa điểm thực hiện chính)</div>
+              <div class="inline-checks">
+                <label class="check-label"><input id="fUseHq" type="checkbox" /> Tích chọn địa chỉ trụ sở chính</label>
+                <label class="check-label"><input id="fUseFactory" type="checkbox" checked /> Tích chọn địa chỉ nhà xưởng</label>
+                <input id="fCustomExec" type="text" placeholder="Hoặc nhập thêm địa chỉ thực hiện khác..." />
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field">
+                <label>Phạm vi đánh giá – tư vấn – đào tạo *</label>
+                <textarea id="fScopeAssess" rows="2">Sản xuất và kinh doanh cấu kiện kim loại, vật liệu xây dựng và gia công cơ khí chính xác</textarea>
+              </div>
+              <div class="field">
+                <label>Phạm vi chứng nhận / áp dụng (bỏ trống sẽ đồng bộ tự động)</label>
+                <textarea id="fScopeCert" rows="2" placeholder="Để trống để đồng bộ theo phạm vi đánh giá"></textarea>
+              </div>
+            </div>
+          </div>
+
+          <!-- KHỐI B -->
+          <div class="card">
+            <h3>Khối B — Hệ thống quản lý, Công cụ cải tiến NSCL & Đa Hợp chuẩn / Hợp quy</h3>
+            <div class="grid-2">
+              <div class="field">
+                <label>Hệ thống quản lý tiên tiến triển khai</label>
+                <div id="mgmtSystemsGroup" class="multi-check-grid"></div>
+              </div>
+              <div class="field">
+                <label>Công cụ cải tiến năng suất chất lượng (NSCL)</label>
+                <div id="prodToolsGroup" class="multi-check-grid"></div>
+                <div class="field" style="margin-top: 12px;">
+                  <label>Chế độ xử lý khi có nhiều hệ thống</label>
+                  <select id="fIntegrationPref">
+                    <option value="auto_integrate" selected>Tích hợp IMS & lược bỏ tài liệu trùng lặp (Khuyên dùng)</option>
+                    <option value="separate">Tách riêng từng hệ thống độc lập</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="sub-box">
+              <div class="sub-box-header">
+                <span class="sub-box-title">Danh mục Hợp chuẩn (TCVN) / Hợp quy (QCVN) áp dụng (hỗ trợ nhiều dòng)</span>
+                <button type="button" id="btnAddConfRow" class="btn btn-secondary btn-sm">+ Thêm tiêu chuẩn</button>
+              </div>
+              <table class="data-table" id="confTable">
+                <thead>
+                  <tr>
+                    <th>Loại</th>
+                    <th>Mã TCVN / QCVN</th>
+                    <th>Sản phẩm / Hàng hóa áp dụng</th>
+                    <th>Phương thức</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="confTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- KHỐI C -->
+          <div class="card">
+            <h3>Khối C — Yêu cầu đầu ra của khách hàng (chọn 1 trong 2, hoặc cả hai)</h3>
+            <div class="inline-checks" style="margin-bottom: 14px;">
+              <label class="check-pill"><input id="fModeConsulting" type="checkbox" checked /> Nhánh 1: Tư vấn, xây dựng và áp dụng bộ tài liệu</label>
+              <label class="check-pill"><input id="fModeTraining" type="checkbox" checked /> Nhánh 2: Đào tạo nhận thức chung, đánh giá nội bộ & chuyên đề khác</label>
+            </div>
+
+            <div id="consultingSection" class="sub-box">
+              <div class="sub-box-title">Thông tin Nhánh 1 — Tư vấn & Xây dựng bộ tài liệu</div>
+              <div class="grid-3">
+                <div class="field"><label>Số lượng nhân sự</label><input id="fEmpCount" type="number" min="1" value="85" /></div>
+                <div class="field"><label>Số lượng phòng ban</label><input id="fDeptCount" type="number" min="1" value="6" /></div>
+                <div class="field"><label>Diện tích nhà xưởng (m²)</label><input id="fFactoryArea" type="number" min="0" value="3200" /></div>
+              </div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Danh mục phòng ban (mỗi dòng 1 phòng ban)</label>
+                  <textarea id="fDeptList" rows="5">Phòng Hành chính - Nhân sự
+Phòng Kế hoạch - Kinh doanh
+Phòng Mua hàng - Kho vận
+Phòng Kỹ thuật - Công nghệ
+Phân xưởng Sản xuất
+Phòng Quản lý Chất lượng (QA/QC)</textarea>
+                </div>
+                <div class="field">
+                  <label>Hoặc Scan file PDF cơ cấu tổ chức (tự dựng biểu đồ cây nhánh)</label>
+                  <input id="fOrgPdf" type="file" accept=".pdf" />
+                  <pre id="orgTreePreview" class="code-preview hidden"></pre>
+                  <label style="margin-top: 10px;">Lưu đồ sản xuất dạng hình ảnh (PNG / JPG / PDF)</label>
+                  <input id="fFlowImg" type="file" accept=".png,.jpg,.jpeg,.pdf" />
+                  <div id="flowStatus" class="hint-text"></div>
+                </div>
+              </div>
+            </div>
+
+            <div id="trainingSection" class="sub-box">
+              <div class="sub-box-title">Thông tin Nhánh 2 — Đào tạo & Đánh giá nội bộ</div>
+              <div class="grid-2">
+                <div class="field">
+                  <label>Nội dung đào tạo (mỗi dòng 1 chuyên đề)</label>
+                  <textarea id="fTrainingTopics" rows="3">Đào tạo nhận thức chung tiêu chuẩn ISO 9001 & 14001
+Đào tạo Đánh giá viên nội bộ theo ISO 19011:2018</textarea>
+                </div>
+                <div class="field">
+                  <label>Ngày thực hiện đào tạo (có thể bỏ trống để bổ sung sau)</label>
+                  <input id="fTrainingDates" type="text" placeholder="Để trống -> tự điền 'Ngày .... tháng .... năm 20....'" />
+                  <label style="margin-top: 8px;">Hoặc nhập nhanh học viên từ Excel / CSV</label>
+                  <input id="fTraineeFile" type="file" accept=".xlsx,.csv" />
+                </div>
+              </div>
+
+              <div class="sub-box-header" style="margin-top: 10px;">
+                <span class="label-small">Danh mục học viên</span>
+                <button type="button" id="btnAddTraineeRow" class="btn btn-secondary btn-sm">+ Thêm học viên</button>
+              </div>
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Họ và tên</th>
+                    <th>Chức vụ</th>
+                    <th>Phòng ban</th>
+                    <th>Ghi chú</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="traineeTableBody"></tbody>
+              </table>
+            </div>
+
+            <div class="action-bar">
+              <button type="button" id="btnRunPlan" class="btn btn-primary">Bước 1 — Đọc cây Drive & Lập kế hoạch tích hợp (HITL #1)</button>
+            </div>
+          </div>
+
+          <!-- HITL #1 & HITL #2 RESULTS -->
+          <div id="hitlPanel" class="card hidden">
+            <div class="sub-box-header">
+              <h3 id="hitlHeading">Cổng kiểm duyệt HITL #1</h3>
+              <span id="hitlTaskBadge" class="pill pill-info"></span>
+            </div>
+            <p id="hitlSummary" class="summary-banner"></p>
+
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Mã tài liệu</th>
+                  <th>Tên tài liệu</th>
+                  <th>Hành động</th>
+                  <th>Agent</th>
+                  <th>Kho RAG</th>
+                  <th>Trạng thái / Tải về</th>
+                </tr>
+              </thead>
+              <tbody id="planTableBody"></tbody>
+            </table>
+
+            <div id="dedupBox" class="sub-box hidden">
+              <div class="sub-box-title">Các tài liệu trùng lặp đã được tự động lược bỏ nhờ tích hợp IMS</div>
+              <ul id="dedupList" class="clean-list"></ul>
+            </div>
+
+            <div id="progressBarWrap" class="progress-wrap hidden">
+              <div class="progress-track"><div id="progressBarFill" class="progress-fill" style="width: 0%;"></div></div>
+              <div id="progressText" class="hint-text"></div>
+            </div>
+
+            <div class="action-bar">
+              <button type="button" id="btnApproveExecute" class="btn btn-primary">Bước 2 — Phê duyệt HITL #1 & Xuất từng tài liệu chuẩn TCVN 6909:2001</button>
+              <a id="btnDownloadZip" class="btn btn-success hidden" href="#" download>Tải trọn bộ hồ sơ Word (.zip)</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: GOOGLE DRIVE TREE & 6 KHO RAG -->
+      <section id="tab-knowledge" class="tab-panel">
+        <div class="builder-scroll">
+          <div class="grid-2">
+            <div class="card">
+              <div class="sub-box-header">
+                <h3>Sơ đồ cây Google Drive (Tree-First)</h3>
+                <button type="button" id="btnRefreshDrive" class="btn btn-secondary btn-sm">Làm mới cây</button>
+              </div>
+              <p id="driveMeta" class="hint-text"></p>
+              <pre id="driveTreePre" class="code-preview"></pre>
+            </div>
+
+            <div class="card">
+              <h3>Nạp thêm khung hồ sơ vào 6 Kho Tri Thức RAG</h3>
+              <p class="hint-text">Tải tệp `.md`, `.txt`, `.docx`, `.pdf` hoặc `.xlsx` trực tiếp lên trình duyệt — dữ liệu sẽ được phân mảnh và lưu bền vững vào cơ sở dữ liệu.</p>
+              <form id="ragUploadForm" class="field">
+                <label>Chọn kho tri thức phân luồng đích</label>
+                <select id="ragUploadBucket"></select>
+                <label style="margin-top: 8px;">Chọn tệp khung tài liệu nguồn</label>
+                <input id="ragUploadFile" type="file" accept=".md,.txt,.docx,.pdf,.xlsx" required />
+                <div class="action-bar">
+                  <button type="submit" class="btn btn-primary">Nạp vào kho RAG</button>
+                </div>
+                <div id="ragUploadStatus" class="hint-text"></div>
+              </form>
+
+              <hr class="divider" />
+              <h3>Kiểm thử Hybrid Search (Vector + BM25)</h3>
+              <div class="field">
+                <input id="ragQueryInput" type="text" value="Tích hợp ISO 9001 và ISO 14001 điều khoản 7.5 và hợp quy PT5" />
+                <div class="action-bar">
+                  <button type="button" id="btnTestRag" class="btn btn-secondary">Truy xuất đa kho</button>
+                </div>
+              </div>
+              <div id="ragSearchResults"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: 11 SKILLS MARKDOWN & TRÍ NHỚ DÀI HẠN -->
+      <section id="tab-skills" class="tab-panel">
+        <div class="builder-scroll">
+          <div class="card">
+            <h3>Trí nhớ Khách hàng Dài hạn (Long-Term Memory trên DB)</h3>
+            <p class="hint-text">Tự động lưu hồ sơ các doanh nghiệp đã tư vấn và các ghi chú/quy tắc đặc thù người dùng đã dặn qua nhiều phiên.</p>
+            <div id="longTermMemoryList"></div>
+          </div>
+
+          <div class="card">
+            <h3>Thư viện Skills dạng Markdown (skills/*.md)</h3>
+            <div id="skillsGrid" class="skills-grid"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

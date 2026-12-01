@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import unicodedata
 from pathlib import Path
 
-import fitz
+# Đảm bảo bộ test tự động chạy tất định offline, không gọi tốn quota Gemini API thật
+os.environ["ISO_AGENT_DRY_RUN"] = "true"
+os.environ["DATABASE_URL"] = ""
+os.environ["POSTGRES_URL"] = ""
+
+import pymupdf
 import pytest
 from docx import Document
 from docx.enum.section import WD_ORIENT
@@ -178,11 +184,11 @@ def test_tcvn6909_docx_engine_layout_numbering_landscape_and_banners(tmp_path: P
     assert body_p.paragraph_format.line_spacing_rule == WD_LINE_SPACING.SINGLE
 
 
-def test_ten_markdown_skills_registry() -> None:
+def test_eleven_markdown_skills_registry() -> None:
     registry = SkillRegistry()
     all_skills = registry.list_all()
-    assert len(all_skills) == 10
-    for idx in range(1, 11):
+    assert len(all_skills) == 11
+    for idx in range(1, 12):
         sk = registry.get(f"SK-{idx:02d}")
         assert sk.instructions_md.strip()
         assert sk.owner_agent
@@ -221,7 +227,7 @@ def test_drive_tree_first_and_multimodal_org_pdf(tmp_path: Path) -> None:
 
     # 2. Tạo file PDF sơ đồ phòng ban giả lập -> Scan thành OrgTree nhiều cấp -> Vẽ ảnh PNG
     pdf_path = tmp_path / "co_cau_to_chuc.pdf"
-    doc = fitz.open()
+    doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text(
         (50, 60),
@@ -275,28 +281,99 @@ def test_full_six_agent_langgraph_workflow_with_hitl_and_qa() -> None:
 
 
 def test_fastapi_endpoints_and_a2a_card() -> None:
-    client = TestClient(app)
+    from api.index import app as vercel_app
+
+    client = TestClient(vercel_app)
 
     assert client.get("/health").status_code == 200
+    assert client.get("/").status_code == 200
+    assert client.get("/styles.css").status_code == 200
+    assert client.get("/app.js").status_code == 200
+
     card = client.get("/.well-known/agent.json").json()
     assert card["name"] == "ISO Agent Platform"
-    assert len(card["skills"]) == 10
+    assert len(card["skills"]) == 11
 
-    assert len(client.get("/api/v1/skills").json()) == 10
+    assert len(client.get("/api/v1/skills").json()) == 11
     assert client.get("/api/v1/drive/tree").json()["total_nodes"] > 0
 
+    # 1. Tạo phiên trò chuyện bền vững & kiểm chứng trí nhớ hội thoại nhiều lượt
+    ses = client.post("/api/v1/conversations", json={"title": "Test Vercel Memory"}).json()
+    sid = ses["session_id"]
+
+    c1 = client.post(
+        f"/api/v1/conversations/{sid}/chat",
+        json={"message": "Hãy ghi nhớ giúp tôi: Xưởng 2 ở Bình Dương chỉ sản xuất cấu kiện thép theo ISO 9001."},
+    )
+    assert c1.status_code == 200
+    assert c1.json()["memory_fact_saved"]
+
+    c2 = client.post(
+        f"/api/v1/conversations/{sid}/chat",
+        json={"message": "Nhắc lại thông tin tôi vừa nói và lịch sử phiên này giúp tôi?"},
+    )
+    assert c2.status_code == 200
+    assert "Bình Dương" in c2.json()["assistant_message"]["content"]
+
+    # 2. Lập kế hoạch HITL #1 gắn cùng session_id -> Chạy từng tài liệu (chống timeout Vercel)
     profile = _sample_complex_profile()
-    plan_resp = client.post("/api/v1/plan", json={"profile": profile.model_dump(mode="json")})
+    plan_resp = client.post("/api/v1/plan", json={"profile": profile.model_dump(mode="json"), "session_id": sid})
     assert plan_resp.status_code == 200
     task_id = plan_resp.json()["task_id"]
+    first_code = plan_resp.json()["master_plan"]["documents"][0]["doc_code"]
 
-    exec_resp = client.post(f"/api/v1/execute/{task_id}")
-    assert exec_resp.status_code == 200
-    assert exec_resp.json()["qa_passed_all"] is True
+    single_resp = client.post(f"/api/v1/execute/{task_id}/doc/{first_code}")
+    assert single_resp.status_code == 200
+    assert single_resp.json()["qa_report"]["passed"] is True
+
+    # 3. Tải file .docx lẻ & gói .zip trực tiếp từ DB bền vững
+    doc_dl = client.get(f"/api/v1/download/{task_id}/doc/{first_code}")
+    assert doc_dl.status_code == 200
+    assert len(doc_dl.content) > 5000
 
     zip_resp = client.get(f"/api/v1/download/{task_id}/bundle.zip")
     assert zip_resp.status_code == 200
     assert len(zip_resp.content) > 5000
+
+    # 4. Khôi phục toàn bộ phiên sau F5 / reload
+    detail = client.get(f"/api/v1/conversations/{sid}").json()
+    assert len(detail["messages"]) >= 5
+    assert len(detail["generated_documents"]) >= 1
+
+    # Dọn phiên test
+    assert client.delete(f"/api/v1/conversations/{sid}").status_code == 200
+
+
+def test_persistent_memory_across_serverless_cold_start(tmp_path: Path) -> None:
+    """Mô phỏng 2 Serverless Instance khác nhau trên Vercel dùng chung 1 Database (không chia sẻ RAM)."""
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+
+    shared_db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "vercel_sim.db")
+    store_instance_1 = PersistentWebMemoryStore(adapter=shared_db)
+    orch_instance_1 = ISOAgentOrchestrator(web_store=store_instance_1)
+
+    profile = _sample_complex_profile()
+    res_plan = orch_instance_1.create_plan_hitl1(profile, session_id="SES-COLD-TEST")
+    task_id = res_plan["task_id"]
+    target_code = res_plan["master_plan"].documents[0].doc_code
+
+    # Giả lập Serverless Instance #2 khởi động lạnh (RAM hoàn toàn trống!)
+    store_instance_2 = PersistentWebMemoryStore(adapter=shared_db)
+    orch_instance_2 = ISOAgentOrchestrator(web_store=store_instance_2)
+    assert task_id not in orch_instance_2._sessions
+
+    # Instance #2 vẫn khôi phục state từ DB và xuất thành công tài liệu + lưu bytes vào DB
+    res_doc = orch_instance_2.execute_single_document(task_id, target_code)
+    assert res_doc["qa_report"]["passed"] is True
+
+    # Xóa file tạm trên đĩa (mô phỏng Vercel xóa /tmp) -> vẫn lấy được file .docx từ DB!
+    rendered_path = Path(res_doc["qa_report"]["docx_path"])
+    if rendered_path.exists():
+        rendered_path.unlink()
+    stored = store_instance_2.get_generated_docx_bytes(task_id, target_code)
+    assert stored is not None
+    assert len(stored[2]) > 5000
 
 
 def test_streamlit_ui_headless_apptest() -> None:

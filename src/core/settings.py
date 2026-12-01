@@ -1,7 +1,8 @@
-"""Quản lý cấu hình môi trường (.env) và tải các tệp YAML cấu hình chuẩn của hệ thống."""
+"""Quản lý cấu hình môi trường (.env), tự động nhận diện Vercel Serverless (/tmp & Cloud Postgres) và tải YAML configs."""
 
 from __future__ import annotations
 
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def is_vercel_runtime() -> bool:
+    """Nhận diện đang chạy trong môi trường Vercel Serverless (chỉ /tmp có quyền ghi)."""
+    return os.environ.get("VERCEL") == "1" or bool(os.environ.get("VERCEL_ENV"))
 
 
 class PlatformSettings(BaseSettings):
@@ -37,11 +43,18 @@ class PlatformSettings(BaseSettings):
     gdrive_credentials_path: str = Field(default="secrets/credentials.json", alias="GDRIVE_CREDENTIALS_PATH")
     gdrive_token_path: str = Field(default="secrets/token.json", alias="GDRIVE_TOKEN_PATH")
     gdrive_service_account_path: str = Field(default="secrets/service_account.json", alias="GDRIVE_SERVICE_ACCOUNT_PATH")
+    gdrive_service_account_json: str = Field(
+        default="",
+        alias="GDRIVE_SERVICE_ACCOUNT_JSON",
+        description="Chuỗi JSON Service Account nạp qua Vercel Env Var (không cần commit file lên GitHub)",
+    )
     gdrive_local_mirror_dir: str = Field(default="sample_drive_templates", alias="GDRIVE_LOCAL_MIRROR_DIR")
 
-    # Storage & RAG
+    # Storage, Cloud PostgreSQL (Neon / Supabase / Vercel Postgres) & RAG
     rag_backend: str = Field(default="local_sqlite", alias="RAG_BACKEND")
     sqlite_db_path: str = Field(default="data/iso_agent.db", alias="SQLITE_DB_PATH")
+    database_url: str = Field(default="", alias="DATABASE_URL")
+    postgres_url: str = Field(default="", alias="POSTGRES_URL")
     postgres_dsn: str = Field(default="", alias="POSTGRES_DSN")
     qdrant_url: str = Field(default="", alias="QDRANT_URL")
 
@@ -57,18 +70,49 @@ class PlatformSettings(BaseSettings):
     output_dir: str = Field(default="outputs", alias="OUTPUT_DIR")
 
     @property
+    def is_vercel(self) -> bool:
+        return is_vercel_runtime()
+
+    @property
+    def effective_database_url(self) -> str:
+        """Ưu tiên chuỗi kết nối PostgreSQL từ Vercel/Neon/Supabase (DATABASE_URL / POSTGRES_URL)."""
+        for candidate in (self.database_url, self.postgres_url):
+            val = (candidate or "").strip()
+            if val.startswith(("postgres://", "postgresql://")):
+                if val.startswith("postgres://"):
+                    return "postgresql://" + val[len("postgres://") :]
+                return val
+        # Chỉ dùng POSTGRES_DSN nếu người dùng thay bằng DSN thật (khác chuỗi mẫu docker-compose)
+        dsn = (self.postgres_dsn or "").strip()
+        if dsn.startswith(("postgres://", "postgresql://")) and "iso_user:iso_pass@localhost" not in dsn:
+            if dsn.startswith("postgres://"):
+                return "postgresql://" + dsn[len("postgres://") :]
+            return dsn
+        return ""
+
+    @property
+    def storage_mode(self) -> str:
+        return "postgresql" if self.effective_database_url else ("vercel_tmp_sqlite" if self.is_vercel else "local_sqlite")
+
+    @property
     def resolved_output_dir(self) -> Path:
-        path = Path(self.output_dir)
-        if not path.is_absolute():
-            path = PROJECT_ROOT / path
+        if self.is_vercel:
+            path = Path("/tmp/iso_agent_outputs")
+        else:
+            path = Path(self.output_dir)
+            if not path.is_absolute():
+                path = PROJECT_ROOT / path
         path.mkdir(parents=True, exist_ok=True)
         return path
 
     @property
     def resolved_sqlite_path(self) -> Path:
-        path = Path(self.sqlite_db_path)
-        if not path.is_absolute():
-            path = PROJECT_ROOT / path
+        if self.is_vercel:
+            path = Path("/tmp/iso_agent.db")
+        else:
+            path = Path(self.sqlite_db_path)
+            if not path.is_absolute():
+                path = PROJECT_ROOT / path
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 

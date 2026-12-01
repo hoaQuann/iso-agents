@@ -1,16 +1,16 @@
-"""Pipeline nạp (Ingestion) tài liệu đa định dạng (MD, DOCX, PDF, XLSX) vào 6 kho tri thức RAG phân luồng."""
+"""Pipeline nạp (Ingestion) tài liệu đa định dạng (MD, DOCX, PDF, XLSX) vào 6 kho tri thức RAG phân luồng (SQLite & PostgreSQL)."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from pathlib import Path
 from typing import Any
 
 from src.core.llm_router import GeminiRouter, get_gemini_router
-from src.core.settings import PROJECT_ROOT, get_settings, load_yaml_config
+from src.core.settings import PROJECT_ROOT, load_yaml_config
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
+from src.knowledge.db_adapter import DualDatabaseAdapter
 
 
 def _read_document_text(file_path: Path) -> str:
@@ -32,10 +32,10 @@ def _read_document_text(file_path: Path) -> str:
         return normalize_tcvn6909("\n".join(parts))
 
     if suffix == ".pdf":
-        import fitz
+        import pymupdf
 
-        parts: list[str] = []
-        with fitz.open(str(file_path)) as pdf:
+        parts = []
+        with pymupdf.open(str(file_path)) as pdf:
             for page in pdf:
                 parts.append(page.get_text("text"))
         return normalize_tcvn6909("\n".join(parts))
@@ -87,7 +87,6 @@ def _chunk_text(text: str, chunk_size: int = 1200, overlap: int = 200) -> list[s
 
 
 def _infer_metadata(file_path: Path, bucket_id: str, text_preview: str) -> dict[str, Any]:
-    """Tự động trích xuất metadata (standard_code, doc_type, tool_name...) từ tên file & nội dung."""
     name_upper = file_path.stem.upper()
     meta: dict[str, Any] = {
         "bucket": bucket_id,
@@ -104,87 +103,108 @@ def _infer_metadata(file_path: Path, bucket_id: str, text_preview: str) -> dict[
     return meta
 
 
-def init_rag_schema(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS rag_chunks (
-            chunk_id TEXT PRIMARY KEY,
-            bucket TEXT NOT NULL,
-            source_file TEXT NOT NULL,
-            chunk_index INTEGER NOT NULL,
-            content TEXT NOT NULL,
-            metadata_json TEXT NOT NULL,
-            embedding_json TEXT NOT NULL
+def init_rag_schema(db: DualDatabaseAdapter) -> None:
+    with db.connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS rag_chunks (
+                chunk_id TEXT PRIMARY KEY,
+                bucket TEXT NOT NULL,
+                source_file TEXT NOT NULL,
+                chunk_index INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                metadata_json TEXT NOT NULL,
+                embedding_json TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_rag_bucket ON rag_chunks(bucket)")
-    conn.commit()
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_rag_bucket ON rag_chunks(bucket)")
+
+
+def ingest_single_file_to_bucket(
+    file_path: Path,
+    bucket_id: str,
+    *,
+    db: DualDatabaseAdapter | None = None,
+    router: GeminiRouter | None = None,
+) -> int:
+    """Nạp 1 tệp tài liệu người dùng tải lên web trực tiếp vào đúng kho tri thức phân luồng (lưu bền vững trong DB)."""
+    kb_cfg = load_yaml_config("knowledge_buckets.yaml")
+    if bucket_id not in kb_cfg.get("buckets", {}):
+        raise ValueError(f"Kho tri thức '{bucket_id}' không hợp lệ.")
+    defaults = kb_cfg.get("retrieval_defaults", {})
+    chunk_size = int(defaults.get("chunk_size_chars", 1200))
+    overlap = int(defaults.get("chunk_overlap_chars", 200))
+
+    adapter = db or DualDatabaseAdapter()
+    init_rag_schema(adapter)
+    llm_router = router or get_gemini_router()
+
+    raw_text = _read_document_text(file_path)
+    chunks = _chunk_text(raw_text, chunk_size=chunk_size, overlap=overlap)
+    if not chunks:
+        return 0
+
+    embeddings = llm_router.embed_texts(chunks)
+    base_meta = _infer_metadata(file_path, bucket_id, raw_text[:600])
+
+    for idx, (chunk_text, emb) in enumerate(zip(chunks, embeddings)):
+        cid = hashlib.sha1(f"{bucket_id}:{file_path.name}:{idx}:{chunk_text[:80]}".encode("utf-8")).hexdigest()[:20]
+        meta = {**base_meta, "chunk_index": idx}
+        adapter.execute(
+            """
+            INSERT INTO rag_chunks
+            (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chunk_id) DO UPDATE SET
+                content = excluded.content,
+                metadata_json = excluded.metadata_json,
+                embedding_json = excluded.embedding_json
+            """,
+            (
+                cid,
+                bucket_id,
+                file_path.name,
+                idx,
+                chunk_text,
+                json.dumps(meta, ensure_ascii=False),
+                json.dumps(emb),
+            ),
+        )
+    return len(chunks)
 
 
 def ingest_all_knowledge_buckets(
     *,
     db_path: Path | None = None,
+    db: DualDatabaseAdapter | None = None,
     router: GeminiRouter | None = None,
     clear_existing: bool = True,
 ) -> dict[str, int]:
-    """Quét và nạp toàn bộ 6 thư mục kho tri thức phân luồng vào CSDL RAG cục bộ (SQLite)."""
-    settings = get_settings()
+    """Quét và nạp toàn bộ 6 thư mục kho tri thức phân luồng vào SQLite cục bộ hoặc PostgreSQL trên Vercel."""
     kb_cfg = load_yaml_config("knowledge_buckets.yaml")
-    defaults = kb_cfg.get("retrieval_defaults", {})
-    chunk_size = int(defaults.get("chunk_size_chars", 1200))
-    overlap = int(defaults.get("chunk_overlap_chars", 200))
-
-    target_db = db_path or settings.resolved_sqlite_path
-    target_db.parent.mkdir(parents=True, exist_ok=True)
+    adapter = db or (DualDatabaseAdapter(database_url="", sqlite_path=db_path) if db_path else DualDatabaseAdapter())
     llm_router = router or get_gemini_router()
 
+    init_rag_schema(adapter)
+    if clear_existing:
+        adapter.execute("DELETE FROM rag_chunks")
+
     counts: dict[str, int] = {}
-    with sqlite3.connect(str(target_db)) as conn:
-        init_rag_schema(conn)
-        if clear_existing:
-            conn.execute("DELETE FROM rag_chunks")
-            conn.commit()
-
-        for bucket_id, bucket_info in kb_cfg.get("buckets", {}).items():
-            src_dir = PROJECT_ROOT / bucket_info["source_dir"]
-            src_dir.mkdir(parents=True, exist_ok=True)
-            bucket_chunks = 0
-
-            files = [
-                f for f in sorted(src_dir.rglob("*"))
-                if f.is_file() and f.suffix.lower() in (".md", ".txt", ".docx", ".pdf", ".xlsx")
-            ]
-            for fpath in files:
-                raw_text = _read_document_text(fpath)
-                chunks = _chunk_text(raw_text, chunk_size=chunk_size, overlap=overlap)
-                if not chunks:
-                    continue
-                embeddings = llm_router.embed_texts(chunks)
-                base_meta = _infer_metadata(fpath, bucket_id, raw_text[:600])
-
-                for idx, (chunk_text, emb) in enumerate(zip(chunks, embeddings)):
-                    cid = hashlib.sha1(f"{bucket_id}:{fpath.name}:{idx}:{chunk_text[:80]}".encode("utf-8")).hexdigest()[:20]
-                    meta = {**base_meta, "chunk_index": idx}
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO rag_chunks
-                        (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            cid,
-                            bucket_id,
-                            fpath.name,
-                            idx,
-                            chunk_text,
-                            json.dumps(meta, ensure_ascii=False),
-                            json.dumps(emb),
-                        ),
-                    )
-                    bucket_chunks += 1
-            conn.commit()
-            counts[bucket_id] = bucket_chunks
+    for bucket_id, bucket_info in kb_cfg.get("buckets", {}).items():
+        src_dir = PROJECT_ROOT / bucket_info["source_dir"]
+        if not src_dir.exists():
+            counts[bucket_id] = 0
+            continue
+        bucket_chunks = 0
+        files = [
+            f for f in sorted(src_dir.rglob("*"))
+            if f.is_file() and f.suffix.lower() in (".md", ".txt", ".docx", ".pdf", ".xlsx")
+        ]
+        for fpath in files:
+            bucket_chunks += ingest_single_file_to_bucket(fpath, bucket_id, db=adapter, router=llm_router)
+        counts[bucket_id] = bucket_chunks
 
     return counts
 
