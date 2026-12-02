@@ -186,43 +186,18 @@ def _convert_pdf_to_markdown(
     joined_text = "\n\n".join(t.strip() for t in page_texts if t.strip())
     avg_chars_per_page = len(joined_text) / page_count
 
-    # 3. Nếu là PDF scan ảnh dấu đỏ (mật độ chữ < 120 ký tự/trang) -> dùng Gemini Native PDF chuyển sang Markdown!
+    # 3. Nếu là PDF scan ảnh dấu đỏ (mật độ chữ < 120 ký tự/trang) -> dùng Gemini Native PDF hoặc Ollama Vision OCR sang Markdown!
     llm = router or get_gemini_router()
     if avg_chars_per_page < 120 and not llm.is_dry_run and file_path.stat().st_size <= 15 * 1024 * 1024:
-        try:
-            from google.genai import types  # type: ignore
-
-            client = llm._get_client()
-            model_name = llm.resolve_model_name("gemini_vision")
-            prompt = (
-                "Hãy chuyển đổi toàn bộ nội dung tài liệu PDF này sang định dạng Markdown chuẩn tiếng Việt TCVN 6909:2001.\n"
-                "Yêu cầu bắt buộc:\n"
-                "- Giữ nguyên chính xác mọi Chương, Điều, Khoản, Điểm, mã tiêu chuẩn ISO/TCVN/QCVN và số hiệu văn bản.\n"
-                "- Chuyển tất cả bảng biểu sang bảng Markdown (`| Cột | ... |`).\n"
-                "- Không tóm tắt làm mất ý, không tự bịa nội dung. Nếu đoạn nào quá mờ không đọc được, ghi `[KHÔNG ĐỌC RÕ TRÊN BẢN SCAN]`."
+        ocr_text, ocr_engine = llm.ocr_pdf_to_markdown(file_path, system_instruction=system_instruction)
+        ocr_md = normalize_tcvn6909(ocr_text.strip())
+        if ocr_md and len(ocr_md) > len(joined_text):
+            return MarkdownConversionResult(
+                markdown_body=ocr_md,
+                converter_engine=ocr_engine or "gemini_native_pdf_ocr_md",
+                page_or_section_count=page_count,
+                used_gemini_ocr=True,
             )
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=[
-                    prompt,
-                    types.Part.from_bytes(data=file_path.read_bytes(), mime_type="application/pdf"),
-                ],
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction or None,
-                    temperature=0.0,
-                    max_output_tokens=8192,
-                ),
-            )
-            ocr_md = normalize_tcvn6909((resp.text or "").strip())
-            if len(ocr_md) > len(joined_text):
-                return MarkdownConversionResult(
-                    markdown_body=ocr_md,
-                    converter_engine="gemini_native_pdf_ocr_md",
-                    page_or_section_count=page_count,
-                    used_gemini_ocr=True,
-                )
-        except Exception:
-            pass
 
     return MarkdownConversionResult(
         markdown_body=_text_lines_to_structured_markdown(joined_text),

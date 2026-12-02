@@ -1,5 +1,12 @@
-# Cấu hình chiến lược phân bổ mô hình (Model Routing) cho Gemini API
+# Cấu hình chiến lược phân bổ mô hình (Model Routing) hỗ trợ Gemini API (Cloud) & Ollama Local (RAM/GPU)
 provider: google_genai
+local_ollama_defaults:
+  base_url: http://127.0.0.1:11434
+  pro_model: qwen2.5:7b
+  flash_model: qwen2.5:7b
+  embedding_model: bge-m3
+  vision_model: ""
+  num_ctx: 8192
 
 tiers:
   gemini_pro:

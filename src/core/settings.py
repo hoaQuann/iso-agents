@@ -29,12 +29,28 @@ class PlatformSettings(BaseSettings):
         extra="ignore",
     )
 
+    # LLM Provider: "auto" (mặc định Gemini) | "gemini" | "ollama" (Local LLM trên RAM/GPU)
+    llm_provider: str = Field(default="auto", alias="LLM_PROVIDER")
+
     # Gemini API
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_model_pro: str = Field(default="gemini-2.5-pro", alias="GEMINI_MODEL_PRO")
     gemini_model_flash: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL_FLASH")
     gemini_model_embedding: str = Field(default="gemini-embedding-001", alias="GEMINI_MODEL_EMBEDDING")
     dry_run: bool = Field(default=False, alias="ISO_AGENT_DRY_RUN")
+
+    # Local LLM via Ollama (chạy trực tiếp bằng RAM + GPU NVIDIA/AMD trên máy cá nhân, 0 đồng API)
+    ollama_base_url: str = Field(default="http://127.0.0.1:11434", alias="OLLAMA_BASE_URL")
+    ollama_model_pro: str = Field(default="qwen2.5:7b", alias="OLLAMA_MODEL_PRO")
+    ollama_model_flash: str = Field(default="qwen2.5:7b", alias="OLLAMA_MODEL_FLASH")
+    ollama_model_vision: str = Field(default="", alias="OLLAMA_MODEL_VISION")
+    ollama_model_embedding: str = Field(default="bge-m3", alias="OLLAMA_MODEL_EMBEDDING")
+    ollama_num_ctx: int = Field(default=8192, alias="OLLAMA_NUM_CTX")
+    ollama_keep_alive: str = Field(default="15m", alias="OLLAMA_KEEP_ALIVE")
+    ollama_timeout_seconds: int = Field(default=300, alias="OLLAMA_TIMEOUT_SECONDS")
+
+    # Bảo mật tùy chọn khi chia sẻ Web Local qua Cloudflare Tunnel (để trống = mở tự do)
+    access_password: str = Field(default="", alias="ACCESS_PASSWORD")
 
     # Google Drive MCP
     gdrive_auth_mode: str = Field(default="local", alias="GDRIVE_AUTH_MODE")
@@ -124,9 +140,21 @@ class PlatformSettings(BaseSettings):
         return path
 
     @property
+    def effective_llm_provider(self) -> str:
+        """Trả về 'ollama' (Local RAM/GPU) hoặc 'gemini' (Cloud API)."""
+        raw = (self.llm_provider or "auto").strip().lower()
+        if raw in ("ollama", "local", "local_ollama"):
+            return "ollama"
+        return "gemini"
+
+    @property
     def effective_dry_run(self) -> bool:
-        """Tự động chạy chế độ dry-run an toàn nếu chưa cấu hình GEMINI_API_KEY."""
-        return self.dry_run or not self.gemini_api_key.strip() or self.gemini_api_key == "your_gemini_api_key_here"
+        """Tự động chạy dry-run an toàn nếu bật ISO_AGENT_DRY_RUN hoặc chọn Gemini nhưng chưa có GEMINI_API_KEY."""
+        if self.dry_run:
+            return True
+        if self.effective_llm_provider == "ollama":
+            return not bool((self.ollama_base_url or "").strip())
+        return not self.gemini_api_key.strip() or self.gemini_api_key == "your_gemini_api_key_here"
 
 
 @lru_cache(maxsize=1)

@@ -6,8 +6,10 @@ import os
 import unicodedata
 from pathlib import Path
 
-# Đảm bảo bộ test tự động chạy tất định offline, không gọi tốn quota Gemini API thật
+# Đảm bảo bộ test tự động chạy tất định offline, không gọi tốn quota Gemini API hay phụ thuộc Ollama/Passcode local
+os.environ["LLM_PROVIDER"] = "gemini"
 os.environ["ISO_AGENT_DRY_RUN"] = "true"
+os.environ["ACCESS_PASSWORD"] = ""
 os.environ["DATABASE_URL"] = ""
 os.environ["POSTGRES_URL"] = ""
 
@@ -595,6 +597,95 @@ def test_seven_day_knowledge_staging_expiry_digest_and_review(tmp_path: Path) ->
     digest_d8 = staging.build_weekly_digest(now=day_8)
     assert digest_d8["total_pending"] == 0
     assert digest_d8["newly_expired_count"] == 1
+
+
+def test_ollama_local_llm_provider_and_access_password_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from pydantic import BaseModel
+
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.core.settings import get_settings
+
+    class _MiniISO(BaseModel):
+        clause: str
+        summary: str
+
+    class _DummyResp:
+        def __init__(self, data: dict) -> None:
+            self._data = data
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._data
+
+    class _FakeOllamaClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, url: str, json: dict) -> _DummyResp:
+            if url.endswith("/api/embed"):
+                return _DummyResp({"embeddings": [[0.25, 0.75, 0.5] for _ in json["input"]]})
+            if json.get("format"):
+                return _DummyResp(
+                    {
+                        "message": {"content": '```json\n{"clause": "7.5", "summary": "Kiểm soát thông tin dạng văn bản"}\n```'},
+                        "prompt_eval_count": 30,
+                        "eval_count": 20,
+                    }
+                )
+            return _DummyResp(
+                {
+                    "message": {"content": "Trả lời từ Ollama Local qwen2.5:7b chuẩn TCVN 6909:2001."},
+                    "prompt_eval_count": 20,
+                    "eval_count": 15,
+                }
+            )
+
+    monkeypatch.setattr(httpx, "Client", _FakeOllamaClient)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    monkeypatch.setenv("OLLAMA_MODEL_PRO", "qwen2.5:7b")
+    monkeypatch.setenv("OLLAMA_MODEL_EMBEDDING", "bge-m3")
+    reset_gemini_router()
+
+    try:
+        router = GeminiRouter()
+        assert router.provider == "ollama"
+        assert router.auth_mode == "ollama_local"
+        assert router.is_dry_run is False
+        assert router.resolve_model_name("gemini_pro") == "qwen2.5:7b"
+        assert router.resolve_model_name("gemini_embedding") == "bge-m3"
+
+        txt = router.generate_text("Giải thích điều khoản 7.5 ISO 9001", tier="gemini_pro")
+        assert "Ollama Local" in txt
+
+        parsed = router.generate_structured("Trích xuất điều khoản", _MiniISO, tier="gemini_pro")
+        assert parsed is not None
+        assert parsed.clause == "7.5"
+
+        embs = router.embed_texts(["ISO 9001:2015", "TCVN 6909:2001"])
+        assert len(embs) == 2 and len(embs[0]) == 3
+
+        # Kiểm chứng lớp bảo vệ ACCESS_PASSWORD tùy chọn cho Cloudflare Tunnel
+        monkeypatch.setenv("ACCESS_PASSWORD", "mat-khau-nhom-2026")
+        get_settings.cache_clear()
+        client = TestClient(app)
+        assert client.get("/health").json()["auth_required"] is True
+        assert client.get("/api/v1/skills").status_code == 401
+        assert client.get("/api/v1/skills", headers={"X-Access-Password": "mat-khau-nhom-2026"}).status_code == 200
+    finally:
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        monkeypatch.setenv("ACCESS_PASSWORD", "")
+        reset_gemini_router()
 
 
 def test_persistent_memory_across_serverless_cold_start(tmp_path: Path) -> None:

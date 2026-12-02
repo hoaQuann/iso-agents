@@ -332,6 +332,7 @@ uv run uvicorn api.main:app --reload --port 8000
 
 ### 7.3. Tính năng mở rộng & Hướng dẫn Triển khai Cloud
 
+- **Chạy AI 100% Local bằng RAM + GPU (Ollama, 0 đồng API) & mở Web cho bạn bè qua Cloudflare Tunnel:** Xem hướng dẫn 1 chạm tại [DEPLOY_LOCAL_OLLAMA_CLOUDFLARE.md](DEPLOY_LOCAL_OLLAMA_CLOUDFLARE.md).
 - **Triển khai miễn phí trọn bộ (Vercel Static + Render Docker Free + Supabase Free):** Xem hướng dẫn chi tiết từng bước tại [DEPLOY_RENDER_SUPABASE.md](DEPLOY_RENDER_SUPABASE.md).
 - **Kiến trúc tách đôi nâng cao (Cloud Run / Railway / Render + Vercel):** Xem [DEPLOY_SPLIT_ARCHITECTURE.md](DEPLOY_SPLIT_ARCHITECTURE.md).
 - **Chạy giao diện Streamlit cục bộ (tùy chọn):** `uv sync --extra local-ui && uv run streamlit run ui/app.py`.

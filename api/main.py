@@ -10,9 +10,9 @@ from typing import Any
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
@@ -52,6 +52,25 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def optional_access_password_guard(request: Request, call_next: Any) -> Any:
+    """Bảo vệ nhẹ các endpoint /api/v1/* bằng mã truy cập chung khi chia sẻ qua Cloudflare Tunnel (chỉ bật nếu cấu hình ACCESS_PASSWORD)."""
+    expected_pw = (get_settings().access_password or "").strip()
+    if expected_pw and request.url.path.startswith("/api/v1/") and request.method != "OPTIONS":
+        supplied = (
+            request.headers.get("X-Access-Password")
+            or request.query_params.get("pw")
+            or request.cookies.get("iso_access_pw")
+            or ""
+        ).strip()
+        if supplied != expected_pw:
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Cần nhập đúng mã truy cập (ACCESS_PASSWORD) để sử dụng hệ thống ISO AI."},
+            )
+    return await call_next(request)
 
 
 class RAGSearchRequest(BaseModel):
@@ -112,13 +131,18 @@ def health() -> dict[str, Any]:
     from src.formatting.visual_preview import find_libreoffice
 
     settings = get_settings()
+    router = get_gemini_router()
     libreoffice_ok = find_libreoffice() is not None
     pymupdf_ok = importlib.util.find_spec("pymupdf") is not None
     docling_ok = importlib.util.find_spec("docling") is not None
     return {
         "status": "ok",
         "dry_run_mode": settings.effective_dry_run,
-        "gemini_auth_mode": get_gemini_router().auth_mode,
+        "llm_provider": router.provider,
+        "gemini_auth_mode": router.auth_mode,
+        "active_model_pro": router.resolve_model_name("gemini_pro"),
+        "active_model_embedding": router.resolve_model_name("gemini_embedding"),
+        "auth_required": bool((settings.access_password or "").strip()),
         "storage_mode": settings.storage_mode,
         "is_vercel": settings.is_vercel,
         "gdrive_mode": settings.gdrive_auth_mode,

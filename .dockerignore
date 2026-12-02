@@ -15,4 +15,6 @@ vercel.json
 vercel.proxy.example.json
 .vercelignore
 DEPLOY_VERCEL.md
+DEPLOY_LOCAL_OLLAMA_CLOUDFLARE.md
+scripts/
 knowledge_base/_converted_markdown/

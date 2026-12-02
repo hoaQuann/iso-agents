@@ -37,13 +37,36 @@ function getApiBase() {
   return String(cfg).trim().replace(/\/+$/, "");
 }
 
+function getAccessPassword() {
+  return sessionStorage.getItem("iso_access_pw") || "";
+}
+
 function apiUrl(path) {
   const base = getApiBase();
-  return base ? `${base}${path}` : path;
+  const full = base ? `${base}${path}` : path;
+  const pw = getAccessPassword();
+  if (pw && path.startsWith("/api/v1/download/")) {
+    const sep = full.includes("?") ? "&" : "?";
+    return `${full}${sep}pw=${encodeURIComponent(pw)}`;
+  }
+  return full;
 }
 
 async function api(path, options = {}) {
-  const res = await fetch(apiUrl(path), options);
+  const headers = new Headers(options.headers || {});
+  const pw = getAccessPassword();
+  if (pw && !headers.has("X-Access-Password")) {
+    headers.set("X-Access-Password", pw);
+  }
+  let res = await fetch(apiUrl(path), { ...options, headers });
+  if (res.status === 401) {
+    const entered = window.prompt("Hệ thống đang bật mã bảo vệ Cloudflare Tunnel. Vui lòng nhập mã truy cập (ACCESS_PASSWORD):");
+    if (entered !== null && entered.trim()) {
+      sessionStorage.setItem("iso_access_pw", entered.trim());
+      headers.set("X-Access-Password", entered.trim());
+      res = await fetch(apiUrl(path), { ...options, headers });
+    }
+  }
   if (!res.ok) {
     let detail = res.statusText;
     try {
@@ -129,7 +152,11 @@ async function loadHealth(retryOnWake = true) {
         : `<span class="pill pill-warn">DB: ${escapeHtml(h.storage_mode)}</span>`;
       const llmLabel = h.dry_run_mode
         ? "LLM: Dry-Run"
-        : (h.gemini_auth_mode === "vertex_express" ? "LLM: Vertex Express Live" : "LLM: Gemini Live");
+        : h.gemini_auth_mode === "ollama_local"
+          ? `LLM: Ollama Local (${h.active_model_pro || "local"})`
+          : h.gemini_auth_mode === "vertex_express"
+            ? "LLM: Vertex Express Live"
+            : "LLM: Gemini Live";
       const llmBadge = h.dry_run_mode
         ? `<span class="pill pill-warn">${llmLabel}</span>`
         : `<span class="pill pill-ok">${llmLabel}</span>`;
