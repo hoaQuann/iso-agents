@@ -35,8 +35,14 @@ def parse_org_chart_pdf(pdf_path: str | Path, router: GeminiRouter | None = None
     # Gemini hỗ trợ đọc trực tiếp file PDF gốc (application/pdf) không cần convert ảnh bằng PyMuPDF
     pdf_attachments: list[tuple[bytes, str]] = [(path.read_bytes(), "application/pdf")]
 
-    # Ưu tiên gọi Gemini Vision/PDF Structured Output nếu có API Key thật (tự fallback khi mất mạng)
-    if not llm.is_dry_run:
+    # Agent 9 (SK-14): nếu PDF sơ đồ tổ chức là bản scan ảnh và có GEMINI_API_KEY -> tự chuyển nóng sang Gemini Vision!
+    from src.agents.llm_modality_router_agent import detect_file_modality_and_route_llm, get_router_for_decision
+
+    decision = detect_file_modality_and_route_llm(path, default_provider=llm.provider)
+    active_llm = get_router_for_decision(decision, fallback_router=llm)
+
+    # Ưu tiên gọi Vision/PDF Structured Output (tự fallback khi chạy offline/dry-run)
+    if not active_llm.is_dry_run:
         prompt = (
             "Hãy đọc hình ảnh/PDF sơ đồ cơ cấu tổ chức hoặc danh sách phòng ban này và xây dựng "
             "biểu đồ cây phân cấp (OrgTree JSON) chính xác 100% tiếng Việt TCVN 6909:2001.\n"
@@ -47,7 +53,7 @@ def parse_org_chart_pdf(pdf_path: str | Path, router: GeminiRouter | None = None
             f"Văn bản trích xuất sơ bộ từ PDF:\n{chr(10).join(extracted_lines[:120])}"
         )
         try:
-            parsed = llm.generate_structured(
+            parsed = active_llm.generate_structured(
                 prompt,
                 OrgTree,
                 tier="gemini_vision",
@@ -158,7 +164,12 @@ def extract_production_flowchart(image_path: str | Path, router: GeminiRouter | 
     suffix = path.suffix.lower()
     mime = "image/png" if suffix == ".png" else ("application/pdf" if suffix == ".pdf" else "image/jpeg")
 
-    if not llm.is_dry_run:
+    from src.agents.llm_modality_router_agent import detect_file_modality_and_route_llm, get_router_for_decision
+
+    decision = detect_file_modality_and_route_llm(path, default_provider=llm.provider)
+    active_llm = get_router_for_decision(decision, fallback_router=llm)
+
+    if not active_llm.is_dry_run:
         prompt = (
             "Hãy đọc hình ảnh Lưu đồ sản xuất này và trích xuất toàn bộ các công đoạn theo đúng thứ tự "
             "thành đối tượng JSON ProductionFlow chuẩn tiếng Việt TCVN 6909:2001.\n"
@@ -166,7 +177,7 @@ def extract_production_flowchart(image_path: str | Path, router: GeminiRouter | 
             "và các điểm kiểm soát chất lượng / an toàn / môi trường (control_points)."
         )
         try:
-            parsed = llm.generate_structured(
+            parsed = active_llm.generate_structured(
                 prompt,
                 ProductionFlow,
                 tier="gemini_vision",

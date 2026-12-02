@@ -20,6 +20,10 @@ class MarkdownConversionResult:
     converter_engine: str
     page_or_section_count: int
     used_gemini_ocr: bool = False
+    modality_tag: str = ""
+    routed_llm_provider: str = ""
+    auto_switched_provider: bool = False
+    routing_reason: str = ""
 
 
 def _escape_md_cell(text: str) -> str:
@@ -150,8 +154,9 @@ def _convert_pdf_to_markdown(
     *,
     router: GeminiRouter | None = None,
     system_instruction: str = "",
+    routing_decision: Any | None = None,
 ) -> MarkdownConversionResult:
-    """Chuyển PDF sang Markdown theo thứ tự ưu tiên: Docling -> PyMuPDF/pypdf -> Gemini Native PDF OCR (khi là PDF scan ảnh)."""
+    """Chuyển PDF sang Markdown: nếu có lớp chữ dùng cục bộ (0đ), nếu là PDF scan ảnh thì Agent 9 (SK-14) tự chuyển sang Gemini Native PDF OCR chia lô trang."""
     # 1. Nếu Docker bật Docling (bản nặng) -> xuất thẳng Markdown giữ nguyên bảng biểu phức tạp
     try:
         from docling.document_converter import DocumentConverter  # type: ignore
@@ -186,18 +191,29 @@ def _convert_pdf_to_markdown(
     joined_text = "\n\n".join(t.strip() for t in page_texts if t.strip())
     avg_chars_per_page = len(joined_text) / page_count
 
-    # 3. Nếu là PDF scan ảnh dấu đỏ (mật độ chữ < 120 ký tự/trang) -> dùng Gemini Native PDF hoặc Ollama Vision OCR sang Markdown!
-    llm = router or get_gemini_router()
-    if avg_chars_per_page < 120 and not llm.is_dry_run and file_path.stat().st_size <= 15 * 1024 * 1024:
-        ocr_text, ocr_engine = llm.ocr_pdf_to_markdown(file_path, system_instruction=system_instruction)
-        ocr_md = normalize_tcvn6909(ocr_text.strip())
-        if ocr_md and len(ocr_md) > len(joined_text):
-            return MarkdownConversionResult(
-                markdown_body=ocr_md,
-                converter_engine=ocr_engine or "gemini_native_pdf_ocr_md",
-                page_or_section_count=page_count,
-                used_gemini_ocr=True,
+    # 3. Nếu là PDF scan ảnh/dấu đỏ (mật độ chữ < 120 ký tự/trang) -> chạy đúng Router mà Agent 9 (SK-14) chỉ định (tự chuyển Ollama -> Gemini Native PDF OCR!)
+    if avg_chars_per_page < 120:
+        from src.agents.llm_modality_router_agent import (
+            detect_file_modality_and_route_llm,
+            get_router_for_decision,
+        )
+
+        decision = routing_decision or detect_file_modality_and_route_llm(file_path)
+        ocr_router = get_router_for_decision(decision, fallback_router=router)
+        if not ocr_router.is_dry_run:
+            ocr_text, ocr_engine = ocr_router.ocr_pdf_to_markdown(
+                file_path,
+                system_instruction=system_instruction,
+                batch_pages=int(getattr(decision, "recommended_batch_pages", 8) or 8),
             )
+            ocr_md = normalize_tcvn6909(ocr_text.strip())
+            if ocr_md and len(ocr_md) > len(joined_text):
+                return MarkdownConversionResult(
+                    markdown_body=ocr_md,
+                    converter_engine=ocr_engine or "gemini_native_pdf_ocr_md",
+                    page_or_section_count=page_count,
+                    used_gemini_ocr=True,
+                )
 
     return MarkdownConversionResult(
         markdown_body=_text_lines_to_structured_markdown(joined_text),
@@ -211,32 +227,47 @@ def convert_file_to_structured_markdown(
     *,
     router: GeminiRouter | None = None,
     system_instruction: str = "",
+    routing_decision: Any | None = None,
 ) -> MarkdownConversionResult:
-    """Chuyển bất kỳ tệp được hỗ trợ (.docx, .xlsx, .pdf, .md, .txt) sang Markdown sạch chuẩn TCVN 6909:2001."""
+    """Chạy Agent 9 (SK-14) nhận diện tag định dạng & chọn LLM tối ưu, sau đó chuyển tệp (.docx, .xlsx, .pdf, .md, .txt) sang Markdown chuẩn TCVN 6909:2001."""
+    from src.agents.llm_modality_router_agent import detect_file_modality_and_route_llm
+
     path = Path(file_path)
+    decision = routing_decision or detect_file_modality_and_route_llm(path)
     suffix = path.suffix.lower()
 
     if suffix == ".md":
-        return MarkdownConversionResult(
+        res = MarkdownConversionResult(
             markdown_body=normalize_tcvn6909(path.read_text(encoding="utf-8", errors="ignore")).strip(),
             converter_engine="native_markdown",
             page_or_section_count=1,
         )
-    if suffix in (".txt", ".yaml", ".yml", ".json"):
+    elif suffix in (".txt", ".yaml", ".yml", ".json"):
         raw = path.read_text(encoding="utf-8", errors="ignore")
-        return MarkdownConversionResult(
+        res = MarkdownConversionResult(
             markdown_body=_text_lines_to_structured_markdown(raw),
             converter_engine="text_to_structured_md",
             page_or_section_count=1,
         )
-    if suffix == ".docx":
-        return _convert_docx_to_markdown(path)
-    if suffix == ".xlsx":
-        return _convert_xlsx_to_markdown(path)
-    if suffix == ".pdf":
-        return _convert_pdf_to_markdown(path, router=router, system_instruction=system_instruction)
+    elif suffix == ".docx":
+        res = _convert_docx_to_markdown(path)
+    elif suffix == ".xlsx":
+        res = _convert_xlsx_to_markdown(path)
+    elif suffix == ".pdf":
+        res = _convert_pdf_to_markdown(
+            path,
+            router=router,
+            system_instruction=system_instruction,
+            routing_decision=decision,
+        )
+    else:
+        res = MarkdownConversionResult(markdown_body="", converter_engine="unsupported", page_or_section_count=0)
 
-    return MarkdownConversionResult(markdown_body="", converter_engine="unsupported", page_or_section_count=0)
+    res.modality_tag = decision.modality_tag
+    res.routed_llm_provider = decision.selected_llm_provider
+    res.auto_switched_provider = decision.auto_switched_provider
+    res.routing_reason = decision.reason_vi
+    return res
 
 
 def build_frontmatter_markdown(

@@ -140,6 +140,12 @@ class PlatformSettings(BaseSettings):
         return path
 
     @property
+    def has_valid_gemini_api_key(self) -> bool:
+        """Kiểm tra có GEMINI_API_KEY thật (AI Studio hoặc Vertex Express) để phục vụ Hybrid OCR ngay cả khi mặc định dùng Ollama."""
+        key = (self.gemini_api_key or "").strip()
+        return bool(key) and key != "your_gemini_api_key_here"
+
+    @property
     def effective_llm_provider(self) -> str:
         """Trả về 'ollama' (Local RAM/GPU) hoặc 'gemini' (Cloud API)."""
         raw = (self.llm_provider or "auto").strip().lower()
@@ -154,7 +160,7 @@ class PlatformSettings(BaseSettings):
             return True
         if self.effective_llm_provider == "ollama":
             return not bool((self.ollama_base_url or "").strip())
-        return not self.gemini_api_key.strip() or self.gemini_api_key == "your_gemini_api_key_here"
+        return not self.has_valid_gemini_api_key
 
 
 @lru_cache(maxsize=1)

@@ -144,10 +144,21 @@ def run_chat_with_memory(
     rag_chunks = rag_engine.multi_bucket_search(clean_msg, buckets=routed_buckets, top_k_per_bucket=2)
     rag_dicts = [c.to_dict() for c in rag_chunks]
 
-    # Đọc sơ đồ cây Drive nếu người dùng hỏi về file mẫu
+    # Đọc sơ đồ cây Drive nếu người dùng hỏi về file mẫu HOẶC dán trực tiếp link thư mục Google Drive trong khung chat
     drive_tree_preview = ""
-    if any(k in clean_msg.lower() for k in ("drive", "cây thư mục", "file mẫu", "mẫu nào", "template")):
-        drive_tree_preview = DriveMCPClient().get_directory_tree(max_depth=4).get("ascii_tree", "")
+    drive_url_match = re.search(r"https?://drive\.google\.com/[^\s<>\"']+", clean_msg, flags=re.IGNORECASE)
+    if drive_url_match or any(
+        k in clean_msg.lower() for k in ("drive", "ggdrive", "cây thư mục", "file mẫu", "mẫu nào", "template", "thư mục gốc")
+    ):
+        override_link = drive_url_match.group(0).rstrip(".,);") if drive_url_match else ""
+        try:
+            tree_data = DriveMCPClient().get_directory_tree(max_depth=4, folder_id_override=override_link)
+            drive_tree_preview = (
+                f"[Chế độ Drive: {tree_data.get('mode')} | Tổng số mục: {tree_data.get('total_nodes')}]\n"
+                f"{tree_data.get('ascii_tree', '')}"
+            )
+        except Exception as exc:
+            drive_tree_preview = f"[Lỗi đọc Google Drive: {exc}]"
 
     # 4. Sinh câu trả lời bằng Gemini Pro (nếu có API key) hoặc bộ tổng hợp có trí nhớ
     if not llm.is_dry_run:
@@ -168,7 +179,7 @@ def run_chat_with_memory(
             f"### KẾ HOẠCH HỒ SƠ HIỆN TẠI:\n{plan_block}\n\n"
             f"### TRÍ NHỚ DÀI HẠN ĐÃ HỌC:\n{facts_block}\n\n"
             f"### TRI THỨC ĐỐI CHIẾU TỪ KHO RAG ({', '.join(routed_buckets)}):\n{rag_block}\n\n"
-            + (f"### SƠ ĐỒ CÂY GOOGLE DRIVE:\n{drive_tree_preview[:1500]}\n\n" if drive_tree_preview else "")
+            + (f"### SƠ ĐỒ CÂY GOOGLE DRIVE:\n{drive_tree_preview[:3000]}\n\n" if drive_tree_preview else "")
             + f"### CÂU HỎI / YÊU CẦU MỚI NHẤT CỦA NGƯỜI DÙNG:\n{clean_msg}\n\n"
             "Hãy trả lời ngắn gọn, chính xác, giữ trọn ngữ cảnh các lượt trước, trích nguồn rõ ràng bằng tiếng Việt chuẩn TCVN 6909:2001."
         )

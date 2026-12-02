@@ -290,7 +290,14 @@ def sync_drive_folder_to_rag(
                 router=llm_router,
             )
             if not conv_res.get("success") or not conv_res.get("markdown_body", "").strip():
-                skipped_files.append({"file": rel_path, "asset_role": asset_role, "reason": "File không có nội dung văn bản hoặc định dạng không hỗ trợ"})
+                skipped_files.append(
+                    {
+                        "file": rel_path,
+                        "asset_role": asset_role,
+                        "modality_tag": conv_res.get("modality_tag", ""),
+                        "reason": conv_res.get("routing_reason") or "File không có nội dung văn bản hoặc định dạng không hỗ trợ",
+                    }
+                )
                 continue
 
             content_hash = str(conv_res["content_sha256"])
@@ -320,6 +327,9 @@ def sync_drive_folder_to_rag(
                 "asset_role": asset_role,
                 "drive_file_id": fid,
                 "drive_path": rel_path,
+                "modality_tag": conv_res.get("modality_tag", ""),
+                "routed_llm_provider": conv_res.get("routed_llm_provider", ""),
+                "auto_switched_provider": bool(conv_res.get("auto_switched_provider", False)),
                 "converter_engine": conv_res["converter_engine"],
                 "used_gemini_ocr": conv_res["used_gemini_ocr"],
                 "detected_references": conv_res["detected_references"],
@@ -361,6 +371,10 @@ def sync_drive_folder_to_rag(
                     "asset_role": asset_role,
                     "bucket": target_bucket,
                     "chunks_added": added,
+                    "modality_tag": conv_res.get("modality_tag", ""),
+                    "routed_llm_provider": conv_res.get("routed_llm_provider", ""),
+                    "auto_switched_provider": bool(conv_res.get("auto_switched_provider", False)),
+                    "routing_reason": conv_res.get("routing_reason", ""),
                     "converter_engine": conv_res["converter_engine"],
                     "used_gemini_ocr": conv_res["used_gemini_ocr"],
                     "detected_references": conv_res["detected_references"],
@@ -373,6 +387,7 @@ def sync_drive_folder_to_rag(
     return {
         "status": "completed",
         "drive_mode": tree.get("mode", "local"),
+        "storage_mode": "postgresql" if adapter.is_postgres else "local_sqlite",
         "root": tree.get("root", ""),
         "effective_scope": effective_scope,
         "total_scanned_files": len(file_nodes),

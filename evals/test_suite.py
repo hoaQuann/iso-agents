@@ -6,9 +6,11 @@ import os
 import unicodedata
 from pathlib import Path
 
-# Đảm bảo bộ test tự động chạy tất định offline, không gọi tốn quota Gemini API hay phụ thuộc Ollama/Passcode local
+# Đảm bảo bộ test tự động chạy tất định offline, không gọi tốn quota Gemini API hay đụng Ollama/Drive thật của người dùng
 os.environ["LLM_PROVIDER"] = "gemini"
 os.environ["ISO_AGENT_DRY_RUN"] = "true"
+os.environ["GDRIVE_AUTH_MODE"] = "local"
+os.environ["GDRIVE_ROOT_FOLDER_ID"] = ""
 os.environ["ACCESS_PASSWORD"] = ""
 os.environ["DATABASE_URL"] = ""
 os.environ["POSTGRES_URL"] = ""
@@ -185,11 +187,11 @@ def test_tcvn6909_docx_engine_layout_numbering_landscape_and_banners(tmp_path: P
     assert body_p.paragraph_format.line_spacing_rule == WD_LINE_SPACING.SINGLE
 
 
-def test_thirteen_markdown_skills_registry() -> None:
+def test_fourteen_markdown_skills_registry() -> None:
     registry = SkillRegistry()
     all_skills = registry.list_all()
-    assert len(all_skills) == 13
-    for idx in range(1, 14):
+    assert len(all_skills) == 14
+    for idx in range(1, 15):
         sk = registry.get(f"SK-{idx:02d}")
         assert sk.instructions_md.strip()
         assert sk.owner_agent
@@ -323,9 +325,9 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
 
     card = client.get("/.well-known/agent.json").json()
     assert card["name"] == "ISO Agent Platform"
-    assert len(card["skills"]) == 13
+    assert len(card["skills"]) == 14
 
-    assert len(client.get("/api/v1/skills").json()) == 13
+    assert len(client.get("/api/v1/skills").json()) == 14
     assert client.get("/api/v1/drive/tree").json()["total_nodes"] > 0
 
     # 1. Tạo phiên trò chuyện bền vững & kiểm chứng trí nhớ hội thoại nhiều lượt
@@ -685,6 +687,74 @@ def test_ollama_local_llm_provider_and_access_password_guard(monkeypatch: pytest
         monkeypatch.setenv("LLM_PROVIDER", "gemini")
         monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
         monkeypatch.setenv("ACCESS_PASSWORD", "")
+        reset_gemini_router()
+
+
+def test_agent9_sk14_modality_detection_and_hybrid_ollama_to_gemini_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.agents.llm_modality_router_agent import (
+        detect_file_modality_and_route_llm,
+        get_router_for_decision,
+    )
+    from src.core.llm_router import reset_gemini_router
+
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    monkeypatch.setenv("GEMINI_API_KEY", "AQ.FakeHybridTestKey123456")
+    reset_gemini_router()
+
+    try:
+        # 1. File Markdown -> NATIVE_MARKDOWN -> giữ Ollama Local (0đ)
+        md_file = tmp_path / "huong_dan.md"
+        md_file.write_text("# ISO 9001:2015\nNội dung chuẩn.", encoding="utf-8")
+        d_md = detect_file_modality_and_route_llm(md_file)
+        assert d_md.modality_tag == "NATIVE_MARKDOWN"
+        assert d_md.selected_llm_provider == "ollama"
+        assert d_md.auto_switched_provider is False
+
+        # 2. File DOCX -> STRUCTURED_DOCX -> giữ Ollama Local (0đ)
+        docx_file = tmp_path / "quy_trinh.docx"
+        doc = Document()
+        doc.add_paragraph("Quy trình kiểm soát tài liệu ISO 9001:2015.")
+        doc.save(str(docx_file))
+        d_docx = detect_file_modality_and_route_llm(docx_file)
+        assert d_docx.modality_tag == "STRUCTURED_DOCX"
+        assert d_docx.selected_llm_provider == "ollama"
+        assert d_docx.auto_switched_provider is False
+
+        # 3. File PDF có lớp chữ (>= 120 ký tự/trang) -> PDF_TEXT_LAYER -> giữ Ollama Local (0đ)
+        pdf_text = tmp_path / "text_layer.pdf"
+        _write_minimal_pdf(
+            pdf_text,
+            [
+                "TIEU CHUAN QUOC GIA TCVN ISO 9001:2015 HE THONG QUAN LY CHAT LUONG",
+                "Dieu khoan 7.5 Thong tin dang van ban: To chuc phai kiem soat viec tao lap, cap nhat va luu tru.",
+                "Bao dam tinh san sang, thich hop cho su dung va bao ve day du tinh bao mat cung nhu toan ven.",
+            ],
+        )
+        d_pdf_text = detect_file_modality_and_route_llm(pdf_text)
+        assert d_pdf_text.modality_tag == "PDF_TEXT_LAYER"
+        assert d_pdf_text.selected_llm_provider == "ollama"
+        assert d_pdf_text.auto_switched_provider is False
+
+        # 4. File PDF scan ảnh (0 ký tự chữ) -> PDF_SCANNED_IMAGE -> TỰ ĐỘNG chuyển sang Gemini Native PDF OCR!
+        pdf_scan = tmp_path / "scanned_image_only.pdf"
+        _write_minimal_pdf(pdf_scan, [""])
+        d_pdf_scan = detect_file_modality_and_route_llm(pdf_scan)
+        assert d_pdf_scan.modality_tag == "PDF_SCANNED_IMAGE"
+        assert d_pdf_scan.selected_llm_provider == "gemini"
+        assert d_pdf_scan.auto_switched_provider is True
+        assert d_pdf_scan.requires_cloud_ocr is True
+        assert d_pdf_scan.recommended_engine == "gemini_native_pdf_ocr_md"
+
+        ocr_router = get_router_for_decision(d_pdf_scan)
+        assert ocr_router.provider == "gemini"
+        assert ocr_router.is_dry_run is False
+    finally:
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
         reset_gemini_router()
 
 

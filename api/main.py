@@ -142,8 +142,14 @@ def health() -> dict[str, Any]:
         "gemini_auth_mode": router.auth_mode,
         "active_model_pro": router.resolve_model_name("gemini_pro"),
         "active_model_embedding": router.resolve_model_name("gemini_embedding"),
+        "hybrid_gemini_ocr_ready": bool(settings.has_valid_gemini_api_key and not settings.dry_run),
         "auth_required": bool((settings.access_password or "").strip()),
         "storage_mode": settings.storage_mode,
+        "storage_label": (
+            "Supabase / PostgreSQL Cloud"
+            if settings.storage_mode == "postgresql"
+            else f"SQLite cục bộ ({settings.sqlite_db_path})"
+        ),
         "is_vercel": settings.is_vercel,
         "gdrive_mode": settings.gdrive_auth_mode,
         "rag_backend": settings.rag_backend,

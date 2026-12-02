@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import httpx
 
-from src.core.settings import get_settings
+from src.core.settings import PROJECT_ROOT, get_settings
 from src.tools.office_tools import inspect_template_file
 
 
@@ -138,9 +138,10 @@ class GoogleDriveTreeService:
                 info = json.loads(self.settings.gdrive_service_account_json)
                 creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
             else:
-                creds = service_account.Credentials.from_service_account_file(
-                    self.settings.gdrive_service_account_path, scopes=scopes
-                )
+                sa_path = Path(self.settings.gdrive_service_account_path)
+                if not sa_path.is_absolute():
+                    sa_path = PROJECT_ROOT / sa_path
+                creds = service_account.Credentials.from_service_account_file(str(sa_path), scopes=scopes)
             creds.refresh(Request())
         else:
             from google.oauth2.credentials import Credentials  # type: ignore
@@ -239,7 +240,13 @@ class GoogleDriveTreeService:
                 query = f"'{folder_id}' in parents and trashed = false"
                 resp = client.get(
                     f"{DRIVE_API_BASE}/files",
-                    params={"q": query, "fields": "files(id,name,mimeType,size)", "pageSize": 200},
+                    params={
+                        "q": query,
+                        "fields": "files(id,name,mimeType,size)",
+                        "pageSize": 200,
+                        "supportsAllDrives": "true",
+                        "includeItemsFromAllDrives": "true",
+                    },
                 )
                 resp.raise_for_status()
                 items = sorted(
@@ -333,10 +340,13 @@ class GoogleDriveTreeService:
         cache_dir.mkdir(parents=True, exist_ok=True)
 
         with httpx.Client(headers=headers, timeout=60.0) as client:
-            meta_resp = client.get(f"{DRIVE_API_BASE}/files/{file_id}", params={"fields": "id,name,mimeType"})
+            meta_resp = client.get(
+                f"{DRIVE_API_BASE}/files/{file_id}",
+                params={"fields": "id,name,mimeType", "supportsAllDrives": "true"},
+            )
             meta_resp.raise_for_status()
             meta = meta_resp.json()
-            name = meta["name"]
+            name = re.sub(r'[<>:"/\\|?*]+', "_", str(meta["name"])).strip() or f"{file_id}.bin"
             mime = meta["mimeType"]
 
             if mime == "application/vnd.google-apps.document":
@@ -357,7 +367,10 @@ class GoogleDriveTreeService:
             else:
                 if Path(name).suffix.lower() not in SUPPORTED_EXTS:
                     return None
-                dl_resp = client.get(f"{DRIVE_API_BASE}/files/{file_id}", params={"alt": "media"})
+                dl_resp = client.get(
+                    f"{DRIVE_API_BASE}/files/{file_id}",
+                    params={"alt": "media", "supportsAllDrives": "true"},
+                )
                 target = cache_dir / name
 
             dl_resp.raise_for_status()

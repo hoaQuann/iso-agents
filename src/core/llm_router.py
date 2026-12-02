@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import math
 import re
@@ -45,9 +46,10 @@ class GeminiRouter:
     - Local RAM/GPU: Ollama (`/api/chat` + native JSON Schema `format` + `/api/embed` + Vision).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, provider_override: str | None = None) -> None:
         self.settings = get_settings()
         self.model_config = load_yaml_config("models.yaml")
+        self._provider_override = provider_override.strip().lower() if provider_override else None
         self._client: Any | None = None
         self.total_tokens_used: int = 0
         self.max_budget_tokens: int = int(
@@ -56,6 +58,8 @@ class GeminiRouter:
 
     @property
     def provider(self) -> str:
+        if self._provider_override in ("ollama", "gemini"):
+            return self._provider_override
         return self.settings.effective_llm_provider
 
     @property
@@ -64,7 +68,11 @@ class GeminiRouter:
 
     @property
     def is_dry_run(self) -> bool:
-        return self.settings.effective_dry_run
+        if self.settings.dry_run:
+            return True
+        if self.is_ollama:
+            return not bool((self.settings.ollama_base_url or "").strip())
+        return not self.settings.has_valid_gemini_api_key
 
     @property
     def auth_mode(self) -> str:
@@ -343,20 +351,27 @@ class GeminiRouter:
         pdf_path: str | Path,
         *,
         system_instruction: str = "",
+        batch_pages: int = 8,
+        max_batches: int = 20,
         max_pages_ollama: int = 12,
     ) -> tuple[str, str]:
-        """OCR PDF scan dấu đỏ sang Markdown sạch chuẩn TCVN 6909:2001. Trả về (markdown_text, engine_name)."""
+        """OCR PDF scan ảnh/dấu đỏ sang Markdown sạch chuẩn TCVN 6909:2001.
+        Tự động chia lô trang (mặc định 8 trang/lượt) cho PDF scan lớn (> 12 MB hoặc > 8 trang)
+        để vượt giới hạn payload 20 MB và không bị cắt cụt đầu ra trên Gemini Native PDF OCR.
+        Trả về (markdown_text, engine_name).
+        """
         if self.is_dry_run:
             return "", ""
 
         path = Path(pdf_path)
-        if not path.exists() or path.stat().st_size > 15 * 1024 * 1024:
+        if not path.exists():
             return "", ""
 
         ocr_prompt = (
-            "Hãy chuyển đổi toàn bộ nội dung tài liệu PDF này sang định dạng Markdown chuẩn tiếng Việt TCVN 6909:2001.\n"
+            "Hãy chuyển đổi toàn bộ nội dung các trang PDF này sang định dạng Markdown chuẩn tiếng Việt TCVN 6909:2001.\n"
             "Yêu cầu bắt buộc:\n"
             "- Giữ nguyên chính xác mọi Chương, Điều, Khoản, Điểm, mã tiêu chuẩn ISO/TCVN/QCVN và số hiệu văn bản.\n"
+            "- Dùng tiêu đề Markdown (`##`, `###`) cho các Chương/Điều/Mục lớn.\n"
             "- Chuyển tất cả bảng biểu sang bảng Markdown (`| Cột | ... |`).\n"
             "- Không tóm tắt làm mất ý, không tự bịa nội dung. Nếu đoạn nào quá mờ không đọc được, ghi `[KHÔNG ĐỌC RÕ TRÊN BẢN SCAN]`."
         )
@@ -389,23 +404,80 @@ class GeminiRouter:
 
         try:
             from google.genai import types  # type: ignore
+            from pypdf import PdfReader, PdfWriter
 
             client = self._get_client()
-            model_name = self.resolve_model_name("gemini_vision")
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=[
-                    ocr_prompt,
-                    types.Part.from_bytes(data=path.read_bytes(), mime_type="application/pdf"),
-                ],
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction or None,
-                    temperature=0.0,
-                    max_output_tokens=8192,
-                ),
-            )
-            self._record_usage(resp)
-            return (resp.text or "").strip(), "gemini_native_pdf_ocr_md"
+            primary_model = self.resolve_model_name("gemini_vision")
+            candidate_models = list(dict.fromkeys([primary_model, "gemini-2.5-flash"]))
+
+            def _call_gemini_pdf_batch(pdf_bytes: bytes, page_label: str) -> str:
+                batch_prompt = f"{ocr_prompt}\n\n(Phạm vi đang đọc: {page_label})"
+                last_exc: Exception | None = None
+                for model_name in candidate_models:
+                    try:
+                        resp = client.models.generate_content(
+                            model=model_name,
+                            contents=[
+                                batch_prompt,
+                                types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
+                            ],
+                            config=types.GenerateContentConfig(
+                                system_instruction=system_instruction or None,
+                                temperature=0.0,
+                                max_output_tokens=8192,
+                            ),
+                        )
+                        self._record_usage(resp)
+                        return (resp.text or "").strip()
+                    except Exception as exc:
+                        last_exc = exc
+                        continue
+                if last_exc is not None:
+                    raise last_exc
+                return ""
+
+            reader = PdfReader(str(path))
+            total_pages = len(reader.pages)
+            file_size = path.stat().st_size
+
+            # File nhỏ (<= batch_pages và <= 12 MB): gửi trọn vẹn trong 1 lượt
+            if total_pages <= batch_pages and file_size <= 12 * 1024 * 1024:
+                md = _call_gemini_pdf_batch(path.read_bytes(), f"Trang 1–{total_pages}")
+                return md, "gemini_native_pdf_ocr_md"
+
+            # File PDF scan dài / dung lượng lớn (> 12 MB hoặc > batch_pages): tự động cắt từng lô trang bằng pypdf.PdfWriter
+            step = max(2, int(batch_pages))
+            collected: list[str] = []
+            batch_idx = 0
+            for start in range(0, total_pages, step):
+                if batch_idx >= max_batches:
+                    break
+                end = min(total_pages, start + step)
+                writer = PdfWriter()
+                for pg_i in range(start, end):
+                    writer.add_page(reader.pages[pg_i])
+                buf = io.BytesIO()
+                writer.write(buf)
+                batch_bytes = buf.getvalue()
+                # Nếu cụm trang vẫn quá 15 MB (ảnh scan cực nặng), chia nhỏ hơn nữa từng 2 trang
+                if len(batch_bytes) > 15 * 1024 * 1024 and (end - start) > 2:
+                    for sub_s in range(start, end, 2):
+                        sub_e = min(end, sub_s + 2)
+                        sub_w = PdfWriter()
+                        for pg_j in range(sub_s, sub_e):
+                            sub_w.add_page(reader.pages[pg_j])
+                        sub_buf = io.BytesIO()
+                        sub_w.write(sub_buf)
+                        sub_md = _call_gemini_pdf_batch(sub_buf.getvalue(), f"Trang {sub_s + 1}–{sub_e}/{total_pages}")
+                        if sub_md:
+                            collected.append(f"<!-- Trang {sub_s + 1}-{sub_e} -->\n{sub_md}")
+                else:
+                    batch_md = _call_gemini_pdf_batch(batch_bytes, f"Trang {start + 1}–{end}/{total_pages}")
+                    if batch_md:
+                        collected.append(f"<!-- Trang {start + 1}-{end} -->\n{batch_md}")
+                batch_idx += 1
+
+            return "\n\n".join(collected).strip(), "gemini_native_pdf_ocr_md"
         except Exception:
             return "", ""
 

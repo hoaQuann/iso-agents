@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from src.agents.llm_modality_router_agent import detect_file_modality_and_route_llm
 from src.core.llm_router import GeminiRouter, get_gemini_router
 from src.core.settings import PROJECT_ROOT, get_settings
 from src.core.skill_loader import get_skill_registry
@@ -36,14 +37,19 @@ def run_drive_file_to_markdown_agent(
     save_markdown_copy: bool = True,
     router: GeminiRouter | None = None,
 ) -> dict[str, Any]:
-    """Chạy Agent SK-13: đọc file nguồn -> chuyển đổi sang Markdown chuẩn TCVN 6909:2001 kèm YAML Frontmatter."""
+    """Chạy dây chuyền Agent 9 (SK-14 nhận diện tag & định tuyến LLM) -> Agent 8 (SK-13 chuyển đổi sang Markdown chuẩn TCVN 6909:2001 kèm YAML Frontmatter)."""
     skill = get_skill_registry().get("SK-13")
     llm = router or get_gemini_router()
 
+    # Bước 1: Agent 9 (SK-14) nhận diện tag định dạng & quyết định giữ Ollama Local hay tự chuyển sang Gemini Native PDF OCR
+    routing_decision = detect_file_modality_and_route_llm(local_file, default_provider=llm.provider)
+
+    # Bước 2: Agent 8 (SK-13) thực thi chuyển đổi theo quyết định của Agent 9
     conv = convert_file_to_structured_markdown(
         local_file,
         router=llm,
         system_instruction=skill.build_system_prompt(),
+        routing_decision=routing_decision,
     )
     if not conv.markdown_body.strip():
         return {
@@ -54,6 +60,10 @@ def run_drive_file_to_markdown_agent(
             "legal_domain": legal_domain,
             "converter_engine": conv.converter_engine,
             "used_gemini_ocr": conv.used_gemini_ocr,
+            "modality_tag": routing_decision.modality_tag,
+            "routed_llm_provider": routing_decision.selected_llm_provider,
+            "auto_switched_provider": routing_decision.auto_switched_provider,
+            "routing_reason": routing_decision.reason_vi,
             "detected_references": [],
             "content_sha256": "",
             "saved_markdown_path": "",
@@ -85,6 +95,9 @@ def run_drive_file_to_markdown_agent(
         "drive_path": rel_path,
         "asset_role": asset_role,
         "target_bucket": resolved_bucket,
+        "modality_tag": routing_decision.modality_tag,
+        "routed_llm_provider": routing_decision.selected_llm_provider,
+        "auto_switched_provider": routing_decision.auto_switched_provider,
         "converter_engine": conv.converter_engine,
         "used_gemini_ocr": conv.used_gemini_ocr,
         "detected_references": detected_refs,
@@ -116,6 +129,10 @@ def run_drive_file_to_markdown_agent(
         "markdown_body": conv.markdown_body,
         "target_bucket": resolved_bucket,
         "legal_domain": resolved_legal_domain,
+        "modality_tag": routing_decision.modality_tag,
+        "routed_llm_provider": routing_decision.selected_llm_provider,
+        "auto_switched_provider": routing_decision.auto_switched_provider,
+        "routing_reason": routing_decision.reason_vi,
         "converter_engine": conv.converter_engine,
         "used_gemini_ocr": conv.used_gemini_ocr,
         "detected_references": detected_refs,

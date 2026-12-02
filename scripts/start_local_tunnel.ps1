@@ -55,6 +55,13 @@ if (-not $LocalOnly -and -not $CloudflaredExe) {
     Write-Error "Chưa tìm thấy cloudflared.exe. Hãy cài bằng: winget install Cloudflare.cloudflared"
 }
 
+# Xóa các biến môi trường cũ có thể bị VS Code terminal cache từ trước để backend luôn đọc đúng .env mới nhất
+foreach ($stalePrefix in @("GDRIVE_", "LLM_PROVIDER", "OLLAMA_BASE_URL", "OLLAMA_MODEL_", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE", "ACCESS_PASSWORD", "ISO_AGENT_DRY_RUN")) {
+    Get-ChildItem Env: | Where-Object { $_.Name -like "$stalePrefix*" } | ForEach-Object {
+        Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
+    }
+}
+
 # Tối ưu hóa cho GTX 1650 (4 GB VRAM) + 16 GB RAM DDR4 + ổ D:
 New-Item -ItemType Directory -Force -Path $OllamaModelsDir | Out-Null
 $env:OLLAMA_MODELS = $OllamaModelsDir
@@ -106,7 +113,7 @@ for ($i = 0; $i -lt 40; $i++) {
         $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2
         if ($health.status -eq "ok") {
             $backendReady = $true
-            Write-Host "[2/3] Backend sẵn sàng: http://localhost:$Port | Provider: $($health.llm_provider) | Model: $($health.active_model_pro) | DB: $($health.storage_mode)" -ForegroundColor Green
+            Write-Host "[2/3] Backend sẵn sàng: http://localhost:$Port | Provider: $($health.llm_provider) | Model: $($health.active_model_pro) | Drive: $($health.gdrive_mode) | DB: $($health.storage_mode)" -ForegroundColor Green
             break
         }
     } catch {}

@@ -17,6 +17,8 @@ const state = {
   activeSessionId: null,
   activeTaskId: null,
   activePlan: null,
+  storageMode: "local_sqlite",
+  storageLabel: "SQLite cục bộ (data/iso_agent.db)",
   selectedChatBuckets: new Set(),
   uploadedOrgTree: null,
   uploadedOrgPdfPath: null,
@@ -147,9 +149,23 @@ async function loadHealth(retryOnWake = true) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const h = await res.json();
 
+      state.storageMode = h.storage_mode || "local_sqlite";
+      state.storageLabel =
+        h.storage_label ||
+        (state.storageMode === "postgresql" ? "Supabase / PostgreSQL Cloud" : "SQLite cục bộ (data/iso_agent.db)");
+
+      const syncHeading = document.getElementById("driveSyncHeading");
+      if (syncHeading) {
+        syncHeading.textContent = `Đồng bộ trực tiếp thư mục Google Drive (3 Trụ cột) → 7 Kho Tri Thức RAG (${state.storageLabel})`;
+      }
+      const uploadHint = document.getElementById("ragUploadHint");
+      if (uploadHint) {
+        uploadHint.textContent = `Tải tệp .md, .txt, .docx, .pdf (cả lớp chữ & scan ảnh) hoặc .xlsx trực tiếp — dữ liệu được lưu bền vững vào ${state.storageLabel}.`;
+      }
+
       const dbBadge = h.storage_mode === "postgresql"
         ? `<span class="pill pill-ok">DB: Supabase/Postgres Cloud</span>`
-        : `<span class="pill pill-warn">DB: ${escapeHtml(h.storage_mode)}</span>`;
+        : `<span class="pill pill-ok">DB: ${escapeHtml(state.storageLabel)}</span>`;
       const llmLabel = h.dry_run_mode
         ? "LLM: Dry-Run"
         : h.gemini_auth_mode === "ollama_local"
@@ -160,12 +176,16 @@ async function loadHealth(retryOnWake = true) {
       const llmBadge = h.dry_run_mode
         ? `<span class="pill pill-warn">${llmLabel}</span>`
         : `<span class="pill pill-ok">${llmLabel}</span>`;
+      const hybridOcrBadge =
+        h.gemini_auth_mode === "ollama_local" && h.hybrid_gemini_ocr_ready
+          ? `<span class="pill pill-info">SK-14 Hybrid OCR: Auto → Gemini</span>`
+          : "";
       const caps = h.capabilities || {};
       const visBadge = caps.libreoffice_visual_qa
         ? `<span class="pill pill-ok">Visual QA: LibreOffice ON</span>`
         : `<span class="pill pill-muted">QA: XML + TCVN 6909</span>`;
       const doclingBadge = caps.docling ? `<span class="pill pill-ok">Docling ON</span>` : "";
-      wrap.innerHTML = `${dbBadge} ${llmBadge} ${visBadge} ${doclingBadge}`;
+      wrap.innerHTML = `${dbBadge} ${llmBadge} ${hybridOcrBadge} ${visBadge} ${doclingBadge}`;
       return true;
     } catch (_) {
       if (retryOnWake && attempt < 3) {
@@ -684,7 +704,7 @@ async function runSyncDriveToRag() {
   const statusEl = document.getElementById("driveSyncStatus");
   const resBox = document.getElementById("driveSyncResultBox");
   btn.disabled = true;
-  statusEl.textContent = "Đang đọc sơ đồ cây Google Drive, chuyển đổi sang Markdown (SK-13), tự phân loại 7 kho & nạp vào Supabase...";
+  statusEl.textContent = `Đang quét cây Google Drive → Agent 9 (SK-14) nhận diện tag & tự chuyển Gemini OCR cho PDF scan → nạp vào ${state.storageLabel}...`;
   resBox.classList.add("hidden");
 
   try {
@@ -704,18 +724,29 @@ async function runSyncDriveToRag() {
       }),
     });
 
+    const targetDbName = res.storage_mode === "postgresql" ? "Supabase PostgreSQL" : state.storageLabel;
     statusEl.textContent =
-      `Hoàn tất (Chế độ: ${res.effective_scope})! Quét ${res.total_scanned_files} file → Nạp mới/cập nhật: ${res.synced_count} • Bỏ qua (mẫu / hết hiệu lực / không đổi): ${res.skipped_count} • Lỗi: ${res.failed_count}.`;
+      `Hoàn tất vào ${targetDbName} (Chế độ: ${res.effective_scope})! Quét ${res.total_scanned_files} file → Nạp mới/cập nhật: ${res.synced_count} • Bỏ qua: ${res.skipped_count} • Lỗi: ${res.failed_count}.`;
 
     const rowsHtml = (res.synced_files || [])
-      .map(
-        (f) =>
-          `<tr><td>${escapeHtml(f.file)}</td><td><span class="pill pill-info">${escapeHtml(f.asset_role || "")}</span></td><td><span class="pill pill-ok">${escapeHtml(f.bucket)}</span></td><td><code>${escapeHtml(f.converter_engine || "markdown")}</code>${f.used_gemini_ocr ? ' <span class="pill pill-warn">Gemini OCR</span>' : ""}</td><td>${f.chunks_added} chunks</td></tr>`
-      )
+      .map((f) => {
+        const providerBadge = f.auto_switched_provider
+          ? `<span class="pill pill-warn">Auto → Gemini OCR</span>`
+          : `<span class="pill pill-ok">${escapeHtml((f.routed_llm_provider || "local").toUpperCase())}</span>`;
+        const tagBadge = f.modality_tag ? `<span class="pill pill-info">${escapeHtml(f.modality_tag)}</span>` : "";
+        return `<tr><td>${escapeHtml(f.file)}</td><td>${tagBadge} ${providerBadge}</td><td><span class="pill pill-ok">${escapeHtml(f.bucket)}</span></td><td><code>${escapeHtml(f.converter_engine || "markdown")}</code></td><td>${f.chunks_added} chunks</td></tr>`;
+      })
       .join("");
-    resBox.innerHTML = rowsHtml
-      ? `<table class="data-table"><thead><tr><th>File trên Google Drive</th><th>Trụ cột (Role)</th><th>Kho RAG đã phân loại</th><th>Bộ chuyển đổi Markdown (SK-13)</th><th>Kết quả nạp</th></tr></thead><tbody>${rowsHtml}</tbody></table>`
-      : `<div class="hint-text">Không có file mới cần nạp (các file đã đồng bộ sẵn hoặc thuộc nhóm Mẫu / _HET_HIEU_LUC / 99_DAU_RA).</div>`;
+    const skippedHtml = (res.skipped_files || []).length
+      ? `<details style="margin-top:8px;"><summary class="hint-text">Xem chi tiết ${res.skipped_files.length} file đã bỏ qua</summary><ul class="clean-list">${res.skipped_files
+          .map((s) => `<li><code>${escapeHtml(s.file)}</code>${s.modality_tag ? ` [${escapeHtml(s.modality_tag)}]` : ""}: ${escapeHtml(s.reason || "")}</li>`)
+          .join("")}</ul></details>`
+      : "";
+    resBox.innerHTML =
+      (rowsHtml
+        ? `<table class="data-table"><thead><tr><th>File trên Google Drive</th><th>Tag (SK-14) &amp; LLM</th><th>Kho RAG</th><th>Engine Markdown (SK-13)</th><th>Kết quả nạp</th></tr></thead><tbody>${rowsHtml}</tbody></table>`
+        : `<div class="hint-text">Không có file mới cần nạp (các file đã đồng bộ sẵn hoặc thuộc nhóm Mẫu / _HET_HIEU_LUC / 99_DAU_RA).</div>`) +
+      skippedHtml;
     resBox.classList.remove("hidden");
     await loadKnowledgeTab();
   } catch (err) {
@@ -750,7 +781,7 @@ async function submitStagingDecisions() {
       body: JSON.stringify({ decisions }),
     });
     statusEl.textContent =
-      `Đã áp dụng quyết định! Lưu vào Kho RAG: ${res.approved_count} mục (+${res.total_chunks_added} chunks trên Supabase) • Loại bỏ: ${res.rejected_count} mục.`;
+      `Đã áp dụng quyết định! Lưu vào Kho RAG (${state.storageLabel}): ${res.approved_count} mục (+${res.total_chunks_added} chunks) • Loại bỏ: ${res.rejected_count} mục.`;
     await loadKnowledgeTab();
   } catch (err) {
     statusEl.textContent = "Lỗi áp dụng quyết định duyệt: " + err.message;
