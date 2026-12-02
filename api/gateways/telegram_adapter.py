@@ -69,10 +69,43 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
                 resp = await client.post(f"{self._api_base}/sendMessage", json=payload)
+                if resp.status_code != 200:
+                    logger.warning(
+                        "Telegram sendMessage HTTP %s: %s",
+                        resp.status_code,
+                        resp.text[:240],
+                    )
                 return resp.status_code == 200
         except Exception as exc:
             logger.warning("Telegram sendMessage failed: %s", exc)
             return False
+
+    async def _send_chat_action(self, chat_id: str, action: str = "typing") -> None:
+        """Gửi trạng thái 'typing...' tức thì để người dùng biết bot đã nhận tin và đang suy luận."""
+        if not self.config.bot_token:
+            return
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                await client.post(
+                    f"{self._api_base}/sendChatAction",
+                    json={"chat_id": str(chat_id), "action": action},
+                )
+        except Exception:
+            pass
+
+    async def _typing_keepalive(
+        self,
+        chat_id: str,
+        stop_event: asyncio.Event,
+        action: str = "typing",
+    ) -> None:
+        """Duy trì trạng thái 'typing...' mỗi 4.5 giây trong suốt thời gian LLM đang xử lý."""
+        while not stop_event.is_set():
+            await self._send_chat_action(chat_id, action=action)
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=4.5)
+            except asyncio.TimeoutError:
+                continue
 
     async def _answer_callback_query(self, callback_query_id: str, text: str) -> None:
         if not self.config.bot_token or not callback_query_id:
@@ -128,9 +161,22 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
 
         voice = msg.get("voice") or msg.get("audio")
         if isinstance(voice, dict) and voice.get("file_id"):
-            audio_bytes = await self._download_telegram_file(str(voice["file_id"]))
-            mime = str(voice.get("mime_type") or "audio/ogg")
-            res = await asyncio.to_thread(self.handle_incoming_voice, uid, audio_bytes, mime_type=mime)
+            stop_typing = asyncio.Event()
+            typing_task = asyncio.create_task(self._typing_keepalive(chat_id, stop_typing))
+            try:
+                audio_bytes = await self._download_telegram_file(str(voice["file_id"]))
+                mime = str(voice.get("mime_type") or "audio/ogg")
+                res = await asyncio.to_thread(self.handle_incoming_voice, uid, audio_bytes, mime_type=mime)
+            except Exception as exc:
+                logger.exception("Telegram voice handling failed for user %s", uid)
+                res = {
+                    "allowed": True,
+                    "error": str(exc),
+                    "reply": f"Xin lỗi, bot gặp lỗi khi xử lý tin nhắn thoại: {exc}",
+                }
+            finally:
+                stop_typing.set()
+                await typing_task
             if res.get("reply"):
                 await self.send_text(chat_id, str(res["reply"]))
             return res
@@ -139,7 +185,21 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         if not text:
             return {"ignored": True}
 
-        res = await asyncio.to_thread(self.handle_incoming_text, uid, text)
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(self._typing_keepalive(chat_id, stop_typing))
+        try:
+            res = await asyncio.to_thread(self.handle_incoming_text, uid, text)
+        except Exception as exc:
+            logger.exception("Telegram text handling failed for user %s", uid)
+            res = {
+                "allowed": True,
+                "error": str(exc),
+                "reply": f"Xin lỗi, bot gặp lỗi khi xử lý yêu cầu: {exc}",
+            }
+        finally:
+            stop_typing.set()
+            await typing_task
+
         if res.get("digest") and (res["digest"].get("items") or []):
             await self.send_text(chat_id, str(res["reply"]))
             for it in res["digest"]["items"][:6]:
@@ -174,7 +234,11 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                         for upd in resp.json().get("result") or []:
                             upd_id = int(upd.get("update_id", 0))
                             self._offset = max(self._offset, upd_id + 1)
+                            logger.info("Telegram update #%s received — processing...", upd_id)
                             await self.process_update(upd)
+                    else:
+                        logger.warning("Telegram getUpdates HTTP %s: %s", resp.status_code, resp.text[:200])
+                        await asyncio.sleep(3.0)
             except asyncio.CancelledError:
                 break
             except Exception as exc:

@@ -208,22 +208,27 @@ class KnowledgeStagingStore:
         trivial_starts = ("xin chào", "chào bạn", "hello", "hi ", "ok", "cảm ơn", "thanks", "được rồi", "ừ")
         return any(cleaned == t or (cleaned.startswith(t) and len(cleaned) < 35) for t in trivial_starts)
 
+    _DOMAIN_SIGNALS: tuple[str, ...] = (
+        "iso", "tcvn", "qcvn", "hợp chuẩn", "hợp quy", "5s", "kaizen", "lean", "kpi", "mfca",
+        "đánh giá", "đào tạo", "quy trình", "tích hợp", "ims", "hls", "lược bỏ", "điều khoản",
+        "haccp", "6909", "banner", "landscape", "phương thức", "pt5", "pt7", "quy tắc", "lưu ý",
+        "ghi nhớ", "tiêu chuẩn", "hồ sơ", "sổ tay", "kiểm soát",
+        "luật", "nghị định", "thông tư", "pháp luật", "nđ-cp", "nghĩa vụ tuân thủ",
+    )
+
+    @classmethod
+    def _has_domain_signal(cls, text: str) -> bool:
+        low_all = (text or "").lower()
+        return any(sig in low_all for sig in cls._DOMAIN_SIGNALS)
+
     def _heuristic_extract(self, user_message: str, assistant_reply: str) -> list[ExtractedKnowledgeCandidate]:
-        """Bộ tách lọc & phân loại khoa học tất định (dùng khi offline/dry-run hoặc fallback)."""
+        """Bộ tách lọc & phân loại khoa học tất định (dùng khi offline/dry-run/local GPU hoặc fallback)."""
         if self._is_trivial_chat(user_message):
             return []
 
         combined = f"{user_message}\n{assistant_reply}"
         # Chỉ đưa vào bộ nhớ tạm nếu có tín hiệu kiến thức nghiệp vụ / quy tắc / tiêu chuẩn
-        domain_signals = (
-            "iso", "tcvn", "qcvn", "hợp chuẩn", "hợp quy", "5s", "kaizen", "lean", "kpi", "mfca",
-            "đánh giá", "đào tạo", "quy trình", "tích hợp", "ims", "hls", "lược bỏ", "điều khoản",
-            "haccp", "6909", "banner", "landscape", "phương thức", "pt5", "pt7", "quy tắc", "lưu ý",
-            "ghi nhớ", "tiêu chuẩn", "hồ sơ", "sổ tay", "kiểm soát",
-            "luật", "nghị định", "thông tư", "pháp luật", "nđ-cp", "nghĩa vụ tuân thủ",
-        )
-        low_all = combined.lower()
-        if not any(sig in low_all for sig in domain_signals):
+        if not self._has_domain_signal(combined):
             return []
 
         bucket = classify_document_to_bucket(path_hint="", file_name="", text_preview=combined)
@@ -261,11 +266,14 @@ class KnowledgeStagingStore:
         """Tự động tổng hợp tri thức hữu ích từ 1 lượt chat, phân loại khoa học và lưu tạm 7 ngày."""
         if self._is_trivial_chat(user_message):
             return []
+        if not self._has_domain_signal(f"{user_message}\n{assistant_reply}"):
+            return []
 
         llm = router or get_gemini_router()
         candidates: list[ExtractedKnowledgeCandidate] = []
 
-        if not llm.is_dry_run:
+        # Trên Local LLM (Ollama / llama.cpp), dùng bộ phân loại tất định (<1ms) thay vì gọi thêm 1 lượt LLM thứ 2 làm chậm phản hồi chat 25-30s!
+        if not llm.is_dry_run and not llm.is_ollama:
             try:
                 skill = get_skill_registry().get("SK-12")
                 prompt = (

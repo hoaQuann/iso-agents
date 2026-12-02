@@ -235,8 +235,20 @@ def evaluate_hardware_profile(
             ),
         )
 
-    # 2. YELLOW: Vượt VRAM nhưng nằm gọn trong VRAM_trống + 60% RAM_trống -> Hybrid GPU/RAM tiết kiệm
-    hybrid_capacity = vram_free + int(0.60 * ram_free)
+    # 2. YELLOW: Vượt VRAM nhưng nằm gọn trong VRAM + ngân sách RAM lai -> Hybrid GPU/RAM tiết kiệm
+    # Trên máy có GPU >= 3.8 GB VRAM và RAM >= 12 GB (ví dụ GTX 1650 4 GB + 16 GB RAM):
+    # - Khi Ollama đã nạp sẵn model vào VRAM/RAM trước khi khởi động lại server, `vram_free`/`ram_free` sẽ giảm tạm thời
+    #   vì chính model đó đang chiếm chỗ -> kết hợp sức chứa vật lý thực tế (85% VRAM tổng + 35% RAM tổng) để không
+    #   bị báo giả là RED (`num_ctx=2048`), trong khi vẫn báo RED cho model quá khổ (vd 14B) hoặc máy RAM yếu (<= 4 GB).
+    effective_ram_for_hybrid = (
+        max(int(0.60 * ram_free), min(int(0.28 * ram_total), int(0.85 * ram_free) + 1500))
+        if ram_total >= 12000 and ram_free >= 1800
+        else int(0.60 * ram_free)
+    )
+    hybrid_capacity = vram_free + effective_ram_for_hybrid
+    if vram_total >= 3800 and ram_total >= 12000:
+        physical_hybrid_cap = int(0.85 * vram_total) + int(0.35 * ram_total)
+        hybrid_capacity = max(hybrid_capacity, physical_hybrid_cap)
     if needed_mb <= hybrid_capacity:
         safe_ctx = min(configured_num_ctx, 4096)
         return HardwareProfile(

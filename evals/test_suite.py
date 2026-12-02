@@ -383,8 +383,11 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
     assert digest_resp.status_code == 200
     assert digest_resp.json()["total_pending"] >= 1
 
-    # Dọn phiên test
+    # Dọn phiên test & mục staging test để không lẫn vào DB thật của người dùng
     assert client.delete(f"/api/v1/conversations/{sid}").status_code == 200
+    from src.knowledge.staging_memory import get_staging_store
+
+    get_staging_store().db.execute("DELETE FROM knowledge_staging_buffer WHERE session_id = ?", (sid,))
 
 
 def test_drive_link_extract_and_sync_to_seven_rag_buckets_three_pillars(tmp_path: Path) -> None:
@@ -603,12 +606,20 @@ def test_seven_day_knowledge_staging_expiry_digest_and_review(tmp_path: Path) ->
     assert digest_d8["newly_expired_count"] == 1
 
 
-def test_ollama_local_llm_provider_and_access_password_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ollama_local_llm_provider_and_access_password_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import httpx
     from pydantic import BaseModel
 
+    from src.agents.chat_memory_agent import run_chat_with_memory
     from src.core.llm_router import GeminiRouter, reset_gemini_router
     from src.core.settings import get_settings
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG
+    from src.knowledge.staging_memory import KnowledgeStagingStore
 
     class _MiniISO(BaseModel):
         clause: str
@@ -668,7 +679,7 @@ def test_ollama_local_llm_provider_and_access_password_guard(monkeypatch: pytest
         assert router.resolve_model_name("gemini_pro") == "qwen2.5:7b"
         assert router.resolve_model_name("gemini_embedding") == "bge-m3"
 
-        txt = router.generate_text("Giải thích điều khoản 7.5 ISO 9001", tier="gemini_pro")
+        txt = router.generate_text("Giải thích điều khoản 7.5 ISO 9001", tier="gemini_pro", max_tokens=1024)
         assert "Ollama Local" in txt
 
         parsed = router.generate_structured("Trích xuất điều khoản", _MiniISO, tier="gemini_pro")
@@ -677,6 +688,19 @@ def test_ollama_local_llm_provider_and_access_password_guard(monkeypatch: pytest
 
         embs = router.embed_texts(["ISO 9001:2015", "TCVN 6909:2001"])
         assert len(embs) == 2 and len(embs[0]) == 3
+
+        # Kiểm chứng nhánh chat chạy thật (not is_dry_run) qua Ollama để bắt lỗi truyền sai tham số như max_tokens
+        iso_db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "ollama_chat.db")
+        chat_res = run_chat_with_memory(
+            session_id="TG-OLLAMA-LIVE",
+            user_message="Xin chào, hôm nay bạn có khỏe không?",
+            store=PersistentWebMemoryStore(adapter=iso_db),
+            rag=PartitionedAgenticRAG(db=iso_db, router=router),
+            staging=KnowledgeStagingStore(adapter=iso_db),
+            router=router,
+        )
+        assert "Ollama Local" in chat_res["assistant_message"]["content"]
+        assert chat_res["routed_buckets"] == []  # Câu xã giao không nhồi RAG thừa vào GPU Local
 
         # Kiểm chứng lớp bảo vệ ACCESS_PASSWORD tùy chọn cho Cloudflare Tunnel
         monkeypatch.setenv("ACCESS_PASSWORD", "mat-khau-nhom-2026")

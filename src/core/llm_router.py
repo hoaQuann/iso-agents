@@ -264,6 +264,7 @@ class GeminiRouter:
         system_instruction: str = "",
         tier: str = "gemini_flash",
         temperature: float | None = None,
+        max_tokens: int | None = None,
     ) -> str:
         """Sinh văn bản thuần qua Ollama Local hoặc Gemini Cloud."""
         self._check_budget()
@@ -273,7 +274,7 @@ class GeminiRouter:
         model_name = self.resolve_model_name(tier)
         tier_cfg = self.model_config.get("tiers", {}).get(tier, {})
         temp = temperature if temperature is not None else float(tier_cfg.get("temperature", 0.2))
-        max_tokens = int(tier_cfg.get("max_output_tokens", 4096))
+        resolved_max_tokens = int(max_tokens) if max_tokens is not None else int(tier_cfg.get("max_output_tokens", 4096))
 
         if self.is_ollama:
             return self._ollama_chat(
@@ -281,7 +282,7 @@ class GeminiRouter:
                 prompt=prompt,
                 system_instruction=system_instruction,
                 temperature=temp,
-                max_tokens=max_tokens,
+                max_tokens=resolved_max_tokens,
             )
 
         from google.genai import types  # type: ignore
@@ -290,7 +291,7 @@ class GeminiRouter:
         config = types.GenerateContentConfig(
             system_instruction=system_instruction or None,
             temperature=temp,
-            max_output_tokens=max_tokens,
+            max_output_tokens=resolved_max_tokens,
         )
         response = client.models.generate_content(
             model=model_name,

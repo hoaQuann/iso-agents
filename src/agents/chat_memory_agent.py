@@ -156,7 +156,7 @@ def run_chat_with_memory(
     if fact:
         mem.upsert_client_memory(company_name=company_key_name, tax_code=company_tax, new_facts=[fact])
 
-    lt_records = mem.get_client_memory(company_tax if profile else "", limit=5)
+    lt_records = mem.get_client_memory(company_tax, limit=5)
     long_term_facts: list[str] = []
     for rec in lt_records:
         for f in rec.get("learned_facts", []):
@@ -197,10 +197,15 @@ def run_chat_with_memory(
             limit=4,
         )
 
-    # 3. Truy xuất đa kho RAG phân luồng
-    routed_buckets = selected_buckets or rag_engine.route_buckets_for_query(clean_msg)
-    rag_chunks = rag_engine.multi_bucket_search(clean_msg, buckets=routed_buckets, top_k_per_bucket=2)
-    rag_dicts = [c.to_dict() for c in rag_chunks]
+    # 3. Truy xuất đa kho RAG phân luồng (trên Local Ollama, bỏ qua nhồi 2.600 ký tự RAG cho câu xã giao không thuộc chuyên môn)
+    should_query_rag = bool(selected_buckets) or (not llm.is_ollama) or llm.is_dry_run or rag_engine.has_domain_bucket_match(clean_msg)
+    if should_query_rag:
+        routed_buckets = selected_buckets or rag_engine.route_buckets_for_query(clean_msg)
+        rag_chunks = rag_engine.multi_bucket_search(clean_msg, buckets=routed_buckets, top_k_per_bucket=2)
+        rag_dicts = [c.to_dict() for c in rag_chunks]
+    else:
+        routed_buckets = []
+        rag_dicts = []
 
     # Đọc sơ đồ cây Drive nếu người dùng hỏi về file mẫu HOẶC dán trực tiếp link thư mục Google Drive trong khung chat
     drive_tree_preview = ""
@@ -231,22 +236,28 @@ def run_chat_with_memory(
             f"- [Phiên cũ {c['session_id']} / {c['role']}]: {c['content'][:260]}" for c in cold_session_hits
         )
 
+        rag_section = (
+            f"### TRI THỨC ĐỐI CHIẾU TỪ KHO RAG ({', '.join(routed_buckets)}):\n{rag_block}\n\n"
+            if rag_block
+            else ""
+        )
         prompt = (
             f"### BỘ NHỚ NÓNG DỰ ÁN (<= 2.000 ký tự):\n{hot_mem['project_rules_block']}\n\n"
             f"### BỘ NHỚ ƯU TIÊN NGƯỜI DÙNG (<= 1.200 ký tự):\n{hot_mem['user_preferences_block']}\n\n"
             + (f"### TÓM TẮT PHẢ HỆ HỘI THOẠI TRƯỚC ĐÓ:\n{lineage['summary_block']}\n\n" if lineage["summary_block"] else "")
             + (f"### TRÍCH XUẤT TỪ CÁC PHIÊN CŨ CÙNG KHÁCH HÀNG (FTS5):\n{cold_block}\n\n" if cold_block else "")
             + f"### LỊCH SỬ GẦN NHẤT CỦA PHIÊN `{session_id}`:\n{history_block}\n\n"
-            + f"### TRI THỨC ĐỐI CHIẾU TỪ KHO RAG ({', '.join(routed_buckets)}):\n{rag_block}\n\n"
+            + rag_section
             + (f"### SƠ ĐỒ CÂY GOOGLE DRIVE:\n{drive_tree_preview[:3000]}\n\n" if drive_tree_preview else "")
             + f"### CÂU HỎI / YÊU CẦU MỚI NHẤT CỦA NGƯỜI DÙNG:\n{clean_msg}\n\n"
-            "Hãy trả lời ngắn gọn, chính xác, giữ trọn ngữ cảnh các lượt trước, trích nguồn rõ ràng bằng tiếng Việt chuẩn TCVN 6909:2001."
+            "Hãy trả lời ngắn gọn, chính xác, giữ trọn ngữ cảnh các lượt trước, trích nguồn rõ ràng (nếu có dùng kho RAG) bằng tiếng Việt chuẩn TCVN 6909:2001."
         )
         reply_text = normalize_tcvn6909(
             llm.generate_text(
                 prompt,
                 system_instruction=skill.build_system_prompt(),
                 tier=skill.model_tier,
+                max_tokens=1024 if llm.is_ollama else 4096,
             )
         )
     else:

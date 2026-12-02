@@ -127,6 +127,31 @@ class PartitionedAgenticRAG:
                 selected.append(bucket_id)
         return selected or ["kb_iso_standards", "kb_doc_control_and_ims"]
 
+    def has_domain_bucket_match(self, query: str) -> bool:
+        """Kiểm tra nhanh câu hỏi có chứa ít nhất 1 từ khóa chuyên ngành của 7 kho RAG hay không."""
+        q_lower = query.lower()
+        for info in self.kb_cfg.get("buckets", {}).values():
+            keywords = info.get("trigger_keywords", [])
+            if any(str(kw).lower() in q_lower for kw in keywords):
+                return True
+        extra_signals = (
+            "iso", "tcvn", "qcvn", "hợp chuẩn", "hợp quy", "5s", "kaizen", "lean", "kpi",
+            "haccp", "luật", "nghị định", "thông tư", "điều khoản", "sổ tay", "quy trình",
+            "hồ sơ", "đánh giá", "đào tạo", "chứng nhận", "tích hợp", "ims", "tiêu chuẩn",
+        )
+        return any(sig in q_lower for sig in extra_signals)
+
+    def _should_skip_local_vector_embedding(self) -> bool:
+        """Trên GPU Local VRAM hạn chế (YELLOW/RED như GTX 1650 4 GB), tránh nạp bge-m3 lúc chat
+        vì Ollama sẽ đẩy qwen2.5:7b khỏi VRAM rồi nạp lại tốn 25-35 giây mỗi lượt hỏi."""
+        if not self.router.is_ollama or self.router.is_dry_run:
+            return False
+        try:
+            fit = self.router.hardware_profile().hardware_fit
+            return fit in ("yellow", "red")
+        except Exception:
+            return False
+
     def search_bucket(
         self,
         bucket: str,
@@ -134,15 +159,24 @@ class PartitionedAgenticRAG:
         *,
         top_k: int | None = None,
         metadata_filter: dict[str, str] | None = None,
+        query_embedding: list[float] | None = None,
+        use_vector: bool | None = None,
     ) -> list[RetrievedChunk]:
         final_top_k = top_k or int(self.defaults.get("rerank_top_k", 5))
         vec_w = float(self.defaults.get("vector_weight", 0.6))
         bm25_w = float(self.defaults.get("bm25_weight", 0.4))
+        vector_enabled = (not self._should_skip_local_vector_embedding()) if use_vector is None else use_vector
 
-        rows = self.db.fetchall(
-            "SELECT chunk_id, bucket, source_file, content, metadata_json, embedding_json FROM rag_chunks WHERE bucket = ?",
-            (bucket,),
-        )
+        if vector_enabled:
+            rows = self.db.fetchall(
+                "SELECT chunk_id, bucket, source_file, content, metadata_json, embedding_json FROM rag_chunks WHERE bucket = ?",
+                (bucket,),
+            )
+        else:
+            rows = self.db.fetchall(
+                "SELECT chunk_id, bucket, source_file, content, metadata_json, '' FROM rag_chunks WHERE bucket = ?",
+                (bucket,),
+            )
         if not rows:
             return []
 
@@ -169,7 +203,7 @@ class PartitionedAgenticRAG:
                     "source_file": src,
                     "content": content,
                     "metadata": meta,
-                    "embedding": json.loads(emb_j),
+                    "embedding": json.loads(emb_j) if (vector_enabled and emb_j) else [],
                 }
             )
 
@@ -182,16 +216,23 @@ class PartitionedAgenticRAG:
         raw_bm25 = bm25.get_scores(q_tokens) if q_tokens else [0.0] * len(records)
         max_bm25 = max(raw_bm25) if len(raw_bm25) > 0 and max(raw_bm25) > 0 else 1.0
 
-        q_emb = self.router.embed_texts([query])[0]
+        q_emb: list[float] | None = None
+        if vector_enabled:
+            q_emb = query_embedding if query_embedding is not None else self.router.embed_texts([query])[0]
+
         scored: list[RetrievedChunk] = []
         for rec, b_score in zip(records, raw_bm25):
-            v_score = max(0.0, _cosine_similarity(q_emb, rec["embedding"]))
             norm_b = float(b_score) / float(max_bm25) if max_bm25 > 0 else 0.0
             exact_boost = 0.0
             for tok in q_tokens:
                 if len(tok) >= 4 and tok in rec["content"].lower():
                     exact_boost += 0.03
-            hybrid = vec_w * v_score + bm25_w * norm_b + min(0.2, exact_boost)
+            if vector_enabled and q_emb is not None:
+                v_score = max(0.0, _cosine_similarity(q_emb, rec["embedding"]))
+                hybrid = vec_w * v_score + bm25_w * norm_b + min(0.2, exact_boost)
+            else:
+                # Chế độ BM25 thuần siêu tốc (<25ms) chống đảo VRAM trên GPU Local 4 GB
+                hybrid = (norm_b if b_score > 0 else 0.0) + min(0.2, exact_boost)
             scored.append(
                 RetrievedChunk(
                     chunk_id=rec["chunk_id"],
@@ -214,20 +255,37 @@ class PartitionedAgenticRAG:
         top_k_per_bucket: int = 3,
     ) -> list[RetrievedChunk]:
         target_buckets = buckets or self.route_buckets_for_query(query)
+        vector_enabled = not self._should_skip_local_vector_embedding()
+        # Tính embedding câu hỏi đúng 1 lần duy nhất cho toàn bộ các kho (không gọi lặp lại từng kho)
+        shared_q_emb = self.router.embed_texts([query])[0] if vector_enabled else None
+
         merged: list[RetrievedChunk] = []
         seen_ids: set[str] = set()
         for bkt in target_buckets:
-            hits = self.search_bucket(bkt, query, top_k=top_k_per_bucket)
+            hits = self.search_bucket(
+                bkt,
+                query,
+                top_k=top_k_per_bucket,
+                query_embedding=shared_q_emb,
+                use_vector=vector_enabled,
+            )
             for h in hits:
                 if h.chunk_id not in seen_ids:
                     seen_ids.add(h.chunk_id)
                     merged.append(h)
 
         min_score = float(self.defaults.get("min_relevance_score", 0.25))
-        if merged and merged[0].score < min_score:
+        if merged and merged[0].score < min_score and (vector_enabled or merged[0].score > 0.0):
             expanded = f"{query} hướng dẫn áp dụng yêu cầu tài liệu biểu mẫu"
+            exp_emb = self.router.embed_texts([expanded])[0] if vector_enabled else None
             for bkt in target_buckets:
-                for h in self.search_bucket(bkt, expanded, top_k=2):
+                for h in self.search_bucket(
+                    bkt,
+                    expanded,
+                    top_k=2,
+                    query_embedding=exp_emb,
+                    use_vector=vector_enabled,
+                ):
                     if h.chunk_id not in seen_ids:
                         seen_ids.add(h.chunk_id)
                         merged.append(h)

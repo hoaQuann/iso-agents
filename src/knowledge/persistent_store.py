@@ -281,6 +281,7 @@ class PersistentWebMemoryStore:
         self.db.execute("DELETE FROM session_summaries WHERE session_id = ?", (session_id,))
         self.db.execute("DELETE FROM conversation_messages WHERE session_id = ?", (session_id,))
         self.db.execute("DELETE FROM generated_documents WHERE session_id = ?", (session_id,))
+        self.db.execute("DELETE FROM client_long_term_memory WHERE tax_code = ?", (session_id,))
         self.db.execute("DELETE FROM conversations WHERE session_id = ?", (session_id,))
 
     # ==========================================================================
