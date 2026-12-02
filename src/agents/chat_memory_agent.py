@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
 from src.core.guardrails import sanitize_prompt_input
-from src.core.llm_router import GeminiRouter, get_gemini_router
+from src.core.llm_router import GeminiRouter, get_chat_router, get_gemini_router
+from src.core.settings import get_settings
 from src.core.skill_loader import get_skill_registry
 from src.core.state import CompanyProfile, MasterDocumentPlan
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
@@ -15,6 +17,8 @@ from src.knowledge.rag_pipeline import PartitionedAgenticRAG, get_rag_pipeline
 from src.knowledge.session_compressor import build_bounded_hot_memory, maybe_compress_session_lineage
 from src.knowledge.staging_memory import KnowledgeStagingStore, get_staging_store
 from src.protocols.mcp_client import DriveMCPClient
+
+logger = logging.getLogger("iso_agent.chat_memory")
 
 
 def _extract_memorable_fact(user_message: str) -> str | None:
@@ -117,7 +121,8 @@ def run_chat_with_memory(
     mem = store or get_web_memory_store()
     rag_engine = rag or get_rag_pipeline()
     staging_store = staging or get_staging_store()
-    llm = router or get_gemini_router()
+    llm = router or get_chat_router()
+    settings = get_settings()
     skill = get_skill_registry().get("SK-11")
 
     clean_msg = normalize_tcvn6909(sanitize_prompt_input(user_message.strip()))
@@ -197,8 +202,8 @@ def run_chat_with_memory(
             limit=4,
         )
 
-    # 3. Truy xuất đa kho RAG phân luồng (trên Local Ollama, bỏ qua nhồi 2.600 ký tự RAG cho câu xã giao không thuộc chuyên môn)
-    should_query_rag = bool(selected_buckets) or (not llm.is_ollama) or llm.is_dry_run or rag_engine.has_domain_bucket_match(clean_msg)
+    # 3. Truy xuất đa kho RAG phân luồng (chỉ truy xuất khi câu hỏi có tín hiệu chuyên môn / chọn kho rõ ràng — giữ hội thoại tự nhiên)
+    should_query_rag = bool(selected_buckets) or llm.is_dry_run or rag_engine.has_domain_bucket_match(clean_msg)
     if should_query_rag:
         routed_buckets = selected_buckets or rag_engine.route_buckets_for_query(clean_msg)
         rag_chunks = rag_engine.multi_bucket_search(clean_msg, buckets=routed_buckets, top_k_per_bucket=2)
@@ -223,43 +228,85 @@ def run_chat_with_memory(
         except Exception as exc:
             drive_tree_preview = f"[Lỗi đọc Google Drive: {exc}]"
 
-    # 4. Sinh câu trả lời bằng LLM (với Bộ nhớ nóng trần cứng + Phả hệ nén + FTS5 Cold Hits) hoặc bộ tổng hợp offline
+    # 4. Sinh câu trả lời tự nhiên bằng hội thoại nhiều lượt chuẩn (multi-turn messages) trên Gemini/Ollama hoặc bộ tổng hợp offline
     if not llm.is_dry_run:
-        history_block = "\n".join(
-            f"- [{m['role'].upper()}{'/' + m['agent_name'] if m['agent_name'] else ''}]: {m['content'][:450]}"
-            for m in lineage["recent_messages"]
-        )
+        # Gắn ngữ cảnh dự án / sở thích / tóm tắt cũ vào system_instruction CHỈ KHI có dữ liệu thực (tránh khung rập khuôn)
+        context_parts: list[str] = []
+        if project_rule_lines:
+            context_parts.append(f"Thông tin dự án/hồ sơ hiện tại:\n{hot_mem['project_rules_block']}")
+        if long_term_facts:
+            context_parts.append(f"Các lưu ý/ưu tiên người dùng đã dặn:\n{hot_mem['user_preferences_block']}")
+        if lineage["summary_block"]:
+            context_parts.append(f"Tóm tắt các lượt trao đổi trước đó:\n{lineage['summary_block']}")
+        if cold_session_hits:
+            cold_block = "\n".join(
+                f"- [Phiên cũ {c['session_id']} / {c['role']}]: {c['content'][:260]}" for c in cold_session_hits
+            )
+            context_parts.append(f"Trích đoạn liên quan từ các phiên cũ cùng khách hàng:\n{cold_block}")
+
+        full_system = skill.build_system_prompt()
+        if context_parts:
+            full_system = f"{full_system}\n\n## Ngữ Cảnh Trí Nhớ Đang Áp Dụng\n" + "\n\n".join(context_parts)
+
+        # Xây dựng mảng lịch sử hội thoại chuẩn nhiều lượt (user / assistant) thay vì dồn 1 khối văn bản
+        recent_msgs = lineage["recent_messages"]
+        chat_turns: list[dict[str, str]] = []
+        prior_msgs = recent_msgs[:-1] if recent_msgs and recent_msgs[-1].get("role") == "user" else recent_msgs
+        for m in prior_msgs:
+            chat_turns.append(
+                {
+                    "role": "assistant" if m.get("role") == "assistant" else "user",
+                    "content": str(m.get("content") or "")[:900],
+                }
+            )
+
+        # Chỉ đính kèm ngữ cảnh RAG / Google Drive vào lượt hiện tại khi thực sự có dữ liệu truy xuất
         rag_block = "\n\n".join(
             f"[{h['bucket']} | {h['source_file']}]\n{h['content'][:650]}" for h in rag_dicts[:5]
         )
-        cold_block = "\n".join(
-            f"- [Phiên cũ {c['session_id']} / {c['role']}]: {c['content'][:260]}" for c in cold_session_hits
-        )
-
-        rag_section = (
-            f"### TRI THỨC ĐỐI CHIẾU TỪ KHO RAG ({', '.join(routed_buckets)}):\n{rag_block}\n\n"
-            if rag_block
-            else ""
-        )
-        prompt = (
-            f"### BỘ NHỚ NÓNG DỰ ÁN (<= 2.000 ký tự):\n{hot_mem['project_rules_block']}\n\n"
-            f"### BỘ NHỚ ƯU TIÊN NGƯỜI DÙNG (<= 1.200 ký tự):\n{hot_mem['user_preferences_block']}\n\n"
-            + (f"### TÓM TẮT PHẢ HỆ HỘI THOẠI TRƯỚC ĐÓ:\n{lineage['summary_block']}\n\n" if lineage["summary_block"] else "")
-            + (f"### TRÍCH XUẤT TỪ CÁC PHIÊN CŨ CÙNG KHÁCH HÀNG (FTS5):\n{cold_block}\n\n" if cold_block else "")
-            + f"### LỊCH SỬ GẦN NHẤT CỦA PHIÊN `{session_id}`:\n{history_block}\n\n"
-            + rag_section
-            + (f"### SƠ ĐỒ CÂY GOOGLE DRIVE:\n{drive_tree_preview[:3000]}\n\n" if drive_tree_preview else "")
-            + f"### CÂU HỎI / YÊU CẦU MỚI NHẤT CỦA NGƯỜI DÙNG:\n{clean_msg}\n\n"
-            "Hãy trả lời ngắn gọn, chính xác, giữ trọn ngữ cảnh các lượt trước, trích nguồn rõ ràng (nếu có dùng kho RAG) bằng tiếng Việt chuẩn TCVN 6909:2001."
-        )
-        reply_text = normalize_tcvn6909(
-            llm.generate_text(
-                prompt,
-                system_instruction=skill.build_system_prompt(),
-                tier=skill.model_tier,
-                max_tokens=1024 if llm.is_ollama else 4096,
+        turn_addons: list[str] = []
+        if rag_block:
+            turn_addons.append(
+                f"[Tài liệu tham chiếu từ Kho Tri Thức nội bộ ({', '.join(routed_buckets)}) — ưu tiên bám sát & trích nguồn nếu liên quan]:\n{rag_block}"
             )
+        if drive_tree_preview:
+            turn_addons.append(f"[Sơ đồ cây Google Drive hiện có]:\n{drive_tree_preview[:3000]}")
+
+        final_user_content = (
+            f"{clean_msg}\n\n---\n" + "\n\n".join(turn_addons)
+            if turn_addons
+            else clean_msg
         )
+        chat_turns.append({"role": "user", "content": final_user_content})
+
+        chat_tier = (settings.chat_model_tier or skill.model_tier or "gemini_flash").strip()
+        chat_temp = 0.35 if rag_block else 0.6
+        chat_max_tokens = 1024 if llm.is_ollama else 2048
+
+        try:
+            raw_reply = llm.generate_chat(
+                chat_turns,
+                system_instruction=full_system,
+                tier=chat_tier,
+                temperature=chat_temp,
+                max_tokens=chat_max_tokens,
+            )
+        except Exception as exc:
+            # Nếu đang chạy Hybrid (Chat dùng Gemini) mà mất mạng / hết quota đột xuất -> tự động hạ cánh về Ollama Local!
+            if router is None and not llm.is_ollama and settings.effective_llm_provider == "ollama":
+                logger.warning("Gemini Chat lỗi (%s) — tự động chuyển dự phòng sang Ollama Local.", exc)
+                fallback_llm = get_gemini_router()
+                raw_reply = fallback_llm.generate_chat(
+                    chat_turns,
+                    system_instruction=full_system,
+                    tier=chat_tier,
+                    temperature=chat_temp,
+                    max_tokens=1024,
+                )
+            else:
+                raise
+
+        reply_text = normalize_tcvn6909(raw_reply)
     else:
         reply_text = _build_offline_memory_reply(
             user_message=clean_msg,

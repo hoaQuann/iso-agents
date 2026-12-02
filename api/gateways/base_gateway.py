@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from src.agents.chat_memory_agent import run_chat_with_memory
-from src.core.llm_router import GeminiRouter, get_gemini_router
+from src.core.llm_router import GeminiRouter, get_chat_router, get_gemini_router
 from src.graphs.main_workflow import ISOAgentOrchestrator, get_orchestrator
 from src.knowledge.staging_memory import KnowledgeStagingStore, get_staging_store
 
@@ -135,6 +135,9 @@ class BaseMessagingGateway(ABC):
     def _get_router(self) -> GeminiRouter:
         return self._router or get_gemini_router()
 
+    def _get_chat_router(self) -> GeminiRouter:
+        return self._router or get_chat_router()
+
     def handle_incoming_text(self, user_id: str | int, text: str) -> dict[str, Any]:
         """Xử lý tin nhắn văn bản từ người dùng trong danh sách trắng, đồng bộ chung DB phiên với Web SPA."""
         if not self.is_user_allowed(user_id):
@@ -167,7 +170,7 @@ class BaseMessagingGateway(ABC):
             session_id=session_id,
             user_message=clean,
             staging=self._get_staging(),
-            router=self._get_router(),
+            router=self._router,
         )
         return {
             "allowed": True,

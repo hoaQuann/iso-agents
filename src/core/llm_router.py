@@ -301,6 +301,112 @@ class GeminiRouter:
         self._record_usage(response)
         return (response.text or "").strip()
 
+    def generate_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        system_instruction: str = "",
+        tier: str = "gemini_flash",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
+        """Sinh hội thoại nhiều lượt tự nhiên (multi-turn messages chuẩn role user/assistant cho cả Gemini & Ollama)."""
+        self._check_budget()
+        cleaned_turns: list[dict[str, str]] = []
+        for msg in messages:
+            role_raw = str(msg.get("role") or "user").strip().lower()
+            role = "assistant" if role_raw in ("assistant", "model") else "user"
+            content = str(msg.get("content") or "").strip()
+            if not content:
+                continue
+            # Gộp 2 lượt liên tiếp cùng vai để tuân thủ chặt chẽ chuẩn multi-turn của Gemini/OpenAI
+            if cleaned_turns and cleaned_turns[-1]["role"] == role:
+                cleaned_turns[-1]["content"] = f"{cleaned_turns[-1]['content']}\n\n{content}"
+            else:
+                cleaned_turns.append({"role": role, "content": content})
+
+        if not cleaned_turns:
+            return ""
+
+        if self.is_dry_run:
+            return f"[DRY-RUN:{tier}] {cleaned_turns[-1]['content'][:240]}"
+
+        model_name = self.resolve_model_name(tier)
+        tier_cfg = self.model_config.get("tiers", {}).get(tier, {})
+        temp = temperature if temperature is not None else float(tier_cfg.get("temperature", 0.55))
+        resolved_max_tokens = int(max_tokens) if max_tokens is not None else int(tier_cfg.get("max_output_tokens", 2048))
+
+        if self.is_ollama:
+            api_msgs: list[dict[str, str]] = []
+            if system_instruction.strip():
+                api_msgs.append({"role": "system", "content": system_instruction.strip()})
+            api_msgs.extend(cleaned_turns)
+            timeout = float(self.settings.ollama_timeout_seconds)
+
+            if self.is_llama_cpp:
+                base_url = self.settings.llama_cpp_base_url.rstrip("/")
+                payload = {
+                    "model": model_name,
+                    "messages": api_msgs,
+                    "temperature": temp,
+                    "max_tokens": resolved_max_tokens,
+                    "stream": False,
+                }
+                with httpx.Client(timeout=timeout) as client:
+                    resp = client.post(f"{base_url}/v1/chat/completions", json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                usage = data.get("usage") or {}
+                self.total_tokens_used += int(usage.get("total_tokens", 0) or 0)
+                choices = data.get("choices") or []
+                return str(((choices[0].get("message") or {}).get("content", "")) if choices else "").strip()
+
+            base_url = self.settings.ollama_base_url.rstrip("/")
+            payload = {
+                "model": model_name,
+                "messages": api_msgs,
+                "stream": False,
+                "keep_alive": self.settings.effective_keep_alive,
+                "options": {
+                    "temperature": temp,
+                    "num_ctx": self.effective_num_ctx(),
+                    "num_predict": resolved_max_tokens,
+                },
+            }
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.post(f"{base_url}/api/chat", json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+            self.total_tokens_used += int(data.get("prompt_eval_count", 0) or 0) + int(data.get("eval_count", 0) or 0)
+            return str((data.get("message") or {}).get("content", "")).strip()
+
+        from google.genai import types  # type: ignore
+
+        # Đảm bảo lượt đầu gửi Gemini là 'user'
+        while len(cleaned_turns) > 1 and cleaned_turns[0]["role"] != "user":
+            cleaned_turns.pop(0)
+
+        contents = [
+            types.Content(
+                role="model" if t["role"] == "assistant" else "user",
+                parts=[types.Part.from_text(text=t["content"])],
+            )
+            for t in cleaned_turns
+        ]
+        client = self._get_client()
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction or None,
+            temperature=temp,
+            max_output_tokens=resolved_max_tokens,
+        )
+        response = client.models.generate_content(
+            model=model_name,
+            contents=contents,
+            config=config,
+        )
+        self._record_usage(response)
+        return (response.text or "").strip()
+
     def generate_structured(
         self,
         prompt: str,
@@ -675,6 +781,7 @@ class GeminiRouter:
 
 
 _DEFAULT_ROUTER: GeminiRouter | None = None
+_CHAT_ROUTER: GeminiRouter | None = None
 
 
 def get_gemini_router() -> GeminiRouter:
@@ -684,10 +791,24 @@ def get_gemini_router() -> GeminiRouter:
     return _DEFAULT_ROUTER
 
 
+def get_chat_router() -> GeminiRouter:
+    """Router dành riêng cho hội thoại (Web Chat & Telegram).
+    Hỗ trợ Phương án A (Hybrid): CHAT_LLM_PROVIDER=gemini dùng tri thức chung Gemini trong khi tác vụ nền vẫn giữ Ollama Local."""
+    global _CHAT_ROUTER
+    settings = get_settings()
+    chat_provider = settings.effective_chat_llm_provider
+    if chat_provider == settings.effective_llm_provider:
+        return get_gemini_router()
+    if _CHAT_ROUTER is None or _CHAT_ROUTER.provider != chat_provider:
+        _CHAT_ROUTER = GeminiRouter(provider_override=chat_provider)
+    return _CHAT_ROUTER
+
+
 def reset_gemini_router() -> None:
     """Đặt lại singleton router & cache HardwareProfiler (hữu ích cho kiểm thử hoặc khi đổi provider runtime)."""
-    global _DEFAULT_ROUTER
+    global _DEFAULT_ROUTER, _CHAT_ROUTER
     _DEFAULT_ROUTER = None
+    _CHAT_ROUTER = None
     get_settings.cache_clear()
     from src.core.hardware_profiler import get_cached_hardware_profile
 

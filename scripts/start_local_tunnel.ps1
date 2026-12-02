@@ -56,7 +56,7 @@ if (-not $LocalOnly -and -not $CloudflaredExe) {
 }
 
 # Xóa các biến môi trường cũ có thể bị VS Code terminal cache từ trước để backend luôn đọc đúng .env mới nhất
-foreach ($stalePrefix in @("GDRIVE_", "LLM_PROVIDER", "LOCAL_BACKEND", "LOCAL_MODEL_", "OLLAMA_BASE_URL", "LLAMA_CPP_", "OLLAMA_MODEL_", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE", "ACCESS_PASSWORD", "ISO_AGENT_DRY_RUN", "ENABLE_GATEWAY", "TELEGRAM_", "GATEWAY_", "CRON_", "SANDBOX_")) {
+foreach ($stalePrefix in @("GDRIVE_", "LLM_PROVIDER", "CHAT_LLM_", "CHAT_MODEL_", "LOCAL_BACKEND", "LOCAL_MODEL_", "OLLAMA_BASE_URL", "LLAMA_CPP_", "OLLAMA_MODEL_", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE", "ACCESS_PASSWORD", "ISO_AGENT_DRY_RUN", "ENABLE_GATEWAY", "TELEGRAM_", "GATEWAY_", "CRON_", "SANDBOX_")) {
     Get-ChildItem Env: | Where-Object { $_.Name -like "$stalePrefix*" } | ForEach-Object {
         Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
     }
@@ -113,7 +113,7 @@ for ($i = 0; $i -lt 40; $i++) {
         $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2
         if ($health.status -eq "ok") {
             $backendReady = $true
-            Write-Host "[2/3] Backend sẵn sàng: http://localhost:$Port | Provider: $($health.llm_provider) | Model: $($health.active_model_pro) | Drive: $($health.gdrive_mode) | DB: $($health.storage_mode)" -ForegroundColor Green
+            Write-Host "[2/3] Backend sẵn sàng: http://localhost:$Port | Core: $($health.llm_provider)/$($health.active_model_pro) | Chat: $($health.chat_llm_provider)/$($health.active_model_chat) | Drive: $($health.gdrive_mode) | DB: $($health.storage_mode)" -ForegroundColor Green
             break
         }
     } catch {}

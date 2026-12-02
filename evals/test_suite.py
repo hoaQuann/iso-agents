@@ -8,6 +8,8 @@ from pathlib import Path
 
 # Đảm bảo bộ test tự động chạy tất định offline, không gọi tốn quota Gemini API hay đụng Ollama/Drive thật của người dùng
 os.environ["LLM_PROVIDER"] = "gemini"
+os.environ["CHAT_LLM_PROVIDER"] = "auto"
+os.environ["CHAT_MODEL_TIER"] = "gemini_flash"
 os.environ["ISO_AGENT_DRY_RUN"] = "true"
 os.environ["GDRIVE_AUTH_MODE"] = "local"
 os.environ["GDRIVE_ROOT_FOLDER_ID"] = ""
@@ -713,6 +715,90 @@ def test_ollama_local_llm_provider_and_access_password_guard(
         monkeypatch.setenv("LLM_PROVIDER", "gemini")
         monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
         monkeypatch.setenv("ACCESS_PASSWORD", "")
+        reset_gemini_router()
+
+
+def test_option_a_hybrid_chat_gemini_and_local_ollama_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng Phương án A: Tác vụ nền giữ Ollama Local, Chat Web/Telegram dùng Gemini Flash (multi-turn) + tự dự phòng về Ollama nếu lỗi mạng."""
+    from src.agents.chat_memory_agent import run_chat_with_memory
+    from src.core.llm_router import GeminiRouter, get_chat_router, get_gemini_router, reset_gemini_router
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("CHAT_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("CHAT_MODEL_TIER", "gemini_flash")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeHybridChatKey1234567890")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    reset_gemini_router()
+
+    captured_calls: list[dict] = []
+
+    def _fake_generate_chat(self: GeminiRouter, messages, **kwargs) -> str:
+        captured_calls.append({"provider": self.provider, "messages": messages, "kwargs": kwargs})
+        if self.provider == "gemini" and any("TRIGGER_FALLBACK" in m["content"] for m in messages):
+            raise RuntimeError("Simulated Gemini network outage")
+        return f"Phản hồi tự nhiên từ {self.provider} ({len(messages)} lượt)."
+
+    monkeypatch.setattr(GeminiRouter, "generate_chat", _fake_generate_chat)
+    monkeypatch.setattr(
+        GeminiRouter,
+        "embed_texts",
+        lambda self, texts, **kw: [[0.5, 0.5, 0.5] for _ in texts],
+    )
+    monkeypatch.setattr(GeminiRouter, "generate_structured", lambda self, *a, **kw: None)
+    try:
+        core_router = get_gemini_router()
+        chat_router = get_chat_router()
+        assert core_router.provider == "ollama"
+        assert chat_router.provider == "gemini"
+
+        db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "hybrid_chat.db")
+        store = PersistentWebMemoryStore(adapter=db)
+        rag = PartitionedAgenticRAG(db=db, router=core_router)
+        staging = KnowledgeStagingStore(adapter=db)
+
+        # 1. Câu hỏi đời thường -> dùng Gemini Flash, KHÔNG nhồi RAG thừa
+        r1 = run_chat_with_memory(
+            session_id="TG-HYBRID",
+            user_message="AI Agent khác chatbot thường ở điểm nào?",
+            store=store,
+            rag=rag,
+            staging=staging,
+        )
+        assert "từ gemini" in r1["assistant_message"]["content"]
+        assert r1["routed_buckets"] == []
+
+        # 2. Câu hỏi chuyên môn ISO ở lượt 2 -> truyền lịch sử nhiều lượt + truy xuất RAG nội bộ
+        r2 = run_chat_with_memory(
+            session_id="TG-HYBRID",
+            user_message="Điều khoản 7.5 ISO 9001:2015 kiểm soát thông tin dạng văn bản thế nào?",
+            store=store,
+            rag=rag,
+            staging=staging,
+        )
+        assert "từ gemini" in r2["assistant_message"]["content"]
+        assert len(r2["routed_buckets"]) >= 1
+        assert len(captured_calls[-1]["messages"]) == 3  # user 1 -> assistant 1 -> user 2
+
+        # 3. Giả lập Gemini mất mạng -> tự động hạ cánh dự phòng sang Ollama Local không lỗi
+        r3 = run_chat_with_memory(
+            session_id="TG-HYBRID",
+            user_message="TRIGGER_FALLBACK kiểm tra dự phòng offline",
+            store=store,
+            rag=rag,
+            staging=staging,
+        )
+        assert "từ ollama" in r3["assistant_message"]["content"]
+    finally:
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        monkeypatch.setenv("CHAT_LLM_PROVIDER", "auto")
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
         reset_gemini_router()
 
 

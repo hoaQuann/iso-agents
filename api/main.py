@@ -170,12 +170,13 @@ def health() -> dict[str, Any]:
     import importlib.util
 
     from src.core.hardware_profiler import get_current_hardware_profile
-    from src.core.llm_router import get_gemini_router
+    from src.core.llm_router import get_chat_router, get_gemini_router
     from src.formatting.visual_preview import find_libreoffice
     from src.tools.sandbox_executor import is_docker_available
 
     settings = get_settings()
     router = get_gemini_router()
+    chat_router = get_chat_router()
     hw = get_current_hardware_profile()
     libreoffice_ok = find_libreoffice() is not None
     pymupdf_ok = importlib.util.find_spec("pymupdf") is not None
@@ -185,9 +186,11 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "dry_run_mode": settings.effective_dry_run,
         "llm_provider": router.provider,
+        "chat_llm_provider": chat_router.provider,
         "local_backend": hw.local_backend,
         "gemini_auth_mode": router.auth_mode,
         "active_model_pro": router.resolve_model_name("gemini_pro"),
+        "active_model_chat": chat_router.resolve_model_name(settings.chat_model_tier or "gemini_flash"),
         "active_model_embedding": router.resolve_model_name("gemini_embedding"),
         "hardware_fit": hw.hardware_fit,
         "gpu_name": hw.gpu_name,

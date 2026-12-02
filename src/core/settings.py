@@ -31,6 +31,10 @@ class PlatformSettings(BaseSettings):
 
     # LLM Provider: "auto" (mặc định Gemini) | "gemini" | "ollama" (Local LLM trên RAM/GPU)
     llm_provider: str = Field(default="auto", alias="LLM_PROVIDER")
+    # Hybrid Chat Provider (Phương án A): Cho phép tách riêng nhà cung cấp cho Chat Web/Telegram
+    # ("auto" = theo LLM_PROVIDER | "gemini" = dùng tri thức chung Gemini cho chat tự nhiên | "ollama" = Local)
+    chat_llm_provider: str = Field(default="auto", alias="CHAT_LLM_PROVIDER")
+    chat_model_tier: str = Field(default="gemini_flash", alias="CHAT_MODEL_TIER")
 
     # Gemini API
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
@@ -178,6 +182,17 @@ class PlatformSettings(BaseSettings):
         if raw in ("ollama", "local", "local_ollama", "llama_cpp", "llama-server"):
             return "ollama"
         return "gemini"
+
+    @property
+    def effective_chat_llm_provider(self) -> str:
+        """Trả về provider dành riêng cho hội thoại (Web Chat & Telegram).
+        Nếu `CHAT_LLM_PROVIDER=gemini` nhưng thiếu `GEMINI_API_KEY`, tự động hạ cánh an toàn về `effective_llm_provider`."""
+        raw = (self.chat_llm_provider or "auto").strip().lower()
+        if raw in ("gemini", "cloud", "google"):
+            return "gemini" if self.has_valid_gemini_api_key else self.effective_llm_provider
+        if raw in ("ollama", "local", "local_ollama", "llama_cpp", "llama-server"):
+            return "ollama"
+        return self.effective_llm_provider
 
     @property
     def effective_dry_run(self) -> bool:
