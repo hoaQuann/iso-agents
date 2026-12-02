@@ -27,6 +27,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "conformity_regulation": "Quy định Hợp chuẩn (TCVN) & Hợp quy (QCVN)",
     "training_audit_practice": "Thực hành Đào tạo & Đánh giá nội bộ (ISO 19011)",
     "formatting_tcvn6909_rule": "Quy chuẩn trình bày & TCVN 6909:2001",
+    "vietnam_law_compliance": "Văn bản Pháp luật Việt Nam (Luật / Nghị định / Thông tư)",
     "domain_best_practice": "Kinh nghiệm tư vấn & áp dụng thực tế",
 }
 
@@ -37,6 +38,7 @@ BUCKET_TO_CATEGORY: dict[str, str] = {
     "kb_conformity_regulations": "conformity_regulation",
     "kb_training_audit": "training_audit_practice",
     "kb_formatting_tcvn6909": "formatting_tcvn6909_rule",
+    "kb_vietnam_laws": "vietnam_law_compliance",
 }
 
 BUCKET_LABELS: dict[str, str] = {
@@ -46,6 +48,7 @@ BUCKET_LABELS: dict[str, str] = {
     "kb_training_audit": "Kho 4: Đào tạo Nhận thức & Đánh giá Nội bộ",
     "kb_doc_control_and_ims": "Kho 5: Kiểm soát Tài liệu & Tích hợp IMS/HLS",
     "kb_formatting_tcvn6909": "Kho 6: Quy chuẩn Trình bày & TCVN 6909:2001",
+    "kb_vietnam_laws": "Kho 7: Văn bản Pháp luật Việt Nam (Luật, Nghị định, Thông tư)",
 }
 
 
@@ -66,6 +69,7 @@ class ExtractedKnowledgeCandidate(BaseModel):
         "conformity_regulation",
         "training_audit_practice",
         "formatting_tcvn6909_rule",
+        "vietnam_law_compliance",
         "domain_best_practice",
     ] = "domain_best_practice"
     suggested_bucket: Literal[
@@ -75,6 +79,7 @@ class ExtractedKnowledgeCandidate(BaseModel):
         "kb_training_audit",
         "kb_doc_control_and_ims",
         "kb_formatting_tcvn6909",
+        "kb_vietnam_laws",
     ] = "kb_iso_standards"
     confidence_score: float = Field(default=0.8, ge=0.0, le=1.0)
 
@@ -140,6 +145,7 @@ class KnowledgeStagingStore:
             "đánh giá", "đào tạo", "quy trình", "tích hợp", "ims", "hls", "lược bỏ", "điều khoản",
             "haccp", "6909", "banner", "landscape", "phương thức", "pt5", "pt7", "quy tắc", "lưu ý",
             "ghi nhớ", "tiêu chuẩn", "hồ sơ", "sổ tay", "kiểm soát",
+            "luật", "nghị định", "thông tư", "pháp luật", "nđ-cp", "nghĩa vụ tuân thủ",
         )
         low_all = combined.lower()
         if not any(sig in low_all for sig in domain_signals):

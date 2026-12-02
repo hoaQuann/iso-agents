@@ -37,6 +37,60 @@ def extract_gdrive_folder_id(link_or_id: str) -> str:
     return raw.strip("/")
 
 
+def classify_drive_asset_role(rel_path: str, name: str = "") -> str:
+    """Phân loại vai trò tài nguyên theo Cấu trúc Google Drive 3 Trụ cột:
+    - 'ignored': Thư mục bắt đầu bằng '_' (VD: _HET_HIEU_LUC/) hoặc thư mục đầu ra khách hàng (99_DU_AN_KHACH_HANG_DAU_RA/)
+    - 'vietnam_law': Trụ cột 03 — Văn bản Pháp luật Việt Nam (Luật, Nghị định, Thông tư)
+    - 'standard_methodology': Trụ cột 02 — Tiêu chuẩn gốc & Phương pháp áp dụng ISO/NSCL
+    - 'template': Trụ cột 01 — Tài liệu Mẫu của từng hệ thống/công cụ để thay biến cho khách hàng
+    """
+    norm_path = rel_path.replace("\\", "/").strip("/")
+    segments = [seg.strip() for seg in norm_path.split("/") if seg.strip()]
+    low_path = norm_path.lower()
+    upper_name = (name or (segments[-1] if segments else "")).upper()
+
+    # 1. Quy tắc loại trừ tuyệt đối (không nạp RAG, không chọn làm mẫu)
+    for seg in segments:
+        seg_low = seg.lower()
+        if seg.startswith("_"):
+            return "ignored"
+        if any(
+            skip in seg_low
+            for skip in (
+                "het_hieu_luc",
+                "99_du_an_khach_hang",
+                "du_an_khach_hang_dau_ra",
+                "khach_hang_dau_ra",
+                "archive_cu",
+            )
+        ):
+            return "ignored"
+
+    # 2. Trụ cột 03: Văn bản Pháp luật Việt Nam
+    if any(
+        kw in low_path
+        for kw in ("03_van_ban_phap_luat", "van_ban_phap_luat", "phap_luat_viet_nam", "van_ban_luat")
+    ) or upper_name.startswith(("LUAT_", "ND_", "TT_")):
+        return "vietnam_law"
+
+    # 3. Trụ cột 02: Tiêu chuẩn gốc & Phương pháp áp dụng
+    if any(
+        kw in low_path
+        for kw in (
+            "02_tieu_chuan_va_phuong_phap",
+            "tieu_chuan_iso_goc",
+            "phuong_phap_ap_dung",
+            "phuong_phap_tich_hop",
+            "phuong_phap_cong_cu",
+            "chuan_trinh_bay_tcvn",
+        )
+    ) or upper_name.startswith(("TC_", "PP_")):
+        return "standard_methodology"
+
+    # 4. Trụ cột 01: Tài liệu Mẫu (Templates)
+    return "template"
+
+
 @dataclass
 class DriveTreeNode:
     id: str
@@ -47,6 +101,7 @@ class DriveTreeNode:
     mime_type: str = ""
     extension: str = ""
     size_bytes: int = 0
+    asset_role: str = "template"  # "template" | "standard_methodology" | "vietnam_law" | "ignored"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,6 +113,7 @@ class DriveTreeNode:
             "mime_type": self.mime_type,
             "extension": self.extension,
             "size_bytes": self.size_bytes,
+            "asset_role": self.asset_role,
         }
 
 
@@ -130,6 +186,8 @@ class GoogleDriveTreeService:
                 is_last = idx == len(visible) - 1
                 branch = "└── " if is_last else "├── "
                 rel_path = f"{rel_prefix}/{entry.name}".lstrip("/")
+                role = classify_drive_asset_role(rel_path, entry.name)
+                role_tag = f" [{role}]" if role != "template" else ""
                 if entry.is_dir():
                     nodes.append(
                         DriveTreeNode(
@@ -139,9 +197,10 @@ class GoogleDriveTreeService:
                             path=rel_path,
                             parent_id=f"local::{rel_prefix}" if rel_prefix else "local::ROOT",
                             mime_type="application/vnd.google-apps.folder",
+                            asset_role=role,
                         )
                     )
-                    ascii_lines.append(f"{indent}{branch}{entry.name}/")
+                    ascii_lines.append(f"{indent}{branch}{entry.name}/{role_tag}")
                     _walk(entry, rel_path, depth + 1, indent + ("    " if is_last else "│   "))
                 else:
                     nodes.append(
@@ -153,9 +212,10 @@ class GoogleDriveTreeService:
                             parent_id=f"local::{rel_prefix}" if rel_prefix else "local::ROOT",
                             extension=entry.suffix.lower(),
                             size_bytes=entry.stat().st_size,
+                            asset_role=role,
                         )
                     )
-                    ascii_lines.append(f"{indent}{branch}{entry.name}  (id: local::{rel_path})")
+                    ascii_lines.append(f"{indent}{branch}{entry.name}{role_tag}  (id: local::{rel_path})")
 
         _walk(root_dir, "", 1, "")
         return {
@@ -192,6 +252,8 @@ class GoogleDriveTreeService:
                     name = item["name"]
                     mime = item.get("mimeType", "")
                     rel_path = f"{rel_prefix}/{name}".lstrip("/")
+                    role = classify_drive_asset_role(rel_path, name)
+                    role_tag = f" [{role}]" if role != "template" else ""
                     is_folder = mime == "application/vnd.google-apps.folder"
                     nodes.append(
                         DriveTreeNode(
@@ -203,13 +265,14 @@ class GoogleDriveTreeService:
                             mime_type=mime,
                             extension=Path(name).suffix.lower(),
                             size_bytes=int(item.get("size", 0) or 0),
+                            asset_role=role,
                         )
                     )
                     if is_folder:
-                        ascii_lines.append(f"{indent}{branch}{name}/")
+                        ascii_lines.append(f"{indent}{branch}{name}/{role_tag}")
                         _walk(item["id"], rel_path, depth + 1, indent + ("    " if is_last else "│   "))
                     else:
-                        ascii_lines.append(f"{indent}{branch}{name}  (id: {item['id']})")
+                        ascii_lines.append(f"{indent}{branch}{name}{role_tag}  (id: {item['id']})")
 
             _walk(root_folder_id, "", 1, "")
 
@@ -221,12 +284,25 @@ class GoogleDriveTreeService:
             "nodes": [n.to_dict() for n in nodes],
         }
 
-    def search_tree_nodes(self, nodes: list[dict[str, Any]], keywords: list[str], top_k: int = 5) -> list[dict[str, Any]]:
+    def search_tree_nodes(
+        self,
+        nodes: list[dict[str, Any]],
+        keywords: list[str],
+        top_k: int = 5,
+        *,
+        role_filter: str | None = "template",
+    ) -> list[dict[str, Any]]:
+        """Tìm file phù hợp từ cây Drive. Mặc định role_filter='template' để Drive Navigator CHỈ lấy mẫu, không lấy nhầm file Luật/Tiêu chuẩn gốc."""
         scored: list[tuple[float, dict[str, Any]]] = []
         kw_tokens = [k.lower() for k in keywords if k.strip()]
 
         for node in nodes:
             if node.get("kind") != "file":
+                continue
+            role = node.get("asset_role") or classify_drive_asset_role(str(node.get("path", "")), str(node.get("name", "")))
+            if role == "ignored":
+                continue
+            if role_filter is not None and role != role_filter:
                 continue
             haystack = f"{node.get('path', '')} {node.get('name', '')}".lower()
             score = 0.0

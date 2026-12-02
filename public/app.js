@@ -541,7 +541,7 @@ async function loadKnowledgeTab() {
 
   if (syncSel) {
     syncSel.innerHTML =
-      `<option value="">Tự động phân loại khoa học vào 6 kho (Khuyên dùng)</option>` +
+      `<option value="">Tự động phân loại khoa học vào 7 kho (Khuyên dùng)</option>` +
       entries
         .map(([id, info]) => `<option value="${id}">Ép nạp toàn bộ vào: ${id} — ${escapeHtml(info.name)}</option>`)
         .join("");
@@ -615,6 +615,7 @@ async function loadStagingDigest() {
           ["kb_training_audit", { name: "Kho 4: Đào tạo & Đánh giá nội bộ" }],
           ["kb_doc_control_and_ims", { name: "Kho 5: Kiểm soát TL & Tích hợp IMS" }],
           ["kb_formatting_tcvn6909", { name: "Kho 6: Chuẩn TCVN 6909:2001" }],
+          ["kb_vietnam_laws", { name: "Kho 7: Văn bản Pháp luật Việt Nam" }],
         ];
 
     listEl.innerHTML = digest.items
@@ -661,6 +662,7 @@ async function runSyncDriveToRag() {
 
   try {
     const link = document.getElementById("driveSyncLinkInput").value.trim();
+    const syncScope = document.getElementById("driveSyncScope") ? document.getElementById("driveSyncScope").value : "auto";
     const overrideBucket = document.getElementById("driveSyncBucketOverride").value || null;
     const force = document.getElementById("driveSyncForce").checked;
 
@@ -669,23 +671,24 @@ async function runSyncDriveToRag() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         folder_link_or_id: link,
+        sync_scope: syncScope,
         override_bucket: overrideBucket,
         force_resync: force,
       }),
     });
 
     statusEl.textContent =
-      `Hoàn tất! Đã quét ${res.total_scanned_files} file → Nạp mới/cập nhật: ${res.synced_count} • Bỏ qua (không đổi): ${res.skipped_count} • Lỗi: ${res.failed_count}.`;
+      `Hoàn tất (Chế độ: ${res.effective_scope})! Quét ${res.total_scanned_files} file → Nạp mới/cập nhật: ${res.synced_count} • Bỏ qua (mẫu / hết hiệu lực / không đổi): ${res.skipped_count} • Lỗi: ${res.failed_count}.`;
 
     const rowsHtml = (res.synced_files || [])
       .map(
         (f) =>
-          `<tr><td>${escapeHtml(f.file)}</td><td><span class="pill pill-ok">${escapeHtml(f.bucket)}</span></td><td>${f.chunks_added} chunks</td></tr>`
+          `<tr><td>${escapeHtml(f.file)}</td><td><span class="pill pill-info">${escapeHtml(f.asset_role || "")}</span></td><td><span class="pill pill-ok">${escapeHtml(f.bucket)}</span></td><td>${f.chunks_added} chunks</td></tr>`
       )
       .join("");
     resBox.innerHTML = rowsHtml
-      ? `<table class="data-table"><thead><tr><th>File trên Google Drive</th><th>Kho RAG đã phân loại</th><th>Kết quả nạp</th></tr></thead><tbody>${rowsHtml}</tbody></table>`
-      : `<div class="hint-text">Tất cả các file đều đã đồng bộ sẵn trước đó (không có file thay đổi mới).</div>`;
+      ? `<table class="data-table"><thead><tr><th>File trên Google Drive</th><th>Trụ cột (Role)</th><th>Kho RAG đã phân loại</th><th>Kết quả nạp</th></tr></thead><tbody>${rowsHtml}</tbody></table>`
+      : `<div class="hint-text">Không có file mới cần nạp (các file đã đồng bộ sẵn hoặc thuộc nhóm Mẫu / _HET_HIEU_LUC / 99_DAU_RA).</div>`;
     resBox.classList.remove("hidden");
     await loadKnowledgeTab();
   } catch (err) {

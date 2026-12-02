@@ -288,7 +288,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
           <!-- CARD A: BỘ NHỚ TẠM 7 NGÀY & DUYỆT NẠP TRI THỨC KHOA HỌC -->
           <div class="card" id="stagingReviewCard">
             <div class="sub-box-header">
-              <h3>Bộ Nhớ Tạm 7 Ngày — Bản Tóm Tắt & Duyệt Nạp Tri Thức Khoa Học Vào 6 Kho RAG</h3>
+              <h3>Bộ Nhớ Tạm 7 Ngày — Bản Tóm Tắt & Duyệt Nạp Tri Thức Khoa Học Vào 7 Kho RAG</h3>
               <div class="inline-checks">
                 <button type="button" id="btnRefreshStaging" class="btn btn-secondary btn-sm">Làm mới bản tóm tắt</button>
                 <button type="button" id="btnApproveAllStaging" class="btn btn-secondary btn-sm">Chọn Lưu tất cả</button>
@@ -300,25 +300,33 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             <div id="stagingReviewStatus" class="hint-text"></div>
           </div>
 
-          <!-- CARD B: DÁN LINK GOOGLE DRIVE -> TỰ ĐỒNG BỘ VÀO 6 KHO RAG -->
+          <!-- CARD B: DÁN LINK GOOGLE DRIVE -> TỰ ĐỒNG BỘ VÀO 7 KHO RAG (3 TRỤ CỘT) -->
           <div class="card">
-            <h3>Đồng bộ trực tiếp thư mục Google Drive → 6 Kho Tri Thức RAG (Trên Supabase)</h3>
-            <p class="hint-text">Dán link thư mục Google Drive (đã chia sẻ quyền Viewer cho Service Account) hoặc Folder ID. Hệ thống sẽ đọc sơ đồ cây trước, tự phân loại từng file vào đúng 6 kho RAG và bỏ qua file không đổi.</p>
+            <h3>Đồng bộ trực tiếp thư mục Google Drive (3 Trụ cột) → 7 Kho Tri Thức RAG (Trên Supabase)</h3>
+            <p class="hint-text">Dán link thư mục Google Drive (gồm 3 trụ cột: <code>01_TAI_LIEU_MAU</code>, <code>02_TIEU_CHUAN_VA_PHUONG_PHAP</code>, <code>03_VAN_BAN_PHAP_LUAT_VIET_NAM</code>). Hệ thống tự bỏ qua <code>_HET_HIEU_LUC/</code> & <code>99_DU_AN_KHACH_HANG_DAU_RA/</code> và tự phân loại vào đúng 7 kho RAG.</p>
             <div class="grid-3">
-              <div class="field" style="grid-column: span 2;">
-                <label>Link thư mục Google Drive hoặc Folder ID (bỏ trống = dùng GDRIVE_ROOT_FOLDER_ID mặc định)</label>
+              <div class="field">
+                <label>Link thư mục Google Drive hoặc Folder ID (trống = mặc định)</label>
                 <input id="driveSyncLinkInput" type="text" placeholder="https://drive.google.com/drive/folders/1AbCdEf... hoặc để trống" />
+              </div>
+              <div class="field">
+                <label>Phạm vi 3 Trụ cột khi nạp RAG</label>
+                <select id="driveSyncScope">
+                  <option value="auto" selected>Tự động: Nạp Trụ cột 02 & 03, giữ 01 làm Mẫu (Khuyên dùng)</option>
+                  <option value="standards_and_laws">Chỉ nạp Trụ cột 02 (Tiêu chuẩn/PP) & 03 (Pháp luật VN)</option>
+                  <option value="all_except_ignored">Nạp cả 3 Trụ cột (vẫn chặn _HET_HIEU_LUC & 99_DAU_RA)</option>
+                </select>
               </div>
               <div class="field">
                 <label>Chế độ phân loại kho đích</label>
                 <select id="driveSyncBucketOverride">
-                  <option value="">Tự động phân loại khoa học vào 6 kho (Khuyên dùng)</option>
+                  <option value="">Tự động phân loại khoa học vào 7 kho (Khuyên dùng)</option>
                 </select>
               </div>
             </div>
             <div class="action-bar">
               <label class="check-label"><input id="driveSyncForce" type="checkbox" /> Nạp lại cả file chưa thay đổi (Force re-sync)</label>
-              <button type="button" id="btnSyncDriveToRag" class="btn btn-primary">Đồng bộ cây Google Drive → 6 Kho RAG</button>
+              <button type="button" id="btnSyncDriveToRag" class="btn btn-primary">Đồng bộ cây Google Drive → 7 Kho RAG</button>
             </div>
             <div id="driveSyncStatus" class="hint-text"></div>
             <div id="driveSyncResultBox" class="hidden" style="margin-top: 10px;"></div>

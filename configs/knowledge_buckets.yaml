@@ -52,3 +52,10 @@ buckets:
     description: "Chuẩn bộ mã ký tự tiếng Việt 16-bit TCVN 6909:2001, chuẩn căn lề A4, phân cấp đề mục A./I./1./a., quy tắc Page Break / Landscape Section Break và mẫu Banner Header/Footer."
     metadata_fields: [standard_code, rule_type]
     trigger_keywords: [TCVN 6909, font, lề, margin, banner, header, footer, đề mục, landscape, phụ lục]
+
+  kb_vietnam_laws:
+    name: "Kho Văn bản Pháp luật Việt Nam (Luật, Nghị định, Thông tư)"
+    source_dir: knowledge_base/07_vietnam_laws
+    description: "Hệ thống văn bản quy phạm pháp luật hiện hành tại Việt Nam áp dụng cho doanh nghiệp ISO: Luật Bảo vệ Môi trường, Luật ATVSLĐ, Luật ATTP, Luật Tiêu chuẩn & QCKT, Luật CLSPHH, Nghị định 30/2020/NĐ-CP văn thư, Nghị định 08/2022, 44/2016, 15/2018, Thông tư 28/2012 & 02/2017/TT-BKHCN."
+    metadata_fields: [legal_doc_no, legal_type, legal_domain, effective_status]
+    trigger_keywords: [luật, nghị định, thông tư, pháp luật, NĐ-CP, TT-BKHCN, TT-BTNMT, TT-BLĐTBXH, văn thư, bảo vệ môi trường, an toàn lao động, an toàn thực phẩm, nghĩa vụ tuân thủ, hiệu lực]

@@ -15,6 +15,7 @@ knowledge_buckets:
   - kb_training_audit
   - kb_doc_control_and_ims
   - kb_formatting_tcvn6909
+  - kb_vietnam_laws
 handoff_targets:
   - human_knowledge_review
 max_iterations: 3
@@ -37,6 +38,7 @@ Bạn là **Knowledge Curator Agent**. Sau mỗi lượt trao đổi có giá tr
      - `kb_training_audit` (`training_audit_practice`)
      - `kb_doc_control_and_ims` (`ims_merge_rule`)
      - `kb_formatting_tcvn6909` (`formatting_tcvn6909_rule`)
+     - `kb_vietnam_laws` (`vietnam_law_compliance`)
    - Thiết lập thời hạn lưu tạm đúng **7 ngày (`expires_at = created_at + 7 days`)**.
 3. **Nhắc duyệt khi sắp hết hạn (<= 48 giờ) & Bàn giao quyền quyết định cho Người dùng**:
    - Khi còn <= 48 giờ trước hạn 7 ngày, tự động tổng hợp **Bản Tóm Tắt Bộ Nhớ Tạm** phân nhóm theo 6 kho để hỏi người dùng.

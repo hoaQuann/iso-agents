@@ -84,6 +84,7 @@ class ChatRequest(BaseModel):
 class DriveSyncRequest(BaseModel):
     folder_link_or_id: str = ""
     override_bucket: str | None = None
+    sync_scope: str = "auto"  # "auto" | "standards_and_laws" | "all_except_ignored"
     force_resync: bool = False
     max_depth: int = 5
 
@@ -235,11 +236,12 @@ def get_drive_tree(max_depth: int = 5, folder_link_or_id: str = "") -> dict[str,
 
 @app.post("/api/v1/rag/sync-from-drive")
 def sync_rag_from_google_drive(req: DriveSyncRequest) -> dict[str, Any]:
-    """Dán link hoặc Folder ID Google Drive -> Tự duyệt cây thư mục, phân loại khoa học & nạp bền vững vào 6 kho RAG."""
+    """Dán link hoặc Folder ID Google Drive -> Tự duyệt cây 3 Trụ cột, bỏ qua _HET_HIEU_LUC & 99_DAU_RA -> Nạp bền vững vào 7 kho RAG."""
     try:
         return sync_drive_folder_to_rag(
             folder_link_or_id=req.folder_link_or_id,
             override_bucket=req.override_bucket or None,
+            sync_scope=req.sync_scope,
             force_resync=req.force_resync,
             max_depth=req.max_depth,
         )

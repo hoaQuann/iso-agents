@@ -197,18 +197,18 @@ def test_twelve_markdown_skills_registry() -> None:
 def test_partitioned_rag_multi_bucket_routing(tmp_path: Path) -> None:
     db_file = tmp_path / "rag_test.db"
     counts = ingest_all_knowledge_buckets(db_path=db_file, clear_existing=True)
-    assert len(counts) == 6
+    assert len(counts) == 7
     assert all(c > 0 for c in counts.values())
 
     rag = PartitionedAgenticRAG(db_path=db_file)
     hits_ims = rag.multi_bucket_search(
-        "tích hợp IMS lược bỏ trùng lặp điều khoản 7.5 và hợp quy PT5",
-        buckets=["kb_doc_control_and_ims", "kb_conformity_regulations"],
+        "tích hợp IMS lược bỏ trùng lặp điều khoản 7.5 và Luật Bảo vệ Môi trường 72/2020",
+        buckets=["kb_doc_control_and_ims", "kb_vietnam_laws"],
         top_k_per_bucket=2,
     )
     returned_buckets = {h.bucket for h in hits_ims}
     assert "kb_doc_control_and_ims" in returned_buckets
-    assert "kb_conformity_regulations" in returned_buckets
+    assert "kb_vietnam_laws" in returned_buckets
 
 
 def _write_minimal_pdf(output_path: Path, lines: list[str]) -> None:
@@ -381,7 +381,7 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
     assert client.delete(f"/api/v1/conversations/{sid}").status_code == 200
 
 
-def test_drive_link_extract_and_sync_to_six_rag_buckets(tmp_path: Path) -> None:
+def test_drive_link_extract_and_sync_to_seven_rag_buckets_three_pillars(tmp_path: Path) -> None:
     from src.knowledge.db_adapter import DualDatabaseAdapter
     from src.knowledge.ingestion import sync_drive_folder_to_rag
     from src.tools.drive_tree_tools import extract_gdrive_folder_id
@@ -391,18 +391,37 @@ def test_drive_link_extract_and_sync_to_six_rag_buckets(tmp_path: Path) -> None:
     assert extract_gdrive_folder_id("https://drive.google.com/drive/u/0/folders/1XyZ9876543210abcd") == "1XyZ9876543210abcd"
     assert extract_gdrive_folder_id("https://drive.google.com/open?id=1OpenLinkId1234567") == "1OpenLinkId1234567"
 
-    # 2. Đồng bộ cây mẫu vào DB mới -> kiểm tra phân loại vào nhiều kho & chống nạp trùng ở lần chạy 2
-    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "drive_sync.db")
-    first = sync_drive_folder_to_rag("", db=db)
-    assert first["synced_count"] >= 6
-    assert len(first["chunks_per_bucket"]) >= 4
-    assert "kb_conformity_regulations" in first["chunks_per_bucket"]
-    assert "kb_productivity_tools" in first["chunks_per_bucket"]
-    assert "kb_training_audit" in first["chunks_per_bucket"]
+    # 2. Kiểm tra Drive Navigator khóa chặt role_filter='template': KHÔNG trả về file Luật/PP/_HET_HIEU_LUC/99_DAU_RA
+    drive = DriveMCPClient()
+    tree = drive.get_directory_tree(max_depth=5)
+    law_attempt = drive.search_tree_nodes(tree["nodes"], keywords=["LUAT", "Moi_Truong", "HIRA", "Khach_Hang_Cu"], top_k=10)
+    assert all(n["asset_role"] == "template" for n in law_attempt)
 
-    second = sync_drive_folder_to_rag("", db=db)
-    assert second["synced_count"] == 0
-    assert second["skipped_count"] == first["total_scanned_files"]
+    # 3. Chế độ mặc định sync_scope='auto' (khi cây có Trụ cột 02/03 -> CHỈ nạp 02 & 03 vào RAG, giữ 01 làm Mẫu & chặn _HET_HIEU_LUC/99_DAU_RA)
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "drive_sync_3p.db")
+    auto_res = sync_drive_folder_to_rag("", sync_scope="auto", db=db)
+    assert auto_res["effective_scope"] == "standards_and_laws"
+    assert "kb_vietnam_laws" in auto_res["chunks_per_bucket"]
+    assert "kb_iso_standards" in auto_res["chunks_per_bucket"]
+    synced_paths = [f["file"] for f in auto_res["synced_files"]]
+    assert any("LUAT_72-2020" in p for p in synced_paths)
+    assert any("PP_ISO45001" in p for p in synced_paths)
+    assert not any("_HET_HIEU_LUC" in p for p in synced_paths)
+    assert not any("99_DU_AN_KHACH_HANG_DAU_RA" in p for p in synced_paths)
+    assert not any("ST-IMS-01" in p for p in synced_paths)  # Trụ cột 01 Mẫu không bị trộn vào RAG
+
+    # 4. Chế độ 'all_except_ignored' nạp cả file Mẫu nhưng VẪN chặn tuyệt đối _HET_HIEU_LUC & 99_DU_AN_KHACH_HANG_DAU_RA
+    all_res = sync_drive_folder_to_rag("", sync_scope="all_except_ignored", db=db)
+    assert "kb_conformity_regulations" in all_res["chunks_per_bucket"]
+    assert "kb_productivity_tools" in all_res["chunks_per_bucket"]
+    assert "kb_training_audit" in all_res["chunks_per_bucket"]
+    all_synced_paths = [f["file"] for f in all_res["synced_files"]]
+    assert not any("_HET_HIEU_LUC" in p for p in all_synced_paths)
+    assert not any("99_DU_AN_KHACH_HANG_DAU_RA" in p for p in all_synced_paths)
+
+    # 5. Chạy lại lần nữa -> bỏ qua 100% file không đổi nhờ SHA-256
+    repeat = sync_drive_folder_to_rag("", sync_scope="all_except_ignored", db=db)
+    assert repeat["synced_count"] == 0
 
 
 def test_seven_day_knowledge_staging_expiry_digest_and_review(tmp_path: Path) -> None:

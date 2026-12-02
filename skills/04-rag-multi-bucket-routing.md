@@ -18,6 +18,7 @@ knowledge_buckets:
   - kb_training_audit
   - kb_doc_control_and_ims
   - kb_formatting_tcvn6909
+  - kb_vietnam_laws
 handoff_targets:
   - specialist_agents
 max_iterations: 5
@@ -37,7 +38,8 @@ max_iterations: 5
 | Triển khai 5S, Kaizen, Lean, KPI, MFCA, TPM | `kb_productivity_tools` + `kb_doc_control_and_ims` | `tool_name` |
 | Chứng nhận / Công bố Hợp chuẩn, Hợp quy | `kb_conformity_regulations` + `kb_iso_standards` (nếu PT5 yêu cầu HTQLCL) | `regulation_type`, `standard_code`, `assessment_method` |
 | Đào tạo nhận thức / Đánh giá nội bộ | `kb_training_audit` + `kb_iso_standards` (lấy đúng yêu cầu chuẩn đang đào tạo) | `training_type`, `target_standard` |
-| Kiểm tra trình bày, mã ký tự, lề, đề mục | `kb_formatting_tcvn6909` | `rule_type` |
+| Kiểm tra trình bày, mã ký tự, lề, đề mục | `kb_formatting_tcvn6909` + `kb_vietnam_laws` (NĐ 30/2020/NĐ-CP) | `rule_type`, `legal_domain` |
+| Nghĩa vụ tuân thủ pháp luật VN (BVMT, ATVSLĐ, ATTP, PCCC, Văn thư, Công bố HC/HQ) | `kb_vietnam_laws` + kho tiêu chuẩn tương ứng | `legal_domain`, `effective_status` |
 
 ## 3. Luồng Agentic RAG 4 Bước Bắt Buộc
 1. **Query Rewrite (Viết lại truy vấn)**: Chuyển yêu cầu chung chung thành 2–3 truy vấn kỹ thuật chính xác có mã điều khoản/từ khóa nghiệp vụ (VD: `"kiểm soát thông tin dạng văn bản ISO 9001:2015 điều khoản 7.5"`, `"quản lý hồ sơ môi trường ISO 14001:2015 điều khoản 7.5"`).

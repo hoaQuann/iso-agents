@@ -81,7 +81,7 @@ def build_deterministic_master_plan(profile: CompanyProfile) -> MasterDocumentPl
                     owner_specialist="specialist_iso",
                     action="MERGE" if is_ims else "TAILOR",
                     standards_covered=systems,
-                    rag_buckets=["kb_iso_standards", "kb_doc_control_and_ims"],
+                    rag_buckets=["kb_iso_standards", "kb_doc_control_and_ims", "kb_vietnam_laws"],
                     applicable_fields=_applicable_fields_for("ims_manual"),
                     drive_folder_hint="01_He_Thong_IMS",
                     rationale="Tài liệu cấp 1 tích hợp chính sách, cơ cấu tổ chức, phạm vi, lưu đồ sản xuất và tương tác quá trình.",
@@ -175,7 +175,7 @@ def build_deterministic_master_plan(profile: CompanyProfile) -> MasterDocumentPl
         for idx, item in enumerate(conformities, start=1):
             prefix = "HQ" if "QCVN" in item.standard_code.upper() or "Hợp quy" in item.conformity_type.value else "HC"
             code = f"{prefix}-{_slug_code(item.standard_code)}-{idx:02d}"
-            rag_list = ["kb_conformity_regulations"]
+            rag_list = ["kb_conformity_regulations", "kb_vietnam_laws"]
             if "PT5" in item.assessment_method.upper() or "5" in item.assessment_method:
                 rag_list.append("kb_iso_standards")
             docs.append(

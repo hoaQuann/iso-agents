@@ -16,8 +16,15 @@ class DriveMCPClient:
     def get_directory_tree(self, max_depth: int = 5, *, folder_id_override: str = "") -> dict[str, Any]:
         return self._service.get_directory_tree(max_depth=max_depth, folder_id_override=folder_id_override)
 
-    def search_tree_nodes(self, nodes: list[dict[str, Any]], keywords: list[str], top_k: int = 5) -> list[dict[str, Any]]:
-        return self._service.search_tree_nodes(nodes, keywords=keywords, top_k=top_k)
+    def search_tree_nodes(
+        self,
+        nodes: list[dict[str, Any]],
+        keywords: list[str],
+        top_k: int = 5,
+        *,
+        role_filter: str | None = "template",
+    ) -> list[dict[str, Any]]:
+        return self._service.search_tree_nodes(nodes, keywords=keywords, top_k=top_k, role_filter=role_filter)
 
     def download_file_to_local(self, file_id: str) -> Any:
         return self._service.download_file_to_local(file_id)
