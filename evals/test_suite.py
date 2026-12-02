@@ -12,6 +12,8 @@ os.environ["ISO_AGENT_DRY_RUN"] = "true"
 os.environ["GDRIVE_AUTH_MODE"] = "local"
 os.environ["GDRIVE_ROOT_FOLDER_ID"] = ""
 os.environ["ACCESS_PASSWORD"] = ""
+os.environ["ENABLE_GATEWAY"] = "false"
+os.environ["SANDBOX_PREFER_DOCKER"] = "false"
 os.environ["DATABASE_URL"] = ""
 os.environ["POSTGRES_URL"] = ""
 
@@ -187,11 +189,11 @@ def test_tcvn6909_docx_engine_layout_numbering_landscape_and_banners(tmp_path: P
     assert body_p.paragraph_format.line_spacing_rule == WD_LINE_SPACING.SINGLE
 
 
-def test_fourteen_markdown_skills_registry() -> None:
+def test_sixteen_markdown_skills_registry() -> None:
     registry = SkillRegistry()
     all_skills = registry.list_all()
-    assert len(all_skills) == 14
-    for idx in range(1, 15):
+    assert len(all_skills) == 16
+    for idx in range(1, 17):
         sk = registry.get(f"SK-{idx:02d}")
         assert sk.instructions_md.strip()
         assert sk.owner_agent
@@ -325,9 +327,9 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
 
     card = client.get("/.well-known/agent.json").json()
     assert card["name"] == "ISO Agent Platform"
-    assert len(card["skills"]) == 14
+    assert len(card["skills"]) == 16
 
-    assert len(client.get("/api/v1/skills").json()) == 14
+    assert len(client.get("/api/v1/skills").json()) == 16
     assert client.get("/api/v1/drive/tree").json()["total_nodes"] > 0
 
     # 1. Tạo phiên trò chuyện bền vững & kiểm chứng trí nhớ hội thoại nhiều lượt
@@ -756,6 +758,475 @@ def test_agent9_sk14_modality_detection_and_hybrid_ollama_to_gemini_routing(
         monkeypatch.setenv("LLM_PROVIDER", "gemini")
         monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
         reset_gemini_router()
+
+
+def test_v3_bounded_hot_memory_fts5_tenant_isolation_and_lineage(tmp_path: Path) -> None:
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+    from src.knowledge.session_compressor import (
+        MAX_PROJECT_RULES_CHARS,
+        MAX_USER_PREFERENCES_CHARS,
+        build_bounded_hot_memory,
+        maybe_compress_session_lineage,
+    )
+
+    # 1. Bounded Hot Memory: vượt trần 2.000 / 1.200 ký tự phải tự động hợp nhất gọn vào đúng trần cứng
+    huge_rules = [f"Quy tắc kiểm soát dự án số {i}: luôn tuân thủ chuẩn ISO 9001:2015 và TCVN 6909:2001 cho nhà xưởng khu công nghiệp." for i in range(40)]
+    huge_prefs = [f"Ưu tiên người dùng số {i}: trình bày ngắn gọn, đánh số A. I. 1. a. rõ ràng cho ban giám đốc." for i in range(30)]
+    hot = build_bounded_hot_memory(project_rules=huge_rules, user_preferences=huge_prefs)
+    assert hot["project_rules_consolidated"] is True
+    assert hot["user_preferences_consolidated"] is True
+    assert len(hot["project_rules_block"]) <= MAX_PROJECT_RULES_CHARS
+    assert len(hot["user_preferences_block"]) <= MAX_USER_PREFERENCES_CHARS
+
+    # 2. Cold Session Archive FTS5 + Cô lập đa khách hàng (Tenant Isolation)
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "v3_fts5.db")
+    store = PersistentWebMemoryStore(adapter=db)
+    store.create_session(session_id="SES-A1", title="Khách A Phiên 1", company_name="Công ty Alpha", tax_code="MST-ALPHA")
+    store.create_session(session_id="SES-B1", title="Khách B Phiên 1", company_name="Công ty Beta", tax_code="MST-BETA")
+
+    store.append_message(
+        "SES-A1",
+        role="user",
+        content="Nhà máy Alpha cần tích hợp quy chuẩn QCVN 16 cho dây chuyền thép tiền chế tại Bắc Ninh.",
+        client_key="MST-ALPHA",
+    )
+    store.append_message(
+        "SES-B1",
+        role="user",
+        content="Nhà máy Beta sản xuất thực phẩm đông lạnh theo ISO 22000 tại Cần Thơ (tuyệt mật).",
+        client_key="MST-BETA",
+    )
+
+    # Tìm đúng của khách A (kể cả gõ không dấu) và TUYỆT ĐỐI không rò rỉ dữ liệu khách B
+    hits_a = store.search_past_sessions("QCVN 16 Bac Ninh", client_key="MST-ALPHA", limit=5)
+    assert len(hits_a) == 1
+    assert hits_a[0]["session_id"] == "SES-A1"
+
+    cross_attempt = store.search_past_sessions("ISO 22000 Can Tho", client_key="MST-ALPHA", limit=5)
+    assert cross_attempt == []
+
+    # 3. Session Lineage Compression: chuỗi tóm tắt phải gắn đúng parent_summary_id
+    for idx in range(1, 15):
+        store.append_message(
+            "SES-A1",
+            role="user" if idx % 2 else "assistant",
+            content=f"Lượt trao đổi chi tiết số {idx}: " + ("Nội dung phân tích điều khoản ISO 9001 & 14001. " * 12),
+            client_key="MST-ALPHA",
+        )
+    msgs_1 = store.get_messages("SES-A1", limit=50)
+    lin_1 = maybe_compress_session_lineage(
+        session_id="SES-A1",
+        client_key="MST-ALPHA",
+        messages=msgs_1,
+        store=store,
+        max_history_chars=1500,
+        keep_recent_turns=4,
+    )
+    assert lin_1["compressed_now"] is True
+    assert lin_1["latest_summary_id"].startswith("SUM-")
+    assert lin_1["parent_summary_id"] == ""
+    assert len(lin_1["recent_messages"]) == 4
+
+    # Thêm tiếp lượt mới để kích hoạt vòng nén phả hệ thứ 2 -> parent_summary_id phải trỏ về bản tóm tắt thứ 1
+    for idx in range(15, 25):
+        store.append_message(
+            "SES-A1",
+            role="user" if idx % 2 else "assistant",
+            content=f"Lượt bổ sung số {idx}: " + ("Cập nhật danh mục hồ sơ hợp quy phương thức 5 PT5. " * 12),
+            client_key="MST-ALPHA",
+        )
+    msgs_2 = store.get_messages("SES-A1", limit=60)
+    lin_2 = maybe_compress_session_lineage(
+        session_id="SES-A1",
+        client_key="MST-ALPHA",
+        messages=msgs_2,
+        store=store,
+        max_history_chars=1500,
+        keep_recent_turns=4,
+    )
+    assert lin_2["compressed_now"] is True
+    assert lin_2["parent_summary_id"] == lin_1["latest_summary_id"]
+
+
+def test_v3_hardware_profiler_and_llama_cpp_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from src.core.hardware_profiler import evaluate_hardware_profile
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+
+    # 1. Mock GPU 4 GB (GTX 1650 + 16 GB RAM) chạy qwen2.5:7b -> YELLOW, ctx=4096, sequential=True
+    p_4g = evaluate_hardware_profile(
+        provider="ollama",
+        dry_run=False,
+        model_name="qwen2.5:7b",
+        configured_num_ctx=4096,
+        keep_alive="15m",
+        nvidia_smi_output="NVIDIA GeForce GTX 1650, 4096, 3900",
+        ram_override_mb=(16384, 10000),
+    )
+    assert p_4g.hardware_fit == "yellow"
+    assert p_4g.effective_num_ctx == 4096
+    assert p_4g.sequential_subagents_recommended is True
+    assert p_4g.idle_unload_minutes == 15
+
+    # 2. Mock GPU 8 GB chạy qwen2.5:7b -> GREEN, tự nới ctx >= 8192
+    p_8g = evaluate_hardware_profile(
+        provider="ollama",
+        dry_run=False,
+        model_name="qwen2.5:7b",
+        configured_num_ctx=4096,
+        nvidia_smi_output="NVIDIA GeForce RTX 4060, 8192, 7600",
+        ram_override_mb=(16384, 10000),
+    )
+    assert p_8g.hardware_fit == "green"
+    assert p_8g.effective_num_ctx >= 8192
+
+    # 3. Mock GPU 24 GB -> GREEN, tự nới ctx = 16384
+    p_24g = evaluate_hardware_profile(
+        provider="ollama",
+        dry_run=False,
+        model_name="qwen2.5:7b",
+        configured_num_ctx=4096,
+        nvidia_smi_output="NVIDIA GeForce RTX 4090, 24576, 23000",
+        ram_override_mb=(65536, 48000),
+    )
+    assert p_24g.hardware_fit == "green"
+    assert p_24g.effective_num_ctx == 16384
+
+    # 4. Mock thiếu VRAM & RAM -> RED, hạ ctx xuống 2048
+    p_red = evaluate_hardware_profile(
+        provider="ollama",
+        dry_run=False,
+        model_name="qwen2.5:14b",
+        configured_num_ctx=4096,
+        nvidia_smi_output="",
+        ram_override_mb=(4096, 1500),
+    )
+    assert p_red.hardware_fit == "red"
+    assert p_red.effective_num_ctx == 2048
+
+    # 5. Môi trường Cloud / Dry-Run -> cloud_managed tức thì
+    p_cloud = evaluate_hardware_profile(provider="gemini", dry_run=True)
+    assert p_cloud.hardware_fit == "cloud_managed"
+
+    # 6. Kiểm chứng backend tùy chọn LOCAL_BACKEND=llama_cpp (OpenAI-compatible)
+    class _DummyResp:
+        def __init__(self, payload: dict) -> None:
+            self._p = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return self._p
+
+    class _FakeLlamaServerClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, url: str, json: dict) -> _DummyResp:
+            if url.endswith("/v1/embeddings"):
+                return _DummyResp({"data": [{"embedding": [0.1, 0.2, 0.3]} for _ in json["input"]]})
+            assert url.endswith("/v1/chat/completions")
+            return _DummyResp(
+                {
+                    "choices": [{"message": {"content": "Phản hồi từ llama-server cục bộ."}}],
+                    "usage": {"total_tokens": 42},
+                }
+            )
+
+    monkeypatch.setattr(httpx, "Client", _FakeLlamaServerClient)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("LOCAL_BACKEND", "llama_cpp")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    reset_gemini_router()
+    try:
+        r = GeminiRouter()
+        assert r.is_llama_cpp is True
+        assert r.auth_mode == "llama_cpp_local"
+        assert "llama-server" in r.generate_text("Xin chào", tier="gemini_pro")
+        assert len(r.embed_texts(["ISO 9001"])[0]) == 3
+    finally:
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        monkeypatch.setenv("LOCAL_BACKEND", "ollama")
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        reset_gemini_router()
+
+
+def test_v3_safe_skill_evolution_staging_backup_and_frontmatter_lock(tmp_path: Path) -> None:
+    import shutil
+
+    from src.agents.skill_reflector import reflect_on_qa_recovery
+    from src.core.settings import PROJECT_ROOT
+    from src.core.skill_loader import _frontmatter_sha256, apply_skill_patch_safely, validate_skill_file
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+
+    tmp_skills = tmp_path / "skills"
+    tmp_skills.mkdir(parents=True, exist_ok=True)
+    src_sk05 = PROJECT_ROOT / "skills" / "05-iso-document-tailoring.md"
+    dst_sk05 = tmp_skills / src_sk05.name
+    shutil.copy2(src_sk05, dst_sk05)
+    original_content = dst_sk05.read_text(encoding="utf-8")
+    original_fm_hash = _frontmatter_sha256(original_content)
+
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "v3_skill_evo.db")
+    staging = KnowledgeStagingStore(adapter=db)
+
+    # 1. Không chạy nếu retry_count == 0 (chỉ học khi đã từng lỗi và tự sửa đạt!)
+    no_patch = reflect_on_qa_recovery(
+        session_id="SES-EVO",
+        task_id="ISO-EVO-1",
+        retry_count=0,
+        qa_passed_all=True,
+        prior_error_messages=["Lỗi giả định"],
+        staging_store=staging,
+    )
+    assert no_patch is None
+
+    # 2. Giả lập QA fail vòng 1 (sót tên DN mẫu cũ) -> sửa đạt ở vòng 2 -> đẩy vào Staging (entry_type='skill_patch')
+    staged = reflect_on_qa_recovery(
+        session_id="SES-EVO",
+        task_id="ISO-EVO-1",
+        retry_count=1,
+        qa_passed_all=True,
+        prior_error_messages=["[ST-IMS-01] Phát hiện rò rỉ tên doanh nghiệp mẫu cũ 'CÔNG TY MẪU ABC' trong bảng phụ lục."],
+        default_target_skill_id="SK-05",
+        staging_store=staging,
+    )
+    assert staged is not None
+    assert staged["entry_type"] == "skill_patch"
+    assert staged["target_skill_id"] == "SK-05"
+    # Tuyệt đối chưa tự ghi đè file Skill trước khi con người duyệt!
+    assert dst_sk05.read_text(encoding="utf-8") == original_content
+
+    # 3. Con người duyệt bản vá -> tự backup vào skills/_history/, vá thân Markdown & giữ nguyên 100% SHA-256 Frontmatter
+    rev = staging.review_candidates(
+        [{"candidate_id": staged["candidate_id"], "decision": "approve"}],
+        skills_dir=tmp_skills,
+    )
+    assert rev["approved_count"] == 1
+    assert rev["skill_patches_applied"] == 1
+    backups = list((tmp_skills / "_history").glob("05-iso-document-tailoring_*.md"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == original_content
+
+    patched_content = dst_sk05.read_text(encoding="utf-8")
+    assert "Skill Patch" in patched_content
+    assert _frontmatter_sha256(patched_content) == original_fm_hash
+    assert validate_skill_file(dst_sk05).skill_id == "SK-05"
+
+    # 4. Chặn đứng 100% bản vá cố sửa allowed_tools / YAML Frontmatter (No Privilege Escalation)
+    with pytest.raises(ValueError, match="No Privilege Escalation|YAML Frontmatter"):
+        apply_skill_patch_safely(
+            skill_id="SK-05",
+            proposed_section="Negative Constraints",
+            markdown_addition="allowed_tools:\n  - delete_all_databases",
+            skills_dir=tmp_skills,
+        )
+
+
+def test_v3_bounded_dynamic_subagents_max3_budget_guard_and_gpu_sequential(tmp_path: Path) -> None:
+    from src.agents.sub_agent_runner import (
+        MAX_SUBAGENTS,
+        execute_single_subagent,
+        plan_bounded_subtasks,
+        run_research_aggregator_node,
+        run_sequential_bounded_research_node,
+        should_run_sequential_for_hardware,
+    )
+    from src.core.hardware_profiler import evaluate_hardware_profile
+    from src.core.llm_router import GeminiRouter
+    from src.core.state import SubTaskSpec
+
+    profile = _sample_complex_profile()
+
+    # 1. Boss đề xuất 5 nhánh con -> tự cắt cứng tối đa 3 nhánh (MAX_SUBAGENTS = 3)
+    five_candidates = [
+        SubTaskSpec(sub_task_id=f"SUB-{i}", topic=f"Chủ đề {i}", query=f"ISO 9001 mục {i}", allowed_buckets=["kb_iso_standards"])
+        for i in range(1, 6)
+    ]
+    bounded = plan_bounded_subtasks(profile, candidate_subtasks=five_candidates)
+    assert len(bounded) == MAX_SUBAGENTS == 3
+
+    # 2. Chế độ Sequential tự bật trên GPU 4 GB (YELLOW) và tắt trên Cloud
+    hw_4g = evaluate_hardware_profile(
+        provider="ollama",
+        dry_run=False,
+        model_name="qwen2.5:7b",
+        nvidia_smi_output="NVIDIA GeForce GTX 1650, 4096, 3900",
+        ram_override_mb=(16384, 10000),
+    )
+    hw_cloud = evaluate_hardware_profile(provider="gemini", dry_run=False)
+    assert should_run_sequential_for_hardware(hw_profile=hw_4g) is True
+    assert should_run_sequential_for_hardware(hw_profile=hw_cloud) is False
+
+    # 3. Chạy thực tế Sequential Bounded trên RAG cục bộ
+    db_file = tmp_path / "subagent_rag.db"
+    ingest_all_knowledge_buckets(db_path=db_file, clear_existing=True)
+    rag = PartitionedAgenticRAG(db_path=db_file)
+
+    seq_res = run_sequential_bounded_research_node(
+        {"task_id": "T-SUB", "company_profile": profile, "sub_tasks": plan_bounded_subtasks(profile)},  # type: ignore[arg-type]
+        rag=rag,
+    )
+    findings = seq_res["sub_agent_findings"]
+    assert 2 <= len(findings) <= 3
+    assert all(f.execution_mode == "sequential_bounded" for f in findings)
+    agg = run_research_aggregator_node({"task_id": "T-SUB", "sub_agent_findings": findings})  # type: ignore[arg-type]
+    assert "### [SUB-" in agg["research_brief_vi"]
+
+    # 4. Giả lập ngân sách Token cạn còn dưới 25% -> dừng sớm an toàn
+    low_budget_router = GeminiRouter()
+    low_budget_router.total_tokens_used = int(low_budget_router.max_budget_tokens * 0.80)
+    aborted = execute_single_subagent(bounded[0], rag=rag, router=low_budget_router)
+    assert aborted.aborted_due_to_budget is True
+    assert aborted.execution_mode == "skipped_budget"
+
+
+def test_v3_sandbox_hardening_blocks_attacks_and_runs_valid_analysis() -> None:
+    from src.tools.sandbox_executor import MAX_SANDBOX_OUTPUT_CHARS, run_sandboxed_analysis
+
+    # 1. Chặn tuyệt đối các payload tấn công hệ thống & thoát sandbox
+    malicious_payloads = [
+        "import os\nos.system('echo hacked')",
+        "print(open('.env').read())",
+        "__import__('subprocess').run(['cmd'])",
+        "x = ().__class__.__bases__[0].__subclasses__()",
+        "from pathlib import Path\nprint(Path('.env').read_text())",
+    ]
+    for payload in malicious_payloads:
+        res = run_sandboxed_analysis(payload, prefer_docker=False, timeout_seconds=3.0)
+        assert res.success is False
+        assert res.mode == "blocked_security"
+        assert res.blocked_reason
+
+    # 2. Chặn và ngắt cứng vòng lặp vô tận đúng timeout
+    loop_res = run_sandboxed_analysis("while True:\n    pass", prefer_docker=False, timeout_seconds=1.2)
+    assert loop_res.success is False
+    assert loop_res.timed_out is True
+
+    # 3. Thực thi mã phân tích bảng dữ liệu CSV/JSON hợp lệ & trả JSON sạch
+    valid_code = """
+import csv, io, json, statistics
+rows = list(csv.DictReader(io.StringIO(INPUT_DATA['csv_text'])))
+scores = [float(r['score']) for r in rows]
+out = {'count': len(rows), 'total': sum(scores), 'avg': round(statistics.mean(scores), 2)}
+print(json.dumps(out, ensure_ascii=False))
+"""
+    ok_res = run_sandboxed_analysis(
+        valid_code,
+        input_data={"csv_text": "dept,score\nQA,92\nSX,88\nKho,90\n"},
+        prefer_docker=False,
+        timeout_seconds=5.0,
+    )
+    assert ok_res.success is True
+    assert ok_res.mode == "subprocess_ast"
+    assert ok_res.parsed_json == {"count": 3, "total": 270.0, "avg": 90.0}
+
+    # 4. Cắt ngắn stdout vượt 8.000 ký tự để không nổ cửa sổ ngữ cảnh
+    spam_res = run_sandboxed_analysis("print('A' * 12000)", prefer_docker=False, timeout_seconds=3.0)
+    assert spam_res.success is True
+    assert spam_res.truncated is True
+    assert len(spam_res.stdout) <= MAX_SANDBOX_OUTPUT_CHARS + 60
+
+
+def test_v3_gateway_fail_closed_allowlist_hmac_and_cron_digest(tmp_path: Path) -> None:
+    import asyncio
+    from datetime import datetime, timedelta
+
+    from api.gateways.base_gateway import (
+        BaseMessagingGateway,
+        GatewayRuntimeConfig,
+        ensure_gateway_allowed_users,
+        sign_callback_payload,
+        verify_callback_payload,
+    )
+    from api.scheduler import run_daily_staging_digest_once
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+
+    # 1. Fail-Closed: từ chối khởi động nếu GATEWAY_ALLOWED_USER_IDS trống
+    with pytest.raises(RuntimeError, match="FAIL-CLOSED"):
+        ensure_gateway_allowed_users("   ")
+
+    # 2. Ký số HMAC-SHA256 gọn <= 64 bytes (chuẩn Telegram), chống giả mạo & chống hết hạn
+    secret = "super-secret-hmac-key-2026"
+    tok = sign_callback_payload("s", "STG-12345678", "ok", secret=secret, ttl_seconds=3600, now_ts=1_700_000_000)
+    assert len(tok.encode("utf-8")) <= 64
+
+    ok, parsed, err = verify_callback_payload(tok, secret=secret, now_ts=1_700_000_100)
+    assert ok is True and err == ""
+    assert parsed["entity_id"] == "STG-12345678" and parsed["action"] == "ok"
+
+    # Giả mạo chữ ký -> bị chặn
+    bad_tok = tok[:-1] + ("0" if tok[-1] != "0" else "1")
+    ok_bad, _, err_bad = verify_callback_payload(bad_tok, secret=secret, now_ts=1_700_000_100)
+    assert ok_bad is False and "HMAC" in err_bad
+
+    # Hết hạn -> bị chặn
+    ok_exp, _, err_exp = verify_callback_payload(tok, secret=secret, now_ts=1_700_009_999)
+    assert ok_exp is False and "hết hạn" in err_exp
+
+    # 3. Kiểm chứng Gateway Allowlist + duyệt Staging qua nút HMAC + Voice-to-Action + Cron 48h
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "v3_gateway.db")
+    staging = KnowledgeStagingStore(adapter=db)
+    base_time = datetime(2026, 12, 1, 8, 30, 0)
+    staged = staging.extract_and_stage_from_chat(
+        session_id="TG-99999",
+        user_message="Quy chuẩn QCVN 16 áp dụng phương thức 5 kiểm soát quá trình sản xuất định kỳ 12 tháng.",
+        assistant_reply="Theo TT 02/2017/TT-BKHCN, phương thức 5 kết hợp thử nghiệm mẫu điển hình và giám sát nhà máy.",
+        now=base_time,
+    )
+    assert len(staged) == 1
+    cid = staged[0]["candidate_id"]
+
+    class _MockGateway(BaseMessagingGateway):
+        def __init__(self, cfg: GatewayRuntimeConfig, **kw) -> None:
+            super().__init__(cfg, **kw)
+            self.sent_messages: list[dict] = []
+
+        async def send_text(self, chat_id: str, text: str, *, buttons=None) -> bool:
+            self.sent_messages.append({"chat_id": chat_id, "text": text, "buttons": buttons})
+            return True
+
+    gw = _MockGateway(
+        GatewayRuntimeConfig(enabled=True, bot_token="mock", allowed_user_ids={"99999"}, hmac_secret=secret),
+        staging_store=staging,
+    )
+
+    # Người lạ ngoài danh sách trắng bị chặn hoàn toàn
+    stranger_msg = gw.handle_incoming_text("88888", "Xin chào")
+    assert stranger_msg["allowed"] is False
+
+    # Cron chạy ở Ngày thứ 6 (còn 24h <= 48h) -> đẩy thông báo có nút duyệt HMAC về đúng user 99999
+    day_6 = base_time + timedelta(days=6)
+    cron_report = asyncio.run(run_daily_staging_digest_once(gateway=gw, staging_store=staging, now=day_6))
+    assert cron_report["expiring_soon_count"] == 1
+    assert cron_report["notifications_sent"] == 1
+    assert any(m["buttons"] for m in gw.sent_messages)
+
+    # Lấy nút Approve từ chính tin nhắn Cron vừa đẩy ra và bấm duyệt
+    approve_cb = next(m["buttons"][0][0]["callback_data"] for m in gw.sent_messages if m["buttons"])
+    # Người lạ giả mạo bấm nút -> bị chặn
+    assert gw.handle_signed_callback("88888", approve_cb)["ok"] is False
+    # Chủ nhân bấm nút -> duyệt thành công & nạp vào RAG!
+    cb_ok = gw.handle_signed_callback("99999", approve_cb)
+    assert cb_ok["ok"] is True
+    assert cb_ok["result"]["approved_count"] == 1
+    assert cb_ok["result"]["total_chunks_added"] >= 1
+
+    # Voice-to-Action chạy được mượt (dry-run offline trả transcript mẫu)
+    voice_res = gw.handle_incoming_voice("99999", b"OggS-fake-voice-bytes", mime_type="audio/ogg")
+    assert voice_res["allowed"] is True
+    assert "Nội dung ghi âm" in voice_res["reply"]
 
 
 def test_persistent_memory_across_serverless_cold_start(tmp_path: Path) -> None:

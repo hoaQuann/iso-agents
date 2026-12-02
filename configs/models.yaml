@@ -1,12 +1,15 @@
 # Cấu hình chiến lược phân bổ mô hình (Model Routing) hỗ trợ Gemini API (Cloud) & Ollama Local (RAM/GPU)
 provider: google_genai
 local_ollama_defaults:
+  local_backend: ollama   # ollama | llama_cpp
   base_url: http://127.0.0.1:11434
+  llama_cpp_base_url: http://127.0.0.1:8080
   pro_model: qwen2.5:7b
   flash_model: qwen2.5:7b
   embedding_model: bge-m3
   vision_model: ""
-  num_ctx: 8192
+  num_ctx: 4096
+  keep_alive: 15m
 
 tiers:
   gemini_pro:

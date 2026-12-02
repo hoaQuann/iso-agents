@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import json
 import zipfile
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -40,10 +41,45 @@ from src.tools.multimodal_parsers import (
 )
 
 
+_ACTIVE_GATEWAY: Any | None = None
+_ACTIVE_SCHEDULER: Any | None = None
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Khởi động & tắt sạch Messaging Gateway (Telegram Fail-Closed) và Proactive Cron Engine khi ENABLE_GATEWAY=true."""
+    global _ACTIVE_GATEWAY, _ACTIVE_SCHEDULER
+    settings = get_settings()
+    if settings.enable_gateway and not settings.is_vercel:
+        from api.gateways.telegram_adapter import TelegramGatewayAdapter
+        from api.scheduler import ProactiveCronEngine
+
+        gw = TelegramGatewayAdapter.from_settings()
+        gw.start_background_polling()
+        sched = ProactiveCronEngine(
+            gateway=gw,
+            digest_hour=settings.cron_digest_hour,
+            digest_minute=settings.cron_digest_minute,
+        )
+        sched.start()
+        _ACTIVE_GATEWAY = gw
+        _ACTIVE_SCHEDULER = sched
+    try:
+        yield
+    finally:
+        if _ACTIVE_SCHEDULER is not None:
+            await _ACTIVE_SCHEDULER.stop()
+            _ACTIVE_SCHEDULER = None
+        if _ACTIVE_GATEWAY is not None:
+            await _ACTIVE_GATEWAY.stop()
+            _ACTIVE_GATEWAY = None
+
+
 app = FastAPI(
     title="ISO Agent Platform API",
-    version="0.2.0",
-    description="Multi-Agent AI Hồ sơ ISO / NSCL / Hợp chuẩn-Hợp quy / Đào tạo chuẩn TCVN 6909:2001 với Trí nhớ bền vững trên Web & Vercel.",
+    version="0.3.0",
+    description="Multi-Agent AI Hồ sơ ISO / NSCL / Hợp chuẩn-Hợp quy / Đào tạo (Blueprint v3.0 Hybrid — TCVN 6909:2001).",
+    lifespan=_app_lifespan,
 )
 
 app.add_middleware(
@@ -118,6 +154,12 @@ class StagingReviewRequest(BaseModel):
     decisions: list[StagingDecisionItem]
 
 
+class SandboxAnalysisRequest(BaseModel):
+    code: str
+    input_data: Any = None
+    timeout_seconds: float | None = None
+
+
 # ==============================================================================
 # HEALTH, A2A AGENT CARD & METADATA
 # ==============================================================================
@@ -127,22 +169,40 @@ class StagingReviewRequest(BaseModel):
 def health() -> dict[str, Any]:
     import importlib.util
 
+    from src.core.hardware_profiler import get_current_hardware_profile
     from src.core.llm_router import get_gemini_router
     from src.formatting.visual_preview import find_libreoffice
+    from src.tools.sandbox_executor import is_docker_available
 
     settings = get_settings()
     router = get_gemini_router()
+    hw = get_current_hardware_profile()
     libreoffice_ok = find_libreoffice() is not None
     pymupdf_ok = importlib.util.find_spec("pymupdf") is not None
     docling_ok = importlib.util.find_spec("docling") is not None
+    sandbox_mode = "docker_hardened" if (settings.sandbox_prefer_docker and is_docker_available()) else "subprocess_ast"
     return {
         "status": "ok",
         "dry_run_mode": settings.effective_dry_run,
         "llm_provider": router.provider,
+        "local_backend": hw.local_backend,
         "gemini_auth_mode": router.auth_mode,
         "active_model_pro": router.resolve_model_name("gemini_pro"),
         "active_model_embedding": router.resolve_model_name("gemini_embedding"),
+        "hardware_fit": hw.hardware_fit,
+        "gpu_name": hw.gpu_name,
+        "vram_total_mb": hw.vram_total_mb,
+        "vram_free_mb": hw.vram_free_mb,
+        "ram_total_mb": hw.ram_total_mb,
+        "ram_free_mb": hw.ram_free_mb,
+        "effective_num_ctx": hw.effective_num_ctx,
+        "idle_unload_minutes": hw.idle_unload_minutes,
+        "hardware_recommendation": hw.recommendation_vi,
         "hybrid_gemini_ocr_ready": bool(settings.has_valid_gemini_api_key and not settings.dry_run),
+        "sandbox_mode": sandbox_mode,
+        "gateway_enabled": bool(settings.enable_gateway and _ACTIVE_GATEWAY is not None),
+        "scheduler_enabled": bool(_ACTIVE_SCHEDULER is not None),
+        "skills_count": len(get_skill_registry().list_all()),
         "auth_required": bool((settings.access_password or "").strip()),
         "storage_mode": settings.storage_mode,
         "storage_label": (
@@ -297,10 +357,34 @@ def list_staging_items(status: str = "pending", warn_before_hours: int = 48, lim
 
 @app.post("/api/v1/staging/review")
 def review_staging_candidates(req: StagingReviewRequest) -> dict[str, Any]:
-    """Người dùng chỉ định mục nào được lưu vĩnh viễn vào Kho RAG (approve) và mục nào loại bỏ (reject)."""
+    """Người dùng chỉ định mục nào được lưu vĩnh viễn vào Kho RAG / Vá Skill (approve) và mục nào loại bỏ (reject)."""
     if not req.decisions:
         raise HTTPException(status_code=400, detail="Chưa có quyết định duyệt nào được gửi.")
     return get_staging_store().review_candidates([d.model_dump() for d in req.decisions])
+
+
+@app.post("/api/v1/tools/sandbox-analyze")
+def run_sandbox_tool_endpoint(req: SandboxAnalysisRequest) -> dict[str, Any]:
+    """Thực thi mã Python phân tích dữ liệu có kiểm duyệt AST + Sandbox cô lập (Đề xuất 5 / SK-16)."""
+    from src.tools.sandbox_executor import run_sandboxed_analysis
+
+    res = run_sandboxed_analysis(
+        req.code,
+        input_data=req.input_data,
+        timeout_seconds=req.timeout_seconds,
+    )
+    return res.model_dump(mode="json")
+
+
+@app.post("/api/v1/scheduler/run-digest")
+async def trigger_proactive_digest_now(warn_before_hours: int = 48) -> dict[str, Any]:
+    """Chạy ngay 1 chu kỳ dọn Staging 7 ngày & gửi cảnh báo 48h qua Gateway (nếu đang bật)."""
+    from api.scheduler import run_daily_staging_digest_once
+
+    return await run_daily_staging_digest_once(
+        gateway=_ACTIVE_GATEWAY,
+        warn_before_hours=warn_before_hours,
+    )
 
 
 @app.get("/api/v1/rag/buckets")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from src.agents.sub_agent_runner import plan_bounded_subtasks
 from src.core.llm_router import get_gemini_router
 from src.core.settings import load_yaml_config
 from src.core.skill_loader import get_skill_registry
@@ -301,6 +302,7 @@ def run_boss_agent(state: ISOAgentGraphState) -> dict[str, Any]:
         "drive_tree_text": ascii_tree,
         "drive_tree_nodes": tree_nodes,
         "master_plan": plan,
+        "sub_tasks": plan_bounded_subtasks(profile, plan),
         "status": "awaiting-hitl-1",
         "handoff_log": [
             HandoffMessage(

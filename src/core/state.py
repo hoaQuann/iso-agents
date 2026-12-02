@@ -262,6 +262,28 @@ class DeduplicatedItem(BaseModel):
     reason: str
 
 
+class SubTaskSpec(BaseModel):
+    """Đặc tả 1 nhánh nghiên cứu động có ranh giới cho Bounded Dynamic Sub-Agent (tối đa 3 nhánh, Read-Only)."""
+
+    sub_task_id: str = Field(default_factory=lambda: f"SUB-{uuid4().hex[:6].upper()}")
+    topic: str
+    query: str
+    allowed_buckets: list[str] = Field(default_factory=list)
+    max_iterations: int = Field(default=4, ge=1, le=4)
+
+
+class SubAgentFinding(BaseModel):
+    """Kết quả nén trả về từ 1 Sub-Agent cô lập ngữ cảnh cho nút ResearchAggregator."""
+
+    sub_task_id: str
+    topic: str
+    key_facts: list[str] = Field(default_factory=list)
+    citations: list[str] = Field(default_factory=list)
+    unresolved_gaps: list[str] = Field(default_factory=list)
+    execution_mode: Literal["parallel_send", "sequential_bounded", "skipped_budget"] = "parallel_send"
+    aborted_due_to_budget: bool = False
+
+
 class MasterDocumentPlan(BaseModel):
     """Kế hoạch danh mục hồ sơ tổng thể trình duyệt tại HITL #1."""
 
@@ -402,6 +424,7 @@ class ISOAgentGraphState(TypedDict, total=False):
     """Shared State xuyên suốt toàn bộ LangGraph StateGraph."""
 
     task_id: str
+    session_id: str
     raw_input_text: str | None
     company_profile: CompanyProfile
     validation_errors: list[str]
@@ -412,6 +435,11 @@ class ISOAgentGraphState(TypedDict, total=False):
     master_plan: MasterDocumentPlan
     hitl_1_approved: bool
     hitl_1_feedback: str
+
+    # Bounded Dynamic Sub-Agents (Đề xuất 6 — tối đa 3 nhánh Read-Only)
+    sub_tasks: list[SubTaskSpec]
+    sub_agent_findings: Annotated[list[SubAgentFinding], _append_list]
+    research_brief_vi: str
 
     # Template selections & RAG context
     template_contexts: dict[str, dict[str, Any]]
@@ -424,6 +452,8 @@ class ISOAgentGraphState(TypedDict, total=False):
     qa_passed_all: bool
     retry_count: int
     max_retries: int
+    prior_qa_errors: list[str]
+    staged_skill_patch_id: str
 
     # HITL #2 & Output
     hitl_2_approved: bool

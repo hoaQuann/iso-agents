@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from src.core.llm_router import GeminiRouter, get_gemini_router
-from src.core.skill_loader import get_skill_registry
+from src.core.skill_loader import apply_skill_patch_safely, get_skill_registry
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.ingestion import classify_document_to_bucket, ingest_text_to_bucket
@@ -29,6 +31,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "formatting_tcvn6909_rule": "Quy chuẩn trình bày & TCVN 6909:2001",
     "vietnam_law_compliance": "Văn bản Pháp luật Việt Nam (Luật / Nghị định / Thông tư)",
     "domain_best_practice": "Kinh nghiệm tư vấn & áp dụng thực tế",
+    "skill_patch_proposal": "Đề xuất bản vá Kỹ năng (Skill Evolution — SK-15)",
 }
 
 BUCKET_TO_CATEGORY: dict[str, str] = {
@@ -49,6 +52,7 @@ BUCKET_LABELS: dict[str, str] = {
     "kb_doc_control_and_ims": "Kho 5: Kiểm soát Tài liệu & Tích hợp IMS/HLS",
     "kb_formatting_tcvn6909": "Kho 6: Quy chuẩn Trình bày & TCVN 6909:2001",
     "kb_vietnam_laws": "Kho 7: Văn bản Pháp luật Việt Nam (Luật, Nghị định, Thông tư)",
+    "skill_evolution": "Thư viện Kỹ năng Markdown (skills/*.md)",
 }
 
 
@@ -124,6 +128,77 @@ class KnowledgeStagingStore:
                 ON knowledge_staging_buffer(status, expires_at)
                 """
             )
+        # Migration tương thích ngược v3.0: hỗ trợ đồng thời 'rag_fact' và 'skill_patch'
+        self.db.ensure_column("knowledge_staging_buffer", "entry_type", "TEXT NOT NULL DEFAULT 'rag_fact'")
+        self.db.ensure_column("knowledge_staging_buffer", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
+
+    def stage_skill_patch(
+        self,
+        *,
+        session_id: str,
+        proposal: Any,
+        now: datetime | None = None,
+        ttl_days: int = DEFAULT_STAGING_TTL_DAYS,
+    ) -> dict[str, Any] | None:
+        """Đưa 1 đề xuất bản vá Skill (`SkillPatchProposal`) vào Bộ nhớ tạm 7 ngày chờ người duyệt."""
+        ts_now = now or datetime.now()
+        payload_dict = proposal.model_dump(mode="json") if hasattr(proposal, "model_dump") else dict(proposal)
+        target_skill_id = str(payload_dict.get("target_skill_id", "SK-05")).strip()
+        proposed_section = str(payload_dict.get("proposed_section", "Negative Constraints")).strip()
+        addition = normalize_tcvn6909(str(payload_dict.get("markdown_addition", "")).strip())
+        trigger_err = normalize_tcvn6909(str(payload_dict.get("trigger_error_summary", "")).strip())
+        confidence = float(payload_dict.get("confidence_score", 0.8))
+
+        if not addition or confidence < 0.75:
+            return None
+
+        title = normalize_tcvn6909(f"[Skill Patch {target_skill_id} — {proposed_section}] {trigger_err[:80]}")
+        dedup_hash = hashlib.sha1(f"skill_patch:{target_skill_id}:{addition.lower()}".encode("utf-8")).hexdigest()[:24]
+        existing = self.db.fetchone(
+            "SELECT candidate_id FROM knowledge_staging_buffer WHERE dedup_hash = ? AND status = 'pending'",
+            (dedup_hash,),
+        )
+        if existing is not None:
+            return None
+
+        cid = f"SKP-{uuid4().hex[:8].upper()}"
+        created_iso = ts_now.isoformat(timespec="seconds")
+        expires_iso = (ts_now + timedelta(days=ttl_days)).isoformat(timespec="seconds")
+        synth_preview = (
+            f"Skill đích: {target_skill_id} (Mục: {proposed_section})\n"
+            f"Lỗi QA kích hoạt: {trigger_err}\n"
+            f"Nội dung đề xuất bổ sung:\n{addition}"
+        )
+        self.db.execute(
+            """
+            INSERT INTO knowledge_staging_buffer
+            (candidate_id, session_id, title, synthesized_content, knowledge_category, suggested_bucket,
+             confidence_score, source_excerpt, status, created_at, expires_at, reviewed_at, final_bucket,
+             dedup_hash, entry_type, payload_json)
+            VALUES (?, ?, ?, ?, 'skill_patch_proposal', 'skill_evolution', ?, ?, 'pending', ?, ?, '', '', ?, 'skill_patch', ?)
+            """,
+            (
+                cid,
+                session_id,
+                title,
+                synth_preview,
+                confidence,
+                trigger_err[:320],
+                created_iso,
+                expires_iso,
+                dedup_hash,
+                json.dumps(payload_dict, ensure_ascii=False),
+            ),
+        )
+        return {
+            "candidate_id": cid,
+            "entry_type": "skill_patch",
+            "target_skill_id": target_skill_id,
+            "title": title,
+            "suggested_bucket": "skill_evolution",
+            "expires_at": expires_iso,
+            "payload": payload_dict,
+        }
 
     @staticmethod
     def _is_trivial_chat(text: str) -> bool:
@@ -304,7 +379,7 @@ class KnowledgeStagingStore:
                 """
                 SELECT candidate_id, session_id, title, synthesized_content, knowledge_category,
                        suggested_bucket, confidence_score, source_excerpt, status, created_at,
-                       expires_at, reviewed_at, final_bucket
+                       expires_at, reviewed_at, final_bucket, entry_type, payload_json
                 FROM knowledge_staging_buffer
                 ORDER BY created_at DESC LIMIT ?
                 """,
@@ -315,7 +390,7 @@ class KnowledgeStagingStore:
                 """
                 SELECT candidate_id, session_id, title, synthesized_content, knowledge_category,
                        suggested_bucket, confidence_score, source_excerpt, status, created_at,
-                       expires_at, reviewed_at, final_bucket
+                       expires_at, reviewed_at, final_bucket, entry_type, payload_json
                 FROM knowledge_staging_buffer
                 WHERE status = ?
                 ORDER BY expires_at ASC LIMIT ?
@@ -328,10 +403,17 @@ class KnowledgeStagingStore:
             exp_dt = datetime.fromisoformat(str(r[10]))
             delta_hours = max(0.0, (exp_dt - ts_now).total_seconds() / 3600.0)
             is_expiring = (str(r[8]) == "pending") and (delta_hours <= float(warn_before_hours))
+            entry_type = str(r[13] or "rag_fact")
+            try:
+                payload = json.loads(str(r[14] or "{}"))
+            except Exception:
+                payload = {}
             items.append(
                 {
                     "candidate_id": r[0],
                     "session_id": r[1],
+                    "entry_type": entry_type,
+                    "payload": payload,
                     "title": r[2],
                     "synthesized_content": r[3],
                     "knowledge_category": r[4],
@@ -407,11 +489,17 @@ class KnowledgeStagingStore:
         decisions: list[dict[str, Any]],
         *,
         router: GeminiRouter | None = None,
+        skills_dir: Path | None = None,
     ) -> dict[str, Any]:
-        """Áp dụng quyết định của người dùng: Approve -> nạp bền vững vào đúng Kho RAG; Reject -> loại bỏ."""
+        """Áp dụng quyết định của người dùng:
+        - `entry_type='rag_fact'` + Approve -> nạp bền vững vào đúng 1 trong 7 Kho RAG.
+        - `entry_type='skill_patch'` + Approve -> sao lưu vào `skills/_history/`, khóa SHA-256 Frontmatter và vá `skills/*.md`.
+        - Reject -> loại bỏ.
+        """
         ts_now = datetime.now().isoformat(timespec="seconds")
         approved_count = 0
         rejected_count = 0
+        skill_patches_applied = 0
         total_chunks = 0
         details: list[dict[str, Any]] = []
 
@@ -422,7 +510,8 @@ class KnowledgeStagingStore:
 
             row = self.db.fetchone(
                 """
-                SELECT title, synthesized_content, knowledge_category, suggested_bucket, session_id
+                SELECT title, synthesized_content, knowledge_category, suggested_bucket, session_id,
+                       entry_type, payload_json
                 FROM knowledge_staging_buffer WHERE candidate_id = ?
                 """,
                 (cid,),
@@ -431,10 +520,38 @@ class KnowledgeStagingStore:
                 details.append({"candidate_id": cid, "status": "not_found"})
                 continue
 
-            title, content, category, suggested_bucket, ses_id = row
+            title, content, category, suggested_bucket, ses_id, entry_type, payload_json = row
+            entry_type = str(entry_type or "rag_fact")
             final_bucket = override_bucket or str(suggested_bucket)
 
-            if action == "approve":
+            if action == "approve" and entry_type == "skill_patch":
+                payload = json.loads(str(payload_json or "{}"))
+                patch_res = apply_skill_patch_safely(
+                    skill_id=str(payload.get("target_skill_id", "")),
+                    proposed_section=str(payload.get("proposed_section", "Negative Constraints")),
+                    markdown_addition=str(payload.get("markdown_addition", "")),
+                    skills_dir=skills_dir,
+                    candidate_id=cid,
+                )
+                self.db.execute(
+                    """
+                    UPDATE knowledge_staging_buffer
+                    SET status = 'approved', reviewed_at = ?, final_bucket = ?
+                    WHERE candidate_id = ?
+                    """,
+                    (ts_now, f"skill:{patch_res['skill_id']}", cid),
+                )
+                approved_count += 1
+                skill_patches_applied += 1
+                details.append(
+                    {
+                        "candidate_id": cid,
+                        "entry_type": "skill_patch",
+                        "decision": "approved",
+                        **patch_res,
+                    }
+                )
+            elif action == "approve":
                 full_doc = (
                     f"# {title}\n"
                     f"- Mã tri thức: {cid}\n"
@@ -468,6 +585,7 @@ class KnowledgeStagingStore:
                 details.append(
                     {
                         "candidate_id": cid,
+                        "entry_type": "rag_fact",
                         "decision": "approved",
                         "final_bucket": final_bucket,
                         "chunks_added": chunks_added,
@@ -483,11 +601,12 @@ class KnowledgeStagingStore:
                     (ts_now, cid),
                 )
                 rejected_count += 1
-                details.append({"candidate_id": cid, "decision": "rejected"})
+                details.append({"candidate_id": cid, "entry_type": entry_type, "decision": "rejected"})
 
         return {
             "approved_count": approved_count,
             "rejected_count": rejected_count,
+            "skill_patches_applied": skill_patches_applied,
             "total_chunks_added": total_chunks,
             "details": details,
         }

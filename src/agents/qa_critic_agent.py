@@ -105,8 +105,32 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
     target_agent = "specialist_agents" if will_retry else "human_hitl_gate_2"
     msg_status = "revision-requested" if will_retry else "completed"
 
+    prior_errors = list(state.get("prior_qa_errors", []) or [])
+    staged_skill_patch: dict[str, Any] | None = None
+
+    # Skill Reflector Hook (SK-15): chỉ chạy khi đã từng gặp lỗi (retry_count >= 1) và vòng này đã sửa đạt (all_passed)
+    if all_passed and retry_count >= 1 and prior_errors:
+        try:
+            from src.agents.skill_reflector import reflect_on_qa_recovery
+
+            staged_skill_patch = reflect_on_qa_recovery(
+                session_id=str(state.get("session_id") or task_id),
+                task_id=task_id,
+                retry_count=retry_count,
+                qa_passed_all=True,
+                prior_error_messages=prior_errors,
+                router=router,
+            )
+        except Exception:
+            staged_skill_patch = None
+
     summary = (
         f"Kiểm duyệt 3 tầng ĐẠT 100% cho toàn bộ {len(qa_reports)} tài liệu (chuẩn TCVN 6909:2001, A4/Margins/Banner hợp lệ, không sót mẫu cũ)."
+        + (
+            f" Đã rút kinh nghiệm đề xuất bản vá kỹ năng `{staged_skill_patch['candidate_id']}` vào Bộ nhớ tạm 7 ngày."
+            if staged_skill_patch
+            else ""
+        )
         if all_passed
         else f"Phát hiện {len(all_error_messages)} lỗi cần xử lý (vòng {next_retry}/{max_retries})."
     )
@@ -115,6 +139,8 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
         "qa_reports": qa_reports,
         "qa_passed_all": all_passed,
         "retry_count": next_retry,
+        "prior_qa_errors": prior_errors if all_passed else (prior_errors + all_error_messages[:10]),
+        "staged_skill_patch_id": staged_skill_patch["candidate_id"] if staged_skill_patch else "",
         "status": "working" if will_retry else "awaiting-hitl-2",
         "handoff_log": [
             HandoffMessage(

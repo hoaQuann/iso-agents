@@ -99,3 +99,25 @@ class DualDatabaseAdapter:
 
     def wrap_bytes(self, data: bytes) -> Any:
         return data
+
+    def ensure_column(self, table: str, column: str, definition: str) -> bool:
+        """Thêm cột mới an toàn (migration tương thích ngược) nếu bảng chưa có cột đó."""
+        if self.is_postgres:
+            row = self.fetchone(
+                """
+                SELECT 1 FROM information_schema.columns
+                WHERE table_name = ? AND column_name = ?
+                """,
+                (table, column),
+            )
+            if row is not None:
+                return False
+            self.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition}")
+            return True
+
+        rows = self.fetchall(f"PRAGMA table_info({table})")
+        existing_cols = {str(r[1]).lower() for r in rows}
+        if column.lower() in existing_cols:
+            return False
+        self.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        return True

@@ -168,24 +168,34 @@ async function loadHealth(retryOnWake = true) {
         : `<span class="pill pill-ok">DB: ${escapeHtml(state.storageLabel)}</span>`;
       const llmLabel = h.dry_run_mode
         ? "LLM: Dry-Run"
-        : h.gemini_auth_mode === "ollama_local"
-          ? `LLM: Ollama Local (${h.active_model_pro || "local"})`
-          : h.gemini_auth_mode === "vertex_express"
-            ? "LLM: Vertex Express Live"
-            : "LLM: Gemini Live";
+        : h.gemini_auth_mode === "llama_cpp_local"
+          ? `LLM: llama-server (${h.active_model_pro || "local"})`
+          : h.gemini_auth_mode === "ollama_local"
+            ? `LLM: Ollama Local (${h.active_model_pro || "local"})`
+            : h.gemini_auth_mode === "vertex_express"
+              ? "LLM: Vertex Express Live"
+              : "LLM: Gemini Live";
       const llmBadge = h.dry_run_mode
         ? `<span class="pill pill-warn">${llmLabel}</span>`
         : `<span class="pill pill-ok">${llmLabel}</span>`;
+      let hwBadge = "";
+      if (h.hardware_fit && h.hardware_fit !== "cloud_managed") {
+        const hwClass = h.hardware_fit === "green" ? "pill-ok" : h.hardware_fit === "yellow" ? "pill-warn" : "pill-danger";
+        const vramTxt = h.vram_total_mb ? `${h.vram_free_mb}/${h.vram_total_mb}MB VRAM` : `${h.ram_free_mb || 0}MB RAM`;
+        hwBadge = `<span class="pill ${hwClass}" title="${escapeHtml(h.hardware_recommendation || "")}">HW: ${escapeHtml(h.hardware_fit.toUpperCase())} • ${vramTxt} • ctx ${h.effective_num_ctx || 4096}</span>`;
+      }
       const hybridOcrBadge =
-        h.gemini_auth_mode === "ollama_local" && h.hybrid_gemini_ocr_ready
+        (h.gemini_auth_mode === "ollama_local" || h.gemini_auth_mode === "llama_cpp_local") && h.hybrid_gemini_ocr_ready
           ? `<span class="pill pill-info">SK-14 Hybrid OCR: Auto → Gemini</span>`
           : "";
+      const gwBadge = h.gateway_enabled ? `<span class="pill pill-ok">Telegram Gateway ON</span>` : "";
+      const sbBadge = h.sandbox_mode ? `<span class="pill pill-muted">Sandbox: ${escapeHtml(h.sandbox_mode)}</span>` : "";
       const caps = h.capabilities || {};
       const visBadge = caps.libreoffice_visual_qa
         ? `<span class="pill pill-ok">Visual QA: LibreOffice ON</span>`
         : `<span class="pill pill-muted">QA: XML + TCVN 6909</span>`;
       const doclingBadge = caps.docling ? `<span class="pill pill-ok">Docling ON</span>` : "";
-      wrap.innerHTML = `${dbBadge} ${llmBadge} ${hybridOcrBadge} ${visBadge} ${doclingBadge}`;
+      wrap.innerHTML = `${dbBadge} ${llmBadge} ${hwBadge} ${hybridOcrBadge} ${gwBadge} ${sbBadge} ${visBadge} ${doclingBadge}`;
       return true;
     } catch (_) {
       if (retryOnWake && attempt < 3) {
@@ -667,29 +677,36 @@ async function loadStagingDigest() {
 
     listEl.innerHTML = digest.items
       .map((it) => {
+        const isSkillPatch = it.entry_type === "skill_patch";
+        const typePill = isSkillPatch
+          ? `<span class="pill pill-warn">SKILL PATCH (SK-15)</span>`
+          : `<span class="pill pill-info">TRI THỨC RAG</span>`;
         const expPill = it.expiring_soon
           ? `<span class="pill pill-danger">SẮP HẾT HẠN — còn ${it.hours_remaining}h</span>`
           : `<span class="pill pill-info">Còn ${it.days_remaining} ngày (${it.hours_remaining}h)</span>`;
-        const bSelHtml = bucketOpts
-          .map(([bid, binfo]) => `<option value="${bid}" ${bid === it.suggested_bucket ? "selected" : ""}>${bid} — ${escapeHtml(binfo.name)}</option>`)
-          .join("");
+        const bSelHtml = isSkillPatch
+          ? `<option value="skill_evolution" selected>Thư viện Skills (Backup + Khóa Frontmatter)</option>`
+          : bucketOpts
+              .map(([bid, binfo]) => `<option value="${bid}" ${bid === it.suggested_bucket ? "selected" : ""}>${bid} — ${escapeHtml(binfo.name)}</option>`)
+              .join("");
+        const approveLabel = isSkillPatch ? "Duyệt vá Skill (tự backup _history/)" : "Lưu vĩnh viễn vào Kho RAG";
         return `
           <div class="staging-item-box ${it.expiring_soon ? "urgent" : ""}" data-cid="${escapeHtml(it.candidate_id)}">
             <div class="staging-item-head">
               <div>
-                <strong>[${escapeHtml(it.candidate_id)}] ${escapeHtml(it.title)}</strong>
-                <div class="hint-text">Phân loại khoa học: <strong>${escapeHtml(it.category_label)}</strong> • Độ tin cậy: ${Math.round(it.confidence_score * 100)}% • Phiên: <code>${escapeHtml(it.session_id)}</code></div>
+                ${typePill} <strong>[${escapeHtml(it.candidate_id)}] ${escapeHtml(it.title)}</strong>
+                <div class="hint-text">Phân loại: <strong>${escapeHtml(it.category_label)}</strong> • Độ tin cậy: ${Math.round(it.confidence_score * 100)}% • Phiên: <code>${escapeHtml(it.session_id)}</code></div>
               </div>
               <div>${expPill}</div>
             </div>
             <div class="hint-text" style="color:#1e293b; white-space:pre-wrap; margin-top:6px;">${escapeHtml(it.synthesized_content)}</div>
             <div class="staging-item-controls">
-              <label class="label-small">Kho RAG đích:</label>
-              <select class="stg-bucket">${bSelHtml}</select>
+              <label class="label-small">${isSkillPatch ? "Đích áp dụng:" : "Kho RAG đích:"}</label>
+              <select class="stg-bucket" ${isSkillPatch ? "disabled" : ""}>${bSelHtml}</select>
               <label class="label-small">Quyết định:</label>
               <select class="stg-decision">
                 <option value="skip">Để lại xem sau</option>
-                <option value="approve">Lưu vĩnh viễn vào Kho RAG</option>
+                <option value="approve">${approveLabel}</option>
                 <option value="reject">Không lưu (Loại bỏ)</option>
               </select>
             </div>

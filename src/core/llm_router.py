@@ -67,22 +67,43 @@ class GeminiRouter:
         return self.provider == "ollama"
 
     @property
+    def is_llama_cpp(self) -> bool:
+        return self.is_ollama and self.settings.effective_local_backend == "llama_cpp"
+
+    @property
     def is_dry_run(self) -> bool:
         if self.settings.dry_run:
             return True
         if self.is_ollama:
-            return not bool((self.settings.ollama_base_url or "").strip())
+            base = self.settings.llama_cpp_base_url if self.is_llama_cpp else self.settings.ollama_base_url
+            return not bool((base or "").strip())
         return not self.settings.has_valid_gemini_api_key
 
     @property
     def auth_mode(self) -> str:
         if self.is_dry_run:
             return "dry_run"
+        if self.is_llama_cpp:
+            return "llama_cpp_local"
         if self.is_ollama:
             return "ollama_local"
         if self.settings.gemini_api_key.strip().startswith("AQ."):
             return "vertex_express"
         return "ai_studio"
+
+    def effective_num_ctx(self) -> int:
+        """Lấy cửa sổ ngữ cảnh động tối ưu từ HardwareProfiler (tránh tràn VRAM 4-8 GB)."""
+        from src.core.hardware_profiler import get_cached_hardware_profile
+
+        prof = get_cached_hardware_profile(
+            provider=self.provider,
+            dry_run=self.is_dry_run,
+            local_backend=self.settings.effective_local_backend,
+            model_name=self.resolve_model_name("gemini_pro"),
+            configured_num_ctx=int(self.settings.ollama_num_ctx),
+            keep_alive=self.settings.effective_keep_alive,
+        )
+        return int(prof.effective_num_ctx)
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -131,6 +152,56 @@ class GeminiRouter:
             total = getattr(usage, "total_token_count", 0) or 0
             self.total_tokens_used += int(total)
 
+    def _llama_cpp_chat(
+        self,
+        *,
+        model_name: str,
+        prompt: str,
+        system_instruction: str = "",
+        temperature: float = 0.2,
+        max_tokens: int = 4096,
+        format_schema: dict[str, Any] | str | None = None,
+        images_b64: list[str] | None = None,
+    ) -> str:
+        """Gọi trực tiếp llama-server (llama.cpp OpenAI-compatible API /v1/chat/completions)."""
+        base_url = self.settings.llama_cpp_base_url.rstrip("/")
+        messages: list[dict[str, Any]] = []
+        if system_instruction.strip():
+            messages.append({"role": "system", "content": system_instruction.strip()})
+        if images_b64:
+            content_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+            for img in images_b64:
+                content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}})
+            messages.append({"role": "user", "content": content_parts})
+        else:
+            messages.append({"role": "user", "content": prompt})
+
+        payload: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": int(max_tokens),
+            "stream": False,
+        }
+        if isinstance(format_schema, dict):
+            payload["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": "structured_output", "schema": format_schema},
+            }
+
+        timeout = float(self.settings.ollama_timeout_seconds)
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(f"{base_url}/v1/chat/completions", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+
+        usage = data.get("usage") or {}
+        self.total_tokens_used += int(usage.get("total_tokens", 0) or 0)
+        choices = data.get("choices") or []
+        if not choices:
+            return ""
+        return str((choices[0].get("message") or {}).get("content", "")).strip()
+
     def _ollama_chat(
         self,
         *,
@@ -142,7 +213,18 @@ class GeminiRouter:
         format_schema: dict[str, Any] | str | None = None,
         images_b64: list[str] | None = None,
     ) -> str:
-        """Gọi trực tiếp Ollama REST API (/api/chat) tối ưu cho GPU 4GB VRAM + 16GB RAM."""
+        """Gọi trực tiếp Ollama REST API (/api/chat) hoặc llama-server (/v1/chat/completions) với HardwareProfiler num_ctx động."""
+        if self.is_llama_cpp:
+            return self._llama_cpp_chat(
+                model_name=model_name,
+                prompt=prompt,
+                system_instruction=system_instruction,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                format_schema=format_schema,
+                images_b64=images_b64,
+            )
+
         base_url = self.settings.ollama_base_url.rstrip("/")
         messages: list[dict[str, Any]] = []
         if system_instruction.strip():
@@ -156,10 +238,10 @@ class GeminiRouter:
             "model": model_name,
             "messages": messages,
             "stream": False,
-            "keep_alive": self.settings.ollama_keep_alive,
+            "keep_alive": self.settings.effective_keep_alive,
             "options": {
                 "temperature": temperature,
-                "num_ctx": int(self.settings.ollama_num_ctx),
+                "num_ctx": self.effective_num_ctx(),
                 "num_predict": int(max_tokens),
             },
         }
@@ -481,6 +563,45 @@ class GeminiRouter:
         except Exception:
             return "", ""
 
+    def transcribe_audio_bytes(
+        self,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/ogg",
+    ) -> str:
+        """Phiên âm ghi âm tiếng Việt (Voice-to-Action) bằng Gemini Audio (tự nâng cấp sang Gemini nếu đang dùng Ollama và có GEMINI_API_KEY)."""
+        if not audio_bytes:
+            return ""
+        if self.settings.dry_run:
+            return "[DRY-RUN:voice] Nội dung phiên âm thử nghiệm từ ghi âm giọng nói."
+
+        # Tận dụng Gemini Audio (0 tốn dung lượng ổ đĩa cho Whisper local!)
+        if not self.settings.has_valid_gemini_api_key:
+            return ""
+        try:
+            from google.genai import types  # type: ignore
+
+            gemini_router = self if not self.is_ollama else GeminiRouter(provider_override="gemini")
+            client = gemini_router._get_client()
+            primary_model = gemini_router.resolve_model_name("gemini_flash")
+            for model_name in list(dict.fromkeys([primary_model, "gemini-2.5-flash"])):
+                try:
+                    resp = client.models.generate_content(
+                        model=model_name,
+                        contents=[
+                            "Hãy phiên âm chính xác nguyên văn đoạn ghi âm này sang tiếng Việt chuẩn TCVN 6909:2001. Chỉ trả về phần lời nói, không thêm bình luận.",
+                            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                        ],
+                        config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=1024),
+                    )
+                    gemini_router._record_usage(resp)
+                    return (resp.text or "").strip()
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return ""
+
     def embed_texts(self, texts: list[str], dimensions: int = 256) -> list[list[float]]:
         """Tạo vector embedding bằng Ollama Local (`bge-m3`), Gemini Embedding API, hoặc fallback hash tất định."""
         if not texts:
@@ -491,22 +612,34 @@ class GeminiRouter:
 
         if self.is_ollama:
             try:
-                base_url = self.settings.ollama_base_url.rstrip("/")
                 model_name = self.resolve_model_name("gemini_embedding")
-                with httpx.Client(timeout=120.0) as client:
-                    resp = client.post(
-                        f"{base_url}/api/embed",
-                        json={
-                            "model": model_name,
-                            "input": texts,
-                            "keep_alive": self.settings.ollama_keep_alive,
-                        },
-                    )
-                    resp.raise_for_status()
-                    data = resp.json()
-                    embeddings = data.get("embeddings")
-                    if isinstance(embeddings, list) and len(embeddings) == len(texts):
-                        return [[float(x) for x in vec] for vec in embeddings]
+                if self.is_llama_cpp:
+                    base_url = self.settings.llama_cpp_base_url.rstrip("/")
+                    with httpx.Client(timeout=120.0) as client:
+                        resp = client.post(
+                            f"{base_url}/v1/embeddings",
+                            json={"model": model_name, "input": texts},
+                        )
+                        resp.raise_for_status()
+                        rows = resp.json().get("data") or []
+                        if len(rows) == len(texts):
+                            return [[float(x) for x in r["embedding"]] for r in rows]
+                else:
+                    base_url = self.settings.ollama_base_url.rstrip("/")
+                    with httpx.Client(timeout=120.0) as client:
+                        resp = client.post(
+                            f"{base_url}/api/embed",
+                            json={
+                                "model": model_name,
+                                "input": texts,
+                                "keep_alive": self.settings.effective_keep_alive,
+                            },
+                        )
+                        resp.raise_for_status()
+                        data = resp.json()
+                        embeddings = data.get("embeddings")
+                        if isinstance(embeddings, list) and len(embeddings) == len(texts):
+                            return [[float(x) for x in vec] for vec in embeddings]
             except Exception:
                 pass
             return [self._deterministic_hash_embedding(t, dim=dimensions) for t in texts]
@@ -551,7 +684,10 @@ def get_gemini_router() -> GeminiRouter:
 
 
 def reset_gemini_router() -> None:
-    """Đặt lại singleton router (hữu ích cho kiểm thử hoặc khi đổi provider runtime)."""
+    """Đặt lại singleton router & cache HardwareProfiler (hữu ích cho kiểm thử hoặc khi đổi provider runtime)."""
     global _DEFAULT_ROUTER
     _DEFAULT_ROUTER = None
     get_settings.cache_clear()
+    from src.core.hardware_profiler import get_cached_hardware_profile
+
+    get_cached_hardware_profile.cache_clear()

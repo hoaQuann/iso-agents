@@ -52,6 +52,16 @@ rag-prod = [
 observability = [
     "langfuse>=2.50.0",
 ]
+local-hw = [
+    "psutil>=6.0",
+]
+gateway = [
+    "python-telegram-bot>=21.0",
+    "apscheduler>=3.10",
+]
+sandbox = [
+    "RestrictedPython>=7.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",

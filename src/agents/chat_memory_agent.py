@@ -12,6 +12,7 @@ from src.core.state import CompanyProfile, MasterDocumentPlan
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
 from src.knowledge.rag_pipeline import PartitionedAgenticRAG, get_rag_pipeline
+from src.knowledge.session_compressor import build_bounded_hot_memory, maybe_compress_session_lineage
 from src.knowledge.staging_memory import KnowledgeStagingStore, get_staging_store
 from src.protocols.mcp_client import DriveMCPClient
 
@@ -34,6 +35,7 @@ def _build_offline_memory_reply(
     long_term_facts: list[str],
     rag_hits: list[dict[str, Any]],
     drive_tree_preview: str,
+    cold_session_hits: list[dict[str, Any]] | None = None,
 ) -> str:
     """Phản hồi thông minh có trí nhớ ngay cả khi chạy chế độ dry-run (chưa gắn GEMINI_API_KEY)."""
     low = user_message.lower()
@@ -66,6 +68,11 @@ def _build_offline_memory_reply(
             lines.append("\n**Các ghi nhớ dài hạn đã lưu:**")
             for f in long_term_facts[-5:]:
                 lines.append(f"- {f}")
+
+        if cold_session_hits:
+            lines.append("\n**Trích xuất từ kho lưu trữ phiên cũ (Cold Session FTS5):**")
+            for h in cold_session_hits[:3]:
+                lines.append(f"- `[Phiên {h['session_id']}]` {h['content'][:180]}")
 
     # 2. Nếu hỏi về cây Google Drive
     if any(k in low for k in ("drive", "cây thư mục", "mẫu nào", "file mẫu")) and drive_tree_preview:
@@ -114,16 +121,33 @@ def run_chat_with_memory(
     skill = get_skill_registry().get("SK-11")
 
     clean_msg = normalize_tcvn6909(sanitize_prompt_input(user_message.strip()))
-    mem.ensure_session(session_id)
+    ses_meta = mem.ensure_session(session_id)
 
-    # 1. Lưu tin nhắn của người dùng vào DB trước (đảm bảo không bao giờ mất)
-    user_rec = mem.append_message(session_id, role="user", content=clean_msg)
-
-    # 2. Đọc lịch sử hội thoại + trạng thái workflow + trí nhớ dài hạn
-    history = mem.get_messages(session_id, limit=24)
+    # Đọc trạng thái workflow để xác định client_key cô lập đa khách hàng
     wf_state = mem.load_workflow_state_by_session(session_id)
     profile: CompanyProfile | None = wf_state.get("company_profile")
     plan: MasterDocumentPlan | None = wf_state.get("master_plan")
+    client_key = (
+        (profile.tax_code if profile and profile.tax_code else "")
+        or str(ses_meta.get("tax_code") or "")
+        or session_id
+    ).strip()
+
+    # 1. Lưu tin nhắn của người dùng vào DB + FTS5 Cold Archive trước (đảm bảo không bao giờ mất)
+    user_rec = mem.append_message(session_id, role="user", content=clean_msg, client_key=client_key)
+
+    # 2. Đọc lịch sử hội thoại + Nén phả hệ nếu vượt 70% ngân sách + Bộ nhớ nóng có trần cứng (<=2000 / <=1200)
+    history = mem.get_messages(session_id, limit=60)
+    max_hist_chars = 3600 if (llm.is_ollama and llm.effective_num_ctx() <= 4096) else 6500
+    lineage = maybe_compress_session_lineage(
+        session_id=session_id,
+        client_key=client_key,
+        messages=history,
+        store=mem,
+        router=llm,
+        max_history_chars=max_hist_chars,
+        keep_recent_turns=6,
+    )
 
     # Cập nhật ghi nhớ dài hạn nếu người dùng đưa ra quy tắc/thông tin cần nhớ
     fact = _extract_memorable_fact(clean_msg)
@@ -138,6 +162,40 @@ def run_chat_with_memory(
         for f in rec.get("learned_facts", []):
             if f not in long_term_facts:
                 long_term_facts.append(f)
+
+    # Tách Project Rules (<= 2.000 ký tự) & User Preferences (<= 1.200 ký tự) chống trượt Prompt Cache
+    project_rule_lines: list[str] = []
+    if profile is not None:
+        project_rule_lines.extend(
+            [
+                f"Doanh nghiệp: {profile.company_full_name} (MST: {profile.tax_code})",
+                f"Trụ sở: {profile.hq_address}",
+                f"Địa điểm thực hiện: {'; '.join(profile.execution_addresses)}",
+                f"Phạm vi: {profile.scopes.certification_scope}",
+                f"Hệ thống quản lý: {', '.join(profile.management_systems) or 'Chưa chọn'}",
+                f"Công cụ NSCL: {', '.join(profile.productivity_tools) or 'Không'}",
+            ]
+        )
+    if plan is not None:
+        project_rule_lines.append(f"Kế hoạch IMS ({len(plan.documents)} TL): {plan.summary_vi}")
+    hot_mem = build_bounded_hot_memory(
+        project_rules=project_rule_lines,
+        user_preferences=long_term_facts,
+        router=llm,
+    )
+
+    # Tra cứu Cold Session Archive (FTS5 / tsvector) cô lập theo client_key khi người dùng hỏi lại phiên cũ
+    cold_session_hits: list[dict[str, Any]] = []
+    if any(
+        k in clean_msg.lower()
+        for k in ("phiên trước", "hôm trước", "lần trước", "trước đây", "từng hỏi", "đã trao đổi", "nhớ", "lịch sử")
+    ):
+        cold_session_hits = mem.search_past_sessions(
+            clean_msg,
+            client_key=client_key,
+            exclude_session_id=session_id,
+            limit=4,
+        )
 
     # 3. Truy xuất đa kho RAG phân luồng
     routed_buckets = selected_buckets or rag_engine.route_buckets_for_query(clean_msg)
@@ -160,25 +218,26 @@ def run_chat_with_memory(
         except Exception as exc:
             drive_tree_preview = f"[Lỗi đọc Google Drive: {exc}]"
 
-    # 4. Sinh câu trả lời bằng Gemini Pro (nếu có API key) hoặc bộ tổng hợp có trí nhớ
+    # 4. Sinh câu trả lời bằng LLM (với Bộ nhớ nóng trần cứng + Phả hệ nén + FTS5 Cold Hits) hoặc bộ tổng hợp offline
     if not llm.is_dry_run:
         history_block = "\n".join(
-            f"- [{m['role'].upper()}{'/' + m['agent_name'] if m['agent_name'] else ''}]: {m['content'][:500]}"
-            for m in history[-16:]
+            f"- [{m['role'].upper()}{'/' + m['agent_name'] if m['agent_name'] else ''}]: {m['content'][:450]}"
+            for m in lineage["recent_messages"]
         )
-        profile_block = profile.model_dump_json(indent=2) if profile else "(Chưa nhập biểu mẫu doanh nghiệp)"
-        plan_block = plan.summary_vi if plan else "(Chưa lập kế hoạch tài liệu)"
-        facts_block = "\n".join(f"- {f}" for f in long_term_facts[-10:]) if long_term_facts else "(Chưa có)"
         rag_block = "\n\n".join(
             f"[{h['bucket']} | {h['source_file']}]\n{h['content'][:650]}" for h in rag_dicts[:5]
         )
+        cold_block = "\n".join(
+            f"- [Phiên cũ {c['session_id']} / {c['role']}]: {c['content'][:260]}" for c in cold_session_hits
+        )
 
         prompt = (
-            f"### LỊCH SỬ TRÒ CHUYỆN CỦA PHIÊN `{session_id}` (Gần nhất):\n{history_block}\n\n"
-            f"### HỒ SƠ DOANH NGHIỆP ĐANG LÀM VIỆC:\n{profile_block}\n\n"
-            f"### KẾ HOẠCH HỒ SƠ HIỆN TẠI:\n{plan_block}\n\n"
-            f"### TRÍ NHỚ DÀI HẠN ĐÃ HỌC:\n{facts_block}\n\n"
-            f"### TRI THỨC ĐỐI CHIẾU TỪ KHO RAG ({', '.join(routed_buckets)}):\n{rag_block}\n\n"
+            f"### BỘ NHỚ NÓNG DỰ ÁN (<= 2.000 ký tự):\n{hot_mem['project_rules_block']}\n\n"
+            f"### BỘ NHỚ ƯU TIÊN NGƯỜI DÙNG (<= 1.200 ký tự):\n{hot_mem['user_preferences_block']}\n\n"
+            + (f"### TÓM TẮT PHẢ HỆ HỘI THOẠI TRƯỚC ĐÓ:\n{lineage['summary_block']}\n\n" if lineage["summary_block"] else "")
+            + (f"### TRÍCH XUẤT TỪ CÁC PHIÊN CŨ CÙNG KHÁCH HÀNG (FTS5):\n{cold_block}\n\n" if cold_block else "")
+            + f"### LỊCH SỬ GẦN NHẤT CỦA PHIÊN `{session_id}`:\n{history_block}\n\n"
+            + f"### TRI THỨC ĐỐI CHIẾU TỪ KHO RAG ({', '.join(routed_buckets)}):\n{rag_block}\n\n"
             + (f"### SƠ ĐỒ CÂY GOOGLE DRIVE:\n{drive_tree_preview[:3000]}\n\n" if drive_tree_preview else "")
             + f"### CÂU HỎI / YÊU CẦU MỚI NHẤT CỦA NGƯỜI DÙNG:\n{clean_msg}\n\n"
             "Hãy trả lời ngắn gọn, chính xác, giữ trọn ngữ cảnh các lượt trước, trích nguồn rõ ràng bằng tiếng Việt chuẩn TCVN 6909:2001."
@@ -199,6 +258,7 @@ def run_chat_with_memory(
             long_term_facts=long_term_facts,
             rag_hits=rag_dicts,
             drive_tree_preview=drive_tree_preview,
+            cold_session_hits=cold_session_hits,
         )
 
     # 5. Tự động tổng hợp & phân loại khoa học tri thức hữu ích đưa vào Bộ nhớ tạm 7 ngày (chưa đẩy thẳng vào RAG)
@@ -218,12 +278,13 @@ def run_chat_with_memory(
             "*(Vào mục **Duyệt Bộ nhớ Tạm 7 ngày** trên thanh cảnh báo hoặc Tab 3 để tích chọn mục Lưu vào Kho RAG / Loại bỏ.)*"
         )
 
-    # 7. Lưu phản hồi của AI vào DB (đảm bảo bền vững khi reload/đổi máy)
+    # 7. Lưu phản hồi của AI vào DB + FTS5 Cold Archive (đảm bảo bền vững khi reload/đổi máy)
     assistant_rec = mem.append_message(
         session_id,
         role="assistant",
         agent_name="chat_memory_agent",
         content=reply_text,
+        client_key=client_key,
         metadata={
             "routed_buckets": routed_buckets,
             "citations": [f"[{h['bucket']}] {h['source_file']}" for h in rag_dicts[:4]],
@@ -231,6 +292,8 @@ def run_chat_with_memory(
             "staged_candidates": staged_candidates,
             "staging_pending_count": digest["total_pending"],
             "staging_expiring_soon_count": digest["expiring_soon_count"],
+            "lineage_summary_id": lineage["latest_summary_id"],
+            "cold_session_hits_count": len(cold_session_hits),
         },
     )
 

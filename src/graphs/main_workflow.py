@@ -15,6 +15,12 @@ from src.agents.formatter_agent import run_formatter_agent
 from src.agents.intake_agent import run_intake_agent
 from src.agents.qa_critic_agent import run_qa_critic_agent
 from src.agents.specialist_agents import run_specialist_agents
+from src.agents.sub_agent_runner import (
+    route_dynamic_research_branches,
+    run_research_aggregator_node,
+    run_sequential_bounded_research_node,
+    run_sub_agent_worker_node,
+)
 from src.core.state import CompanyProfile, HandoffMessage, ISOAgentGraphState, MasterDocumentPlan
 from src.knowledge.memory import ClientMemoryStore
 from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
@@ -81,12 +87,15 @@ def _run_finalize_node(state: ISOAgentGraphState) -> dict[str, Any]:
 
 
 def build_iso_workflow_graph(checkpointer: Any | None = None) -> Any:
-    """Lắp ghép đồ thị 6 tác nhân hoàn chỉnh trên LangGraph StateGraph."""
+    """Lắp ghép đồ thị đa tác nhân hoàn chỉnh trên LangGraph StateGraph (tích hợp Bounded Dynamic Sub-Agents `Send()`)."""
     builder = StateGraph(ISOAgentGraphState)
 
     builder.add_node("intake", run_intake_agent)
     builder.add_node("boss", run_boss_agent)
     builder.add_node("drive_router", run_drive_rag_router_agent)
+    builder.add_node("sub_agent_worker", run_sub_agent_worker_node)
+    builder.add_node("sequential_research", run_sequential_bounded_research_node)
+    builder.add_node("research_aggregator", run_research_aggregator_node)
     builder.add_node("specialists", run_specialist_agents)
     builder.add_node("formatter", run_formatter_agent)
     builder.add_node("qa_critic", run_qa_critic_agent)
@@ -95,7 +104,14 @@ def build_iso_workflow_graph(checkpointer: Any | None = None) -> Any:
     builder.add_edge(START, "intake")
     builder.add_conditional_edges("intake", _after_intake, {"boss": "boss", END: END})
     builder.add_conditional_edges("boss", _after_boss_hitl_1, {"drive_router": "drive_router", END: END})
-    builder.add_edge("drive_router", "specialists")
+    builder.add_conditional_edges(
+        "drive_router",
+        route_dynamic_research_branches,
+        ["sub_agent_worker", "sequential_research", "specialists"],
+    )
+    builder.add_edge("sub_agent_worker", "research_aggregator")
+    builder.add_edge("sequential_research", "research_aggregator")
+    builder.add_edge("research_aggregator", "specialists")
     builder.add_edge("specialists", "formatter")
     builder.add_edge("formatter", "qa_critic")
     builder.add_conditional_edges(
@@ -243,15 +259,27 @@ class ISOAgentOrchestrator:
         sub_plan = plan.model_copy(deep=True)
         sub_plan.documents = [target_doc]
 
+        # Tái sử dụng kết quả Bounded Dynamic Sub-Agents nếu đã chạy 1 lần ở tài liệu đầu tiên
+        if not base.get("sub_agent_findings") and base.get("sub_tasks"):
+            seq_upd = run_sequential_bounded_research_node(base)  # type: ignore[arg-type]
+            base["sub_agent_findings"] = seq_upd.get("sub_agent_findings", [])
+            agg_upd = run_research_aggregator_node(base)  # type: ignore[arg-type]
+            base["research_brief_vi"] = agg_upd.get("research_brief_vi", "")
+
         sub_state: ISOAgentGraphState = {
             "task_id": task_id,
+            "session_id": sid,
             "company_profile": base["company_profile"],
             "drive_tree_text": base.get("drive_tree_text", ""),
             "drive_tree_nodes": base.get("drive_tree_nodes", []),
             "master_plan": sub_plan,
+            "sub_tasks": base.get("sub_tasks", []),
+            "sub_agent_findings": base.get("sub_agent_findings", []),
+            "research_brief_vi": base.get("research_brief_vi", ""),
             "hitl_1_approved": True,
             "retry_count": 0,
             "max_retries": 3,
+            "prior_qa_errors": [],
             "handoff_log": [],
         }
 

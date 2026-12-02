@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ from src.core.state import (
     HandoffMessage,
     MasterDocumentPlan,
     QAReport,
+    SubAgentFinding,
+    SubTaskSpec,
 )
 from src.knowledge.db_adapter import DualDatabaseAdapter
 
@@ -96,6 +99,92 @@ class PersistentWebMemoryStore:
                 ON generated_documents(task_id, doc_code)
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS session_summaries (
+                    summary_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    client_key TEXT NOT NULL DEFAULT '',
+                    parent_summary_id TEXT NOT NULL DEFAULT '',
+                    turn_start INTEGER NOT NULL,
+                    turn_end INTEGER NOT NULL,
+                    summary_text TEXT NOT NULL,
+                    token_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_session_summaries_ses
+                ON session_summaries(session_id, created_at)
+                """
+            )
+
+        # Migration tương thích ngược (giữ nguyên toàn bộ dữ liệu cũ trong data/iso_agent.db / Supabase)
+        self.db.ensure_column("conversation_messages", "client_key", "TEXT NOT NULL DEFAULT ''")
+        self._init_cold_fts_index()
+
+    def _init_cold_fts_index(self) -> None:
+        """Khởi tạo chỉ mục Cold Session Archive (SQLite FTS5 có hỗ trợ dấu tiếng Việt / PostgreSQL tsvector GIN)."""
+        if self.db.is_postgres:
+            try:
+                with self.db.connect() as conn:
+                    cur = conn.cursor()
+                    cur.execute(
+                        """
+                        ALTER TABLE conversation_messages
+                        ADD COLUMN IF NOT EXISTS content_tsv tsvector
+                        GENERATED ALWAYS AS (to_tsvector('simple', coalesce(content, ''))) STORED
+                        """
+                    )
+                    cur.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_conv_msg_tsv ON conversation_messages USING GIN (content_tsv)"
+                    )
+            except Exception:
+                pass
+            return
+
+        # Local SQLite: FTS5 Virtual Table + backfill tin nhắn cũ chưa có trong chỉ mục
+        try:
+            with self.db.connect() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS conversation_messages_fts USING fts5(
+                        message_id UNINDEXED,
+                        session_id UNINDEXED,
+                        client_key UNINDEXED,
+                        role UNINDEXED,
+                        content,
+                        tokenize = 'unicode61 remove_diacritics 2'
+                    )
+                    """
+                )
+                # Gán client_key mặc định cho tin nhắn cũ (ưu tiên tax_code của phiên, nếu trống lấy session_id)
+                cur.execute(
+                    """
+                    UPDATE conversation_messages
+                    SET client_key = COALESCE(
+                        NULLIF((SELECT c.tax_code FROM conversations c WHERE c.session_id = conversation_messages.session_id), ''),
+                        session_id
+                    )
+                    WHERE client_key = ''
+                    """
+                )
+                # Backfill các dòng chưa được đánh chỉ mục FTS5
+                cur.execute(
+                    """
+                    INSERT INTO conversation_messages_fts (message_id, session_id, client_key, role, content)
+                    SELECT m.message_id, m.session_id, m.client_key, m.role, m.content
+                    FROM conversation_messages m
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM conversation_messages_fts f WHERE f.message_id = m.message_id
+                    )
+                    """
+                )
+        except Exception:
+            pass
 
     # ==========================================================================
     # 1. QUẢN LÝ PHIÊN TRÒ CHUYỆN (CONVERSATION SESSIONS)
@@ -184,12 +273,18 @@ class PersistentWebMemoryStore:
         )
 
     def delete_session(self, session_id: str) -> None:
+        if not self.db.is_postgres:
+            try:
+                self.db.execute("DELETE FROM conversation_messages_fts WHERE session_id = ?", (session_id,))
+            except Exception:
+                pass
+        self.db.execute("DELETE FROM session_summaries WHERE session_id = ?", (session_id,))
         self.db.execute("DELETE FROM conversation_messages WHERE session_id = ?", (session_id,))
         self.db.execute("DELETE FROM generated_documents WHERE session_id = ?", (session_id,))
         self.db.execute("DELETE FROM conversations WHERE session_id = ?", (session_id,))
 
     # ==========================================================================
-    # 2. TRÍ NHỚ HỘI THOẠI (PERSISTENT CHAT MESSAGES)
+    # 2. TRÍ NHỚ HỘI THOẠI (PERSISTENT CHAT MESSAGES & COLD FTS5 ARCHIVE)
     # ==========================================================================
 
     def append_message(
@@ -200,19 +295,32 @@ class PersistentWebMemoryStore:
         content: str,
         agent_name: str = "",
         metadata: dict[str, Any] | None = None,
+        client_key: str = "",
     ) -> dict[str, Any]:
-        self.ensure_session(session_id)
+        ses = self.ensure_session(session_id)
+        eff_client_key = (client_key or str(ses.get("tax_code") or "") or session_id).strip()
         mid = f"MSG-{uuid4().hex[:10]}"
         now = datetime.now().isoformat(timespec="microseconds")
         meta_json = json.dumps(metadata or {}, ensure_ascii=False)
         self.db.execute(
             """
             INSERT INTO conversation_messages
-            (message_id, session_id, role, agent_name, content, metadata_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (message_id, session_id, client_key, role, agent_name, content, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (mid, session_id, role, agent_name, content, meta_json, now),
+            (mid, session_id, eff_client_key, role, agent_name, content, meta_json, now),
         )
+        if not self.db.is_postgres:
+            try:
+                self.db.execute(
+                    """
+                    INSERT INTO conversation_messages_fts (message_id, session_id, client_key, role, content)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (mid, session_id, eff_client_key, role, content),
+                )
+            except Exception:
+                pass
         self.db.execute(
             "UPDATE conversations SET updated_at = ? WHERE session_id = ?",
             (datetime.now().isoformat(timespec="seconds"), session_id),
@@ -220,12 +328,164 @@ class PersistentWebMemoryStore:
         return {
             "message_id": mid,
             "session_id": session_id,
+            "client_key": eff_client_key,
             "role": role,
             "agent_name": agent_name,
             "content": content,
             "metadata": metadata or {},
             "created_at": now,
         }
+
+    def search_past_sessions(
+        self,
+        query: str,
+        *,
+        client_key: str,
+        exclude_session_id: str = "",
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Truy vấn Cold Session Archive (FTS5 / PostgreSQL tsvector) — BẮT BUỘC cô lập tuyệt đối theo `client_key`."""
+        clean_client = (client_key or "").strip()
+        clean_query = (query or "").strip()
+        if not clean_client or not clean_query:
+            return []
+
+        _vi_stopwords = {
+            "can", "cần", "cho", "cua", "của", "tai", "tại", "cac", "các", "theo",
+            "voi", "với", "trong", "duoc", "được", "mot", "một", "nay", "này", "khi",
+            "nhu", "như", "cung", "cũng", "khong", "không", "de", "để", "va", "và",
+            "la", "là", "co", "có", "ve", "về", "tu", "từ", "den", "đến", "hay",
+        }
+        raw_tokens = [t for t in re.findall(r"[0-9A-Za-zÀ-ỹ_]{2,}", clean_query) if len(t) >= 2]
+        tokens = [t for t in raw_tokens if t.lower() not in _vi_stopwords] or raw_tokens
+        if not tokens:
+            return []
+
+        if self.db.is_postgres:
+            try:
+                sql = """
+                    SELECT m.message_id, m.session_id, m.role, m.content, m.created_at,
+                           COALESCE(c.title, '')
+                    FROM conversation_messages m
+                    LEFT JOIN conversations c ON c.session_id = m.session_id
+                    WHERE m.client_key = ?
+                      AND m.content_tsv @@ plainto_tsquery('simple', ?)
+                """
+                params: list[Any] = [clean_client, " ".join(tokens[:8])]
+                if exclude_session_id:
+                    sql += " AND m.session_id <> ?"
+                    params.append(exclude_session_id)
+                sql += " ORDER BY m.created_at DESC LIMIT ?"
+                params.append(limit)
+                rows = self.db.fetchall(sql, tuple(params))
+                return [
+                    {
+                        "message_id": r[0],
+                        "session_id": r[1],
+                        "role": r[2],
+                        "content": r[3],
+                        "created_at": r[4],
+                        "session_title": r[5],
+                    }
+                    for r in rows
+                ]
+            except Exception:
+                return []
+
+        # Local SQLite FTS5 (ưu tiên khớp AND, nếu rỗng nới sang OR giữa các từ khóa dài)
+        rows: list[tuple[Any, ...]] = []
+        for joiner in (" AND ", " OR "):
+            fts_expr = joiner.join(f'"{t}"' for t in tokens[:8])
+            sql = """
+                SELECT f.message_id, f.session_id, f.role, f.content,
+                       COALESCE(m.created_at, ''), COALESCE(c.title, '')
+                FROM conversation_messages_fts f
+                LEFT JOIN conversation_messages m ON m.message_id = f.message_id
+                LEFT JOIN conversations c ON c.session_id = f.session_id
+                WHERE f.client_key = ? AND conversation_messages_fts MATCH ?
+            """
+            params = [clean_client, fts_expr]
+            if exclude_session_id:
+                sql += " AND f.session_id <> ?"
+                params.append(exclude_session_id)
+            sql += " ORDER BY bm25(conversation_messages_fts) ASC LIMIT ?"
+            params.append(limit)
+            try:
+                rows = self.db.fetchall(sql, tuple(params))
+                if rows:
+                    break
+            except Exception:
+                continue
+
+        return [
+            {
+                "message_id": r[0],
+                "session_id": r[1],
+                "role": r[2],
+                "content": r[3],
+                "created_at": r[4],
+                "session_title": r[5],
+            }
+            for r in rows
+        ]
+
+    def save_session_summary(
+        self,
+        *,
+        session_id: str,
+        client_key: str,
+        parent_summary_id: str,
+        turn_start: int,
+        turn_end: int,
+        summary_text: str,
+        token_count: int = 0,
+    ) -> dict[str, Any]:
+        sid_sum = f"SUM-{uuid4().hex[:10].upper()}"
+        now = datetime.now().isoformat(timespec="seconds")
+        self.db.execute(
+            """
+            INSERT INTO session_summaries
+            (summary_id, session_id, client_key, parent_summary_id, turn_start, turn_end, summary_text, token_count, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (sid_sum, session_id, client_key, parent_summary_id, turn_start, turn_end, summary_text, token_count, now),
+        )
+        return {
+            "summary_id": sid_sum,
+            "session_id": session_id,
+            "client_key": client_key,
+            "parent_summary_id": parent_summary_id,
+            "turn_start": turn_start,
+            "turn_end": turn_end,
+            "summary_text": summary_text,
+            "token_count": token_count,
+            "created_at": now,
+        }
+
+    def list_session_summaries(self, session_id: str) -> list[dict[str, Any]]:
+        rows = self.db.fetchall(
+            """
+            SELECT summary_id, session_id, client_key, parent_summary_id, turn_start, turn_end, summary_text, token_count, created_at
+            FROM session_summaries
+            WHERE session_id = ?
+            ORDER BY turn_end ASC, created_at ASC
+            """,
+            (session_id,),
+        )
+        return [
+            {
+                "summary_id": r[0],
+                "session_id": r[1],
+                "client_key": r[2],
+                "parent_summary_id": r[3],
+                "turn_start": int(r[4]),
+                "turn_end": int(r[5]),
+                "summary_text": r[6],
+                "token_count": int(r[7]),
+                "created_at": r[8],
+            }
+            for r in rows
+        ]
 
     def get_messages(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
         rows = self.db.fetchall(
@@ -276,6 +536,14 @@ class PersistentWebMemoryStore:
                 serialized[k] = [
                     (m.model_dump(mode="json") if isinstance(m, HandoffMessage) else m) for m in v
                 ]
+            elif k == "sub_tasks" and isinstance(v, list):
+                serialized[k] = [
+                    (t.model_dump(mode="json") if isinstance(t, SubTaskSpec) else t) for t in v
+                ]
+            elif k == "sub_agent_findings" and isinstance(v, list):
+                serialized[k] = [
+                    (f.model_dump(mode="json") if isinstance(f, SubAgentFinding) else f) for f in v
+                ]
             else:
                 serialized[k] = v
         return serialized
@@ -304,6 +572,16 @@ class PersistentWebMemoryStore:
             restored["handoff_log"] = [
                 (HandoffMessage.model_validate(m) if isinstance(m, dict) else m)
                 for m in restored["handoff_log"]
+            ]
+        if isinstance(restored.get("sub_tasks"), list):
+            restored["sub_tasks"] = [
+                (SubTaskSpec.model_validate(t) if isinstance(t, dict) else t)
+                for t in restored["sub_tasks"]
+            ]
+        if isinstance(restored.get("sub_agent_findings"), list):
+            restored["sub_agent_findings"] = [
+                (SubAgentFinding.model_validate(f) if isinstance(f, dict) else f)
+                for f in restored["sub_agent_findings"]
             ]
         return restored
 

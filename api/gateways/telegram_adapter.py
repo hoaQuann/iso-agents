@@ -1,0 +1,196 @@
+"""Telegram Messaging Gateway Adapter (thuần `httpx` — 0 dependency nặng, chạy mượt Long Polling ngay trên máy Local)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any
+
+import httpx
+
+from api.gateways.base_gateway import (
+    BaseMessagingGateway,
+    GatewayRuntimeConfig,
+    ensure_gateway_allowed_users,
+    sign_callback_payload,
+)
+from src.core.settings import get_settings
+
+logger = logging.getLogger("iso_agent.telegram_gateway")
+
+TELEGRAM_API_ROOT = "https://api.telegram.org"
+
+
+class TelegramGatewayAdapter(BaseMessagingGateway):
+    """Adapter Telegram gọi trực tiếp Bot API bằng `httpx.AsyncClient` hỗ trợ Text, Voice-to-Action & Inline HMAC Buttons."""
+
+    def __init__(self, config: GatewayRuntimeConfig, **kwargs: Any) -> None:
+        super().__init__(config, **kwargs)
+        self._poll_task: asyncio.Task[Any] | None = None
+        self._stop_event = asyncio.Event()
+        self._offset: int = 0
+
+    @property
+    def _api_base(self) -> str:
+        return f"{TELEGRAM_API_ROOT}/bot{self.config.bot_token}"
+
+    @classmethod
+    def from_settings(cls, **kwargs: Any) -> TelegramGatewayAdapter:
+        """Khởi tạo từ `.env` với kiểm định Fail-Closed bắt buộc trên `GATEWAY_ALLOWED_USER_IDS`."""
+        s = get_settings()
+        allowed = ensure_gateway_allowed_users(s.gateway_allowed_user_ids)
+        token = (s.telegram_bot_token or "").strip()
+        if not token:
+            raise RuntimeError("Thiếu `TELEGRAM_BOT_TOKEN` trong `.env` khi bật `ENABLE_GATEWAY=true`.")
+        secret = (s.gateway_hmac_secret or "").strip() or token[-24:]
+        cfg = GatewayRuntimeConfig(
+            enabled=True,
+            bot_token=token,
+            allowed_user_ids=allowed,
+            hmac_secret=secret,
+        )
+        return cls(cfg, **kwargs)
+
+    async def send_text(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        buttons: list[list[dict[str, str]]] | None = None,
+    ) -> bool:
+        if not self.config.bot_token:
+            return False
+        payload: dict[str, Any] = {
+            "chat_id": str(chat_id),
+            "text": (text or "")[:3900],
+        }
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": buttons}
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(f"{self._api_base}/sendMessage", json=payload)
+                return resp.status_code == 200
+        except Exception as exc:
+            logger.warning("Telegram sendMessage failed: %s", exc)
+            return False
+
+    async def _answer_callback_query(self, callback_query_id: str, text: str) -> None:
+        if not self.config.bot_token or not callback_query_id:
+            return
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                await client.post(
+                    f"{self._api_base}/answerCallbackQuery",
+                    json={"callback_query_id": callback_query_id, "text": text[:190]},
+                )
+        except Exception:
+            pass
+
+    async def _download_telegram_file(self, file_id: str) -> bytes:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            info_resp = await client.get(f"{self._api_base}/getFile", params={"file_id": file_id})
+            info_resp.raise_for_status()
+            file_path = (info_resp.json().get("result") or {}).get("file_path", "")
+            if not file_path:
+                return b""
+            dl_resp = await client.get(f"{TELEGRAM_API_ROOT}/file/bot{self.config.bot_token}/{file_path}")
+            dl_resp.raise_for_status()
+            return dl_resp.content
+
+    async def process_update(self, update: dict[str, Any]) -> dict[str, Any]:
+        """Xử lý 1 bản tin Telegram Update (callback_query, text message hoặc voice note)."""
+        # 1. Nút bấm Inline (duyệt HITL #1 hoặc duyệt Staging 7 ngày)
+        cb = update.get("callback_query")
+        if isinstance(cb, dict):
+            uid = str((cb.get("from") or {}).get("id", ""))
+            chat_id = str(((cb.get("message") or {}).get("chat") or {}).get("id", uid))
+            cb_id = str(cb.get("id", ""))
+            data = str(cb.get("data", ""))
+
+            res = await asyncio.to_thread(self.handle_signed_callback, uid, data)
+            if not res.get("ok"):
+                await self._answer_callback_query(cb_id, res.get("error", "Từ chối."))
+                return res
+            msg = str(res.get("message", "Đã thực hiện."))
+            await self._answer_callback_query(cb_id, "Thành công!")
+            await self.send_text(chat_id, msg)
+            return res
+
+        # 2. Tin nhắn chữ hoặc tin nhắn thoại (Voice-to-Action)
+        msg = update.get("message")
+        if not isinstance(msg, dict):
+            return {"ignored": True}
+
+        uid = str((msg.get("from") or {}).get("id", ""))
+        chat_id = str((msg.get("chat") or {}).get("id", uid))
+        if not self.is_user_allowed(uid):
+            return {"allowed": False, "user_id": uid}
+
+        voice = msg.get("voice") or msg.get("audio")
+        if isinstance(voice, dict) and voice.get("file_id"):
+            audio_bytes = await self._download_telegram_file(str(voice["file_id"]))
+            mime = str(voice.get("mime_type") or "audio/ogg")
+            res = await asyncio.to_thread(self.handle_incoming_voice, uid, audio_bytes, mime_type=mime)
+            if res.get("reply"):
+                await self.send_text(chat_id, str(res["reply"]))
+            return res
+
+        text = str(msg.get("text") or "").strip()
+        if not text:
+            return {"ignored": True}
+
+        res = await asyncio.to_thread(self.handle_incoming_text, uid, text)
+        if res.get("digest") and (res["digest"].get("items") or []):
+            await self.send_text(chat_id, str(res["reply"]))
+            for it in res["digest"]["items"][:6]:
+                cid = str(it["candidate_id"])
+                is_skill = it.get("entry_type") == "skill_patch"
+                ok_tok = sign_callback_payload("s", cid, "ok", secret=self.config.hmac_secret)
+                no_tok = sign_callback_payload("s", cid, "no", secret=self.config.hmac_secret)
+                await self.send_text(
+                    chat_id,
+                    f"`{cid}` — {it['title']}\n{str(it.get('synthesized_content', ''))[:350]}",
+                    buttons=[
+                        [
+                            {"text": "Duyệt vá Skill" if is_skill else "Lưu vào Kho RAG", "callback_data": ok_tok},
+                            {"text": "Loại bỏ", "callback_data": no_tok},
+                        ]
+                    ],
+                )
+        elif res.get("reply"):
+            await self.send_text(chat_id, str(res["reply"]))
+        return res
+
+    async def _polling_loop(self) -> None:
+        logger.info("Telegram Gateway polling started (allowed users: %d)", len(self.config.allowed_user_ids))
+        while not self._stop_event.is_set():
+            try:
+                async with httpx.AsyncClient(timeout=35.0) as client:
+                    resp = await client.get(
+                        f"{self._api_base}/getUpdates",
+                        params={"offset": self._offset, "timeout": 25},
+                    )
+                    if resp.status_code == 200:
+                        for upd in resp.json().get("result") or []:
+                            upd_id = int(upd.get("update_id", 0))
+                            self._offset = max(self._offset, upd_id + 1)
+                            await self.process_update(upd)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Telegram polling retry after error: %s", exc)
+                await asyncio.sleep(3.0)
+
+    def start_background_polling(self) -> None:
+        if self._poll_task is None or self._poll_task.done():
+            self._stop_event.clear()
+            self._poll_task = asyncio.create_task(self._polling_loop())
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        if self._poll_task is not None and not self._poll_task.done():
+            self._poll_task.cancel()
+            try:
+                await self._poll_task
+            except asyncio.CancelledError:
+                pass
