@@ -1,4 +1,4 @@
-"""Pipeline nạp (Ingestion) tài liệu đa định dạng (MD, DOCX, PDF, XLSX) vào 6 kho tri thức RAG phân luồng (SQLite & PostgreSQL)."""
+"""Pipeline nạp (Ingestion) tài liệu đa định dạng (MD, DOCX, PDF chữ/scan, XLSX) qua Agent chuyển đổi Markdown (SK-13) vào 7 kho tri thức RAG phân luồng (SQLite & PostgreSQL)."""
 
 from __future__ import annotations
 
@@ -7,101 +7,25 @@ import json
 from pathlib import Path
 from typing import Any
 
+from src.agents.drive_markdown_agent import run_drive_file_to_markdown_agent
 from src.core.llm_router import GeminiRouter, get_gemini_router
 from src.core.settings import PROJECT_ROOT, load_yaml_config
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.db_adapter import DualDatabaseAdapter
+from src.tools.markdown_converter import (
+    chunk_markdown_by_headings,
+    convert_file_to_structured_markdown,
+)
 
 
-def _read_document_text(file_path: Path) -> str:
-    """Trích xuất văn bản sạch chuẩn TCVN 6909:2001 (NFC) từ MD, TXT, DOCX, PDF hoặc XLSX."""
-    suffix = file_path.suffix.lower()
-    if suffix in (".md", ".txt", ".yaml", ".yml", ".json"):
-        return normalize_tcvn6909(file_path.read_text(encoding="utf-8", errors="ignore"))
-
-    if suffix == ".docx":
-        from docx import Document
-
-        doc = Document(str(file_path))
-        parts = [p.text for p in doc.paragraphs if p.text.strip()]
-        for tbl in doc.tables:
-            for row in tbl.rows:
-                row_text = " | ".join(cell.text.strip() for cell in row.cells)
-                if row_text.strip(" |"):
-                    parts.append(row_text)
-        return normalize_tcvn6909("\n".join(parts))
-
-    if suffix == ".pdf":
-        # Ưu tiên Docling (nếu bật trên Docker Backend nặng) -> PyMuPDF -> pypdf
-        try:
-            from docling.document_converter import DocumentConverter  # type: ignore
-
-            conv = DocumentConverter().convert(str(file_path))
-            md_text = conv.document.export_to_markdown()
-            if md_text and md_text.strip():
-                return normalize_tcvn6909(md_text)
-        except Exception:
-            pass
-
-        try:
-            import pymupdf  # type: ignore
-
-            with pymupdf.open(str(file_path)) as pdf:
-                parts = [page.get_text("text") for page in pdf]
-            return normalize_tcvn6909("\n".join(parts))
-        except Exception:
-            pass
-
-        from pypdf import PdfReader
-
-        reader = PdfReader(str(file_path))
-        parts = [page.extract_text() or "" for page in reader.pages]
-        return normalize_tcvn6909("\n".join(parts))
-
-    if suffix == ".xlsx":
-        import openpyxl
-
-        wb = openpyxl.load_workbook(str(file_path), data_only=True)
-        parts = []
-        for sheet in wb.sheetnames:
-            ws = wb[sheet]
-            parts.append(f"[Sheet: {sheet}]")
-            for row in ws.iter_rows(values_only=True):
-                vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
-                if vals:
-                    parts.append(" | ".join(vals))
-        return normalize_tcvn6909("\n".join(parts))
-
-    return ""
+def _read_document_text(file_path: Path, router: GeminiRouter | None = None) -> str:
+    """Chuyển đổi và trích xuất văn bản Markdown sạch chuẩn TCVN 6909:2001 (NFC) từ MD, TXT, DOCX, PDF (chữ & scan) hoặc XLSX."""
+    return convert_file_to_structured_markdown(file_path, router=router).markdown_body
 
 
 def _chunk_text(text: str, chunk_size: int = 1200, overlap: int = 200) -> list[str]:
-    """Chia văn bản thông minh ưu tiên cắt theo ranh giới đoạn/đề mục."""
-    if not text.strip():
-        return []
-    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
-    chunks: list[str] = []
-    cur = ""
-    for para in paragraphs:
-        if len(cur) + len(para) + 2 <= chunk_size:
-            cur = f"{cur}\n\n{para}".strip()
-        else:
-            if cur:
-                chunks.append(cur)
-            if len(para) <= chunk_size:
-                cur = para
-            else:
-                start = 0
-                while start < len(para):
-                    end = min(len(para), start + chunk_size)
-                    chunks.append(para[start:end].strip())
-                    if end >= len(para):
-                        break
-                    start = max(0, end - overlap)
-                cur = ""
-    if cur:
-        chunks.append(cur)
-    return chunks
+    """Chia văn bản Markdown thông minh theo ranh giới đề mục (#, ##, ###) để không cắt đứt bảng biểu hoặc Điều luật."""
+    return chunk_markdown_by_headings(text, chunk_size=chunk_size, overlap=overlap)
 
 
 def _infer_metadata(file_path: Path, bucket_id: str, text_preview: str) -> dict[str, Any]:
@@ -234,7 +158,7 @@ def ingest_text_to_bucket(
     llm_router = router or get_gemini_router()
 
     clean_text = normalize_tcvn6909(raw_text)
-    chunks = _chunk_text(clean_text, chunk_size=chunk_size, overlap=overlap)
+    chunks = chunk_markdown_by_headings(clean_text, chunk_size=chunk_size, overlap=overlap)
     if not chunks:
         return 0
 
@@ -348,18 +272,29 @@ def sync_drive_folder_to_rag(
                 skipped_files.append({"file": rel_path, "asset_role": asset_role, "reason": "Định dạng không hỗ trợ trích xuất văn bản"})
                 continue
 
-            raw_text = _read_document_text(Path(local_file))
-            if not raw_text.strip():
-                skipped_files.append({"file": rel_path, "asset_role": asset_role, "reason": "File không có nội dung văn bản"})
+            # Chạy Agent 8 (SK-13) chuyển đổi file nguồn -> Markdown chuẩn TCVN 6909:2001 kèm YAML Frontmatter
+            conv_res = run_drive_file_to_markdown_agent(
+                Path(local_file),
+                drive_file_id=fid,
+                rel_path=rel_path,
+                asset_role=asset_role,
+                target_bucket=override_bucket or "",
+                bucket_classifier=lambda body, _rp=rel_path, _fn=fname, _ar=asset_role: classify_document_to_bucket(
+                    path_hint=_rp,
+                    file_name=_fn,
+                    text_preview=body[:2500],
+                    asset_role=_ar,
+                ),
+                legal_domain_classifier=lambda body, _rp=rel_path: _infer_legal_domain(_rp, body[:1200]),
+                save_markdown_copy=True,
+                router=llm_router,
+            )
+            if not conv_res.get("success") or not conv_res.get("markdown_body", "").strip():
+                skipped_files.append({"file": rel_path, "asset_role": asset_role, "reason": "File không có nội dung văn bản hoặc định dạng không hỗ trợ"})
                 continue
 
-            content_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
-            target_bucket = override_bucket or classify_document_to_bucket(
-                path_hint=rel_path,
-                file_name=fname,
-                text_preview=raw_text[:2500],
-                asset_role=asset_role,
-            )
+            content_hash = str(conv_res["content_sha256"])
+            target_bucket = str(conv_res["target_bucket"])
 
             existing = adapter.fetchone(
                 "SELECT bucket, content_sha256, chunks_count FROM drive_sync_registry WHERE drive_file_id = ?",
@@ -385,13 +320,17 @@ def sync_drive_folder_to_rag(
                 "asset_role": asset_role,
                 "drive_file_id": fid,
                 "drive_path": rel_path,
+                "converter_engine": conv_res["converter_engine"],
+                "used_gemini_ocr": conv_res["used_gemini_ocr"],
+                "detected_references": conv_res["detected_references"],
+                "saved_markdown_path": conv_res["saved_markdown_path"],
             }
             if asset_role == "vietnam_law":
-                extra_meta["legal_domain"] = _infer_legal_domain(rel_path, raw_text[:1200])
+                extra_meta["legal_domain"] = conv_res.get("legal_domain") or "general"
                 extra_meta["effective_status"] = "in_force"
 
             added = ingest_text_to_bucket(
-                raw_text=raw_text,
+                raw_text=str(conv_res["markdown_document"]),
                 source_name=rel_path,
                 bucket_id=target_bucket,
                 extra_metadata=extra_meta,
@@ -416,7 +355,18 @@ def sync_drive_folder_to_rag(
             )
 
             chunks_per_bucket[target_bucket] = chunks_per_bucket.get(target_bucket, 0) + added
-            synced_files.append({"file": rel_path, "asset_role": asset_role, "bucket": target_bucket, "chunks_added": added})
+            synced_files.append(
+                {
+                    "file": rel_path,
+                    "asset_role": asset_role,
+                    "bucket": target_bucket,
+                    "chunks_added": added,
+                    "converter_engine": conv_res["converter_engine"],
+                    "used_gemini_ocr": conv_res["used_gemini_ocr"],
+                    "detected_references": conv_res["detected_references"],
+                    "saved_markdown_path": conv_res["saved_markdown_path"],
+                }
+            )
         except Exception as exc:
             failed_files.append({"file": rel_path, "asset_role": asset_role, "error": str(exc)})
 
@@ -444,50 +394,22 @@ def ingest_single_file_to_bucket(
     db: DualDatabaseAdapter | None = None,
     router: GeminiRouter | None = None,
 ) -> int:
-    """Nạp 1 tệp tài liệu người dùng tải lên web trực tiếp vào đúng kho tri thức phân luồng (lưu bền vững trong DB)."""
-    kb_cfg = load_yaml_config("knowledge_buckets.yaml")
-    if bucket_id not in kb_cfg.get("buckets", {}):
-        raise ValueError(f"Kho tri thức '{bucket_id}' không hợp lệ.")
-    defaults = kb_cfg.get("retrieval_defaults", {})
-    chunk_size = int(defaults.get("chunk_size_chars", 1200))
-    overlap = int(defaults.get("chunk_overlap_chars", 200))
-
-    adapter = db or DualDatabaseAdapter()
-    init_rag_schema(adapter)
+    """Chuyển 1 tệp người dùng tải lên web sang Markdown chuẩn TCVN 6909:2001 và nạp vào đúng 1 trong 7 kho tri thức RAG."""
     llm_router = router or get_gemini_router()
-
-    raw_text = _read_document_text(file_path)
-    chunks = _chunk_text(raw_text, chunk_size=chunk_size, overlap=overlap)
-    if not chunks:
+    conv = convert_file_to_structured_markdown(file_path, router=llm_router)
+    if not conv.markdown_body.strip():
         return 0
-
-    embeddings = llm_router.embed_texts(chunks)
-    base_meta = _infer_metadata(file_path, bucket_id, raw_text[:600])
-
-    for idx, (chunk_text, emb) in enumerate(zip(chunks, embeddings)):
-        cid = hashlib.sha1(f"{bucket_id}:{file_path.name}:{idx}:{chunk_text[:80]}".encode("utf-8")).hexdigest()[:20]
-        meta = {**base_meta, "chunk_index": idx}
-        adapter.execute(
-            """
-            INSERT INTO rag_chunks
-            (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(chunk_id) DO UPDATE SET
-                content = excluded.content,
-                metadata_json = excluded.metadata_json,
-                embedding_json = excluded.embedding_json
-            """,
-            (
-                cid,
-                bucket_id,
-                file_path.name,
-                idx,
-                chunk_text,
-                json.dumps(meta, ensure_ascii=False),
-                json.dumps(emb),
-            ),
-        )
-    return len(chunks)
+    base_meta = _infer_metadata(file_path, bucket_id, conv.markdown_body[:600])
+    base_meta["converter_engine"] = conv.converter_engine
+    base_meta["used_gemini_ocr"] = conv.used_gemini_ocr
+    return ingest_text_to_bucket(
+        raw_text=conv.markdown_body,
+        source_name=file_path.name,
+        bucket_id=bucket_id,
+        extra_metadata=base_meta,
+        db=db,
+        router=llm_router,
+    )
 
 
 def ingest_all_knowledge_buckets(
@@ -497,7 +419,7 @@ def ingest_all_knowledge_buckets(
     router: GeminiRouter | None = None,
     clear_existing: bool = True,
 ) -> dict[str, int]:
-    """Quét và nạp toàn bộ 6 thư mục kho tri thức phân luồng vào SQLite cục bộ hoặc PostgreSQL trên Vercel."""
+    """Quét và nạp toàn bộ 7 thư mục kho tri thức phân luồng vào SQLite cục bộ hoặc PostgreSQL trên Cloud."""
     kb_cfg = load_yaml_config("knowledge_buckets.yaml")
     adapter = db or (DualDatabaseAdapter(database_url="", sqlite_path=db_path) if db_path else DualDatabaseAdapter())
     llm_router = router or get_gemini_router()
@@ -514,8 +436,11 @@ def ingest_all_knowledge_buckets(
             continue
         bucket_chunks = 0
         files = [
-            f for f in sorted(src_dir.rglob("*"))
-            if f.is_file() and f.suffix.lower() in (".md", ".txt", ".docx", ".pdf", ".xlsx")
+            f
+            for f in sorted(src_dir.rglob("*"))
+            if f.is_file()
+            and "_converted_markdown" not in f.parts
+            and f.suffix.lower() in (".md", ".txt", ".docx", ".pdf", ".xlsx")
         ]
         for fpath in files:
             bucket_chunks += ingest_single_file_to_bucket(fpath, bucket_id, db=adapter, router=llm_router)
@@ -526,6 +451,6 @@ def ingest_all_knowledge_buckets(
 
 if __name__ == "__main__":
     result = ingest_all_knowledge_buckets()
-    print("Kết quả nạp 6 kho tri thức phân luồng:")
+    print("Kết quả nạp 7 kho tri thức phân luồng:")
     for bucket, cnt in result.items():
         print(f"  - {bucket}: {cnt} chunks")

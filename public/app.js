@@ -657,7 +657,7 @@ async function runSyncDriveToRag() {
   const statusEl = document.getElementById("driveSyncStatus");
   const resBox = document.getElementById("driveSyncResultBox");
   btn.disabled = true;
-  statusEl.textContent = "Đang đọc sơ đồ cây Google Drive, tự phân loại 6 kho & nạp vào Supabase...";
+  statusEl.textContent = "Đang đọc sơ đồ cây Google Drive, chuyển đổi sang Markdown (SK-13), tự phân loại 7 kho & nạp vào Supabase...";
   resBox.classList.add("hidden");
 
   try {
@@ -683,11 +683,11 @@ async function runSyncDriveToRag() {
     const rowsHtml = (res.synced_files || [])
       .map(
         (f) =>
-          `<tr><td>${escapeHtml(f.file)}</td><td><span class="pill pill-info">${escapeHtml(f.asset_role || "")}</span></td><td><span class="pill pill-ok">${escapeHtml(f.bucket)}</span></td><td>${f.chunks_added} chunks</td></tr>`
+          `<tr><td>${escapeHtml(f.file)}</td><td><span class="pill pill-info">${escapeHtml(f.asset_role || "")}</span></td><td><span class="pill pill-ok">${escapeHtml(f.bucket)}</span></td><td><code>${escapeHtml(f.converter_engine || "markdown")}</code>${f.used_gemini_ocr ? ' <span class="pill pill-warn">Gemini OCR</span>' : ""}</td><td>${f.chunks_added} chunks</td></tr>`
       )
       .join("");
     resBox.innerHTML = rowsHtml
-      ? `<table class="data-table"><thead><tr><th>File trên Google Drive</th><th>Trụ cột (Role)</th><th>Kho RAG đã phân loại</th><th>Kết quả nạp</th></tr></thead><tbody>${rowsHtml}</tbody></table>`
+      ? `<table class="data-table"><thead><tr><th>File trên Google Drive</th><th>Trụ cột (Role)</th><th>Kho RAG đã phân loại</th><th>Bộ chuyển đổi Markdown (SK-13)</th><th>Kết quả nạp</th></tr></thead><tbody>${rowsHtml}</tbody></table>`
       : `<div class="hint-text">Không có file mới cần nạp (các file đã đồng bộ sẵn hoặc thuộc nhóm Mẫu / _HET_HIEU_LUC / 99_DAU_RA).</div>`;
     resBox.classList.remove("hidden");
     await loadKnowledgeTab();

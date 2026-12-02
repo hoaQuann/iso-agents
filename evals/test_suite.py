@@ -183,11 +183,11 @@ def test_tcvn6909_docx_engine_layout_numbering_landscape_and_banners(tmp_path: P
     assert body_p.paragraph_format.line_spacing_rule == WD_LINE_SPACING.SINGLE
 
 
-def test_twelve_markdown_skills_registry() -> None:
+def test_thirteen_markdown_skills_registry() -> None:
     registry = SkillRegistry()
     all_skills = registry.list_all()
-    assert len(all_skills) == 12
-    for idx in range(1, 13):
+    assert len(all_skills) == 13
+    for idx in range(1, 14):
         sk = registry.get(f"SK-{idx:02d}")
         assert sk.instructions_md.strip()
         assert sk.owner_agent
@@ -321,9 +321,9 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
 
     card = client.get("/.well-known/agent.json").json()
     assert card["name"] == "ISO Agent Platform"
-    assert len(card["skills"]) == 12
+    assert len(card["skills"]) == 13
 
-    assert len(client.get("/api/v1/skills").json()) == 12
+    assert len(client.get("/api/v1/skills").json()) == 13
     assert client.get("/api/v1/drive/tree").json()["total_nodes"] > 0
 
     # 1. Tạo phiên trò chuyện bền vững & kiểm chứng trí nhớ hội thoại nhiều lượt
@@ -404,6 +404,7 @@ def test_drive_link_extract_and_sync_to_seven_rag_buckets_three_pillars(tmp_path
     assert "kb_vietnam_laws" in auto_res["chunks_per_bucket"]
     assert "kb_iso_standards" in auto_res["chunks_per_bucket"]
     synced_paths = [f["file"] for f in auto_res["synced_files"]]
+    assert all(f.get("converter_engine") for f in auto_res["synced_files"])
     assert any("LUAT_72-2020" in p for p in synced_paths)
     assert any("PP_ISO45001" in p for p in synced_paths)
     assert not any("_HET_HIEU_LUC" in p for p in synced_paths)
@@ -422,6 +423,106 @@ def test_drive_link_extract_and_sync_to_seven_rag_buckets_three_pillars(tmp_path
     # 5. Chạy lại lần nữa -> bỏ qua 100% file không đổi nhờ SHA-256
     repeat = sync_drive_folder_to_rag("", sync_scope="all_except_ignored", db=db)
     assert repeat["synced_count"] == 0
+
+
+def test_drive_to_markdown_converter_agent_docx_xlsx_pdf(tmp_path: Path) -> None:
+    import openpyxl
+
+    from src.agents.drive_markdown_agent import run_drive_file_to_markdown_agent
+    from src.tools.markdown_converter import chunk_markdown_by_headings
+
+    # 1. File Word (.docx) có Heading + đoạn văn + danh sách + bảng biểu
+    docx_path = tmp_path / "TC_ISO_9001_2015_Mau.docx"
+    doc = Document()
+    doc.add_heading("Tiêu chuẩn ISO 9001:2015 — Kiểm soát thông tin dạng văn bản", level=1)
+    doc.add_heading("7.5.1 Khái quát", level=2)
+    doc.add_paragraph("Hệ thống quản lý chất lượng phải bao gồm thông tin dạng văn bản theo yêu cầu của ISO 9001:2015.")
+    doc.add_paragraph("• Kiểm soát mã hiệu và lần ban hành", style="List Bullet")
+    tbl = doc.add_table(rows=2, cols=3)
+    tbl.rows[0].cells[0].text = "Điều khoản"
+    tbl.rows[0].cells[1].text = "Yêu cầu chính"
+    tbl.rows[0].cells[2].text = "Minh chứng"
+    tbl.rows[1].cells[0].text = "7.5.3"
+    tbl.rows[1].cells[1].text = "Kiểm soát phân phối và lưu trữ"
+    tbl.rows[1].cells[2].text = "Danh mục tài liệu hiệu lực"
+    doc.save(str(docx_path))
+
+    res_docx = run_drive_file_to_markdown_agent(
+        docx_path,
+        drive_file_id="DRV-DOCX-1",
+        rel_path="02_TIEU_CHUAN_VA_PHUONG_PHAP_AP_DUNG/01_Tieu_Chuan_ISO_Goc/TC_ISO_9001_2015_Mau.docx",
+        asset_role="standard_methodology",
+        target_bucket="kb_iso_standards",
+        save_markdown_copy=False,
+    )
+    assert res_docx["success"] is True
+    assert res_docx["converter_engine"] == "python_docx_structured_md"
+    assert res_docx["markdown_document"].startswith("---\n")
+    assert "target_bucket: kb_iso_standards" in res_docx["markdown_document"]
+    assert "# Tiêu chuẩn ISO 9001:2015" in res_docx["markdown_body"]
+    assert "## 7.5.1 Khái quát" in res_docx["markdown_body"]
+    assert "| Điều khoản | Yêu cầu chính | Minh chứng |" in res_docx["markdown_body"]
+    assert "| --- | --- | --- |" in res_docx["markdown_body"]
+    assert validate_tcvn6909(res_docx["markdown_document"]).valid is True
+    assert any("ISO 9001:2015" in r.upper() for r in res_docx["detected_references"])
+
+    # Kiểm chứng heading-aware chunker bỏ frontmatter và bảo toàn bảng biểu
+    chunks = chunk_markdown_by_headings(res_docx["markdown_document"], chunk_size=1200, overlap=150)
+    assert len(chunks) >= 1
+    assert not chunks[0].startswith("---")
+    assert "| 7.5.3 | Kiểm soát phân phối và lưu trữ |" in "\n".join(chunks)
+
+    # 2. File Excel (.xlsx) gồm 2 Sheet -> chuyển thành 2 mục ## Sheet + Markdown Table
+    xlsx_path = tmp_path / "BM_NSCL_QCVN.xlsx"
+    wb = openpyxl.Workbook()
+    ws1 = wb.active
+    ws1.title = "Danh_Muc_QCVN"
+    ws1.append(["Mã QCVN", "Sản phẩm", "Phương thức"])
+    ws1.append(["QCVN 16:2023/BXD", "Vật liệu xây dựng", "PT5"])
+    ws2 = wb.create_sheet("Tieu_Chi_5S")
+    ws2.append(["Bước", "Nội dung"])
+    ws2.append(["S1", "Sàng lọc vật tư không cần thiết"])
+    wb.save(str(xlsx_path))
+
+    res_xlsx = run_drive_file_to_markdown_agent(
+        xlsx_path,
+        drive_file_id="DRV-XLSX-1",
+        rel_path="02_TIEU_CHUAN_VA_PHUONG_PHAP_AP_DUNG/02_Phuong_Phap_Cong_Cu_NSCL/BM_NSCL_QCVN.xlsx",
+        asset_role="standard_methodology",
+        target_bucket="kb_productivity_tools",
+        save_markdown_copy=False,
+    )
+    assert res_xlsx["success"] is True
+    assert res_xlsx["converter_engine"] == "openpyxl_structured_md"
+    assert "## Sheet: Danh_Muc_QCVN" in res_xlsx["markdown_body"]
+    assert "## Sheet: Tieu_Chi_5S" in res_xlsx["markdown_body"]
+    assert "| QCVN 16:2023/BXD | Vật liệu xây dựng | PT5 |" in res_xlsx["markdown_body"]
+
+    # 3. File PDF văn bản pháp luật -> nâng cấp Chương/Điều thành Heading Markdown & bắt mã thông tư
+    pdf_path = tmp_path / "TT_28_2012_TT-BKHCN.pdf"
+    _write_minimal_pdf(
+        pdf_path,
+        [
+            "THONG TU 28/2012/TT-BKHCN QUY DINH VE CONG BO HOP CHUAN HOP QUY",
+            "CHUONG I. QUY DINH CHUNG",
+            "Dieu 1. Pham vi dieu chinh ve chung nhan hop quy theo QCVN 16:2023/BXD va TCVN 7570:2006.",
+            "Ap dung phuong thuc danh gia su phu hop PT5 va PT7.",
+        ],
+    )
+    res_pdf = run_drive_file_to_markdown_agent(
+        pdf_path,
+        drive_file_id="DRV-PDF-1",
+        rel_path="03_VAN_BAN_PHAP_LUAT_VIET_NAM/01_Hop_Chuan_Hop_Quy_CLSPHH/TT_28_2012_TT-BKHCN.pdf",
+        asset_role="vietnam_law",
+        target_bucket="kb_vietnam_laws",
+        legal_domain="conformity",
+        save_markdown_copy=False,
+    )
+    assert res_pdf["success"] is True
+    assert res_pdf["converter_engine"] in ("pypdf_structured_md", "pymupdf_structured_md", "docling_markdown")
+    assert "legal_domain: conformity" in res_pdf["markdown_document"]
+    assert "effective_status: in_force" in res_pdf["markdown_document"]
+    assert any("28/2012/TT-BKHCN" in r.upper() for r in res_pdf["detected_references"])
 
 
 def test_seven_day_knowledge_staging_expiry_digest_and_review(tmp_path: Path) -> None:

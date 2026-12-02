@@ -50,7 +50,7 @@
           <button class="tab-btn active" data-tab="chat">1. Trò chuyện (Có trí nhớ)</button>
           <button class="tab-btn" data-tab="builder">2. Biểu mẫu 3 Khối & HITL</button>
           <button class="tab-btn" data-tab="knowledge" id="tabBtnKnowledge">3. Drive, RAG & Bộ nhớ tạm 7 ngày</button>
-          <button class="tab-btn" data-tab="skills">4. 12 Skills & Trí nhớ dài hạn</button>
+          <button class="tab-btn" data-tab="skills">4. 13 Skills & Trí nhớ dài hạn</button>
         </nav>
       </header>
 
@@ -282,7 +282,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
         </div>
       </section>
 
-      <!-- TAB 3: GOOGLE DRIVE TREE -> 6 KHO RAG & BỘ NHỚ TẠM 7 NGÀY -->
+      <!-- TAB 3: GOOGLE DRIVE TREE -> 7 KHO RAG & BỘ NHỚ TẠM 7 NGÀY -->
       <section id="tab-knowledge" class="tab-panel">
         <div class="builder-scroll">
           <!-- CARD A: BỘ NHỚ TẠM 7 NGÀY & DUYỆT NẠP TRI THỨC KHOA HỌC -->
@@ -303,7 +303,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
           <!-- CARD B: DÁN LINK GOOGLE DRIVE -> TỰ ĐỒNG BỘ VÀO 7 KHO RAG (3 TRỤ CỘT) -->
           <div class="card">
             <h3>Đồng bộ trực tiếp thư mục Google Drive (3 Trụ cột) → 7 Kho Tri Thức RAG (Trên Supabase)</h3>
-            <p class="hint-text">Dán link thư mục Google Drive (gồm 3 trụ cột: <code>01_TAI_LIEU_MAU</code>, <code>02_TIEU_CHUAN_VA_PHUONG_PHAP</code>, <code>03_VAN_BAN_PHAP_LUAT_VIET_NAM</code>). Hệ thống tự bỏ qua <code>_HET_HIEU_LUC/</code> & <code>99_DU_AN_KHACH_HANG_DAU_RA/</code> và tự phân loại vào đúng 7 kho RAG.</p>
+            <p class="hint-text">Dán link thư mục Google Drive (gồm 3 trụ cột: <code>01_TAI_LIEU_MAU</code>, <code>02_TIEU_CHUAN_VA_PHUONG_PHAP</code>, <code>03_VAN_BAN_PHAP_LUAT_VIET_NAM</code>). Agent <strong>SK-13</strong> sẽ tự chuyển đổi DOCX/XLSX/PDF (kể cả PDF scan dấu đỏ qua Gemini OCR) sang <strong>Markdown chuẩn TCVN 6909:2001</strong>, bỏ qua <code>_HET_HIEU_LUC/</code> &amp; <code>99_DU_AN_KHACH_HANG_DAU_RA/</code> và phân loại vào đúng 7 kho RAG.</p>
             <div class="grid-3">
               <div class="field">
                 <label>Link thư mục Google Drive hoặc Folder ID (trống = mặc định)</label>
@@ -343,7 +343,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             </div>
 
             <div class="card">
-              <h3>Nạp lẻ từng tệp vào 6 Kho Tri Thức RAG</h3>
+              <h3>Nạp lẻ từng tệp vào 7 Kho Tri Thức RAG</h3>
               <p class="hint-text">Tải tệp `.md`, `.txt`, `.docx`, `.pdf` hoặc `.xlsx` trực tiếp lên trình duyệt — dữ liệu được lưu bền vững vào Supabase.</p>
               <form id="ragUploadForm" class="field">
                 <label>Chọn kho tri thức phân luồng đích</label>
@@ -370,7 +370,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
         </div>
       </section>
 
-      <!-- TAB 4: 11 SKILLS MARKDOWN & TRÍ NHỚ DÀI HẠN -->
+      <!-- TAB 4: 13 SKILLS MARKDOWN & TRÍ NHỚ DÀI HẠN -->
       <section id="tab-skills" class="tab-panel">
         <div class="builder-scroll">
           <div class="card">

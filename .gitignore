@@ -12,3 +12,4 @@ outputs/
 dist/
 build/
 *.egg-info/
+knowledge_base/_converted_markdown/

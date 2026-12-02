@@ -1,4 +1,4 @@
-# Kiến trúc 6 Kho Tri Thức Phân Luồng (Partitioned Agentic RAG)
+# Kiến trúc 7 Kho Tri Thức Phân Luồng (Partitioned Agentic RAG)
 # Mỗi kho được tách namespace độc lập để Gemini gọi chính xác 1 hoặc nhiều kho song song
 
 retrieval_defaults:
