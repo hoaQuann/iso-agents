@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,8 @@ import yaml
 
 from src.core.llm_router import GeminiRouter, get_gemini_router
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
+
+logger = logging.getLogger("iso_agent.markdown_converter")
 
 
 @dataclass
@@ -24,6 +27,9 @@ class MarkdownConversionResult:
     routed_llm_provider: str = ""
     auto_switched_provider: bool = False
     routing_reason: str = ""
+    ocr_is_complete: bool = True
+    ocr_missing_pages: list[str] = field(default_factory=list)
+    ocr_report: dict[str, Any] = field(default_factory=dict)
 
 
 def _escape_md_cell(text: str) -> str:
@@ -206,6 +212,17 @@ def _convert_pdf_to_markdown(
                 system_instruction=system_instruction,
                 batch_pages=int(getattr(decision, "recommended_batch_pages", 8) or 8),
             )
+            ocr_rep = dict(getattr(ocr_router, "last_ocr_report", None) or {})
+            ocr_missing = list(ocr_rep.get("missing_page_ranges") or [])
+            ocr_complete = bool(ocr_rep.get("is_complete", len(ocr_missing) == 0))
+            if ocr_rep and not ocr_complete:
+                logger.warning(
+                    "CẢNH BÁO OCR PDF '%s' chưa đầy đủ (%s/%s trang; thiếu: %s).",
+                    file_path.name,
+                    ocr_rep.get("covered_pages", "?"),
+                    ocr_rep.get("total_pages", page_count),
+                    ", ".join(ocr_missing),
+                )
             ocr_md = normalize_tcvn6909(ocr_text.strip())
             if ocr_md and len(ocr_md) > len(joined_text):
                 return MarkdownConversionResult(
@@ -213,6 +230,9 @@ def _convert_pdf_to_markdown(
                     converter_engine=ocr_engine or "gemini_native_pdf_ocr_md",
                     page_or_section_count=page_count,
                     used_gemini_ocr=True,
+                    ocr_is_complete=ocr_complete,
+                    ocr_missing_pages=ocr_missing,
+                    ocr_report=ocr_rep,
                 )
 
     return MarkdownConversionResult(

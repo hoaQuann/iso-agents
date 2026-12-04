@@ -10,6 +10,7 @@ allowed_tools:
   - search_kb_training_audit
   - search_kb_doc_control_and_ims
   - search_kb_formatting_tcvn6909
+  - search_kb_vietnam_laws
   - multi_bucket_rag_search
 knowledge_buckets:
   - kb_iso_standards
@@ -29,7 +30,7 @@ max_iterations: 5
 ## 1. Mục tiêu
 Đảm bảo bộ não Gemini gọi **chính xác 1 hoặc nhiều kho tri thức phù hợp nhất** cho từng yêu cầu cụ thể (đặc biệt khi soạn tài liệu tích hợp đa hệ thống), sử dụng quy trình **Agentic RAG 4 bước** để chống nhiễu ngữ cảnh và chống bịa đặt điều khoản.
 
-## 2. Bảng Quy Tắc Phân Luồng 6 Kho Tri Thức
+## 2. Bảng Quy Tắc Phân Luồng 7 Kho Tri Thức
 
 | Tình huống yêu cầu | Kho tri thức cần gọi (có thể gọi song song) | Bộ lọc Metadata ưu tiên |
 | :--- | :--- | :--- |
@@ -47,9 +48,9 @@ max_iterations: 5
 3. **Rerank & Deduplicate**: Chọn lọc Top 5 đoạn tri thức liên quan nhất cho mỗi kho, giữ nguyên thông tin nguồn (`source_file`, `bucket`, `section_title`).
 4. **Grading & Fallback**:
    - Đánh giá xem tri thức truy xuất có đủ căn cứ kỹ thuật để soạn mục tài liệu hay không.
-   - Nếu điểm liên quan thấp (`< 0.25`): thực hiện tối đa 1 lần Query Rewrite mở rộng từ khóa.
+   - Nếu không có kết quả hoặc điểm liên quan cao nhất thấp (`< 0.45`): thực hiện Corrective RAG tối đa `3` vòng viết lại/mở rộng từ khóa.
    - Nếu vẫn thiếu dữ liệu đặc thù (VD: QCVN ngành hẹp chưa nạp vào kho): **đánh dấu rõ `[CẦN CHUYÊN GIA BỔ SUNG DỮ LIỆU TIÊU CHUẨN]`** thay vì tự sáng tác thông số kỹ thuật.
 
 ## 4. Ràng Buộc Phủ Định
-- **KHÔNG** truy vấn bừa toàn bộ 6 kho cùng lúc khi yêu cầu chỉ thuộc 1 lĩnh vực hẹp (gây nhiễu chéo tiêu chuẩn).
+- **KHÔNG** truy vấn bừa toàn bộ 7 kho cùng lúc khi yêu cầu chỉ thuộc 1 lĩnh vực hẹp (gây nhiễu chéo tiêu chuẩn).
 - **KHÔNG** tự bịa chỉ tiêu kỹ thuật, giới hạn pháp lý hoặc số hiệu thông tư/quy chuẩn không có trong kết quả RAG hoặc đầu vào người dùng.

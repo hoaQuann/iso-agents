@@ -1,21 +1,134 @@
-"""Agent 6: QA & Visual Compliance Critic Agent (Skill SK-10 — Vòng lặp kiểm duyệt 3 tầng, tối đa 3 vòng)."""
+"""Agent 6: QA & Visual Compliance Critic Agent (Skill SK-10 — Vòng lặp kiểm duyệt 3 tầng + Semantic Critic, tối đa 3 vòng)."""
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel, Field
+
 from src.core.guardrails import check_template_leakage, extract_all_text_from_ast, verify_company_consistency
-from src.core.llm_router import get_gemini_router
-from src.core.settings import load_yaml_config
+from src.core.llm_router import GeminiRouter, get_gemini_router
+from src.core.settings import get_settings, load_yaml_config
 from src.core.skill_loader import get_skill_registry
-from src.core.state import HandoffMessage, ISOAgentGraphState, QAIssue, QAReport
+from src.core.state import CompanyProfile, HandoffMessage, ISOAgentGraphState, QAIssue, QAReport
 from src.formatting.tcvn6909_docx_engine import audit_docx_xml_compliance
 from src.formatting.visual_preview import render_docx_preview_images
 
+logger = logging.getLogger("iso_agent.qa_critic")
+
+
+class _SemanticComplianceCheck(BaseModel):
+    """Kết quả đánh giá tuân thủ ngữ nghĩa gọn nhẹ bằng Gemini Flash (`gemini-4-hydrogen` + fallback)."""
+
+    missing_clauses: list[str] = Field(
+        default_factory=list,
+        description="Các điều khoản/yêu cầu cốt lõi có dấu hiệu bị thiếu so với tiêu chuẩn áp dụng (tối đa 5 mục).",
+    )
+    suspicious_legal_refs: list[str] = Field(
+        default_factory=list,
+        description="Số hiệu Luật/Nghị định/Thông tư/QCVN có dấu hiệu sai niên đại, hết hiệu lực hoặc bịa đặt.",
+    )
+    fabricated_citation_high_confidence: bool = Field(
+        default=False,
+        description="Chỉ đặt True khi CHẮC CHẮN CAO tài liệu bịa đặt số hiệu văn bản pháp luật/tiêu chuẩn không tồn tại.",
+    )
+    coherence_score: int = Field(
+        default=5,
+        ge=1,
+        le=5,
+        description="Điểm mạch lạc & đồng nhất nội dung (1 = rời rạc/mâu thuẫn nặng, 5 = rất chặt chẽ).",
+    )
+    summary_vi: str = Field(default="", description="Nhận xét tổng quát ngắn gọn (1–2 câu tiếng Việt).")
+
+
+def run_semantic_compliance_check(
+    *,
+    doc_code: str,
+    doc_title: str,
+    standards_covered: list[str],
+    full_text: str,
+    profile: CompanyProfile,
+    router: GeminiRouter,
+    system_instruction: str = "",
+) -> list[QAIssue]:
+    """Tầng kiểm duyệt ngữ nghĩa nhẹ bằng `gemini_flash` (tự bỏ qua khi dry_run, Ollama Local hoặc cạn ngân sách)."""
+    settings = get_settings()
+    if not getattr(settings, "enable_semantic_qa_critic", True):
+        return []
+    if router.is_dry_run or router.is_ollama:
+        return []
+    if router.remaining_budget_ratio() < 0.20:
+        return []
+    excerpt = (full_text or "").strip()
+    if len(excerpt) < 80:
+        return []
+
+    stds_txt = ", ".join(standards_covered or profile.management_systems) or "ISO chung"
+    prompt = (
+        f"Kiểm duyệt nhanh tính tuân thủ ngữ nghĩa cho tài liệu ISO:\n"
+        f"- Mã tài liệu: {doc_code} — {doc_title}\n"
+        f"- Doanh nghiệp: {profile.company_full_name} (Phạm vi: {profile.scopes.certification_scope})\n"
+        f"- Tiêu chuẩn áp dụng: {stds_txt}\n\n"
+        f"Nội dung trích xuất (tối đa 4.500 ký tự đầu):\n{excerpt[:4500]}\n\n"
+        "Hãy rà soát ngắn gọn, khách quan:\n"
+        "1. Có bỏ sót điều khoản/nội dung cốt lõi nào bắt buộc cho loại tài liệu này không (`missing_clauses`)?\n"
+        "2. Có trích dẫn số hiệu Luật/Nghị định/Thông tư/QCVN nào đáng ngờ/hết hiệu lực/có dấu hiệu bịa đặt không (`suspicious_legal_refs`)?\n"
+        "   Chỉ đặt `fabricated_citation_high_confidence=true` nếu CHẮC CHẮN trích dẫn bị bịa đặt rõ ràng.\n"
+        "3. Chấm `coherence_score` (1..5) về độ mạch lạc, nhất quán thuật ngữ và phù hợp phạm vi doanh nghiệp."
+    )
+    try:
+        chk = router.generate_structured(
+            prompt,
+            _SemanticComplianceCheck,
+            system_instruction=system_instruction,
+            tier="gemini_flash",
+        )
+    except Exception as exc:
+        logger.warning("Semantic Compliance Critic lỗi cho '%s' (bỏ qua không chặn xuất bản): %s", doc_code, exc)
+        return []
+
+    if chk is None:
+        return []
+
+    out: list[QAIssue] = []
+    if chk.missing_clauses:
+        out.append(
+            QAIssue(
+                layer="semantic_compliance",
+                severity="warning",
+                doc_code=doc_code,
+                message=f"Semantic QA: có thể thiếu nội dung/điều khoản: {'; '.join(chk.missing_clauses[:4])}",
+                suggestion="Đối chiếu lại phụ lục/điều khoản cốt lõi của tiêu chuẩn áp dụng trước khi ban hành.",
+            )
+        )
+    if chk.suspicious_legal_refs:
+        sev = "error" if chk.fabricated_citation_high_confidence else "warning"
+        out.append(
+            QAIssue(
+                layer="semantic_compliance",
+                severity=sev,  # type: ignore[arg-type]
+                doc_code=doc_code,
+                message=f"Semantic QA: trích dẫn pháp lý/tiêu chuẩn cần kiểm chứng: {'; '.join(chk.suspicious_legal_refs[:4])}",
+                suggestion="Xác minh lại số hiệu văn bản gốc trong kho `kb_vietnam_laws` / `kb_conformity_regulations`.",
+            )
+        )
+    if chk.coherence_score <= 2:
+        out.append(
+            QAIssue(
+                layer="semantic_compliance",
+                severity="warning",
+                doc_code=doc_code,
+                message=f"Semantic QA: điểm mạch lạc thấp ({chk.coherence_score}/5) — {chk.summary_vi[:180]}",
+                suggestion="Rà soát tính nhất quán giữa phạm vi, vai trò phòng ban và các mục nội dung.",
+            )
+        )
+    return out
+
 
 def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
-    """Kiểm duyệt 3 tầng: (1) Nội dung & Template Leakage, (2) Mã hóa TCVN 6909:2001 & XML Word, (3) Visual Banner."""
+    """Kiểm duyệt 3 tầng + Semantic Critic: (1) Nội dung & Template Leakage, (2) Mã hóa TCVN 6909:2001 & XML Word, (3) Visual Banner & Semantic Compliance."""
     task_id = state["task_id"]
     profile = state["company_profile"]
     asts = state.get("drafted_asts", {})
@@ -52,6 +165,18 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
                     profile,
                     doc_code=doc_code,
                     required_fields=req_fields,
+                )
+            )
+            # Tầng 1B (P4B): Semantic Compliance Critic gọn nhẹ bằng Gemini Flash (bỏ qua khi dry_run/Ollama)
+            issues.extend(
+                run_semantic_compliance_check(
+                    doc_code=doc_code,
+                    doc_title=str(getattr(ast, "doc_title", "") or getattr(ast, "title", "") or doc_code),
+                    standards_covered=list(getattr(ast, "standards_covered", None) or profile.management_systems),
+                    full_text=full_text,
+                    profile=profile,
+                    router=router,
+                    system_instruction=skill.build_system_prompt(),
                 )
             )
 
@@ -121,13 +246,14 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
                 prior_error_messages=prior_errors,
                 router=router,
             )
-        except Exception:
+        except Exception as exc:
+            logger.warning("Skill Reflector hook (SK-15) lỗi cho task '%s': %s", task_id, exc)
             staged_skill_patch = None
 
     summary = (
         f"Kiểm duyệt 3 tầng ĐẠT 100% cho toàn bộ {len(qa_reports)} tài liệu (chuẩn TCVN 6909:2001, A4/Margins/Banner hợp lệ, không sót mẫu cũ)."
         + (
-            f" Đã rút kinh nghiệm đề xuất bản vá kỹ năng `{staged_skill_patch['candidate_id']}` vào Bộ nhớ tạm 7 ngày."
+            f" Đã rút kinh nghiệm đề xuất bản vá kỹ năng `{staged_skill_patch['candidate_id']}` vào hàng chờ duyệt vá Skill (Tab 3)."
             if staged_skill_patch
             else ""
         )

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import logging
 from typing import Any
 
+from src.agents.sub_agent_runner import should_run_sequential_for_hardware
 from src.core.llm_router import GeminiRouter, get_gemini_router
+
+logger = logging.getLogger("iso_agent.specialist_agents")
 from src.core.skill_loader import get_skill_registry
 from src.core.state import (
     BannerMetadata,
@@ -553,17 +557,25 @@ def _draft_single_document(
     rag_hits: list[dict[str, Any]],
     prior_qa: QAReport | None,
     router: GeminiRouter,
+    research_brief_vi: str = "",
 ) -> DocumentAST:
-    """Soạn thảo 1 tài liệu bằng Gemini Pro/Flash Structured Output (có fallback tất định siêu sạch khi dry-run)."""
+    """Soạn thảo 1 tài liệu bằng Gemini/Ollama Structured Output (có fallback tất định siêu sạch + ghi nhận rõ nguồn `drafted_by`)."""
     skill_id = SPECIALIST_SKILL_MAP.get(doc_item.owner_specialist, "SK-05")
     skill = get_skill_registry().get(skill_id)
     base_ast = _build_deterministic_ast(profile, doc_item, tpl_ctx, rag_hits)
 
     if router.is_dry_run:
+        base_ast.drafted_by = "dry_run"
         return base_ast
 
     rag_snippet = "\n\n".join(
         f"[{h['bucket']} | {h['source_file']}]\n{h['content'][:700]}" for h in rag_hits[:5]
+    )
+    brief_section = (
+        f"- Tóm tắt đối chiếu đa miền từ Bounded Sub-Agents (ưu tiên tích hợp đủ nghĩa vụ ISO/Pháp lý/NSCL):\n"
+        f"{research_brief_vi.strip()[:2000]}\n\n"
+        if research_brief_vi and research_brief_vi.strip()
+        else ""
     )
     qa_feedback = ""
     if prior_qa and not prior_qa.passed:
@@ -581,6 +593,7 @@ def _draft_single_document(
         f"- Thông tin doanh nghiệp:\n{profile.model_dump_json(indent=2)}\n\n"
         f"- Nội dung file mẫu tham khảo từ Google Drive (TUYỆT ĐỐI XÓA SẠCH tên công ty mẫu cũ {tpl_ctx.get('legacy_company_names', [])}):\n"
         f"{str(tpl_ctx.get('text_preview', ''))[:1500]}\n\n"
+        f"{brief_section}"
         f"- Tri thức truy xuất từ kho RAG phân luồng:\n{rag_snippet}\n"
         f"{qa_feedback}\n\n"
         f"Lưu ý: Bắt buộc tuân thủ cấu trúc 4 cấp đề mục (level 1..4), đặt page_break_before=true trước Phụ lục, "
@@ -600,19 +613,32 @@ def _draft_single_document(
             generated.banner = base_ast.banner
             generated.rag_citations = base_ast.rag_citations
             generated.legacy_names_to_check = base_ast.legacy_names_to_check
+            generated.drafted_by = "llm"
             return generated
-    except Exception:
-        pass
+        logger.warning(
+            "Specialist %s trả về DocumentAST rỗng cho '%s' — dùng mẫu tất định dự phòng.",
+            doc_item.owner_specialist,
+            doc_item.doc_code,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Specialist %s lỗi gọi LLM cho '%s' (%s) — tự hạ cánh về mẫu tất định dự phòng.",
+            doc_item.owner_specialist,
+            doc_item.doc_code,
+            exc,
+        )
+    base_ast.drafted_by = "deterministic_fallback"
     return base_ast
 
 
 def run_specialist_agents(state: ISOAgentGraphState) -> dict[str, Any]:
-    """Chạy song song 4 nhóm Specialist Agents (Parallel Topology) để soạn toàn bộ tài liệu trong kế hoạch."""
+    """Chạy 4 nhóm Specialist Agents (tự động chuyển sang tuần tự `max_workers=1` trên GPU Local VRAM nhỏ để chống timeout Ollama)."""
     task_id = state["task_id"]
     profile = state["company_profile"]
     plan = state["master_plan"]
     tpl_contexts = state.get("template_contexts", {})
     rag_contexts = state.get("rag_contexts", {})
+    research_brief_vi = str(state.get("research_brief_vi") or "").strip()
     existing_asts = dict(state.get("drafted_asts", {}))
     qa_reports = state.get("qa_reports", {})
     retry_count = int(state.get("retry_count", 0))
@@ -634,12 +660,26 @@ def run_specialist_agents(state: ISOAgentGraphState) -> dict[str, Any]:
             rag_hits=rag_contexts.get(doc_item.doc_code, []),
             prior_qa=qa_reports.get(doc_item.doc_code),
             router=router,
+            research_brief_vi=research_brief_vi,
         )
         return doc_item.doc_code, ast
 
-    with ThreadPoolExecutor(max_workers=min(4, max(1, len(docs_to_process)))) as pool:
-        for code, ast in pool.map(_worker, docs_to_process):
+    run_seq = router.is_ollama and should_run_sequential_for_hardware()
+    max_workers = 1 if run_seq else min(4, max(1, len(docs_to_process)))
+    if max_workers == 1:
+        for doc_item in docs_to_process:
+            code, ast = _worker(doc_item)
             existing_asts[code] = ast
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for code, ast in pool.map(_worker, docs_to_process):
+                existing_asts[code] = ast
+
+    llm_count = sum(1 for d in docs_to_process if existing_asts[d.doc_code].drafted_by == "llm")
+    fb_count = sum(1 for d in docs_to_process if existing_asts[d.doc_code].drafted_by == "deterministic_fallback")
+    mode_label = "tuần tự (bảo vệ VRAM Local)" if max_workers == 1 else f"song song ({max_workers} luồng)"
+    brief_note = " • có tích hợp tóm tắt Sub-Agents" if research_brief_vi else ""
+    fallback_note = f" (LLM: {llm_count}, mẫu dự phòng: {fb_count})" if not router.is_dry_run else " (chế độ dry-run)"
 
     return {
         "drafted_asts": existing_asts,
@@ -652,7 +692,10 @@ def run_specialist_agents(state: ISOAgentGraphState) -> dict[str, Any]:
                 skill_used="SK-05/06/07/08",
                 status="completed",
                 retry_count=retry_count,
-                summary_vi=f"Nhóm Specialist Agents đã soạn song song xong {len(docs_to_process)} DocumentAST (vòng {retry_count + 1}).",
+                summary_vi=(
+                    f"Nhóm Specialist Agents đã soạn {mode_label} xong {len(docs_to_process)} DocumentAST "
+                    f"(vòng {retry_count + 1}){fallback_note}{brief_note}."
+                ),
             )
         ],
     }

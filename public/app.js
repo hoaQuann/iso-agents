@@ -634,19 +634,12 @@ async function loadStagingDigest() {
 
     if (tabBtn) {
       tabBtn.textContent = digest.total_pending > 0
-        ? `3. Drive, RAG & Bộ nhớ tạm (${digest.total_pending})`
-        : "3. Drive, RAG & Bộ nhớ tạm 7 ngày";
+        ? `3. Drive, RAG & Vá Skill (${digest.total_pending})`
+        : "3. Drive, RAG & Vá Skill";
     }
 
-    if (digest.expiring_soon_count > 0) {
-      banner.classList.remove("hidden");
-      bannerText.textContent =
-        `CẢNH BÁO HẾT HẠN 7 NGÀY: Có ${digest.expiring_soon_count}/${digest.total_pending} tri thức trong Bộ nhớ tạm sắp hết hạn (<48h). Mời bạn duyệt mục nào Lưu vào Kho RAG / Loại bỏ!`;
-    } else if (digest.total_pending > 0) {
-      banner.classList.remove("hidden");
-      bannerText.textContent =
-        `Bộ nhớ tạm 7 ngày đang có ${digest.total_pending} tri thức đã được AI tổng hợp & phân loại khoa học chờ bạn xem tóm tắt và phê duyệt.`;
-    } else {
+    // Duyệt tay thầm lặng cho bản vá Skill — luôn ẩn thanh cảnh báo spam ở đầu trang
+    if (banner) {
       banner.classList.add("hidden");
     }
 
@@ -655,13 +648,14 @@ async function loadStagingDigest() {
     if (!metaEl || !listEl) return;
 
     if (!digest.items || !digest.items.length) {
-      metaEl.textContent = "Hiện chưa có mục tri thức nào đang chờ duyệt trong Bộ nhớ tạm 7 ngày. AI sẽ tự động tổng hợp các kiến thức hữu ích sau mỗi lượt trò chuyện.";
+      metaEl.textContent =
+        "Trí nhớ hội thoại hiện đang TỰ ĐỘNG lưu thẳng vĩnh viễn vào Trí nhớ Dài hạn (Tab 4) và FTS5 — không lưu tạm 7 ngày, không làm bẩn 7 kho RAG gốc. Mục này hiện không có đề xuất vá Skill (skills/*.md) nào chờ duyệt.";
       listEl.innerHTML = "";
       return;
     }
 
     metaEl.textContent =
-      `Bản tóm tắt: ${digest.total_pending} tri thức đang chờ duyệt (${digest.expiring_soon_count} mục sắp hết hạn <= 48 giờ). Hãy chọn "Lưu vào Kho RAG" hoặc "Loại bỏ" cho từng mục rồi bấm Áp dụng quyết định duyệt.`;
+      `Hiện có ${digest.total_pending} mục chờ duyệt thủ công (chủ yếu là đề xuất vá file Skill sau khi QA tự sửa lỗi — không tự động ghi đè để đảm bảo an toàn).`;
 
     const bucketOpts = cachedBucketEntries.length
       ? cachedBucketEntries

@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
+import tempfile
 import unicodedata
 from pathlib import Path
 
+# Cô lập 100% DB SQLite & thư mục output của pytest vào thư mục tạm để KHÔNG BAO GIỜ ghi rác vào data/iso_agent.db thật!
+_PYTEST_ISO_TMP = Path(tempfile.mkdtemp(prefix="iso_agent_pytest_"))
+atexit.register(lambda: shutil.rmtree(_PYTEST_ISO_TMP, ignore_errors=True))
+
 # Đảm bảo bộ test tự động chạy tất định offline, không gọi tốn quota Gemini API hay đụng Ollama/Drive thật của người dùng
+os.environ["SQLITE_DB_PATH"] = str(_PYTEST_ISO_TMP / "pytest_iso_agent.db")
+os.environ["OUTPUT_DIR"] = str(_PYTEST_ISO_TMP / "outputs")
 os.environ["LLM_PROVIDER"] = "gemini"
 os.environ["CHAT_LLM_PROVIDER"] = "auto"
 os.environ["CHAT_MODEL_TIER"] = "gemini_flash"
+os.environ["CHAT_MEMORY_MODE"] = "direct_long_term"
+os.environ["ENABLE_PROACTIVE_STAGING_REMINDERS"] = "false"
 os.environ["ISO_AGENT_DRY_RUN"] = "true"
 os.environ["GDRIVE_AUTH_MODE"] = "local"
 os.environ["GDRIVE_ROOT_FOLDER_ID"] = ""
@@ -194,8 +205,8 @@ def test_tcvn6909_docx_engine_layout_numbering_landscape_and_banners(tmp_path: P
 def test_sixteen_markdown_skills_registry() -> None:
     registry = SkillRegistry()
     all_skills = registry.list_all()
-    assert len(all_skills) == 16
-    for idx in range(1, 17):
+    assert len(all_skills) == 17
+    for idx in range(1, 18):
         sk = registry.get(f"SK-{idx:02d}")
         assert sk.instructions_md.strip()
         assert sk.owner_agent
@@ -329,9 +340,9 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
 
     card = client.get("/.well-known/agent.json").json()
     assert card["name"] == "ISO Agent Platform"
-    assert len(card["skills"]) == 16
+    assert len(card["skills"]) == 17
 
-    assert len(client.get("/api/v1/skills").json()) == 16
+    assert len(client.get("/api/v1/skills").json()) == 17
     assert client.get("/api/v1/drive/tree").json()["total_nodes"] > 0
 
     # 1. Tạo phiên trò chuyện bền vững & kiểm chứng trí nhớ hội thoại nhiều lượt
@@ -381,11 +392,18 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
     assert sync_resp.status_code == 200
     assert sync_resp.json()["total_scanned_files"] >= 6
 
+    # Chế độ mặc định direct_long_term: lưu thẳng vĩnh viễn vào client_long_term_memory, KHÔNG tạo bộ nhớ tạm 7 ngày cho chat
+    assert c1.json()["memory_mode"] == "direct_long_term"
+    assert c1.json()["staged_candidates"] == []
+    mem_resp = client.get(f"/api/v1/memory/clients?q={sid}")
+    assert mem_resp.status_code == 200
+    assert any("Bình Dương" in " ".join(r.get("learned_facts", [])) for r in mem_resp.json())
+
     digest_resp = client.get("/api/v1/staging/digest")
     assert digest_resp.status_code == 200
-    assert digest_resp.json()["total_pending"] >= 1
+    assert "total_pending" in digest_resp.json()
 
-    # Dọn phiên test & mục staging test để không lẫn vào DB thật của người dùng
+    # Dọn phiên test & mục staging test (nếu có) để không lẫn vào DB thật của người dùng
     assert client.delete(f"/api/v1/conversations/{sid}").status_code == 200
     from src.knowledge.staging_memory import get_staging_store
 
@@ -733,6 +751,7 @@ def test_option_a_hybrid_chat_gemini_and_local_ollama_fallback(
     monkeypatch.setenv("LLM_PROVIDER", "ollama")
     monkeypatch.setenv("CHAT_LLM_PROVIDER", "gemini")
     monkeypatch.setenv("CHAT_MODEL_TIER", "gemini_flash")
+    monkeypatch.setenv("ENABLE_CHAT_TOOL_CALLING", "false")
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeHybridChatKey1234567890")
     monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
     reset_gemini_router()
@@ -798,6 +817,1125 @@ def test_option_a_hybrid_chat_gemini_and_local_ollama_fallback(
     finally:
         monkeypatch.setenv("LLM_PROVIDER", "gemini")
         monkeypatch.setenv("CHAT_LLM_PROVIDER", "auto")
+        monkeypatch.setenv("ENABLE_CHAT_TOOL_CALLING", "true")
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        reset_gemini_router()
+
+
+def test_direct_long_term_memory_auto_save_and_same_session_fts5_recall(tmp_path: Path) -> None:
+    """Kiểm chứng chế độ direct_long_term: tự lưu thẳng vào Trí nhớ Dài hạn + FTS5, KHÔNG lưu tạm 7 ngày, giữ 7 kho RAG sạch."""
+    from src.agents.chat_memory_agent import run_chat_with_memory
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "direct_ltm.db")
+    store = PersistentWebMemoryStore(adapter=db)
+    rag = PartitionedAgenticRAG(db=db)
+    staging = KnowledgeStagingStore(adapter=db)
+    rag_count_before = int(db.fetchone("SELECT COUNT(*) FROM rag_chunks")[0])
+
+    # 1. Câu chia sẻ bối cảnh tự nhiên -> tự động lưu thẳng vào client_long_term_memory, KHÔNG vào staging 7 ngày
+    r1 = run_chat_with_memory(
+        session_id="TG-USER-1",
+        user_message="Tôi tên Hoàng, phụ trách ISO cho nhà máy cơ khí 120 người ở Đồng Nai.",
+        store=store,
+        rag=rag,
+        staging=staging,
+    )
+    assert r1["memory_mode"] == "direct_long_term"
+    assert r1["memory_fact_saved"] is not None
+    assert r1["staged_candidates"] == []
+    assert "CẢNH BÁO SẮP HẾT HẠN" not in r1["assistant_message"]["content"]
+
+    # Gửi lặp lại khác chữ hoa/thường -> khử trùng lặp
+    run_chat_with_memory(
+        session_id="TG-USER-1",
+        user_message="tôi tên hoàng, phụ trách iso cho nhà máy cơ khí 120 người ở đồng nai.",
+        store=store,
+        rag=rag,
+        staging=staging,
+    )
+
+    # 2. Câu hỏi thuần túy -> KHÔNG làm bẩn client_long_term_memory
+    r_q = run_chat_with_memory(
+        session_id="TG-USER-1",
+        user_message="ISO 9001:2015 có bao nhiêu điều khoản?",
+        store=store,
+        rag=rag,
+        staging=staging,
+    )
+    assert r_q["memory_fact_saved"] is None
+
+    lt_rows = store.get_client_memory("TG-USER-1", limit=5)
+    assert len(lt_rows) == 1
+    assert len(lt_rows[0]["learned_facts"]) == 1
+    assert "Đồng Nai" in lt_rows[0]["learned_facts"][0]
+
+    # 3. Bảng staging chat trống & 7 kho RAG gốc giữ nguyên 100% (không bị tự đầu độc bởi tin nhắn chat)
+    assert staging.build_weekly_digest()["total_pending"] == 0
+    assert int(db.fetchone("SELECT COUNT(*) FROM rag_chunks")[0]) == rag_count_before
+
+    # 4. Hồi tưởng FTS5 trong CÙNG phiên dài (loại trừ message_id gần nhất) mà không cần nói "hôm trước"
+    first_mid = r1["user_message"]["message_id"]
+    hits = store.search_past_sessions(
+        "cơ khí Đồng Nai",
+        client_key="TG-USER-1",
+        exclude_message_ids={r_q["user_message"]["message_id"]},
+        limit=3,
+    )
+    assert any(h["message_id"] == first_mid for h in hits)
+
+
+def test_p0_token_budget_scope_daily_rollover_research_brief_and_upload_security(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng toàn bộ bản vá Đợt 1 (P0.1–P0.6):
+    - P0.1: Per-run token_budget_scope & auto daily rollover không làm chết singleton server.
+    - P0.2: Theo dõi embedding_model / embedding_dim & fallback BM25 khi lệch chiều vector.
+    - P0.3 & P0.6: Specialist nhận `research_brief_vi` từ Sub-Agent, ghi nhận `drafted_by` & log fallback (không nuốt im).
+    - P0.4: Chặn Path Traversal (`../../.env`) và chặn tệp vượt dung lượng `MAX_UPLOAD_SIZE_MB` (413).
+    - P0.5: SQLite WAL mode + cô lập hoàn toàn `pytest` khỏi `data/iso_agent.db` thật.
+    """
+    from datetime import date, timedelta
+    import json
+    import sqlite3
+
+    from api.main import _safe_upload_target
+    from src.agents.specialist_agents import _draft_single_document, run_specialist_agents
+    from src.core.llm_router import GeminiRouter, reset_gemini_router, token_budget_scope
+    from src.core.settings import get_settings
+    from src.core.state import DocumentPlanItem, MasterDocumentPlan
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import ingest_text_to_bucket, init_rag_schema
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG
+
+    # P0.5: pytest phải đang dùng DB tạm, tuyệt đối không phải data/iso_agent.db thật
+    real_db = Path(__file__).resolve().parents[1] / "data" / "iso_agent.db"
+    assert get_settings().resolved_sqlite_path.resolve() != real_db.resolve()
+
+    wal_db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "wal_check.db")
+    init_rag_schema(wal_db)
+    with sqlite3.connect(str(tmp_path / "wal_check.db")) as conn:
+        jm = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    assert str(jm).lower() == "wal"
+
+    # P0.1: Per-run scope tách biệt hoàn toàn khỏi singleton & tự reset khi sang ngày mới
+    r = GeminiRouter()
+    r.daily_budget_tokens = 1_000_000
+    r.daily_tokens_used = 500_000  # vượt max_budget_tokens (400k) nhưng vẫn dưới daily_budget (1M)
+    r._check_budget()  # KHÔNG được crash!
+
+    with token_budget_scope(max_tokens=100) as sc:
+        r._add_token_usage(80)
+        assert sc["used"] == 80
+        assert abs(r.remaining_budget_ratio() - 0.2) < 1e-6
+        r._add_token_usage(30)
+        with pytest.raises(RuntimeError, match="ngân sách token"):
+            r._check_budget()
+    # Thoát scope -> không làm nhiễm lượt chạy sau!
+    with token_budget_scope(max_tokens=400_000):
+        assert r.remaining_budget_ratio() == 1.0
+        r._check_budget()
+
+    # Rollover sang ngày kế tiếp -> tự reset về 0
+    r._maybe_roll_daily_budget(today=date.today() + timedelta(days=1))
+    assert r.daily_tokens_used == 0
+    assert r.total_tokens_used == 0
+
+    # P0.2: Lưu embedding_model / embedding_dim & không chấm oan v_score=0.0 khi lệch chiều
+    n = ingest_text_to_bucket(
+        raw_text="### ISO 9001:2015 — Điều khoản 7.5\nKiểm soát thông tin dạng văn bản đầy đủ.",
+        source_name="p0_dim_test.md",
+        bucket_id="kb_iso_standards",
+        db=wal_db,
+        router=r,
+    )
+    assert n == 1
+    row = wal_db.fetchone("SELECT embedding_model, embedding_dim FROM rag_chunks WHERE source_file = ?", ("p0_dim_test.md",))
+    assert row is not None and row[0].startswith("hash_fallback_") and int(row[1]) == 256
+    # Chèn thêm 1 chunk giả lập 1024-dim (lệch với query 256-dim) -> vẫn phải tìm trúng bằng BM25 fallback!
+    wal_db.execute(
+        """
+        INSERT INTO rag_chunks
+        (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json, embedding_model, embedding_dim)
+        VALUES ('MIX1024', 'kb_iso_standards', 'mixed_1024.md', 0, ?, '{}', ?, 'ollama:bge-m3', 1024)
+        """,
+        ("Yêu cầu kiểm soát thiết bị quan trắc hiệu chuẩn đặc thù ZXQ99", json.dumps([0.1] * 1024)),
+    )
+    rag_mix = PartitionedAgenticRAG(db=wal_db, router=r)
+    hits_mix = rag_mix.search_bucket("kb_iso_standards", "thiết bị quan trắc hiệu chuẩn ZXQ99", top_k=2, use_vector=True)
+    assert hits_mix and hits_mix[0].chunk_id == "MIX1024" and hits_mix[0].score > 0.5
+
+    # P0.3 & P0.6: research_brief_vi được đưa vào prompt Specialist & lỗi LLM gắn rõ drafted_by='deterministic_fallback'
+    seen_prompts: list[str] = []
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeKeyForP0Test1234567890123")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    reset_gemini_router()
+    try:
+        live_r = GeminiRouter()
+
+        def _fake_struct(self, prompt, schema, **kw):
+            seen_prompts.append(prompt)
+            raise RuntimeError("Simulated LLM JSON error")
+
+        monkeypatch.setattr(GeminiRouter, "generate_structured", _fake_struct)
+        prof = _sample_complex_profile()
+        doc_item = DocumentPlanItem(
+            doc_code="QD-TEST-01",
+            doc_title="Quyết định thử nghiệm P0",
+            doc_type="decision",
+            owner_specialist="specialist_iso",
+            action="TAILOR",
+            standards_covered=["ISO 9001:2015"],
+            rag_buckets=["kb_iso_standards"],
+            applicable_fields=["company_full_name", "tax_code"],
+        )
+        ast_out = _draft_single_document(
+            prof,
+            doc_item,
+            {},
+            [],
+            None,
+            live_r,
+            research_brief_vi="### [SUB-LAW] Nghĩa vụ Luật BVMT 72/2020/QH14 đặc biệt quan trọng.",
+        )
+        assert seen_prompts and "72/2020/QH14" in seen_prompts[0]
+        assert ast_out.drafted_by == "deterministic_fallback"
+
+        spec_res = run_specialist_agents(
+            {
+                "task_id": "T-P0",
+                "company_profile": prof,
+                "master_plan": MasterDocumentPlan(documents=[doc_item]),
+                "template_contexts": {},
+                "rag_contexts": {},
+                "research_brief_vi": "### [SUB-ISO] Điểm nhấn tích hợp HLS",
+                "drafted_asts": {},
+                "qa_reports": {},
+                "retry_count": 0,
+            }  # type: ignore[arg-type]
+        )
+        assert "tóm tắt Sub-Agents" in spec_res["handoff_log"][0].summary_vi
+        assert "mẫu dự phòng: 1" in spec_res["handoff_log"][0].summary_vi
+    finally:
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        reset_gemini_router()
+
+    # P0.4: Chống Path Traversal & giới hạn dung lượng upload (413)
+    up_dir = tmp_path / "uploads"
+    safe_p = _safe_upload_target(up_dir, "../../../../windows/system32/.env", default_name="fallback.md")
+    assert safe_p.parent.resolve() == up_dir.resolve()
+    assert ".." not in safe_p.name
+
+    monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", "1")
+    get_settings.cache_clear()
+    try:
+        client = TestClient(app)
+        big_payload = b"A" * (1024 * 1024 + 50)
+        resp_big = client.post(
+            "/api/v1/rag/upload",
+            data={"bucket": "kb_iso_standards"},
+            files={"file": ("../evil.md", big_payload, "text/markdown")},
+        )
+        assert resp_big.status_code == 413
+    finally:
+        monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", "30")
+        get_settings.cache_clear()
+
+
+def test_p1_fts5_unaccented_standard_boost_tool_calling_hitl2_skip_and_telegram_cmds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng trọn bộ Đợt 2 (P1.1–P1.5):
+    - P1.1: SQLite FTS5 `rag_chunks_fts` khớp tiếng Việt không dấu + Standard-Code Boost không nhầm ISO 9001 vs 14001.
+    - P1.2: Gemini native tool-calling loop gọi `run_python_analysis` (SK-16) & `search_knowledge_base`.
+    - P1.3: Xóa / hợp nhất `client_long_term_memory`.
+    - P1.4: `_route_start` nhảy thẳng vào `drive_router` khi HITL #1 đã duyệt (không chạy lặp `intake -> boss`).
+    - P1.5: Telegram `/stats`, `/memory`, `/memory del`, `/import` tệp `.md` & lưu bền `gateway_kv_state` offset.
+    """
+    from api.gateways.base_gateway import BaseMessagingGateway, GatewayRuntimeConfig
+    from src.agents.chat_memory_agent import _build_chat_tools, run_chat_with_memory
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.graphs.main_workflow import _route_start
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import ingest_text_to_bucket, init_rag_schema
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+
+    # P1.1: FTS5 không dấu + Standard-Code Boost
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "p1_rag.db")
+    init_rag_schema(db)
+    hls_text = "### Điều khoản 7.5 Thông tin dạng văn bản\nTổ chức phải kiểm soát thông tin dạng văn bản, tạo lập, cập nhật, phân phối và lưu trữ."
+    ingest_text_to_bucket(raw_text=hls_text, source_name="TC_ISO_14001_2026_Moi_Truong.docx", bucket_id="kb_iso_standards", db=db)
+    ingest_text_to_bucket(raw_text=hls_text, source_name="TC_ISO_9001_2015_QLCL.pdf", bucket_id="kb_iso_standards", db=db)
+
+    fts_total = int(db.fetchone("SELECT COUNT(*) FROM rag_chunks_fts")[0])
+    assert fts_total == 2
+    rag = PartitionedAgenticRAG(db=db)
+    assert rag.has_domain_bucket_match("dieu khoan 7.5 hop quy luat moi truong") is True
+
+    hits_9001 = rag.search_bucket("kb_iso_standards", "dieu khoan 7.5 iso 9001 thong tin dang van ban", top_k=2, use_vector=False)
+    assert hits_9001 and "9001" in hits_9001[0].source_file
+
+    hits_14001 = rag.search_bucket("kb_iso_standards", "dieu khoan 7.5 iso 14001 thong tin dang van ban", top_k=2, use_vector=False)
+    assert hits_14001 and "14001" in hits_14001[0].source_file
+
+    # P1.2: 4 tool handlers + wiring `generate_chat_with_tools` trên Gemini Chat
+    store = PersistentWebMemoryStore(adapter=db)
+    staging = KnowledgeStagingStore(adapter=db)
+    store.upsert_client_memory(company_name="Phiên TG-777", tax_code="TG-777", new_facts=["Nhà máy có 120 nhân sự", "Ưu tiên trả lời súc tích"])
+
+    rag_acc: list[dict] = []
+    bkt_acc: list[str] = []
+    decls, handlers = _build_chat_tools(
+        rag_engine=rag,
+        mem=store,
+        client_key="TG-777",
+        rag_dicts_acc=rag_acc,
+        routed_buckets_acc=bkt_acc,
+    )
+    assert {d["name"] for d in decls} >= {
+        "search_knowledge_base",
+        "search_long_term_memory",
+        "inspect_google_drive_tree",
+        "run_python_analysis",
+    }
+    py_out = handlers["run_python_analysis"](code="import statistics; print(round(statistics.mean([10, 20, 30]), 2))")
+    assert py_out["ok"] is True and "20" in py_out["stdout"]
+    kb_out = handlers["search_knowledge_base"](query="iso 9001 7.5", bucket="kb_iso_standards", top_k=1)
+    assert kb_out["ok"] is True and kb_out["count"] == 1 and "9001" in kb_out["hits"][0]["source_file"]
+
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("CHAT_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("ENABLE_CHAT_TOOL_CALLING", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeP1ToolKey123456789012345")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    reset_gemini_router()
+    try:
+        def _fake_tool_chat(self, messages, *, tool_declarations, tool_handlers, **kw):
+            r_calc = tool_handlers["run_python_analysis"](code="print(12 + 30)")
+            return f"Kết quả tính bằng sandbox là {r_calc['stdout'].strip()}.", [{"tool": "run_python_analysis", "ok": True}]
+
+        monkeypatch.setattr(GeminiRouter, "generate_chat_with_tools", _fake_tool_chat)
+        chat_out = run_chat_with_memory(
+            session_id="TG-777",
+            user_message="Tính giúp tôi 12 + 30",
+            store=store,
+            rag=rag,
+            staging=staging,
+        )
+        assert "42" in chat_out["assistant_message"]["content"]
+        assert "run_python_analysis" in chat_out["tool_calls_used"]
+    finally:
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        reset_gemini_router()
+
+    # P1.3: Xóa 1 mục trí nhớ dài hạn & lưu bền KV polling offset
+    ok_del, msg_del = store.delete_client_memory_fact("TG-777", index_1based=1)
+    assert ok_del is True and "120 nhân sự" in msg_del
+    assert len(store.get_client_memory("TG-777")[0]["learned_facts"]) == 1
+    store.set_kv("telegram_polling_offset", "987654")
+    assert store.get_kv("telegram_polling_offset") == "987654"
+
+    # P1.4: `_route_start` nhảy thẳng `drive_router` khi HITL #1 đã duyệt
+    assert _route_start({"hitl_1_approved": False}) == "intake"  # type: ignore[arg-type]
+    assert _route_start({"hitl_1_approved": True, "master_plan": object()}) == "drive_router"  # type: ignore[arg-type]
+
+    # P1.5: Telegram `/stats`, `/memory`, `/import` tệp `.md` có YAML frontmatter
+    class _DummyTG(BaseMessagingGateway):
+        async def send_text(self, chat_id: str, text: str, *, buttons=None) -> bool:
+            return True
+
+    gw = _DummyTG(GatewayRuntimeConfig(enabled=True, bot_token="mock", allowed_user_ids={"555"}, hmac_secret="secret-p1-key"))
+    assert "Thống kê 7 Kho" in gw.handle_incoming_text("555", "/stats")["reply"]
+    assert "chưa có mục trí nhớ" in gw.handle_incoming_text("555", "/memory")["reply"].lower()
+    md_bytes = (
+        "---\ntarget_bucket: kb_vietnam_laws\ndoc_code: LUAT_TEST_P1\n---\n\n"
+        "### Luật Thử Nghiệm P1 — Điều 1\nQuy định bảo vệ môi trường cho nhà máy công nghiệp."
+    ).encode("utf-8")
+    imp = gw.handle_incoming_document("555", md_bytes, "luat_p1.md", caption="/import", save_copy=False)
+    assert imp["imported"] is True and imp["bucket"] == "kb_vietnam_laws" and imp["chunks_added"] >= 1
+
+
+def test_p2_p3_rag_eval_telemetry_version_and_unified_memory(tmp_path: Path) -> None:
+    """Kiểm chứng Đợt 3 (P2/P3): Golden QA RAG Eval Harness, JSONL Telemetry, `__version__` đồng nhất & `ClientMemoryStore` qua `DualDatabaseAdapter`."""
+    from evals.rag_eval import evaluate_rag, load_golden_cases
+    from src import __version__
+    from src.core.telemetry import read_recent_traces, record_trace_event
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import ingest_all_knowledge_buckets
+    from src.knowledge.memory import ClientMemoryStore
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG
+    from src.protocols.a2a_server import build_agent_card
+
+    # 1. Version đồng nhất giữa src, FastAPI app & A2A AgentCard
+    assert __version__ == "0.3.0"
+    assert app.version == __version__
+    assert build_agent_card()["version"] == __version__
+
+    # 2. JSONL Telemetry ghi/đọc chuẩn & endpoint API hoạt động
+    tdir = tmp_path / "traces"
+    p_trace = record_trace_event("chat_turn", payload={"channel": "telegram", "latency_ms": 12.5}, trace_dir=tdir)
+    assert p_trace is not None and p_trace.exists()
+    recent = read_recent_traces(limit=5, event_type="chat_turn", trace_dir=tdir)
+    assert len(recent) == 1 and recent[0]["channel"] == "telegram"
+    client = TestClient(app)
+    tr_resp = client.get("/api/v1/observability/traces?limit=5")
+    assert tr_resp.status_code == 200 and "traces" in tr_resp.json()
+
+    # 3. ClientMemoryStore đã hợp nhất dùng DualDatabaseAdapter
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "unified_mem.db")
+    cms = ClientMemoryStore(db=db)
+    assert cms.db is db
+    cms.save_project("ISO-U1", _sample_complex_profile(), status="completed", output_dir="out")
+    rows = cms.list_recent_projects(limit=5)
+    assert len(rows) == 1 and rows[0]["task_id"] == "ISO-U1"
+
+    # 4. RAG Evaluation Harness chạy trên 30 câu Golden QA (DB seed sạch)
+    cases = load_golden_cases()
+    assert len(cases) == 30
+    ingest_all_knowledge_buckets(db=db, clear_existing=True)
+    rep = evaluate_rag(PartitionedAgenticRAG(db=db), cases, use_vector=False)
+    s = rep["summary"]
+    assert s["gate_accuracy"] >= 0.90
+    assert s["routing_accuracy"] >= 0.85
+    assert s["hit_at_5"] >= 0.70
+
+
+def test_p4a_gemini4_alias_fallback_chain_and_python_tool_vault(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng Pha 4A:
+    - Alias `gemini-4.0-*` -> `gemini-4-*` & chuỗi fallback tự động `404/429/500/503` (dừng ngay ở `403`).
+    - Self-Growing Python Tool Vault: 4 tool built-in pass 100%, chặn AST attack / thiếu `run()` / fail test / cycle.
+    - Python gọi Python (`call_tool('calc_defect_rate_ppm', ...)` & `call_tool('calc_process_capability_cpk', ...)`).
+    - Auto-Quarantine sau 3 lần lỗi runtime liên tiếp & 4 FastAPI endpoints `/api/v1/tools/python-vault/*`.
+    """
+    from types import SimpleNamespace
+
+    from src.core.llm_router import (
+        GeminiRouter,
+        normalize_gemini_model_id,
+        reset_gemini_router,
+    )
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.tools.python_tool_vault import (
+        QUARANTINE_FAILURE_THRESHOLD,
+        PythonToolVault,
+        reset_python_tool_vault,
+    )
+
+    # 1. Alias chuẩn hóa Gemini 4 (`gemini-4.0-*` -> `gemini-4-*`)
+    assert normalize_gemini_model_id("gemini-4.0-hydrogen") == "gemini-4-hydrogen"
+    assert normalize_gemini_model_id("models/gemini-4.0-neon") == "gemini-4-neon"
+    assert normalize_gemini_model_id("gemini-4-hydrogen") == "gemini-4-hydrogen"
+
+    # 2. Fallback chain khi gặp 503/429 & fail-fast khi gặp 403
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeP4AKey1234567890123456789")
+    monkeypatch.setenv("GEMINI_MODEL_FLASH", "gemini-4.0-hydrogen")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "gemini-4-hydrogen,gemini-2.5-flash")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    reset_gemini_router()
+    try:
+        router = GeminiRouter()
+        assert router.resolve_model_name("gemini_flash") == "gemini-4-hydrogen"
+        assert router.gemini_fallback_models_for_tier("gemini_flash") == [
+            "gemini-4-hydrogen",
+            "gemini-2.5-flash",
+        ]
+
+        attempted: list[str] = []
+
+        class _FakeModels:
+            def generate_content(self, *, model: str, contents, config):
+                attempted.append(model)
+                if model == "gemini-4-hydrogen":
+                    raise RuntimeError("503 UNAVAILABLE: model overloaded")
+                return SimpleNamespace(text="ok_from_fallback", usage_metadata=None)
+
+        router._client = SimpleNamespace(models=_FakeModels())
+        resp = router._call_gemini_generate_content(tier="gemini_flash", contents="hi", config={})
+        assert resp.text == "ok_from_fallback"
+        assert attempted == ["gemini-4-hydrogen", "gemini-2.5-flash"]
+        assert router.last_model_used == "gemini-2.5-flash"
+        assert router.last_model_fallback_used is True
+
+        # 403 PERMISSION_DENIED phải dừng ngay, không fallback
+        attempted_auth: list[str] = []
+
+        class _AuthFailModels:
+            def generate_content(self, *, model: str, contents, config):
+                attempted_auth.append(model)
+                raise RuntimeError("403 PERMISSION_DENIED: invalid api key")
+
+        router._client = SimpleNamespace(models=_AuthFailModels())
+        with pytest.raises(RuntimeError, match="403"):
+            router._call_gemini_generate_content(tier="gemini_flash", contents="hi", config={})
+        assert attempted_auth == ["gemini-4-hydrogen"]
+    finally:
+        monkeypatch.setenv("GEMINI_MODEL_FLASH", "gemini-4-hydrogen")
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        reset_gemini_router()
+
+    # 3. PythonToolVault: 4 built-in tools pass 100% (bao gồm `import statistics` trong calc_process_capability_cpk)
+    vdb = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "p4a_vault.db")
+    vault = PythonToolVault(adapter=vdb)
+    listed = vault.list_tools(status_filter="verified")
+    assert len(listed) == 4
+    ver_all = vault.verify_all_tools()
+    assert ver_all["total_tools"] == 4
+    assert ver_all["passed_tools"] == 4
+    assert ver_all["all_healthy"] is True
+
+    # 4. Từ chối AST attack, thiếu `def run(data):`, fail test case, và self-cycle
+    bad_ast = vault.register_and_verify_tool(
+        tool_name="evil_os_tool",
+        description="Bad tool",
+        code="import os\ndef run(data):\n    return {'x': os.getcwd()}",
+        test_cases=[{"name": "t1", "input": {}, "expected_keys": ["x"]}],
+    )
+    assert bad_ast["ok"] is False and "AST" in bad_ast["error"]
+
+    bad_fn = vault.register_and_verify_tool(
+        tool_name="missing_run_fn",
+        description="No run",
+        code="def helper(data):\n    return 1",
+        test_cases=[{"name": "t1", "input": {}}],
+    )
+    assert bad_fn["ok"] is False and "def run" in bad_fn["error"]
+
+    bad_test = vault.register_and_verify_tool(
+        tool_name="wrong_math_tool",
+        description="Wrong output",
+        code="def run(data):\n    return {'sum': int(data['a']) + int(data['b']) + 1}",
+        test_cases=[{"name": "t1", "input": {"a": 2, "b": 3}, "expected_contains": {"sum": 5}}],
+    )
+    assert bad_test["ok"] is False and "0/1" in bad_test["error"]
+
+    bad_cycle = vault.register_and_verify_tool(
+        tool_name="self_loop_tool",
+        description="Recursive cycle",
+        code="def run(data):\n    return call_tool('self_loop_tool', data)",
+        test_cases=[{"name": "t1", "input": {}}],
+    )
+    assert bad_cycle["ok"] is False and "cycle" in bad_cycle["error"].lower()
+
+    # 5. Python gọi Python (`call_tool`) — gọi đồng thời 2 tool built-in (kể cả tool có `import statistics`!)
+    composed = vault.register_and_verify_tool(
+        tool_name="calc_lot_quality_summary",
+        category="quality_spc",
+        description="Tổng hợp tỷ lệ lỗi PPM và chỉ số Cpk cho 1 lô kiểm tra.",
+        code=(
+            "def run(data):\n"
+            "    ppm = call_tool('calc_defect_rate_ppm', {'lots': data['lots']})\n"
+            "    cpk = call_tool('calc_process_capability_cpk', {\n"
+            "        'samples': data['samples'], 'usl': data['usl'], 'lsl': data['lsl']\n"
+            "    })\n"
+            "    return {\n"
+            "        'overall_ppm': ppm['overall_ppm'],\n"
+            "        'cpk': cpk['cpk'],\n"
+            "        'pass_release': ppm['overall_defect_pct'] <= 3.0 and cpk['cpk'] >= 1.33,\n"
+            "    }\n"
+        ),
+        test_cases=[
+            {
+                "name": "good_lot",
+                "input": {
+                    "lots": [{"lot": "A1", "defects": 2, "total": 200}],
+                    "samples": [10.0, 10.1, 9.9, 10.0, 10.05, 9.95],
+                    "usl": 11.0,
+                    "lsl": 9.0,
+                },
+                "expected_contains": {"overall_ppm": 10000.0, "pass_release": True},
+                "expected_keys": ["cpk"],
+            }
+        ],
+    )
+    assert composed["ok"] is True
+    assert composed["status"] == "verified"
+    assert set(composed["dependencies"]) == {"calc_defect_rate_ppm", "calc_process_capability_cpk"}
+
+    run_ok = vault.run_tool(
+        "calc_lot_quality_summary",
+        {
+            "lots": [{"lot": "B1", "defects": 1, "total": 100}],
+            "samples": [10.0, 10.05, 9.95, 10.0],
+            "usl": 10.5,
+            "lsl": 9.5,
+        },
+    )
+    assert run_ok["ok"] is True and run_ok["result"]["overall_ppm"] == 10000.0
+
+    # 6. Auto-Quarantine sau đúng QUARANTINE_FAILURE_THRESHOLD (3) lần lỗi liên tiếp
+    flaky = vault.register_and_verify_tool(
+        tool_name="calc_ratio_strict",
+        description="Chia a cho b",
+        code="def run(data):\n    return {'ratio': float(data['a']) / float(data['b'])}",
+        test_cases=[{"name": "ok", "input": {"a": 10, "b": 2}, "expected_contains": {"ratio": 5.0}}],
+    )
+    assert flaky["ok"] is True
+    for i in range(QUARANTINE_FAILURE_THRESHOLD):
+        rf = vault.run_tool("calc_ratio_strict", {"a": 10, "b": 0})
+        assert rf["ok"] is False
+        assert rf["quarantined_now"] is (i == QUARANTINE_FAILURE_THRESHOLD - 1)
+    assert vault.get_tool("calc_ratio_strict")["status"] == "quarantined"
+    blocked_after = vault.run_tool("calc_ratio_strict", {"a": 10, "b": 2})
+    assert blocked_after["ok"] is False and "quarantined" in blocked_after["error"]
+
+    # 7. FastAPI endpoints `/api/v1/tools/python-vault/*` (chạy trên DB pytest tạm)
+    reset_python_tool_vault()
+    client = TestClient(app)
+    r_list = client.get("/api/v1/tools/python-vault")
+    assert r_list.status_code == 200 and r_list.json()["count"] >= 4
+    r_reg = client.post(
+        "/api/v1/tools/python-vault/register",
+        json={
+            "tool_name": "calc_double_api",
+            "description": "Nhân đôi giá trị x",
+            "code": "def run(data):\n    return {'double': float(data['x']) * 2}",
+            "test_cases": [{"name": "c1", "input": {"x": 21}, "expected_contains": {"double": 42.0}}],
+            "category": "general_math",
+        },
+    )
+    assert r_reg.status_code == 200 and r_reg.json()["status"] == "verified"
+    r_run = client.post("/api/v1/tools/python-vault/calc_double_api/run", json={"input_data": {"x": 7}})
+    assert r_run.status_code == 200 and r_run.json()["result"]["double"] == 14.0
+    r_ver = client.post("/api/v1/tools/python-vault/verify-all")
+    assert r_ver.status_code == 200 and r_ver.json()["all_healthy"] is True
+    reset_python_tool_vault()
+
+
+def test_p4b_autonomous_chat_tools_corrective_rag_semantic_critic_and_sk17_coherence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng trọn bộ Pha 4B:
+    - 11 công cụ tự chủ trong `_build_chat_tools` + `propose_iso_plan_hitl1` (dừng tại HITL #1 + nút HMAC Telegram).
+    - Corrective RAG (`<= 3` vòng) trong `execute_single_subagent`: tự viết lại truy vấn khi vòng 1 không có hit / score < 0.45.
+    - Semantic Compliance Critic trong `qa_critic_agent`: warning khi thiếu điều khoản, error khi bịa đặt trích dẫn độ tin cậy cao, tự skip khi dry_run.
+    - System Coherence & Harmony Reviewer (`SK-17`): phát hiện ghost tool & tool quarantined, chấm điểm 0..100, stage `skill_patch` thầm lặng (KHÔNG ghi đè `skills/*.md`), và API endpoint `/api/v1/observability/coherence-review`.
+    """
+    import asyncio
+    import json
+    import shutil
+
+    from api.gateways.base_gateway import GatewayRuntimeConfig
+    from api.gateways.telegram_adapter import TelegramGatewayAdapter
+    from src.agents.chat_memory_agent import _build_chat_tools
+    from src.agents.coherence_reviewer_agent import run_system_coherence_review
+    from src.agents.qa_critic_agent import _SemanticComplianceCheck, run_semantic_compliance_check
+    from src.agents.sub_agent_runner import execute_single_subagent
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.core.settings import PROJECT_ROOT
+    from src.core.state import SubTaskSpec
+    from src.core.telemetry import record_trace_event
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import ingest_text_to_bucket, init_rag_schema
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+    from src.tools.python_tool_vault import PythonToolVault
+
+    # 1. 11 Chat Tools tự chủ trên DB cô lập
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "p4b.db")
+    init_rag_schema(db)
+    store = PersistentWebMemoryStore(adapter=db)
+    rag = PartitionedAgenticRAG(db=db)
+    vault = PythonToolVault(adapter=db)
+    hitl1_acc: dict = {}
+    decls, handlers = _build_chat_tools(
+        rag_engine=rag,
+        mem=store,
+        client_key="TG-P4B",
+        session_id="TG-P4B",
+        company_name="Công ty P4B",
+        rag_dicts_acc=[],
+        routed_buckets_acc=[],
+        hitl1_acc=hitl1_acc,
+        vault=vault,
+    )
+    expected_11 = {
+        "search_knowledge_base",
+        "search_long_term_memory",
+        "save_memory_fact",
+        "forget_memory_fact",
+        "inspect_google_drive_tree",
+        "fetch_drive_template_preview",
+        "run_python_analysis",
+        "list_python_tools",
+        "run_saved_python_tool",
+        "register_python_tool",
+        "propose_iso_plan_hitl1",
+    }
+    assert {d["name"] for d in decls} == expected_11
+    assert len(decls) == 11
+
+    # save_memory_fact -> search_long_term_memory -> forget_memory_fact
+    sv = handlers["save_memory_fact"](fact="Nhà máy P4B vận hành 2 ca/ngày theo ISO 9001:2015.")
+    assert sv["ok"] is True and sv["total_facts"] == 1
+    sm = handlers["search_long_term_memory"](query="2 ca")
+    assert sm["ok"] is True and sm["numbered_facts"][0]["index_1based"] == 1
+    fg = handlers["forget_memory_fact"](index_1based=1)
+    assert fg["ok"] is True
+
+    # list_python_tools -> register_python_tool -> run_saved_python_tool (có gọi peer via call_tool)
+    lt = handlers["list_python_tools"](category="quality_spc")
+    assert lt["ok"] is True and lt["count"] >= 3
+    reg_res = handlers["register_python_tool"](
+        tool_name="calc_triple_ppm_flag",
+        description="Gắn cờ nếu PPM vượt ngưỡng cho phép.",
+        code=(
+            "def run(data):\n"
+            "    base = call_tool('calc_defect_rate_ppm', {'lots': data['lots']})\n"
+            "    limit = float(data.get('max_ppm', 5000))\n"
+            "    return {'ppm': base['overall_ppm'], 'exceeded': base['overall_ppm'] > limit}\n"
+        ),
+        test_cases_json=json.dumps(
+            [
+                {
+                    "name": "over",
+                    "input": {"lots": [{"lot": "L1", "defects": 2, "total": 100}], "max_ppm": 5000},
+                    "expected_contains": {"ppm": 20000.0, "exceeded": True},
+                }
+            ]
+        ),
+        category="quality_spc",
+    )
+    assert reg_res["ok"] is True and reg_res["status"] == "verified"
+    run_res = handlers["run_saved_python_tool"](
+        tool_name="calc_triple_ppm_flag",
+        input_json=json.dumps({"lots": [{"lot": "L2", "defects": 1, "total": 1000}], "max_ppm": 5000}),
+    )
+    assert run_res["ok"] is True and run_res["result"]["exceeded"] is False
+
+    # fetch_drive_template_preview (trên local mirror sample_drive_templates)
+    prev = handlers["fetch_drive_template_preview"](file_id_or_keyword="so tay")
+    assert prev["ok"] is True and prev["file_id"]
+
+    # propose_iso_plan_hitl1 -> dừng tại HITL #1 (KHÔNG tự tạo file .docx)
+    prop = handlers["propose_iso_plan_hitl1"](
+        company_full_name="Công ty TNHH Cơ Khí P4B",
+        tax_code="0312345678",
+        hq_address="KCN Amata, TP. Biên Hòa, Tỉnh Đồng Nai",
+        certification_scope="Gia công cơ khí chính xác",
+        management_systems=["ISO 9001:2015"],
+        productivity_tools=["5S"],
+    )
+    assert prop["ok"] is True and prop["hitl_1_pending"] is True and prop["doc_count"] >= 1
+    assert hitl1_acc["task_id"] == prop["task_id"]
+
+    # TelegramAdapter tự gắn inline HMAC buttons khi nhận `hitl_1_proposal`
+    sent_tg: list[dict] = []
+
+    class _CaptureTG(TelegramGatewayAdapter):
+        async def send_text(self, chat_id: str, text: str, *, buttons=None) -> bool:
+            sent_tg.append({"chat_id": chat_id, "text": text, "buttons": buttons})
+            return True
+
+        async def _send_chat_action(self, chat_id: str, action: str = "typing") -> None:
+            return None
+
+    tg = _CaptureTG(
+        GatewayRuntimeConfig(enabled=True, bot_token="mock", allowed_user_ids={"123"}, hmac_secret="hmac-p4b-secret")
+    )
+    monkeypatch.setattr(
+        tg,
+        "handle_incoming_text",
+        lambda uid, txt: {
+            "allowed": True,
+            "session_id": f"TG-{uid}",
+            "reply": "Đã lập kế hoạch nháp, mời bạn duyệt!",
+            "hitl_1_proposal": {"task_id": prop["task_id"], "doc_count": prop["doc_count"]},
+        },
+    )
+    asyncio.run(tg.process_update({"message": {"from": {"id": 123}, "chat": {"id": 123}, "text": "Lập kế hoạch"}}))
+    assert sent_tg and sent_tg[0]["buttons"] is not None
+    assert len(sent_tg[0]["buttons"][0]) == 2  # [Duyệt chạy xuất hồ sơ] / [Hủy kế hoạch]
+
+    # 2. Corrective RAG (<= 3 vòng): vòng 1 query tối nghĩa không có hit -> vòng 2 tự mở rộng theo mã ISO 45001 tìm ra chunk!
+    ingest_text_to_bucket(
+        raw_text="### ISO 45001:2018 — Điều khoản 6.1.2\nYêu cầu nhận diện mối nguy, đánh giá rủi ro và kiểm soát hồ sơ tuân thủ ATVSLĐ.",
+        source_name="TC_ISO_45001_2018.md",
+        bucket_id="kb_iso_standards",
+        db=db,
+    )
+    sub_spec = SubTaskSpec(
+        sub_task_id="SUB-CRAG",
+        topic="ISO 45001:2018 mối nguy rủi ro ATVSLĐ",
+        query="zxq_khong_khop_998811",
+        allowed_buckets=["kb_iso_standards"],
+        max_iterations=3,
+    )
+    finding = execute_single_subagent(sub_spec, rag=rag)
+    assert 2 <= finding.iterations_used <= 3
+    assert any("45001" in c for c in finding.citations)
+
+    # 3. Semantic Compliance Critic: skip ở dry_run, xuất warning/error khi bật Cloud Gemini
+    prof = _sample_complex_profile()
+    dry_issues = run_semantic_compliance_check(
+        doc_code="ST-01",
+        doc_title="Sổ tay IMS",
+        standards_covered=["ISO 9001:2015"],
+        full_text="Nội dung sổ tay chất lượng rất dài " * 10,
+        profile=prof,
+        router=GeminiRouter(),
+    )
+    assert dry_issues == []
+
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeP4BSemanticKey1234567890")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    reset_gemini_router()
+    try:
+        live_r = GeminiRouter()
+        monkeypatch.setattr(
+            GeminiRouter,
+            "generate_structured",
+            lambda self, prompt, schema, **kw: _SemanticComplianceCheck(
+                missing_clauses=["Thiếu điều khoản 6.1 quản lý rủi ro"],
+                suspicious_legal_refs=["Luật 999/2099/QH99"],
+                fabricated_citation_high_confidence=True,
+                coherence_score=2,
+                summary_vi="Cần kiểm chứng số hiệu luật.",
+            ),
+        )
+        sem_issues = run_semantic_compliance_check(
+            doc_code="ST-01",
+            doc_title="Sổ tay IMS",
+            standards_covered=["ISO 9001:2015"],
+            full_text="Nội dung sổ tay chất lượng trích dẫn Luật 999/2099/QH99 " * 6,
+            profile=prof,
+            router=live_r,
+        )
+        assert any(i.layer == "semantic_compliance" and i.severity == "error" for i in sem_issues)
+        assert any(i.layer == "semantic_compliance" and i.severity == "warning" for i in sem_issues)
+    finally:
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        reset_gemini_router()
+
+    # 4. System Coherence & Harmony Reviewer (SK-17): phát hiện ghost tool, stage skill_patch thầm lặng KHÔNG sửa file gốc!
+    tmp_skills = tmp_path / "skills_copy"
+    shutil.copytree(PROJECT_ROOT / "skills", tmp_skills)
+    ghost_skill = tmp_skills / "99-test-ghost.md"
+    ghost_content = (
+        "---\n"
+        "skill_id: SK-99\n"
+        "name: ghost-probe\n"
+        "owner_agent: test_agent\n"
+        "model_tier: gemini_flash\n"
+        "allowed_tools:\n"
+        "  - nonexistent_magic_tool_xyz\n"
+        "knowledge_buckets:\n"
+        "  - kb_iso_standards\n"
+        "---\n\n# Ghost Probe\nNội dung kiểm thử.\n"
+    )
+    ghost_skill.write_text(ghost_content, encoding="utf-8")
+
+    tdir = tmp_path / "traces_p4b"
+    record_trace_event(
+        "chat_turn",
+        payload={"latency_ms": 420.0, "fallback_triggered": False, "rag_hits_count": 2, "top_rag_score": 0.72, "tool_calls_used": ["run_saved_python_tool"], "model": "gemini-4-hydrogen"},
+        trace_dir=tdir,
+    )
+    stg = KnowledgeStagingStore(adapter=db)
+    rep = run_system_coherence_review(
+        db=db,
+        skills_dir=tmp_skills,
+        trace_dir=tdir,
+        run_rag_eval=False,
+        llm_synthesis=False,
+        propose_skill_patches=True,
+        record_trace=True,
+        staging_store=stg,
+        vault=vault,
+    )
+    assert 0 <= rep.coherence_score <= 100
+    assert any(f.code == "ghost_tool" and f.target == "SK-99" for f in rep.findings)
+    assert rep.skills_summary["sk11_runtime_match"] is True
+    assert rep.python_vault_summary["all_healthy"] is True
+    assert len(rep.staged_skill_patches) >= 1
+    assert ghost_skill.read_text(encoding="utf-8") == ghost_content  # KHÔNG tự sửa skills/*.md!
+
+    # API endpoint `/api/v1/observability/coherence-review`
+    client = TestClient(app)
+    api_rep = client.post("/api/v1/observability/coherence-review?run_rag_eval=false")
+    assert api_rep.status_code == 200
+    body = api_rep.json()
+    assert 0 <= body["coherence_score"] <= 100
+    assert body["skills_summary"]["total_skills"] == 17
+    assert "markdown" in body
+
+
+def test_rag_package_a_toc_template_noise_filter_and_scale_balance(tmp_path: Path) -> None:
+    """Kiểm chứng Gói A (RAG data quality & ranking hardening):
+    - `filter_noisy_rag_chunks` loại bỏ `---`, Mục lục toàn dấu chấm, footer PDF ngắn, trùng lặp (giữ nguyên note ngắn hợp lệ).
+    - Truy vấn điều khoản gốc (`ISO 9001 5.2`) xếp nguyên văn điều khoản TRÊN cả chunk Mục lục lẫn biểu mẫu template.
+    - File tóm tắt đa chuẩn (`iso_standards_core_guide.md` mục `ISO 14001`) KHÔNG cướp top-1 khi hỏi `ISO 45001 6.1.2`.
+    - Year tie-breaker phân biệt `ISO 14001:2026` vs `ISO 14001:2015`.
+    - Cân bằng thang điểm fallback BM25 khi lệch chiều vector (không chấm cao oan cho chunk chưa reindex).
+    """
+    import json
+
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import filter_noisy_rag_chunks, init_rag_schema
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG, is_toc_or_dotted_noise
+
+    # 1. Bộ lọc nhiễu lúc nạp
+    toc_chunk = "## Mục lục\n- 5.2 Chính sách chất lượng ................................................ 18\n- 6.1 Rủi ro ................................................................ 21\n- 7.5 Tài liệu .............................................................. 29"
+    assert is_toc_or_dotted_noise(toc_chunk) is True
+    kept, stats = filter_noisy_rag_chunks(
+        [
+            "---",
+            toc_chunk,
+            "19  ©Social Accountability International - 2026",
+            "CXC 1 - 1969\nBẢN CHUYỂN NGỮ CỦA SGS- PHỤC VỤ CHO ĐÀO TẠO-Nov 2023 8",
+            "### 5.2 Chính sách chất lượng\nLãnh đạo cao nhất phải thiết lập, thực hiện và duy trì chính sách chất lượng phù hợp với mục đích tổ chức.",
+            "### 5.2   Chính sách chất lượng\nLãnh đạo cao nhất phải thiết lập, thực hiện và duy trì chính sách chất lượng phù hợp với mục đích tổ chức.",
+        ]
+    )
+    assert len(kept) == 1
+    assert stats["dropped_toc"] == 1
+    assert stats["dropped_footer"] == 2
+    assert stats["dropped_short"] == 1
+    assert stats["dropped_duplicate"] == 1
+
+    # Lưới an toàn cho note ngắn hợp lệ
+    kept_short, _ = filter_noisy_rag_chunks(["Quy ước mã hiệu ISO nội bộ."])
+    assert len(kept_short) == 1
+
+    # 2. Chống TOC & template cướp top-1 khi hỏi điều khoản ISO 9001:2015 5.2
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "rag_pkg_a.db")
+    init_rag_schema(db)
+
+    def _ins(cid: str, src: str, txt: str, meta: dict | None = None, emb: list[float] | None = None, em: str = "hash_fallback_256") -> None:
+        vec = emb if emb is not None else [0.01] * 256
+        db.execute(
+            "INSERT INTO rag_chunks (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json, embedding_model, embedding_dim) "
+            "VALUES (?, 'kb_iso_standards', ?, 0, ?, ?, ?, ?, ?)",
+            (cid, src, txt, json.dumps(meta or {}, ensure_ascii=False), json.dumps(vec), em, len(vec)),
+        )
+        db.execute(
+            "INSERT INTO rag_chunks_fts (chunk_id, bucket, source_file, content) VALUES (?, 'kb_iso_standards', ?, ?)",
+            (cid, src, txt),
+        )
+
+    _ins("TOC9001", "02_TIEU_CHUAN/TC_ISO_9001_2015_He_Thong_QLCL.pdf", toc_chunk)
+    _ins(
+        "TPL9001",
+        "01_TAI_LIEU_MAU_TEMPLATES/ISO_9001_2026/04. Ho so/BM.HT.01.09 Chuong trinh danh gia.docx",
+        "Biểu mẫu chính sách chất lượng 5.2 ISO 9001:2015 chương trình đánh giá nội bộ.",
+    )
+    _ins(
+        "REAL9001",
+        "02_TIEU_CHUAN/TC_ISO_9001_2015_He_Thong_QLCL.pdf",
+        "### 5.2 Chính sách chất lượng\nLãnh đạo cao nhất phải thiết lập, thực hiện và duy trì chính sách chất lượng phù hợp bối cảnh và định hướng chiến lược.",
+    )
+
+    rag = PartitionedAgenticRAG(db=db)
+    hits_52 = rag.search_bucket("kb_iso_standards", "ISO 9001:2015 chinh sach chat luong 5.2", top_k=3, use_vector=False)
+    assert hits_52 and hits_52[0].chunk_id == "REAL9001"
+    assert hits_52[0].score > hits_52[-1].score
+
+    # 3. Chống file tóm tắt đa chuẩn (mục ISO 14001) cướp top-1 khi hỏi ISO 45001:2018 6.1.2
+    _ins(
+        "GUIDE14001",
+        "iso_standards_core_guide.md",
+        "## 2. ISO 14001:2015 — Hệ thống Quản lý Môi trường\nXác định khía cạnh môi trường, nhận diện mối nguy 6.1.2 và nghĩa vụ tuân thủ.",
+        meta={"standards": ["ISO 9001", "ISO 14001", "ISO 45001"]},
+    )
+    _ins(
+        "REAL45001",
+        "02_TIEU_CHUAN/TC_TCVN_ISO_45001_2018.pdf",
+        "### 6.1.2 Nhận diện mối nguy và đánh giá rủi ro ATVSLĐ\nTổ chức phải thiết lập, thực hiện và duy trì quá trình nhận diện mối nguy liên tục.",
+    )
+    hits_45 = rag.search_bucket("kb_iso_standards", "ISO 45001:2018 dieu khoan 6.1.2 nhan dien moi nguy", top_k=2, use_vector=False)
+    assert hits_45 and hits_45[0].chunk_id == "REAL45001"
+
+    # 4. Year tie-breaker (14001:2026 vs 14001:2015)
+    same_ems = "### 4.3 Xác định phạm vi hệ thống quản lý môi trường\nTổ chức phải xác định ranh giới và khả năng áp dụng EMS."
+    _ins("EMS15", "02_TIEU_CHUAN/TC_ISO_14001_2015.pdf", same_ems)
+    _ins("EMS26", "02_TIEU_CHUAN/TC_ISO_14001_2026.docx", same_ems)
+    assert rag.search_bucket("kb_iso_standards", "ISO 14001:2026 dieu khoan 4.3 pham vi", top_k=2, use_vector=False)[0].chunk_id == "EMS26"
+    assert rag.search_bucket("kb_iso_standards", "ISO 14001:2015 dieu khoan 4.3 pham vi", top_k=2, use_vector=False)[0].chunk_id == "EMS15"
+
+    # 5. Cân bằng thang điểm hybrid vector vs mismatched fallback
+    db_sc = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "rag_scale.db")
+    init_rag_schema(db_sc)
+    txt_eq = "Quy định kiểm soát thiết bị đo lường đặc biệt KLM88 theo chu kỳ hiệu chuẩn."
+    for cid, vec, em in (
+        ("MATCHED_1024", [1.0, 0.0, 0.0, 0.0], "ollama:bge-m3"),
+        ("MISMATCH_256", [0.5, 0.5], "hash_fallback_256"),
+    ):
+        db_sc.execute(
+            "INSERT INTO rag_chunks (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json, embedding_model, embedding_dim) "
+            "VALUES (?, 'kb_iso_standards', 'eq.md', 0, ?, '{}', ?, ?, ?)",
+            (cid, txt_eq, json.dumps(vec), em, len(vec)),
+        )
+    rag_sc = PartitionedAgenticRAG(db=db_sc)
+    sc_hits = rag_sc.search_bucket(
+        "kb_iso_standards",
+        "thiet bi do luong dac biet KLM88",
+        top_k=2,
+        query_embedding=[1.0, 0.0, 0.0, 0.0],
+        use_vector=True,
+    )
+    assert sc_hits[0].chunk_id == "MATCHED_1024" and sc_hits[0].score > sc_hits[1].score
+
+
+def test_ocr_pdf_batch_retry_subdivide_fence_strip_and_sync_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng bản vá OCR PDF scan chống rớt batch im lặng:
+    - Tự fallback model (`503 UNAVAILABLE` -> `gemini-2.5-flash`) & gỡ fence ```markdown ... ```.
+    - Tự chia đôi batch (`MAX_TOKENS` / lỗi / rỗng) để cứu toàn bộ trang (`is_complete=True`).
+    - Cô lập trang hỏng đơn lẻ (giữ nguyên các trang thành công, ghi rõ `missing_page_ranges`, `fail_on_incomplete=True` báo lỗi).
+    - `sync_drive_folder_to_rag` KHÔNG khóa `drive_sync_registry` khi `ocr_is_complete=False` để lần sau tự chạy bù.
+    """
+    from types import SimpleNamespace
+    from pypdf import PdfWriter
+
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import sync_drive_folder_to_rag
+    from src.tools.markdown_converter import convert_file_to_structured_markdown
+
+    assert GeminiRouter._merge_page_ranges([(17, 20), (21, 24), (33, 64), (70, 70)]) == ["17-24", "33-64", "70"]
+    assert GeminiRouter._strip_outer_markdown_fence("```markdown\n## ĐK 5.2\nNội dung\n```") == "## ĐK 5.2\nNội dung"
+
+    def _make_blank_pdf(path: Path, num_pages: int) -> Path:
+        w = PdfWriter()
+        for _ in range(num_pages):
+            w.add_blank_page(width=595, height=842)
+        with path.open("wb") as fh:
+            w.write(fh)
+        return path
+
+    pdf_6 = _make_blank_pdf(tmp_path / "scan_6p.pdf", 6)
+    pdf_4 = _make_blank_pdf(tmp_path / "scan_4p.pdf", 4)
+
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeOcrGuardKey1234567890123")
+    monkeypatch.setenv("GEMINI_MODEL_FLASH", "gemini-4-hydrogen")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "gemini-4-hydrogen,gemini-2.5-flash")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    reset_gemini_router()
+    try:
+        router = GeminiRouter()
+
+        # 1. Batch 1–4 gặp 503 trên gemini-4-hydrogen -> fallback sang 2.5-flash + gỡ fence;
+        #    Batch 5–6 bị MAX_TOKENS -> tự chia đôi thành 5–5 và 6–6, đạt 6/6 trang!
+        class _FakeSubdivideModels:
+            def generate_content(self, *, model: str, contents, config):
+                prompt = str(contents[0])
+                if "Trang 1–4/" in prompt:
+                    if model == "gemini-4-hydrogen":
+                        raise RuntimeError("503 UNAVAILABLE: transient")
+                    return SimpleNamespace(
+                        text="```markdown\n## Điều 4 Bối cảnh\nNội dung trang 1 đến 4 chuẩn ISO 9001:2015.\n```",
+                        candidates=[SimpleNamespace(finish_reason="STOP")],
+                        usage_metadata=None,
+                    )
+                if "Trang 5–6/" in prompt:
+                    return SimpleNamespace(
+                        text="## Điều 5 bị cắt cụt...",
+                        candidates=[SimpleNamespace(finish_reason="MAX_TOKENS")],
+                        usage_metadata=None,
+                    )
+                return SimpleNamespace(
+                    text=f"## Nội dung cứu thành công ({prompt.splitlines()[-1]})",
+                    candidates=[SimpleNamespace(finish_reason="STOP")],
+                    usage_metadata=None,
+                )
+
+        router._client = SimpleNamespace(models=_FakeSubdivideModels())
+        md_ok, eng = router.ocr_pdf_to_markdown(
+            pdf_6,
+            batch_pages=4,
+            max_retries_per_batch=1,
+            retry_base_delay_seconds=0.0,
+        )
+        assert eng == "gemini_native_pdf_ocr_md"
+        assert "```markdown" not in md_ok
+        assert "<!-- Trang 1-4 -->" in md_ok and "<!-- Trang 5-5 -->" in md_ok and "<!-- Trang 6-6 -->" in md_ok
+        rep = router.last_ocr_report
+        assert rep["is_complete"] is True
+        assert rep["covered_pages"] == 6 and rep["total_pages"] == 6
+        assert rep["missing_page_ranges"] == []
+        assert rep["subdivided_count"] >= 1
+        assert "gemini-2.5-flash" in rep["models_used"]
+
+        # 2. Trang 3 hỏng vĩnh viễn (trả rỗng) -> chia nhỏ cứu được trang 1, 2, 4 và báo rõ missing=['3']!
+        class _FakePage3BadModels:
+            def generate_content(self, *, model: str, contents, config):
+                prompt = str(contents[0])
+                if any(tag in prompt for tag in ("Trang 1–4/", "Trang 3–4/", "Trang 3–3/")):
+                    return SimpleNamespace(text="", candidates=[SimpleNamespace(finish_reason="STOP")], usage_metadata=None)
+                return SimpleNamespace(
+                    text=f"## Nội dung hợp lệ đầy đủ cho {prompt.splitlines()[-1]} theo ISO 9001:2015.",
+                    candidates=[SimpleNamespace(finish_reason="STOP")],
+                    usage_metadata=None,
+                )
+
+        router._client = SimpleNamespace(models=_FakePage3BadModels())
+        md_part, _ = router.ocr_pdf_to_markdown(
+            pdf_4,
+            batch_pages=4,
+            max_retries_per_batch=0,
+            retry_base_delay_seconds=0.0,
+        )
+        assert "<!-- Trang 1-2 -->" in md_part and "<!-- Trang 4-4 -->" in md_part
+        assert router.last_ocr_report["is_complete"] is False
+        assert router.last_ocr_report["missing_page_ranges"] == ["3"]
+        assert router.last_ocr_report["covered_pages"] == 3
+
+        with pytest.raises(RuntimeError, match="thiếu: 3"):
+            router.ocr_pdf_to_markdown(
+                pdf_4,
+                batch_pages=4,
+                max_retries_per_batch=0,
+                retry_base_delay_seconds=0.0,
+                fail_on_incomplete=True,
+            )
+
+        # 3. `convert_file_to_structured_markdown` truyền thẳng ocr_is_complete & ocr_missing_pages
+        monkeypatch.setattr(
+            "src.agents.llm_modality_router_agent.get_router_for_decision",
+            lambda decision, fallback_router=None: router,
+        )
+        conv = convert_file_to_structured_markdown(pdf_4, router=router)
+        assert conv.used_gemini_ocr is True
+        assert conv.ocr_is_complete is False
+        assert conv.ocr_missing_pages == ["3"]
+
+        # 4. `sync_drive_folder_to_rag` KHÔNG chốt `drive_sync_registry` cho file OCR thiếu trang!
+        mirror_dir = tmp_path / "mirror" / "02_TIEU_CHUAN_VA_PHUONG_PHAP_AP_DUNG"
+        mirror_dir.mkdir(parents=True, exist_ok=True)
+        _make_blank_pdf(mirror_dir / "TC_ISO_9001_2015_Partial.pdf", 4)
+        monkeypatch.setenv("GDRIVE_AUTH_MODE", "local")
+        monkeypatch.setenv("GDRIVE_LOCAL_MIRROR_DIR", str(tmp_path / "mirror"))
+        monkeypatch.setattr(GeminiRouter, "embed_texts", lambda self, texts, dimensions=256: [[0.1] * 8 for _ in texts])
+        from src.core.settings import get_settings
+
+        get_settings.cache_clear()
+        sdb = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "ocr_sync.db")
+        sync_res = sync_drive_folder_to_rag(db=sdb, router=router)
+        assert sync_res["synced_count"] == 1
+        assert sync_res["synced_files"][0]["ocr_is_complete"] is False
+        assert sync_res["synced_files"][0]["ocr_missing_pages"] == ["3"]
+        assert "thiếu trang" in sync_res["synced_files"][0]["ocr_warning"].lower()
+        reg_cnt = int(sdb.fetchone("SELECT COUNT(*) FROM drive_sync_registry")[0])
+        assert reg_cnt == 0
+    finally:
+        monkeypatch.setenv("GDRIVE_LOCAL_MIRROR_DIR", "sample_drive_templates")
         monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
         reset_gemini_router()
 

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
+import re
 from typing import Any
 
 from src.agents.drive_markdown_agent import run_drive_file_to_markdown_agent
@@ -16,6 +18,69 @@ from src.tools.markdown_converter import (
     chunk_markdown_by_headings,
     convert_file_to_structured_markdown,
 )
+
+logger = logging.getLogger("iso_agent.ingestion")
+
+_SEPARATOR_ONLY_RE = re.compile(r"^[\-\=\*_~•·\|\s\d\./\\:]+$")
+_RUNNING_FOOTER_RE = re.compile(
+    r"(?:©\s*.*20\d{2}|bản chuyển ngữ của sgs.*\d+\s*$|all rights reserved\.?\s*\d*\s*$)",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_toc_dotted_chunk(text: str) -> bool:
+    txt = (text or "").strip()
+    if len(txt) < 50:
+        return False
+    dot_ratio = (txt.count(".") + txt.count("…") * 3) / max(1, len(txt))
+    if dot_ratio > 0.22:
+        return True
+    runs = len(re.findall(r"\.{5,}|…{3,}", txt))
+    if runs >= 3:
+        return True
+    head_low = txt[:180].lower()
+    if ("mục lục" in head_low or "muc luc" in head_low or "table of contents" in head_low) and runs >= 1:
+        return True
+    return False
+
+
+def filter_noisy_rag_chunks(
+    chunks: list[str],
+    *,
+    min_chars: int = 40,
+) -> tuple[list[str], dict[str, int]]:
+    """Lọc tự động chunk rác (Mục lục toàn dấu chấm, `---`, footer PDF ngắn, trùng lặp) trước khi tạo embedding."""
+    stats = {"dropped_short": 0, "dropped_toc": 0, "dropped_footer": 0, "dropped_duplicate": 0}
+    kept: list[str] = []
+    seen_hashes: set[str] = set()
+    for raw in chunks:
+        txt = (raw or "").strip()
+        if not txt or _SEPARATOR_ONLY_RE.match(txt):
+            stats["dropped_short"] += 1
+            continue
+        if _is_toc_dotted_chunk(txt):
+            stats["dropped_toc"] += 1
+            continue
+        if len(txt) < 120 and _RUNNING_FOOTER_RE.search(txt.replace("\n", " ")):
+            stats["dropped_footer"] += 1
+            continue
+        if len(txt) < min_chars:
+            stats["dropped_short"] += 1
+            continue
+        norm_key = hashlib.sha256(re.sub(r"\s+", " ", txt.lower()).encode("utf-8")).hexdigest()[:20]
+        if norm_key in seen_hashes:
+            stats["dropped_duplicate"] += 1
+            continue
+        seen_hashes.add(norm_key)
+        kept.append(txt)
+
+    # Lưới an toàn: nếu tài liệu ghi chú cực ngắn bị lọc sạch hết, giữ lại đoạn hợp lệ >= 10 ký tự (trừ TOC / separator)
+    if not kept and chunks:
+        for raw in chunks:
+            txt = (raw or "").strip()
+            if len(txt) >= 10 and (not _SEPARATOR_ONLY_RE.match(txt)) and (not _is_toc_dotted_chunk(txt)):
+                kept.append(txt)
+    return kept, stats
 
 
 def _read_document_text(file_path: Path, router: GeminiRouter | None = None) -> str:
@@ -74,6 +139,38 @@ def init_rag_schema(db: DualDatabaseAdapter) -> None:
             )
             """
         )
+    # P0.2: Theo dõi model & số chiều vector embedding để tránh trộn ngầm (256 vs 1024 vs 3072)
+    db.ensure_column("rag_chunks", "embedding_model", "TEXT NOT NULL DEFAULT ''")
+    db.ensure_column("rag_chunks", "embedding_dim", "INTEGER NOT NULL DEFAULT 0")
+
+    # P1.1: Chỉ mục SQLite FTS5 khớp tiếng Việt KHÔNG DẤU (unicode61 remove_diacritics 2) cho truy xuất < 5ms
+    if not db.is_postgres:
+        try:
+            with db.connect() as conn:
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
+                        chunk_id UNINDEXED,
+                        bucket UNINDEXED,
+                        source_file,
+                        content,
+                        tokenize = 'unicode61 remove_diacritics 2'
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO rag_chunks_fts (chunk_id, bucket, source_file, content)
+                    SELECT r.chunk_id, r.bucket, r.source_file, r.content
+                    FROM rag_chunks r
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM rag_chunks_fts f WHERE f.chunk_id = r.chunk_id
+                    )
+                    """
+                )
+        except Exception:
+            pass
 
 
 def _infer_legal_domain(path_hint: str, text_preview: str) -> str:
@@ -158,12 +255,24 @@ def ingest_text_to_bucket(
     llm_router = router or get_gemini_router()
 
     clean_text = normalize_tcvn6909(raw_text)
-    chunks = chunk_markdown_by_headings(clean_text, chunk_size=chunk_size, overlap=overlap)
+    raw_chunks = chunk_markdown_by_headings(clean_text, chunk_size=chunk_size, overlap=overlap)
+    chunks, drop_stats = filter_noisy_rag_chunks(raw_chunks)
+    if any(drop_stats.values()):
+        logger.info("Lọc nhiễu khi nạp '%s' (%s): giữ %d/%d chunks (%s)", source_name, bucket_id, len(chunks), len(raw_chunks), drop_stats)
     if not chunks:
         return 0
 
     embeddings = llm_router.embed_texts(chunks)
-    # Xóa chunk cũ cùng (bucket, source_file) nếu cập nhật lại tài liệu trùng tên
+    emb_model = str(getattr(llm_router, "last_embedding_model_used", "") or "")
+    # Xóa chunk cũ cùng (bucket, source_file) nếu cập nhật lại tài liệu trùng tên (đồng bộ cả FTS5)
+    if not adapter.is_postgres:
+        try:
+            adapter.execute(
+                "DELETE FROM rag_chunks_fts WHERE bucket = ? AND source_file = ?",
+                (bucket_id, source_name),
+            )
+        except Exception:
+            pass
     adapter.execute("DELETE FROM rag_chunks WHERE bucket = ? AND source_file = ?", (bucket_id, source_name))
 
     base_meta: dict[str, Any] = {
@@ -173,16 +282,19 @@ def ingest_text_to_bucket(
     }
     for idx, (chunk_text, emb) in enumerate(zip(chunks, embeddings)):
         cid = hashlib.sha1(f"{bucket_id}:{source_name}:{idx}:{chunk_text[:80]}".encode("utf-8")).hexdigest()[:20]
-        meta = {**base_meta, "chunk_index": idx}
+        emb_dim = len(emb)
+        meta = {**base_meta, "chunk_index": idx, "embedding_model": emb_model, "embedding_dim": emb_dim}
         adapter.execute(
             """
             INSERT INTO rag_chunks
-            (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json, embedding_model, embedding_dim)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(chunk_id) DO UPDATE SET
                 content = excluded.content,
                 metadata_json = excluded.metadata_json,
-                embedding_json = excluded.embedding_json
+                embedding_json = excluded.embedding_json,
+                embedding_model = excluded.embedding_model,
+                embedding_dim = excluded.embedding_dim
             """,
             (
                 cid,
@@ -192,8 +304,19 @@ def ingest_text_to_bucket(
                 chunk_text,
                 json.dumps(meta, ensure_ascii=False),
                 json.dumps(emb),
+                emb_model,
+                emb_dim,
             ),
         )
+        if not adapter.is_postgres:
+            try:
+                adapter.execute("DELETE FROM rag_chunks_fts WHERE chunk_id = ?", (cid,))
+                adapter.execute(
+                    "INSERT INTO rag_chunks_fts (chunk_id, bucket, source_file, content) VALUES (?, ?, ?, ?)",
+                    (cid, bucket_id, source_name, chunk_text),
+                )
+            except Exception:
+                pass
     return len(chunks)
 
 
@@ -317,6 +440,14 @@ def sync_drive_folder_to_rag(
                 continue
 
             if existing is not None and str(existing[0]) != target_bucket:
+                if not adapter.is_postgres:
+                    try:
+                        adapter.execute(
+                            "DELETE FROM rag_chunks_fts WHERE bucket = ? AND source_file = ?",
+                            (str(existing[0]), rel_path),
+                        )
+                    except Exception:
+                        pass
                 adapter.execute(
                     "DELETE FROM rag_chunks WHERE bucket = ? AND source_file = ?",
                     (str(existing[0]), rel_path),
@@ -332,6 +463,8 @@ def sync_drive_folder_to_rag(
                 "auto_switched_provider": bool(conv_res.get("auto_switched_provider", False)),
                 "converter_engine": conv_res["converter_engine"],
                 "used_gemini_ocr": conv_res["used_gemini_ocr"],
+                "ocr_is_complete": bool(conv_res.get("ocr_is_complete", True)),
+                "ocr_missing_pages": list(conv_res.get("ocr_missing_pages") or []),
                 "detected_references": conv_res["detected_references"],
                 "saved_markdown_path": conv_res["saved_markdown_path"],
             }
@@ -348,21 +481,32 @@ def sync_drive_folder_to_rag(
                 router=llm_router,
             )
 
-            now = datetime.now().isoformat(timespec="seconds")
-            adapter.execute(
-                """
-                INSERT INTO drive_sync_registry
-                (drive_file_id, file_path, bucket, content_sha256, chunks_count, synced_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(drive_file_id) DO UPDATE SET
-                    file_path = excluded.file_path,
-                    bucket = excluded.bucket,
-                    content_sha256 = excluded.content_sha256,
-                    chunks_count = excluded.chunks_count,
-                    synced_at = excluded.synced_at
-                """,
-                (fid, rel_path, target_bucket, content_hash, added, now),
-            )
+            ocr_is_complete = bool(conv_res.get("ocr_is_complete", True))
+            ocr_missing_pages = list(conv_res.get("ocr_missing_pages") or [])
+            ocr_warning = ""
+            if conv_res.get("used_gemini_ocr") and not ocr_is_complete:
+                # KHÔNG chốt `drive_sync_registry` khi OCR thiếu trang để lần đồng bộ kế tiếp tự động thử lại!
+                ocr_warning = (
+                    f"OCR thiếu trang ({', '.join(ocr_missing_pages)}) — chưa khóa `drive_sync_registry` "
+                    "để lần đồng bộ tiếp theo tự động chạy bù."
+                )
+                logger.warning("Drive sync '%s': %s", rel_path, ocr_warning)
+            else:
+                now = datetime.now().isoformat(timespec="seconds")
+                adapter.execute(
+                    """
+                    INSERT INTO drive_sync_registry
+                    (drive_file_id, file_path, bucket, content_sha256, chunks_count, synced_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(drive_file_id) DO UPDATE SET
+                        file_path = excluded.file_path,
+                        bucket = excluded.bucket,
+                        content_sha256 = excluded.content_sha256,
+                        chunks_count = excluded.chunks_count,
+                        synced_at = excluded.synced_at
+                    """,
+                    (fid, rel_path, target_bucket, content_hash, added, now),
+                )
 
             chunks_per_bucket[target_bucket] = chunks_per_bucket.get(target_bucket, 0) + added
             synced_files.append(
@@ -377,6 +521,9 @@ def sync_drive_folder_to_rag(
                     "routing_reason": conv_res.get("routing_reason", ""),
                     "converter_engine": conv_res["converter_engine"],
                     "used_gemini_ocr": conv_res["used_gemini_ocr"],
+                    "ocr_is_complete": ocr_is_complete,
+                    "ocr_missing_pages": ocr_missing_pages,
+                    "ocr_warning": ocr_warning,
                     "detected_references": conv_res["detected_references"],
                     "saved_markdown_path": conv_res["saved_markdown_path"],
                 }
@@ -417,6 +564,9 @@ def ingest_single_file_to_bucket(
     base_meta = _infer_metadata(file_path, bucket_id, conv.markdown_body[:600])
     base_meta["converter_engine"] = conv.converter_engine
     base_meta["used_gemini_ocr"] = conv.used_gemini_ocr
+    base_meta["ocr_is_complete"] = conv.ocr_is_complete
+    if conv.ocr_missing_pages:
+        base_meta["ocr_missing_pages"] = list(conv.ocr_missing_pages)
     return ingest_text_to_bucket(
         raw_text=conv.markdown_body,
         source_name=file_path.name,
@@ -442,6 +592,11 @@ def ingest_all_knowledge_buckets(
     init_rag_schema(adapter)
     if clear_existing:
         adapter.execute("DELETE FROM rag_chunks")
+        if not adapter.is_postgres:
+            try:
+                adapter.execute("DELETE FROM rag_chunks_fts")
+            except Exception:
+                pass
 
     counts: dict[str, int] = {}
     for bucket_id, bucket_info in kb_cfg.get("buckets", {}).items():

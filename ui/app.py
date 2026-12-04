@@ -582,7 +582,7 @@ if active_view == "Tạo hồ sơ mới":
 # VIEW 2: SƠ ĐỒ CÂY GOOGLE DRIVE & KHO TRI THỨC RAG PHÂN LUỒNG
 # ==============================================================================
 elif active_view == "Google Drive & RAG":
-    st.header("Sơ đồ cây Google Drive (Tree-First) & 6 Kho Tri Thức RAG Phân Luồng")
+    st.header("Sơ đồ cây Google Drive (Tree-First) & 7 Kho Tri Thức RAG Phân Luồng")
 
     col_d1, col_d2 = st.columns([1, 1])
     with col_d1:
@@ -596,7 +596,7 @@ elif active_view == "Google Drive & RAG":
 
     with col_d2:
         with st.container(border=True):
-            st.subheader(":material/database: Kiểm thử truy xuất 6 Kho Tri Thức Phân Luồng")
+            st.subheader(":material/database: Kiểm thử truy xuất 7 Kho Tri Thức Phân Luồng")
             if st.button(":material/sync: Nạp lại toàn bộ kho từ knowledge_base/", key="btn_reingest"):
                 counts = ingest_all_knowledge_buckets(clear_existing=True)
                 st.success(f"Đã nạp lại tri thức: {counts}", title="Ingest RAG thành công")

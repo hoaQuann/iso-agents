@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -21,10 +22,21 @@ from src.agents.sub_agent_runner import (
     run_sequential_bounded_research_node,
     run_sub_agent_worker_node,
 )
+from src.core.llm_router import get_gemini_router, token_budget_scope
 from src.core.state import CompanyProfile, HandoffMessage, ISOAgentGraphState, MasterDocumentPlan
 from src.knowledge.memory import ClientMemoryStore
 from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
 from src.protocols.mcp_client import DriveMCPClient
+
+logger = logging.getLogger("iso_agent.workflow")
+
+
+def _route_start(state: ISOAgentGraphState) -> str:
+    """P1.4: Khi Pha 2 (HITL #2) đã có `master_plan` được phê duyệt, nhảy thẳng vào `drive_router`
+    thay vì chạy lặp lại `intake -> boss` tốn thời gian & token LLM."""
+    if state.get("hitl_1_approved") and state.get("master_plan") is not None:
+        return "drive_router"
+    return "intake"
 
 
 def _after_intake(state: ISOAgentGraphState) -> str:
@@ -66,8 +78,8 @@ def _run_finalize_node(state: ISOAgentGraphState) -> dict[str, Any]:
             status="completed" if state.get("qa_passed_all") else "completed-with-warnings",
             output_dir=out_dir,
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Không thể lưu lịch sử dự án '%s' vào client_projects: %s", task_id, exc)
 
     return {
         "uploaded_drive_links": uploaded,
@@ -101,7 +113,7 @@ def build_iso_workflow_graph(checkpointer: Any | None = None) -> Any:
     builder.add_node("qa_critic", run_qa_critic_agent)
     builder.add_node("finalize", _run_finalize_node)
 
-    builder.add_edge(START, "intake")
+    builder.add_conditional_edges(START, _route_start, {"intake": "intake", "drive_router": "drive_router"})
     builder.add_conditional_edges("intake", _after_intake, {"boss": "boss", END: END})
     builder.add_conditional_edges("boss", _after_boss_hitl_1, {"drive_router": "drive_router", END: END})
     builder.add_conditional_edges(
@@ -181,7 +193,8 @@ class ISOAgentOrchestrator:
             "handoff_log": [],
         }
         config = {"configurable": {"thread_id": tid}}
-        result = dict(self.graph.invoke(initial_state, config=config))
+        with token_budget_scope(get_gemini_router().max_budget_tokens):
+            result = dict(self.graph.invoke(initial_state, config=config))
         result["session_id"] = sid
         self._sessions[tid] = result
         self.store.save_workflow_state(sid, result)
@@ -226,7 +239,8 @@ class ISOAgentOrchestrator:
         sid, base = self._resolve_task_state(task_id, updated_state=updated_state)
         base["hitl_1_approved"] = True
         config = {"configurable": {"thread_id": f"{task_id}-exec"}}
-        result = dict(self.graph.invoke(base, config=config))
+        with token_budget_scope(get_gemini_router().max_budget_tokens):
+            result = dict(self.graph.invoke(base, config=config))
         result["session_id"] = sid
 
         self._sessions[task_id] = result
@@ -259,43 +273,44 @@ class ISOAgentOrchestrator:
         sub_plan = plan.model_copy(deep=True)
         sub_plan.documents = [target_doc]
 
-        # Tái sử dụng kết quả Bounded Dynamic Sub-Agents nếu đã chạy 1 lần ở tài liệu đầu tiên
-        if not base.get("sub_agent_findings") and base.get("sub_tasks"):
-            seq_upd = run_sequential_bounded_research_node(base)  # type: ignore[arg-type]
-            base["sub_agent_findings"] = seq_upd.get("sub_agent_findings", [])
-            agg_upd = run_research_aggregator_node(base)  # type: ignore[arg-type]
-            base["research_brief_vi"] = agg_upd.get("research_brief_vi", "")
+        # Tái sử dụng kết quả Bounded Dynamic Sub-Agents nếu đã chạy 1 lần ở tài liệu đầu tiên (trong scope ngân sách riêng)
+        with token_budget_scope(get_gemini_router().max_budget_tokens):
+            if not base.get("sub_agent_findings") and base.get("sub_tasks"):
+                seq_upd = run_sequential_bounded_research_node(base)  # type: ignore[arg-type]
+                base["sub_agent_findings"] = seq_upd.get("sub_agent_findings", [])
+                agg_upd = run_research_aggregator_node(base)  # type: ignore[arg-type]
+                base["research_brief_vi"] = agg_upd.get("research_brief_vi", "")
 
-        sub_state: ISOAgentGraphState = {
-            "task_id": task_id,
-            "session_id": sid,
-            "company_profile": base["company_profile"],
-            "drive_tree_text": base.get("drive_tree_text", ""),
-            "drive_tree_nodes": base.get("drive_tree_nodes", []),
-            "master_plan": sub_plan,
-            "sub_tasks": base.get("sub_tasks", []),
-            "sub_agent_findings": base.get("sub_agent_findings", []),
-            "research_brief_vi": base.get("research_brief_vi", ""),
-            "hitl_1_approved": True,
-            "retry_count": 0,
-            "max_retries": 3,
-            "prior_qa_errors": [],
-            "handoff_log": [],
-        }
+            sub_state: ISOAgentGraphState = {
+                "task_id": task_id,
+                "session_id": sid,
+                "company_profile": base["company_profile"],
+                "drive_tree_text": base.get("drive_tree_text", ""),
+                "drive_tree_nodes": base.get("drive_tree_nodes", []),
+                "master_plan": sub_plan,
+                "sub_tasks": base.get("sub_tasks", []),
+                "sub_agent_findings": base.get("sub_agent_findings", []),
+                "research_brief_vi": base.get("research_brief_vi", ""),
+                "hitl_1_approved": True,
+                "retry_count": 0,
+                "max_retries": 3,
+                "prior_qa_errors": [],
+                "handoff_log": [],
+            }
 
-        # 1. Drive/RAG router -> 2. Specialist -> 3. Formatter -> 4. QA (tối đa 3 vòng)
-        upd_route = run_drive_rag_router_agent(sub_state)
-        sub_state.update(upd_route)  # type: ignore[arg-type]
+            # 1. Drive/RAG router -> 2. Specialist -> 3. Formatter -> 4. QA (tối đa 3 vòng)
+            upd_route = run_drive_rag_router_agent(sub_state)
+            sub_state.update(upd_route)  # type: ignore[arg-type]
 
-        for _ in range(3):
-            upd_spec = run_specialist_agents(sub_state)
-            sub_state.update(upd_spec)  # type: ignore[arg-type]
-            upd_fmt = run_formatter_agent(sub_state)
-            sub_state.update(upd_fmt)  # type: ignore[arg-type]
-            upd_qa = run_qa_critic_agent(sub_state)
-            sub_state.update(upd_qa)  # type: ignore[arg-type]
-            if sub_state.get("qa_passed_all"):
-                break
+            for _ in range(3):
+                upd_spec = run_specialist_agents(sub_state)
+                sub_state.update(upd_spec)  # type: ignore[arg-type]
+                upd_fmt = run_formatter_agent(sub_state)
+                sub_state.update(upd_fmt)  # type: ignore[arg-type]
+                upd_qa = run_qa_critic_agent(sub_state)
+                sub_state.update(upd_qa)  # type: ignore[arg-type]
+                if sub_state.get("qa_passed_all"):
+                    break
 
         # Hợp nhất kết quả 1 tài liệu vào state tổng của phiên và lưu bền vững vào DB
         base.setdefault("template_contexts", {}).update(sub_state.get("template_contexts", {}))

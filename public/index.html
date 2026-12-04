@@ -49,8 +49,8 @@
         <nav class="tabs" role="tablist">
           <button class="tab-btn active" data-tab="chat">1. Trò chuyện (Có trí nhớ)</button>
           <button class="tab-btn" data-tab="builder">2. Biểu mẫu 3 Khối & HITL</button>
-          <button class="tab-btn" data-tab="knowledge" id="tabBtnKnowledge">3. Drive, RAG & Bộ nhớ tạm 7 ngày</button>
-          <button class="tab-btn" data-tab="skills">4. 16 Skills & Trí nhớ dài hạn</button>
+          <button class="tab-btn" data-tab="knowledge" id="tabBtnKnowledge">3. Drive, RAG & Vá Skill</button>
+          <button class="tab-btn" data-tab="skills">4. 17 Skills & Trí nhớ dài hạn</button>
         </nav>
       </header>
 
@@ -285,17 +285,17 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
       <!-- TAB 3: GOOGLE DRIVE TREE -> 7 KHO RAG & BỘ NHỚ TẠM 7 NGÀY -->
       <section id="tab-knowledge" class="tab-panel">
         <div class="builder-scroll">
-          <!-- CARD A: BỘ NHỚ TẠM 7 NGÀY & DUYỆT NẠP TRI THỨC KHOA HỌC -->
+          <!-- CARD A: DUYỆT TAY THẦM LẶNG ĐỀ XUẤT VÁ SKILL (TRÍ NHỚ CHAT TỰ LƯU DÀI HẠN) -->
           <div class="card" id="stagingReviewCard">
             <div class="sub-box-header">
-              <h3>Bộ Nhớ Tạm 7 Ngày — Bản Tóm Tắt & Duyệt Nạp Tri Thức Khoa Học Vào 7 Kho RAG</h3>
+              <h3>Duyệt Thủ Công Đề Xuất Vá Skill (skills/*.md) — Chế Độ Thầm Lặng</h3>
               <div class="inline-checks">
-                <button type="button" id="btnRefreshStaging" class="btn btn-secondary btn-sm">Làm mới bản tóm tắt</button>
-                <button type="button" id="btnApproveAllStaging" class="btn btn-secondary btn-sm">Chọn Lưu tất cả</button>
+                <button type="button" id="btnRefreshStaging" class="btn btn-secondary btn-sm">Làm mới danh sách</button>
+                <button type="button" id="btnApproveAllStaging" class="btn btn-secondary btn-sm">Chọn Duyệt tất cả</button>
                 <button type="button" id="btnSubmitStagingReview" class="btn btn-primary btn-sm">Áp dụng quyết định duyệt</button>
               </div>
             </div>
-            <p id="stagingDigestMeta" class="summary-banner">Đang tải bản tóm tắt Bộ nhớ tạm 7 ngày...</p>
+            <p id="stagingDigestMeta" class="summary-banner">Đang kiểm tra danh sách đề xuất vá Skill...</p>
             <div id="stagingReviewList"></div>
             <div id="stagingReviewStatus" class="hint-text"></div>
           </div>

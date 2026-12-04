@@ -24,17 +24,20 @@ tiers:
 
   gemini_flash:
     model_env: GEMINI_MODEL_FLASH
-    default_model: gemini-2.5-flash
+    default_model: gemini-4-hydrogen
+    fallback_models: [gemini-4-hydrogen, gemini-2.5-flash]
     temperature: 0.1
     max_output_tokens: 4096
     use_cases:
+      - Hội thoại tự nhiên (Telegram/Web) & Native Tool-Calling
       - Tiếp nhận & bóc tách thông tin khách hàng
       - Đọc sơ đồ cây Google Drive & định tuyến RAG
-      - Soạn biểu mẫu nhanh & kiểm tra cú pháp
+      - Kiểm toán đồng nhất SK-17, Semantic QA Critic & biểu mẫu nhanh
 
   gemini_vision:
     model_env: GEMINI_MODEL_FLASH
-    default_model: gemini-2.5-flash
+    default_model: gemini-4-hydrogen
+    fallback_models: [gemini-4-hydrogen, gemini-2.5-flash]
     temperature: 0.0
     max_output_tokens: 4096
     use_cases:

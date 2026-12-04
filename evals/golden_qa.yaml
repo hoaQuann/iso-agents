@@ -1,0 +1,240 @@
+# Golden QA Evaluation Dataset — ISO Agent Platform (30 câu hỏi chuẩn phủ 7 kho RAG + câu xã giao)
+# Dùng với `uv run python evals/rag_eval.py` (chạy trên DB thật hoặc `--seed-db` trong CI)
+
+version: "1.0"
+cases:
+  # --- KHO 1: kb_iso_standards (8 câu: có dấu, không dấu, bẫy phân biệt chuẩn ISO) ---
+  - id: ISO-01
+    category: iso_standards
+    query: "Điều khoản 7.5 của ISO 9001:2015 yêu cầu gì về kiểm soát thông tin dạng văn bản?"
+    expect_rag: true
+    expected_bucket: kb_iso_standards
+    expected_sources: ["9001", "iso_standards_core"]
+    expected_keywords: ["7.5", "thong tin dang van ban"]
+
+  - id: ISO-02
+    category: iso_standards_unaccented
+    query: "dieu khoan 7.5 iso 9001 kiem soat ho so tai lieu"
+    expect_rag: true
+    expected_bucket: kb_iso_standards
+    expected_sources: ["9001", "iso_standards_core"]
+    expected_keywords: ["7.5", "9001"]
+
+  - id: ISO-03
+    category: iso_standards_trap
+    query: "ISO 14001 yêu cầu gì về kiểm soát khía cạnh môi trường và điều khoản 7.5?"
+    expect_rag: true
+    expected_bucket: kb_iso_standards
+    expected_sources: ["14001", "iso_standards_core"]
+    expected_keywords: ["14001", "moi truong"]
+
+  - id: ISO-04
+    category: iso_standards_unaccented
+    query: "iso 45001 an toan suc khoe nghe nghiep nhan dien moi nguy danh gia rui ro"
+    expect_rag: true
+    expected_bucket: kb_iso_standards
+    expected_sources: ["45001", "iso_standards_core"]
+    expected_keywords: ["45001"]
+
+  - id: ISO-05
+    category: iso_standards
+    query: "HACCP quy định những nguyên tắc nào về phân tích mối nguy và điểm kiểm soát tới hạn CCP?"
+    expect_rag: true
+    expected_bucket: kb_iso_standards
+    expected_sources: ["haccp", "22000", "iso_standards_core"]
+    expected_keywords: ["haccp"]
+
+  - id: ISO-06
+    category: iso_standards
+    query: "Yêu cầu hệ thống quản lý chất lượng thiết bị y tế theo ISO 13485:2017 là gì?"
+    expect_rag: true
+    expected_bucket: kb_iso_standards
+    expected_sources: ["13485", "iso_standards_core"]
+    expected_keywords: ["13485"]
+
+  - id: ISO-07
+    category: iso_standards
+    query: "ISO/IEC 27001:2022 yêu cầu kiểm soát an toàn thông tin như thế nào?"
+    expect_rag: true
+    expected_bucket: kb_iso_standards
+    expected_sources: ["27001", "iso_standards_core"]
+    expected_keywords: ["27001"]
+
+  - id: ISO-08
+    category: iso_standards
+    query: "Yêu cầu bối cảnh của tổ chức và các bên quan tâm ở điều khoản 4.1, 4.2 ISO 9001?"
+    expect_rag: true
+    expected_bucket: kb_iso_standards
+    expected_sources: ["9001", "iso_standards_core"]
+    expected_keywords: ["9001"]
+
+  # --- KHO 2: kb_productivity_tools (3 câu) ---
+  - id: NSCL-01
+    category: productivity_tools
+    query: "Quy trình triển khai 5S (Sàng lọc, Sắp xếp, Sạch sẽ, Săn sóc, Sẵn sàng) trong nhà xưởng?"
+    expect_rag: true
+    expected_bucket: kb_productivity_tools
+    expected_sources: ["5s", "productivity"]
+    expected_keywords: ["5s"]
+
+  - id: NSCL-02
+    category: productivity_tools_unaccented
+    query: "phuong phap kaizen va lean giam lang phi trong san xuat"
+    expect_rag: true
+    expected_bucket: kb_productivity_tools
+    expected_sources: ["kaizen", "lean", "productivity"]
+    expected_keywords: ["kaizen", "lean"]
+
+  - id: NSCL-03
+    category: productivity_tools
+    query: "Cách xây dựng KPI và công cụ MFCA đo lường thất thoát dòng vật liệu?"
+    expect_rag: true
+    expected_bucket: kb_productivity_tools
+    expected_sources: ["kpi", "mfca", "productivity"]
+    expected_keywords: ["kpi", "mfca"]
+
+  # --- KHO 3: kb_conformity_regulations (3 câu) ---
+  - id: CONF-01
+    category: conformity
+    query: "Phân biệt chứng nhận hợp chuẩn TCVN và công bố hợp quy QCVN (dấu CR, CS)?"
+    expect_rag: true
+    expected_bucket: kb_conformity_regulations
+    expected_sources: ["conformity", "qcvn", "hop_quy", "28_2012"]
+    expected_keywords: ["hop chuan", "hop quy"]
+
+  - id: CONF-02
+    category: conformity_unaccented
+    query: "so sanh phuong thuc danh gia su phu hop PT5 va PT7 khi chung nhan hop quy"
+    expect_rag: true
+    expected_bucket: kb_conformity_regulations
+    expected_sources: ["conformity", "qcvn", "28"]
+    expected_keywords: ["pt5", "pt7", "phuong thuc"]
+
+  - id: CONF-03
+    category: conformity
+    query: "Hồ sơ công bố hợp quy QCVN cho vật liệu xây dựng cần những giấy tờ gì?"
+    expect_rag: true
+    expected_bucket: kb_conformity_regulations
+    expected_sources: ["conformity", "qcvn", "hop_quy"]
+    expected_keywords: ["qcvn", "hop quy"]
+
+  # --- KHO 4: kb_training_audit (3 câu) ---
+  - id: TRN-01
+    category: training_audit
+    query: "ISO 19011:2018 quy định các nguyên tắc đánh giá nội bộ như thế nào?"
+    expect_rag: true
+    expected_bucket: kb_training_audit
+    expected_sources: ["training", "audit", "19011"]
+    expected_keywords: ["19011", "danh gia"]
+
+  - id: TRN-02
+    category: training_audit_unaccented
+    query: "chuong trinh dao tao nhan thuc chung va danh gia vien noi bo can nhung gi"
+    expect_rag: true
+    expected_bucket: kb_training_audit
+    expected_sources: ["training", "audit"]
+    expected_keywords: ["dao tao", "danh gia"]
+
+  - id: TRN-03
+    category: training_audit
+    query: "Mẫu checklist đánh giá nội bộ và bài kiểm tra học viên sau đào tạo?"
+    expect_rag: true
+    expected_bucket: kb_training_audit
+    expected_sources: ["training", "audit"]
+    expected_keywords: ["checklist", "danh gia", "dao tao"]
+
+  # --- KHO 5: kb_doc_control_and_ims (3 câu) ---
+  - id: IMS-01
+    category: ims_hls
+    query: "Nguyên tắc tích hợp hệ thống quản lý IMS theo cấu trúc bậc cao HLS Annex SL?"
+    expect_rag: true
+    expected_bucket: kb_doc_control_and_ims
+    expected_sources: ["ims", "doc_control", "hls"]
+    expected_keywords: ["ims", "hls"]
+
+  - id: IMS-02
+    category: ims_hls_unaccented
+    query: "cach luoc bo quy trinh trung lap khi tich hop da he thong va dat ma hieu tai lieu"
+    expect_rag: true
+    expected_bucket: kb_doc_control_and_ims
+    expected_sources: ["ims", "doc_control"]
+    expected_keywords: ["trung lap", "tich hop", "ma hieu"]
+
+  - id: IMS-03
+    category: ims_hls
+    query: "Quy tắc kiểm soát tài liệu và kiểm soát hồ sơ khi gộp ISO 9001 và 14001?"
+    expect_rag: true
+    expected_bucket: kb_doc_control_and_ims
+    expected_sources: ["ims", "doc_control"]
+    expected_keywords: ["kiem soat tai lieu", "ims", "hls"]
+
+  # --- KHO 6: kb_formatting_tcvn6909 (2 câu) ---
+  - id: FMT-01
+    category: formatting
+    query: "Chuẩn căn lề trang A4, font chữ và bộ mã ký tự tiếng Việt theo TCVN 6909:2001?"
+    expect_rag: true
+    expected_bucket: kb_formatting_tcvn6909
+    expected_sources: ["6909", "format"]
+    expected_keywords: ["6909"]
+
+  - id: FMT-02
+    category: formatting_unaccented
+    query: "quy tac trinh bay banner header footer va bang landscape trong tai lieu chuan tcvn 6909"
+    expect_rag: true
+    expected_bucket: kb_formatting_tcvn6909
+    expected_sources: ["6909", "format"]
+    expected_keywords: ["banner", "landscape", "6909"]
+
+  # --- KHO 7: kb_vietnam_laws (4 câu) ---
+  - id: LAW-01
+    category: vietnam_laws
+    query: "Nghĩa vụ tuân thủ chính theo Luật Bảo vệ Môi trường 72/2020/QH14 đối với doanh nghiệp?"
+    expect_rag: true
+    expected_bucket: kb_vietnam_laws
+    expected_sources: ["law", "legal", "luat", "72", "vietnam_laws"]
+    expected_keywords: ["72/2020", "moi truong"]
+
+  - id: LAW-02
+    category: vietnam_laws_unaccented
+    query: "nghi dinh 30/2020/nd-cp quy dinh ve cong tac van thu va the thuc van ban"
+    expect_rag: true
+    expected_bucket: kb_vietnam_laws
+    expected_sources: ["law", "legal", "30", "nd", "vietnam_laws"]
+    expected_keywords: ["30/2020", "van thu"]
+
+  - id: LAW-03
+    category: vietnam_laws
+    query: "Thông tư 28/2012/TT-BKHCN và 02/2017/TT-BKHCN quy định pháp luật về lĩnh vực gì?"
+    expect_rag: true
+    expected_bucket: kb_vietnam_laws
+    expected_sources: ["law", "legal", "28", "tt", "vietnam_laws"]
+    expected_keywords: ["28/2012", "bkhcn"]
+
+  - id: LAW-04
+    category: vietnam_laws
+    query: "Nghĩa vụ pháp luật về an toàn vệ sinh lao động và Nghị định 44/2016/NĐ-CP?"
+    expect_rag: true
+    expected_bucket: kb_vietnam_laws
+    expected_sources: ["law", "legal", "44", "atvsld", "vietnam_laws"]
+    expected_keywords: ["an toan", "lao dong", "luat"]
+
+  # --- NEGATIVE / CASUAL CASES (4 câu: KHÔNG được kích hoạt RAG thừa!) ---
+  - id: CAS-01
+    category: casual_negative
+    query: "Xin chào, hôm nay bạn thế nào?"
+    expect_rag: false
+
+  - id: CAS-02
+    category: casual_negative
+    query: "AI Agent khác chatbot thông thường ở điểm nào?"
+    expect_rag: false
+
+  - id: CAS-03
+    category: casual_negative
+    query: "Bạn có thể quét dữ liệu trên điện thoại của tôi không?"
+    expect_rag: false
+
+  - id: CAS-04
+    category: casual_negative
+    query: "Viết giúp tôi một email ngắn cảm ơn đối tác đã họp sáng nay."
+    expect_rag: false

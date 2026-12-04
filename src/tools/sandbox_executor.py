@@ -160,12 +160,14 @@ def _build_restricted_runner_script(user_code: str) -> str:
         "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
         "frozenset", "int", "isinstance", "len", "list", "map", "max", "min",
         "pow", "print", "range", "reversed", "round", "set", "slice", "sorted",
-        "str", "sum", "tuple", "zip", "Exception", "ValueError", "KeyError",
+        "str", "sum", "tuple", "zip", "Exception", "RuntimeError", "ValueError", "KeyError",
         "IndexError", "TypeError", "ZeroDivisionError",
     ]
-    indented_user = textwrap.indent(user_code, "    ")
     return (
         "import builtins as _b, json as _json, sys as _sys\n"
+        "_sys.stdin.reconfigure(encoding='utf-8')\n"
+        "_sys.stdout.reconfigure(encoding='utf-8')\n"
+        "_sys.stderr.reconfigure(encoding='utf-8')\n"
         "_ALLOWED_IMPORTS = " + repr(sorted(ALLOWED_IMPORTS)) + "\n"
         "def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):\n"
         "    root = str(name).split('.')[0]\n"
@@ -176,10 +178,9 @@ def _build_restricted_runner_script(user_code: str) -> str:
         "_SAFE_BUILTINS['__import__'] = _safe_import\n"
         "_raw_in = _sys.stdin.read()\n"
         "INPUT_DATA = _json.loads(_raw_in) if _raw_in.strip() else {}\n"
-        "def _run_user():\n"
-        f"{indented_user}\n"
+        f"_USER_SRC = {json.dumps(user_code)}\n"
         "_ns = {'__builtins__': _SAFE_BUILTINS, 'INPUT_DATA': INPUT_DATA}\n"
-        "exec(compile(_run_user.__code__, '<sandbox>', 'exec'), _ns)\n"
+        "exec(compile(_USER_SRC, '<sandbox>', 'exec'), _ns)\n"
     )
 
 
@@ -194,12 +195,14 @@ def _run_via_subprocess_ast(
         "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
         "frozenset", "int", "isinstance", "len", "list", "map", "max", "min",
         "pow", "print", "range", "reversed", "round", "set", "slice", "sorted",
-        "str", "sum", "tuple", "zip", "Exception", "ValueError", "KeyError",
+        "str", "sum", "tuple", "zip", "Exception", "RuntimeError", "ValueError", "KeyError",
         "IndexError", "TypeError", "ZeroDivisionError",
     ]
     runner = (
         "import builtins as _b, json as _json, sys as _sys\n"
+        "_sys.stdin.reconfigure(encoding='utf-8')\n"
         "_sys.stdout.reconfigure(encoding='utf-8')\n"
+        "_sys.stderr.reconfigure(encoding='utf-8')\n"
         "_ALLOWED_IMPORTS = " + repr(sorted(ALLOWED_IMPORTS)) + "\n"
         "def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):\n"
         "    root = str(name).split('.')[0]\n"
@@ -214,7 +217,8 @@ def _run_via_subprocess_ast(
         "exec(compile(_user_code, '<sandbox>', 'exec'), _ns)\n"
     )
 
-    stdin_blob = json.dumps({"code": code, "input_data": input_data}, ensure_ascii=False)
+    # Dùng ensure_ascii=True để an toàn 100% với tiếng Việt UTF-8 trên Windows `python -I` (bỏ qua PYTHONIOENCODING)
+    stdin_blob = json.dumps({"code": code, "input_data": input_data}, ensure_ascii=True)
     # Chỉ truyền đúng SYSTEMROOT tối thiểu trên Windows để Python socket/init không lỗi, không lộ GEMINI_API_KEY / .env!
     minimal_env: dict[str, str] = {"PYTHONIOENCODING": "utf-8"}
     if sys.platform == "win32":

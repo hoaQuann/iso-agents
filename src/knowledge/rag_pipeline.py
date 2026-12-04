@@ -1,23 +1,251 @@
-"""Partitioned Agentic RAG Pipeline (hỗ trợ cả SQLite cục bộ và PostgreSQL trên Vercel): Hybrid Search (Vector + BM25) + Rerank."""
+"""Partitioned Agentic RAG Pipeline (SQLite FTS5 không dấu + PostgreSQL): Hybrid Search (Vector + FTS5/BM25 + RRF) + Standard-Code Boost."""
 
 from __future__ import annotations
 
-import json
-import math
-import re
 from collections import Counter
 from dataclasses import dataclass
+import json
+import logging
+import math
 from pathlib import Path
+import re
 from typing import Any
+import unicodedata
 
 from src.core.llm_router import GeminiRouter, get_gemini_router
 from src.core.settings import load_yaml_config
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.ingestion import ingest_all_knowledge_buckets, init_rag_schema
 
+logger = logging.getLogger("iso_agent.rag_pipeline")
+_WARNED_DIM_MISMATCH_BUCKETS: set[tuple[str, int]] = set()
+
+_VI_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "va", "cua", "cho", "la", "co", "khong", "cac", "nhung", "mot", "trong",
+        "theo", "ve", "voi", "khi", "tai", "duoc", "de", "tu", "den", "hay",
+        "hoac", "nhu", "cung", "nay", "kia", "do", "gi", "nao", "sao", "the",
+        "bao", "nhieu", "can", "phai", "ban", "toi", "minh", "chung", "giup",
+        "hoi", "xin", "ve", "roi", "ma", "thi", "neu", "vi", "tren", "duoi",
+    }
+)
+
+_KNOWN_STD_CODES: tuple[str, ...] = (
+    "9001", "14001", "45001", "22000", "13485", "17025", "27001",
+    "50001", "19011", "6909", "8000", "16949", "haccp",
+)
+
+
+def _strip_vi_accents(text: str) -> str:
+    """Bỏ dấu tiếng Việt (kể cả đ/Đ -> d) để khớp cả câu hỏi gõ không dấu trên Telegram/Web."""
+    s = (text or "").replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", s)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn").lower()
+
+
+def _tokenize_vi(text: str) -> list[str]:
+    """Tách từ tiếng Việt đã bỏ dấu (giữ nguyên mã số như 9001, 7.5 -> 7, 5, 72, 2020)."""
+    return re.findall(r"[0-9a-z]+", _strip_vi_accents(text))
+
+
+def _extract_query_standards_and_laws(query: str) -> tuple[set[str], set[str], set[str]]:
+    """Tách (mã tiêu chuẩn ISO/HACCP, số hiệu văn bản luật XX/YYYY, mã điều khoản X.Y) từ câu hỏi."""
+    q_ascii = _strip_vi_accents(query)
+    stds: set[str] = set()
+    for code in _KNOWN_STD_CODES:
+        if re.search(rf"(?<![0-9a-z]){re.escape(code)}(?![0-9a-z])", q_ascii):
+            stds.add(code)
+    laws = set(re.findall(r"\b\d{1,4}/\d{4}\b", q_ascii))
+    # Bắt cả mã QCVN XX:YYYY hoặc QCVN XX
+    for m in re.findall(r"\bqcvn\s*[-_]?\s*(\d{1,3}(?::\d{4})?)\b", q_ascii):
+        laws.add(f"qcvn {m}")
+    clauses = set(re.findall(r"\b\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\b", q_ascii))
+    for m in re.findall(r"\bdieu\s+(\d{1,3})\b", q_ascii):
+        clauses.add(f"dieu {m}")
+    return stds, laws, clauses
+
+
+_STARTER_GUIDE_FILES: frozenset[str] = frozenset(
+    {
+        "iso_standards_core_guide.md",
+        "ims_hls_merge_matrix.md",
+        "productivity_tools_guide.md",
+        "conformity_tcvn_qcvn_guide.md",
+        "training_and_internal_audit_guide.md",
+        "tcvn6909_formatting_rules.md",
+        "vietnam_iso_legal_framework.md",
+    }
+)
+
+
+def is_toc_or_dotted_noise(content: str) -> bool:
+    """Nhận diện chunk Mục lục/dòng dẫn toàn dấu chấm (`.....` / `……`) dễ cướp top-1 khi tra cứu điều khoản."""
+    txt = (content or "").strip()
+    if len(txt) < 50:
+        return False
+    dot_ratio = (txt.count(".") + txt.count("…") * 3) / max(1, len(txt))
+    if dot_ratio > 0.22:
+        return True
+    dotted_runs = len(re.findall(r"\.{5,}|…{3,}", txt))
+    if dotted_runs >= 3:
+        return True
+    head_ascii = _strip_vi_accents(txt[:180])
+    if ("muc luc" in head_ascii or "table of contents" in head_ascii) and dotted_runs >= 1:
+        return True
+    return False
+
+
+def _is_template_source(source_file: str, metadata: dict[str, Any]) -> bool:
+    if str(metadata.get("asset_role") or "").lower() == "template":
+        return True
+    src_ascii = _strip_vi_accents(source_file)
+    if any(tok in src_ascii for tok in ("01_tai_lieu_mau", "/templates/", "tai_lieu_mau_templates")):
+        return True
+    leaf = src_ascii.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    return leaf.startswith(("bm.", "bm_", "mau_", "template_"))
+
+
+def _is_starter_guide_source(source_file: str) -> bool:
+    leaf = (source_file or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    return leaf in _STARTER_GUIDE_FILES
+
+
+def _query_wants_template(query: str) -> bool:
+    q_ascii = _strip_vi_accents(query)
+    return any(tok in q_ascii for tok in ("bieu mau", "file mau", "template", "bm.", "mau bien ban", "mau phieu", "mau quyet dinh"))
+
+
+def _extract_query_std_years(query: str) -> dict[str, str]:
+    """Trích năm ban hành đi kèm mã tiêu chuẩn trong câu hỏi, VD: 'ISO 14001:2026' -> {'14001': '2026'}."""
+    q_ascii = _strip_vi_accents(query)
+    out: dict[str, str] = {}
+    for code, yr in re.findall(r"\b(\d{4,5})\s*[:\-]\s*(20\d{2})\b", q_ascii):
+        if code in _KNOWN_STD_CODES:
+            out[code] = yr
+    return out
+
+
+def _compute_standard_and_clause_adjustment(
+    *,
+    source_file: str,
+    content: str,
+    metadata: dict[str, Any],
+    q_stds: set[str],
+    q_laws: set[str],
+    q_clauses: set[str],
+    query_years: dict[str, str] | None = None,
+    query_wants_template: bool = False,
+) -> float:
+    """Ưu tiên chunk đúng mã tiêu chuẩn/số hiệu luật/điều khoản gốc; phạt chunk Mục lục dấu chấm,
+    rác siêu ngắn, biểu mẫu template (khi hỏi tiêu chuẩn) và chống boost nhầm mục khác trong file tóm tắt đa chuẩn."""
+    adj = 0.0
+    stripped = (content or "").strip()
+    is_toc = is_toc_or_dotted_noise(stripped)
+    is_tpl = _is_template_source(source_file, metadata)
+    is_starter = _is_starter_guide_source(source_file)
+
+    if is_toc:
+        adj -= 0.65
+    if len(stripped) < 60:
+        adj -= 0.35
+
+    if not q_stds and not q_laws and not q_clauses:
+        return adj
+
+    src_ascii = _strip_vi_accents(source_file)
+    meta_stds_list = list(metadata.get("standards") or metadata.get("standard_codes") or [])
+    # File đa chuẩn (VD: iso_standards_core_guide.md chứa cả 9001/14001/45001) KHÔNG được dùng danh sách metadata chung
+    # để cộng điểm mù cho mọi chunk bên trong (tránh mục `## 2. ISO 14001` cướp top-1 khi hỏi ISO 45001!).
+    use_meta_stds = (not is_starter) and len(meta_stds_list) <= 1
+    meta_stds_txt = _strip_vi_accents(
+        " ".join(
+            [
+                str(metadata.get("doc_code") or ""),
+                str(metadata.get("legal_doc_no") or ""),
+                str(metadata.get("source_title") or ""),
+                *(str(x) for x in (meta_stds_list if use_meta_stds else [])),
+            ]
+        )
+    )
+    header_haystack = f"{src_ascii} {meta_stds_txt}"
+    content_ascii = _strip_vi_accents(stripped[:1600])
+    # Dòng tiêu đề / phần đầu chunk để nhận diện chuẩn xác mục tiêu chuẩn trong file tóm tắt tổng hợp
+    first_lines = " ".join(stripped.splitlines()[:2])[:180]
+    chunk_head_ascii = _strip_vi_accents(first_lines)
+
+    matched_std_in_src = False
+    if q_stds:
+        matched_in_header = any(
+            re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", header_haystack) for c in q_stds
+        )
+        matched_std_in_src = any(
+            re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", src_ascii) for c in q_stds
+        )
+        other_std_in_src = any(
+            c not in q_stds and re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", src_ascii)
+            for c in _KNOWN_STD_CODES
+        )
+        matched_in_chunk_head = any(
+            re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", chunk_head_ascii) for c in q_stds
+        )
+        other_std_in_chunk_head = any(
+            c not in q_stds and re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", chunk_head_ascii)
+            for c in _KNOWN_STD_CODES
+        )
+        matched_in_body = any(
+            re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", content_ascii) for c in q_stds
+        )
+        if matched_in_header:
+            adj += 0.42
+        elif is_starter and matched_in_chunk_head:
+            adj += 0.28
+        elif is_starter and other_std_in_chunk_head and not matched_in_chunk_head:
+            adj -= 0.30
+        elif matched_in_body and not other_std_in_src:
+            adj += 0.16
+        elif other_std_in_src and not matched_in_header:
+            # VD: hỏi ISO 9001 nhưng file là TC_ISO_14001_2026 -> hạ hạng để 9001 lên đầu
+            adj -= 0.25
+
+    if query_years:
+        for code, yr in query_years.items():
+            if re.search(rf"(?<![0-9a-z]){re.escape(code)}(?![0-9a-z])", src_ascii):
+                if yr in src_ascii:
+                    adj += 0.14
+                elif re.search(r"20\d{2}", src_ascii):
+                    adj -= 0.08
+
+    if q_laws:
+        for law in q_laws:
+            law_alt = law.replace("/", "-").replace(" ", "_")
+            if law in header_haystack or law_alt in header_haystack or law.replace("/", "_") in header_haystack:
+                adj += 0.42
+                break
+            if law in content_ascii:
+                adj += 0.18
+                break
+
+    if q_clauses and not is_toc:
+        for cl in q_clauses:
+            cl_pat = rf"(?<![0-9]){re.escape(cl)}(?![0-9])"
+            if re.search(rf"(?:^|\n)\s*(?:#{{1,6}}\s*|dieu\s+|khoan\s+)?{re.escape(cl)}(?![0-9])", content_ascii):
+                adj += 0.06 if is_starter else 0.26
+                break
+            if re.search(cl_pat, content_ascii):
+                adj += 0.04 if is_starter else 0.16
+                break
+        # Khi hỏi điều khoản cụ thể (VD 5.2, 6.1.2, 10.2), ưu tiên tiêu chuẩn gốc hơn file tóm tắt khởi tạo
+        if matched_std_in_src and (not is_starter) and (not is_tpl):
+            adj += 0.22
+
+    if is_tpl and (not query_wants_template) and (q_stds or q_clauses or q_laws):
+        adj -= 0.35
+
+    return adj
+
 
 class _PurePythonBM25:
-    """Thuật toán Okapi BM25 thuần Python (không kéo thêm numpy ~60MB trên Vercel)."""
+    """Thuật toán Okapi BM25 thuần Python (dùng trên PostgreSQL hoặc fallback khi FTS5 không khớp)."""
 
     def __init__(self, corpus: list[list[str]], k1: float = 1.5, b: float = 0.75) -> None:
         self.corpus = corpus
@@ -51,10 +279,6 @@ class _PurePythonBM25:
         return scores
 
 
-def _tokenize_vi(text: str) -> list[str]:
-    return re.findall(r"[0-9a-zA-ZÀ-ỹ]+", text.lower())
-
-
 def _cosine_similarity(a: list[float], b: list[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
@@ -64,6 +288,20 @@ def _cosine_similarity(a: list[float], b: list[float]) -> float:
     if na == 0.0 or nb == 0.0:
         return 0.0
     return dot / (na * nb)
+
+
+def _matches_metadata_filter(meta: dict[str, Any], metadata_filter: dict[str, str] | None) -> bool:
+    if not metadata_filter:
+        return True
+    for fk, fv in metadata_filter.items():
+        fv_norm = _strip_vi_accents(fv)
+        mv = meta.get(fk)
+        if isinstance(mv, list):
+            if not any(fv_norm in _strip_vi_accents(str(x)) for x in mv):
+                return False
+        elif mv is not None and fv_norm not in _strip_vi_accents(str(mv)):
+            return False
+    return True
 
 
 @dataclass
@@ -87,7 +325,7 @@ class RetrievedChunk:
 
 
 class PartitionedAgenticRAG:
-    """Bộ truy xuất RAG phân 6 kho độc lập, cho phép LLM gọi 1 hoặc nhiều kho song song cho tài liệu tích hợp IMS."""
+    """Bộ truy xuất RAG phân 7 kho độc lập (SQLite FTS5 không dấu + Hybrid Vector/RRF + Standard-Code Boost)."""
 
     def __init__(
         self,
@@ -119,27 +357,28 @@ class PartitionedAgenticRAG:
         return counts
 
     def route_buckets_for_query(self, query: str) -> list[str]:
-        q_lower = query.lower()
+        q_ascii = _strip_vi_accents(query)
         selected: list[str] = []
         for bucket_id, info in self.kb_cfg.get("buckets", {}).items():
             keywords = info.get("trigger_keywords", [])
-            if any(str(kw).lower() in q_lower for kw in keywords):
+            if any(_strip_vi_accents(str(kw)) in q_ascii for kw in keywords):
                 selected.append(bucket_id)
         return selected or ["kb_iso_standards", "kb_doc_control_and_ims"]
 
     def has_domain_bucket_match(self, query: str) -> bool:
-        """Kiểm tra nhanh câu hỏi có chứa ít nhất 1 từ khóa chuyên ngành của 7 kho RAG hay không."""
-        q_lower = query.lower()
+        """Kiểm tra nhanh (hỗ trợ cả tiếng Việt KHÔNG DẤU) câu hỏi có thuộc 7 kho RAG hay không."""
+        q_ascii = _strip_vi_accents(query)
         for info in self.kb_cfg.get("buckets", {}).values():
             keywords = info.get("trigger_keywords", [])
-            if any(str(kw).lower() in q_lower for kw in keywords):
+            if any(_strip_vi_accents(str(kw)) in q_ascii for kw in keywords):
                 return True
         extra_signals = (
-            "iso", "tcvn", "qcvn", "hợp chuẩn", "hợp quy", "5s", "kaizen", "lean", "kpi",
-            "haccp", "luật", "nghị định", "thông tư", "điều khoản", "sổ tay", "quy trình",
-            "hồ sơ", "đánh giá", "đào tạo", "chứng nhận", "tích hợp", "ims", "tiêu chuẩn",
+            "iso", "tcvn", "qcvn", "hop chuan", "hop quy", "5s", "kaizen", "lean", "kpi",
+            "haccp", "luat", "nghi dinh", "thong tu", "dieu khoan", "so tay", "quy trinh",
+            "ho so", "danh gia", "dao tao", "chung nhan", "tich hop", "ims", "tieu chuan",
+            "sa 8000", "iatf", "mfca", "tpm", "six sigma",
         )
-        return any(sig in q_lower for sig in extra_signals)
+        return any(sig in q_ascii for sig in extra_signals)
 
     def _should_skip_local_vector_embedding(self) -> bool:
         """Trên GPU Local VRAM hạn chế (YELLOW/RED như GTX 1650 4 GB), tránh nạp bge-m3 lúc chat
@@ -151,6 +390,116 @@ class PartitionedAgenticRAG:
             return fit in ("yellow", "red")
         except Exception:
             return False
+
+    def _search_bucket_fts5_candidates(
+        self,
+        bucket: str,
+        query: str,
+        *,
+        limit: int = 40,
+        metadata_filter: dict[str, str] | None = None,
+    ) -> list[tuple[dict[str, Any], float]]:
+        """Truy xuất ứng viên siêu tốc (<5ms) bằng SQLite FTS5 `remove_diacritics 2` (khớp cả không dấu)."""
+        if self.db.is_postgres:
+            return []
+        raw_tokens = [t for t in _tokenize_vi(query) if len(t) >= 2]
+        content_tokens = [t for t in raw_tokens if t not in _VI_STOPWORDS] or raw_tokens
+        if not content_tokens:
+            return []
+
+        q_stds, q_laws, q_clauses = _extract_query_standards_and_laws(query)
+        # Ghép danh sách token ưu tiên (đặt mã tiêu chuẩn/số điều lên đầu)
+        prioritized = list(dict.fromkeys([*sorted(q_stds), *content_tokens]))[:10]
+
+        expr_candidates: list[str] = []
+        if len(prioritized) >= 2:
+            expr_candidates.append(" AND ".join(f'"{t}"' for t in prioritized[:5]))
+        expr_candidates.append(" OR ".join(f'"{t}"' for t in prioritized[:10]))
+
+        seen: dict[str, tuple[dict[str, Any], float]] = {}
+        fetch_lim = max(limit, 32)
+        for fts_expr in expr_candidates:
+            try:
+                rows = self.db.fetchall(
+                    """
+                    SELECT r.chunk_id, r.bucket, r.source_file, r.content, r.metadata_json,
+                           bm25(rag_chunks_fts, 2.0, 1.0) AS rank_score
+                    FROM rag_chunks_fts f
+                    JOIN rag_chunks r ON r.chunk_id = f.chunk_id
+                    WHERE f.bucket = ? AND rag_chunks_fts MATCH ?
+                    ORDER BY rank_score ASC
+                    LIMIT ?
+                    """,
+                    (bucket, fts_expr, fetch_lim),
+                )
+            except Exception:
+                return []
+            for cid, bkt, src, content, meta_j, rank_score in rows:
+                if cid in seen:
+                    continue
+                meta = json.loads(meta_j or "{}")
+                if not _matches_metadata_filter(meta, metadata_filter):
+                    continue
+                # Trong SQLite FTS5, bm25() âm hơn = khớp tốt hơn -> đảo dấu thành dương
+                pos_score = abs(float(rank_score or 0.0)) + 0.01
+                seen[cid] = (
+                    {
+                        "chunk_id": cid,
+                        "bucket": bkt,
+                        "source_file": src,
+                        "content": content,
+                        "metadata": meta,
+                    },
+                    pos_score,
+                )
+            if len(seen) >= limit:
+                break
+
+        # Nếu câu hỏi nhắc rõ mã tiêu chuẩn/số điều khoản (vd '9001' + '5.2'), kéo thêm ứng viên đích danh để không bị TOC/template lấn mất slot!
+        extra_fts_exprs: list[tuple[str, int, float]] = []
+        if q_clauses:
+            cl_or = " OR ".join(f'"{c}"' for c in sorted(q_clauses)[:4])
+            if q_stds:
+                std_or = " OR ".join(f'"{s}"' for s in sorted(q_stds)[:3])
+                extra_fts_exprs.append((f"({std_or}) AND ({cl_or})", 32, 0.90))
+            extra_fts_exprs.append((cl_or, 24, 0.72))
+        if q_stds and len(seen) < fetch_lim * 2:
+            extra_fts_exprs.append((" OR ".join(f'"{s}"' for s in sorted(q_stds)), 28, 0.60))
+
+        for ex_expr, ex_lim, weight in extra_fts_exprs:
+            try:
+                std_rows = self.db.fetchall(
+                    """
+                    SELECT r.chunk_id, r.bucket, r.source_file, r.content, r.metadata_json,
+                           bm25(rag_chunks_fts, 2.0, 1.0) AS rank_score
+                    FROM rag_chunks_fts f
+                    JOIN rag_chunks r ON r.chunk_id = f.chunk_id
+                    WHERE f.bucket = ? AND rag_chunks_fts MATCH ?
+                    ORDER BY rank_score ASC
+                    LIMIT ?
+                    """,
+                    (bucket, ex_expr, ex_lim),
+                )
+                for cid, bkt, src, content, meta_j, rank_score in std_rows:
+                    if cid in seen:
+                        continue
+                    meta = json.loads(meta_j or "{}")
+                    if not _matches_metadata_filter(meta, metadata_filter):
+                        continue
+                    seen[cid] = (
+                        {
+                            "chunk_id": cid,
+                            "bucket": bkt,
+                            "source_file": src,
+                            "content": content,
+                            "metadata": meta,
+                        },
+                        abs(float(rank_score or 0.0)) * weight + 0.01,
+                    )
+            except Exception:
+                pass
+
+        return list(seen.values())
 
     def search_bucket(
         self,
@@ -167,6 +516,61 @@ class PartitionedAgenticRAG:
         bm25_w = float(self.defaults.get("bm25_weight", 0.4))
         vector_enabled = (not self._should_skip_local_vector_embedding()) if use_vector is None else use_vector
 
+        q_tokens_all = _tokenize_vi(query)
+        q_tokens = [t for t in q_tokens_all if t not in _VI_STOPWORDS] or q_tokens_all
+        q_stds, q_laws, q_clauses = _extract_query_standards_and_laws(query)
+        q_years = _extract_query_std_years(query)
+        wants_tpl = _query_wants_template(query)
+
+        # Nhánh siêu tốc SQLite FTS5 (<5ms, không full-table-scan, khớp tiếng Việt không dấu!) khi chạy BM25-only
+        if not vector_enabled and not self.db.is_postgres:
+            fts_hits = self._search_bucket_fts5_candidates(
+                bucket,
+                query,
+                limit=max(30, final_top_k * 8),
+                metadata_filter=metadata_filter,
+            )
+            if fts_hits:
+                max_pos = max(sc for _, sc in fts_hits) or 1.0
+                # Sắp xếp lại với BM25 cục bộ trên tập ứng viên nhỏ (<=50 chunks) + Standard-Code Boost
+                cand_recs = [r for r, _ in fts_hits]
+                cand_bm25 = _PurePythonBM25(
+                    [_tokenize_vi(r["content"] + " " + r["source_file"]) for r in cand_recs]
+                ).get_scores(q_tokens) if q_tokens else [0.0] * len(cand_recs)
+                max_cb = max(cand_bm25) if cand_bm25 and max(cand_bm25) > 0 else 1.0
+
+                scored_fts: list[RetrievedChunk] = []
+                for (rec, fts_pos), cb_score in zip(fts_hits, cand_bm25):
+                    norm_fts = float(fts_pos) / float(max_pos)
+                    norm_cb = (float(cb_score) / float(max_cb)) if cb_score > 0 else 0.0
+                    lex = 0.45 * norm_fts + 0.55 * norm_cb
+                    content_ascii = _strip_vi_accents(rec["content"])
+                    exact_boost = sum(0.03 for tok in q_tokens if len(tok) >= 4 and tok in content_ascii)
+                    std_adj = _compute_standard_and_clause_adjustment(
+                        source_file=rec["source_file"],
+                        content=rec["content"],
+                        metadata=rec["metadata"],
+                        q_stds=q_stds,
+                        q_laws=q_laws,
+                        q_clauses=q_clauses,
+                        query_years=q_years,
+                        query_wants_template=wants_tpl,
+                    )
+                    total = max(0.0, lex + min(0.2, exact_boost) + std_adj)
+                    scored_fts.append(
+                        RetrievedChunk(
+                            chunk_id=rec["chunk_id"],
+                            bucket=rec["bucket"],
+                            source_file=rec["source_file"],
+                            content=rec["content"],
+                            score=total,
+                            metadata=rec["metadata"],
+                        )
+                    )
+                scored_fts.sort(key=lambda x: x.score, reverse=True)
+                return scored_fts[:final_top_k]
+
+        # Nhánh Hybrid (Vector + BM25 + RRF) hoặc fallback PostgreSQL / FTS5 trống
         if vector_enabled:
             rows = self.db.fetchall(
                 "SELECT chunk_id, bucket, source_file, content, metadata_json, embedding_json FROM rag_chunks WHERE bucket = ?",
@@ -182,20 +586,9 @@ class PartitionedAgenticRAG:
 
         records: list[dict[str, Any]] = []
         for cid, bkt, src, content, meta_j, emb_j in rows:
-            meta = json.loads(meta_j)
-            if metadata_filter:
-                matched = True
-                for fk, fv in metadata_filter.items():
-                    mv = meta.get(fk)
-                    if isinstance(mv, list):
-                        if not any(fv.lower() in str(x).lower() for x in mv):
-                            matched = False
-                            break
-                    elif mv is not None and fv.lower() not in str(mv).lower():
-                        matched = False
-                        break
-                if not matched:
-                    continue
+            meta = json.loads(meta_j or "{}")
+            if not _matches_metadata_filter(meta, metadata_filter):
+                continue
             records.append(
                 {
                     "chunk_id": cid,
@@ -212,7 +605,6 @@ class PartitionedAgenticRAG:
 
         corpus_tokens = [_tokenize_vi(r["content"] + " " + r["source_file"]) for r in records]
         bm25 = _PurePythonBM25(corpus_tokens)
-        q_tokens = _tokenize_vi(query)
         raw_bm25 = bm25.get_scores(q_tokens) if q_tokens else [0.0] * len(records)
         max_bm25 = max(raw_bm25) if len(raw_bm25) > 0 and max(raw_bm25) > 0 else 1.0
 
@@ -220,19 +612,54 @@ class PartitionedAgenticRAG:
         if vector_enabled:
             q_emb = query_embedding if query_embedding is not None else self.router.embed_texts([query])[0]
 
+        # Tính thứ hạng RRF (Reciprocal Rank Fusion) ổn định khi có vector tương thích chiều
+        bm25_order = sorted(range(len(records)), key=lambda i: raw_bm25[i], reverse=True)
+        bm25_rank = {idx: rank + 1 for rank, idx in enumerate(bm25_order)}
+
+        vec_scores: list[float | None] = [None] * len(records)
+        mismatched_dim_count = 0
+        if vector_enabled and q_emb is not None:
+            for idx, rec in enumerate(records):
+                rec_emb = rec["embedding"]
+                if rec_emb and len(rec_emb) != len(q_emb):
+                    mismatched_dim_count += 1
+                    vec_scores[idx] = None
+                else:
+                    vec_scores[idx] = max(0.0, _cosine_similarity(q_emb, rec_emb))
+
+        compat_indices = [i for i, v in enumerate(vec_scores) if v is not None]
+        vec_order = sorted(compat_indices, key=lambda i: float(vec_scores[i] or 0.0), reverse=True)
+        vec_rank = {idx: rank + 1 for rank, idx in enumerate(vec_order)}
+        max_rrf = (1.0 / 61.0) * 2.0
+
         scored: list[RetrievedChunk] = []
-        for rec, b_score in zip(records, raw_bm25):
-            norm_b = float(b_score) / float(max_bm25) if max_bm25 > 0 else 0.0
-            exact_boost = 0.0
-            for tok in q_tokens:
-                if len(tok) >= 4 and tok in rec["content"].lower():
-                    exact_boost += 0.03
-            if vector_enabled and q_emb is not None:
-                v_score = max(0.0, _cosine_similarity(q_emb, rec["embedding"]))
-                hybrid = vec_w * v_score + bm25_w * norm_b + min(0.2, exact_boost)
+        for idx, (rec, b_score) in enumerate(zip(records, raw_bm25)):
+            norm_b = (float(b_score) / float(max_bm25)) if (max_bm25 > 0 and b_score > 0) else 0.0
+            content_ascii = _strip_vi_accents(rec["content"])
+            exact_boost = sum(0.03 for tok in q_tokens if len(tok) >= 4 and tok in content_ascii)
+            std_adj = _compute_standard_and_clause_adjustment(
+                source_file=rec["source_file"],
+                content=rec["content"],
+                metadata=rec["metadata"],
+                q_stds=q_stds,
+                q_laws=q_laws,
+                q_clauses=q_clauses,
+                query_years=q_years,
+                query_wants_template=wants_tpl,
+            )
+            if vector_enabled and q_emb is not None and vec_scores[idx] is not None:
+                v_score = float(vec_scores[idx] or 0.0)
+                rrf_norm = ((1.0 / (60.0 + bm25_rank[idx])) + (1.0 / (60.0 + vec_rank[idx]))) / max_rrf
+                base_hybrid = 0.75 * (vec_w * v_score + bm25_w * norm_b) + 0.25 * rrf_norm
+                hybrid = max(0.0, base_hybrid + min(0.2, exact_boost) + std_adj)
+            elif vector_enabled and q_emb is not None and compat_indices:
+                # Chuẩn hóa thang điểm chunk lệch chiều embedding về cùng biên với nhánh hybrid (tránh ưu ái oan chunk chưa reindex!)
+                rrf_bm_norm = (1.0 / (60.0 + bm25_rank[idx])) / (1.0 / 61.0)
+                base_fb = 0.72 * norm_b + 0.12 * rrf_bm_norm
+                hybrid = max(0.0, base_fb + min(0.2, exact_boost) + std_adj)
             else:
-                # Chế độ BM25 thuần siêu tốc (<25ms) chống đảo VRAM trên GPU Local 4 GB
-                hybrid = (norm_b if b_score > 0 else 0.0) + min(0.2, exact_boost)
+                # Thuần BM25 (hoặc toàn bộ kho chưa cùng chiều embedding)
+                hybrid = max(0.0, norm_b + min(0.2, exact_boost) + std_adj)
             scored.append(
                 RetrievedChunk(
                     chunk_id=rec["chunk_id"],
@@ -243,6 +670,18 @@ class PartitionedAgenticRAG:
                     metadata=rec["metadata"],
                 )
             )
+
+        if mismatched_dim_count > 0 and q_emb is not None:
+            warn_key = (bucket, len(q_emb))
+            if warn_key not in _WARNED_DIM_MISMATCH_BUCKETS:
+                _WARNED_DIM_MISMATCH_BUCKETS.add(warn_key)
+                logger.warning(
+                    "Kho '%s' có %d/%d chunks lệch số chiều embedding so với query (%d chiều) — đã tự rơi về BM25 cho các chunk lệch; chạy `scripts/reindex_embeddings.py` để đồng nhất.",
+                    bucket,
+                    mismatched_dim_count,
+                    len(records),
+                    len(q_emb),
+                )
 
         scored.sort(key=lambda x: x.score, reverse=True)
         return scored[:final_top_k]
@@ -256,7 +695,6 @@ class PartitionedAgenticRAG:
     ) -> list[RetrievedChunk]:
         target_buckets = buckets or self.route_buckets_for_query(query)
         vector_enabled = not self._should_skip_local_vector_embedding()
-        # Tính embedding câu hỏi đúng 1 lần duy nhất cho toàn bộ các kho (không gọi lặp lại từng kho)
         shared_q_emb = self.router.embed_texts([query])[0] if vector_enabled else None
 
         merged: list[RetrievedChunk] = []
@@ -276,7 +714,7 @@ class PartitionedAgenticRAG:
 
         min_score = float(self.defaults.get("min_relevance_score", 0.25))
         if merged and merged[0].score < min_score and (vector_enabled or merged[0].score > 0.0):
-            expanded = f"{query} hướng dẫn áp dụng yêu cầu tài liệu biểu mẫu"
+            expanded = f"{query} huong dan ap dung yeu cau tai lieu bieu mau"
             exp_emb = self.router.embed_texts([expanded])[0] if vector_enabled else None
             for bkt in target_buckets:
                 for h in self.search_bucket(

@@ -280,6 +280,7 @@ class SubAgentFinding(BaseModel):
     key_facts: list[str] = Field(default_factory=list)
     citations: list[str] = Field(default_factory=list)
     unresolved_gaps: list[str] = Field(default_factory=list)
+    iterations_used: int = Field(default=1, ge=0, le=4)
     execution_mode: Literal["parallel_send", "sequential_bounded", "skipped_budget"] = "parallel_send"
     aborted_due_to_budget: bool = False
 
@@ -362,6 +363,10 @@ class DocumentAST(BaseModel):
     blocks: list[DocumentBlock] = Field(default_factory=list)
     rag_citations: list[str] = Field(default_factory=list)
     legacy_names_to_check: list[str] = Field(default_factory=list)
+    drafted_by: str = Field(
+        default="deterministic_fallback",
+        description="Nguồn sinh nội dung thực tế: 'llm' | 'deterministic_fallback' | 'dry_run'",
+    )
 
 
 # ==============================================================================
@@ -372,7 +377,7 @@ class DocumentAST(BaseModel):
 class QAIssue(BaseModel):
     """Một lỗi phát hiện bởi QA Critic Agent."""
 
-    layer: Literal["content_leakage", "tcvn6909_charset", "docx_layout_xml", "visual_banner"]
+    layer: Literal["content_leakage", "tcvn6909_charset", "docx_layout_xml", "visual_banner", "semantic_compliance"]
     severity: Literal["error", "warning"] = "error"
     doc_code: str
     message: str

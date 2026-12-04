@@ -343,6 +343,7 @@ class PersistentWebMemoryStore:
         *,
         client_key: str,
         exclude_session_id: str = "",
+        exclude_message_ids: set[str] | None = None,
         limit: int = 5,
     ) -> list[dict[str, Any]]:
         """Truy vấn Cold Session Archive (FTS5 / PostgreSQL tsvector) — BẮT BUỘC cô lập tuyệt đối theo `client_key`."""
@@ -350,6 +351,8 @@ class PersistentWebMemoryStore:
         clean_query = (query or "").strip()
         if not clean_client or not clean_query:
             return []
+        excluded_ids = exclude_message_ids or set()
+        fetch_limit = limit + len(excluded_ids) + 4 if excluded_ids else limit
 
         _vi_stopwords = {
             "can", "cần", "cho", "cua", "của", "tai", "tại", "cac", "các", "theo",
@@ -377,7 +380,7 @@ class PersistentWebMemoryStore:
                     sql += " AND m.session_id <> ?"
                     params.append(exclude_session_id)
                 sql += " ORDER BY m.created_at DESC LIMIT ?"
-                params.append(limit)
+                params.append(fetch_limit)
                 rows = self.db.fetchall(sql, tuple(params))
                 return [
                     {
@@ -389,7 +392,8 @@ class PersistentWebMemoryStore:
                         "session_title": r[5],
                     }
                     for r in rows
-                ]
+                    if str(r[0]) not in excluded_ids
+                ][:limit]
             except Exception:
                 return []
 
@@ -410,11 +414,14 @@ class PersistentWebMemoryStore:
                 sql += " AND f.session_id <> ?"
                 params.append(exclude_session_id)
             sql += " ORDER BY bm25(conversation_messages_fts) ASC LIMIT ?"
-            params.append(limit)
+            params.append(fetch_limit)
             try:
                 rows = self.db.fetchall(sql, tuple(params))
-                if rows:
+                filtered_rows = [r for r in rows if str(r[0]) not in excluded_ids]
+                if filtered_rows:
+                    rows = filtered_rows[:limit]
                     break
+                rows = []
             except Exception:
                 continue
 
@@ -427,7 +434,7 @@ class PersistentWebMemoryStore:
                 "created_at": r[4],
                 "session_title": r[5],
             }
-            for r in rows
+            for r in rows[:limit]
         ]
 
     def save_session_summary(
@@ -673,9 +680,13 @@ class PersistentWebMemoryStore:
         facts: list[str] = json.loads(existing[0]) if existing else []
         prev_profile: dict[str, Any] = json.loads(existing[1]) if existing else {}
         if new_facts:
+            seen_norm = {re.sub(r"\s+", " ", item).strip().lower() for item in facts if item.strip()}
             for f in new_facts:
-                if f.strip() and f.strip() not in facts:
-                    facts.append(f.strip())
+                cleaned = re.sub(r"\s+", " ", str(f or "")).strip()
+                norm_key = cleaned.lower()
+                if cleaned and norm_key not in seen_norm:
+                    facts.append(cleaned)
+                    seen_norm.add(norm_key)
         merged_profile = profile_dict if profile_dict else prev_profile
         now = datetime.now().isoformat(timespec="seconds")
 
@@ -696,7 +707,7 @@ class PersistentWebMemoryStore:
                 company_name,
                 tax_code,
                 json.dumps(merged_profile, ensure_ascii=False),
-                json.dumps(facts[-40:], ensure_ascii=False),
+                json.dumps(facts[-80:], ensure_ascii=False),
                 now,
             ),
         )
@@ -733,6 +744,105 @@ class PersistentWebMemoryStore:
             }
             for r in rows
         ]
+
+    def replace_client_memory_facts(
+        self,
+        memory_key: str,
+        new_facts: list[str],
+        *,
+        company_name: str = "",
+        tax_code: str = "",
+    ) -> None:
+        """Ghi đè danh sách `learned_facts` đã được hợp nhất/khử mâu thuẫn cho đúng 1 `memory_key`."""
+        key = (memory_key or "").strip()
+        if not key:
+            return
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for raw in new_facts:
+            cleaned = re.sub(r"\s+", " ", str(raw or "")).strip()
+            nk = cleaned.lower()
+            if cleaned and nk not in seen:
+                deduped.append(cleaned)
+                seen.add(nk)
+        existing = self.db.fetchone(
+            "SELECT company_name, tax_code, profile_json FROM client_long_term_memory WHERE memory_key = ?",
+            (key,),
+        )
+        now = datetime.now().isoformat(timespec="seconds")
+        c_name = company_name or (str(existing[0]) if existing else f"Phiên {key}")
+        c_tax = tax_code or (str(existing[1]) if existing else key)
+        prof_j = str(existing[2]) if existing else "{}"
+        self.db.execute(
+            """
+            INSERT INTO client_long_term_memory
+            (memory_key, company_name, tax_code, profile_json, learned_facts_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(memory_key) DO UPDATE SET
+                learned_facts_json = excluded.learned_facts_json,
+                updated_at = excluded.updated_at
+            """,
+            (key, c_name, c_tax, prof_j, json.dumps(deduped[-80:], ensure_ascii=False), now),
+        )
+
+    def delete_client_memory_fact(
+        self,
+        memory_key: str,
+        *,
+        index_1based: int | None = None,
+        clear_all: bool = False,
+    ) -> tuple[bool, str]:
+        """Xóa 1 mục ghi nhớ theo số thứ tự (1-based) hoặc xóa sạch toàn bộ ghi nhớ của 1 phiên/khách hàng."""
+        key = (memory_key or "").strip()
+        row = self.db.fetchone(
+            "SELECT learned_facts_json FROM client_long_term_memory WHERE memory_key = ?",
+            (key,),
+        )
+        if row is None:
+            return False, "Chưa có mục trí nhớ dài hạn nào được lưu cho phiên này."
+        facts: list[str] = json.loads(row[0] or "[]")
+        if clear_all:
+            self.replace_client_memory_facts(key, [])
+            return True, f"Đã xóa toàn bộ {len(facts)} mục trí nhớ dài hạn của bạn."
+        if index_1based is None or index_1based < 1 or index_1based > len(facts):
+            return False, f"Số thứ tự không hợp lệ (hiện có {len(facts)} mục, chọn từ 1 đến {len(facts)})."
+        removed = facts.pop(index_1based - 1)
+        self.replace_client_memory_facts(key, facts)
+        return True, f"Đã xóa mục #{index_1based}: \"{removed[:140]}\""
+
+    # ==========================================================================
+    # 4B. BẢNG KV BỀN VỮNG CHO GATEWAY (LƯU TELEGRAM POLLING OFFSET QUA RESTART)
+    # ==========================================================================
+
+    def _ensure_kv_table(self) -> None:
+        self.db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS gateway_kv_state (
+                kv_key TEXT PRIMARY KEY,
+                kv_value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+
+    def get_kv(self, key: str, default: str = "") -> str:
+        self._ensure_kv_table()
+        row = self.db.fetchone("SELECT kv_value FROM gateway_kv_state WHERE kv_key = ?", (key,))
+        return str(row[0]) if row is not None else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        self._ensure_kv_table()
+        now = datetime.now().isoformat(timespec="seconds")
+        self.db.execute(
+            """
+            INSERT INTO gateway_kv_state (kv_key, kv_value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(kv_key) DO UPDATE SET
+                kv_value = excluded.kv_value,
+                updated_at = excluded.updated_at
+            """,
+            (key, str(value), now),
+        )
 
     # ==========================================================================
     # 5. LƯU BỀN VỮNG FILE WORD (.DOCX) TRONG DB (KHÔNG MẤT KHI VERCEL /TMP XÓA)

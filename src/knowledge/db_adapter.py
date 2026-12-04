@@ -64,7 +64,14 @@ class DualDatabaseAdapter:
             finally:
                 conn.close()
         else:
-            conn = sqlite3.connect(str(self.sqlite_path))
+            conn = sqlite3.connect(str(self.sqlite_path), timeout=15.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=15000")
+                if str(self.sqlite_path) != ":memory:":
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.OperationalError:
+                pass
             try:
                 yield conn
                 conn.commit()

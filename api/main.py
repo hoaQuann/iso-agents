@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import json
+import re
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -18,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 
+from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.core.settings import PROJECT_ROOT, get_settings
 from src.core.skill_loader import get_skill_registry
@@ -56,14 +58,16 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
         gw = TelegramGatewayAdapter.from_settings()
         gw.start_background_polling()
-        sched = ProactiveCronEngine(
-            gateway=gw,
-            digest_hour=settings.cron_digest_hour,
-            digest_minute=settings.cron_digest_minute,
-        )
-        sched.start()
         _ACTIVE_GATEWAY = gw
-        _ACTIVE_SCHEDULER = sched
+        # Chỉ bật Cron nhắc duyệt tự động 08:30 nếu người dùng chủ động bật ENABLE_PROACTIVE_STAGING_REMINDERS=true
+        if settings.enable_proactive_staging_reminders:
+            sched = ProactiveCronEngine(
+                gateway=gw,
+                digest_hour=settings.cron_digest_hour,
+                digest_minute=settings.cron_digest_minute,
+            )
+            sched.start()
+            _ACTIVE_SCHEDULER = sched
     try:
         yield
     finally:
@@ -77,17 +81,53 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="ISO Agent Platform API",
-    version="0.3.0",
+    version=__version__,
     description="Multi-Agent AI Hồ sơ ISO / NSCL / Hợp chuẩn-Hợp quy / Đào tạo (Blueprint v3.0 Hybrid — TCVN 6909:2001).",
     lifespan=_app_lifespan,
 )
 
+_INITIAL_CORS_ORIGINS = get_settings().parsed_cors_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_INITIAL_CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _safe_upload_target(
+    upload_dir: Path,
+    raw_filename: str | None,
+    *,
+    default_name: str,
+    prefix: str = "",
+) -> Path:
+    """Chống Path Traversal (../../) và ký tự đường dẫn nguy hiểm khi lưu tệp upload từ client."""
+    base_dir = upload_dir.resolve()
+    base_dir.mkdir(parents=True, exist_ok=True)
+    raw = str(raw_filename or "").replace("\\", "/").strip()
+    leaf = Path(raw.split("/")[-1]).name.strip() if raw else ""
+    leaf = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", leaf).strip(". ")
+    if not leaf or leaf in (".", ".."):
+        leaf = default_name
+    safe_name = f"{prefix}{leaf}"[:180]
+    candidate = (base_dir / safe_name).resolve()
+    if not candidate.is_relative_to(base_dir):
+        raise HTTPException(status_code=400, detail="Tên tệp tải lên không hợp lệ (bị chặn bởi bộ lọc bảo mật).")
+    return candidate
+
+
+async def _read_upload_bytes_limited(file: UploadFile, max_mb: int | None = None) -> bytes:
+    """Đọc nội dung UploadFile kèm trần dung lượng cứng chống cạn RAM/đĩa."""
+    limit_mb = max(1, int(max_mb if max_mb is not None else get_settings().max_upload_size_mb))
+    limit_bytes = limit_mb * 1024 * 1024
+    data = await file.read(limit_bytes + 1)
+    if len(data) > limit_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Tệp tải lên vượt quá giới hạn cho phép ({limit_mb} MB).",
+        )
+    return data
 
 
 @app.middleware("http")
@@ -160,6 +200,21 @@ class SandboxAnalysisRequest(BaseModel):
     timeout_seconds: float | None = None
 
 
+class RegisterPythonToolRequest(BaseModel):
+    tool_name: str
+    description: str
+    code: str
+    test_cases: list[dict[str, Any]]
+    input_schema: dict[str, Any] | None = None
+    category: str = "general_math"
+    created_by: str = "user"
+
+
+class RunPythonToolRequest(BaseModel):
+    input_data: dict[str, Any] = {}
+    timeout_seconds: float = 8.0
+
+
 # ==============================================================================
 # HEALTH, A2A AGENT CARD & METADATA
 # ==============================================================================
@@ -183,6 +238,7 @@ def health() -> dict[str, Any]:
     docling_ok = importlib.util.find_spec("docling") is not None
     sandbox_mode = "docker_hardened" if (settings.sandbox_prefer_docker and is_docker_available()) else "subprocess_ast"
     return {
+        "version": __version__,
         "status": "ok",
         "dry_run_mode": settings.effective_dry_run,
         "llm_provider": router.provider,
@@ -191,6 +247,11 @@ def health() -> dict[str, Any]:
         "gemini_auth_mode": router.auth_mode,
         "active_model_pro": router.resolve_model_name("gemini_pro"),
         "active_model_chat": chat_router.resolve_model_name(settings.chat_model_tier or "gemini_flash"),
+        "chat_model_fallback_chain": (
+            chat_router.gemini_fallback_models_for_tier(settings.chat_model_tier or "gemini_flash")
+            if not chat_router.is_ollama
+            else [chat_router.resolve_model_name(settings.chat_model_tier or "gemini_flash")]
+        ),
         "active_model_embedding": router.resolve_model_name("gemini_embedding"),
         "hardware_fit": hw.hardware_fit,
         "gpu_name": hw.gpu_name,
@@ -205,6 +266,8 @@ def health() -> dict[str, Any]:
         "sandbox_mode": sandbox_mode,
         "gateway_enabled": bool(settings.enable_gateway and _ACTIVE_GATEWAY is not None),
         "scheduler_enabled": bool(_ACTIVE_SCHEDULER is not None),
+        "chat_memory_mode": settings.effective_chat_memory_mode,
+        "proactive_staging_reminders": settings.enable_proactive_staging_reminders,
         "skills_count": len(get_skill_registry().list_all()),
         "auth_required": bool((settings.access_password or "").strip()),
         "storage_mode": settings.storage_mode,
@@ -302,7 +365,7 @@ def delete_conversation(session_id: str) -> dict[str, Any]:
 
 @app.post("/api/v1/conversations/{session_id}/chat")
 def chat_in_conversation(session_id: str, req: ChatRequest) -> dict[str, Any]:
-    """Trò chuyện với ISO Agent có trí nhớ ngắn hạn + dài hạn + truy xuất 6 kho RAG phân luồng."""
+    """Trò chuyện với ISO Agent có trí nhớ dài hạn + truy xuất 7 kho RAG phân luồng + Native Tools."""
     if not req.message.strip():
         raise HTTPException(status_code=400, detail="Nội dung tin nhắn không được để trống.")
     return run_chat_with_memory(
@@ -379,6 +442,58 @@ def run_sandbox_tool_endpoint(req: SandboxAnalysisRequest) -> dict[str, Any]:
     return res.model_dump(mode="json")
 
 
+@app.get("/api/v1/tools/python-vault")
+def list_python_vault_tools(status: str = "") -> dict[str, Any]:
+    """Liệt kê toàn bộ công cụ Python tái sử dụng trong Self-Growing Python Tool Vault."""
+    from src.tools.python_tool_vault import get_python_tool_vault
+
+    tools = get_python_tool_vault().list_tools(status_filter=status)
+    return {"count": len(tools), "tools": tools}
+
+
+@app.post("/api/v1/tools/python-vault/register")
+def register_python_vault_tool(req: RegisterPythonToolRequest) -> dict[str, Any]:
+    """Kiểm duyệt AST + chạy 100% unit tests trong Sandbox -> tự động lưu `verified` nếu đạt."""
+    from src.tools.python_tool_vault import get_python_tool_vault
+
+    res = get_python_tool_vault().register_and_verify_tool(
+        tool_name=req.tool_name,
+        description=req.description,
+        code=req.code,
+        test_cases=req.test_cases,
+        input_schema=req.input_schema,
+        category=req.category,
+        created_by=req.created_by,
+        auto_activate=True,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res)
+    return res
+
+
+@app.post("/api/v1/tools/python-vault/{tool_name}/run")
+def run_python_vault_tool(tool_name: str, req: RunPythonToolRequest) -> dict[str, Any]:
+    """Thực thi 1 tool `verified` trong Python Tool Vault (hỗ trợ Python gọi Python `call_tool`)."""
+    from src.tools.python_tool_vault import get_python_tool_vault
+
+    res = get_python_tool_vault().run_tool(
+        tool_name,
+        input_data=req.input_data,
+        timeout_seconds=req.timeout_seconds,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res)
+    return res
+
+
+@app.post("/api/v1/tools/python-vault/verify-all")
+def verify_all_python_vault_tools() -> dict[str, Any]:
+    """Chạy kiểm định hồi quy toàn bộ unit tests của mọi tool trong Python Tool Vault."""
+    from src.tools.python_tool_vault import get_python_tool_vault
+
+    return get_python_tool_vault().verify_all_tools()
+
+
 @app.post("/api/v1/scheduler/run-digest")
 async def trigger_proactive_digest_now(warn_before_hours: int = 48) -> dict[str, Any]:
     """Chạy ngay 1 chu kỳ dọn Staging 7 ngày & gửi cảnh báo 48h qua Gateway (nếu đang bật)."""
@@ -410,11 +525,10 @@ async def upload_knowledge_doc(
     bucket: str = Form(...),
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
-    """Cho phép tải thêm khung hồ sơ tài liệu trực tiếp từ Web UI vào 1 trong 6 kho RAG bền vững."""
+    """Cho phép tải thêm khung hồ sơ tài liệu trực tiếp từ Web UI vào 1 trong 7 kho RAG bền vững."""
     upload_dir = get_settings().resolved_output_dir / "_rag_uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    target = upload_dir / (file.filename or f"{uuid4().hex[:8]}.md")
-    target.write_bytes(await file.read())
+    target = _safe_upload_target(upload_dir, file.filename, default_name=f"{uuid4().hex[:8]}.md")
+    target.write_bytes(await _read_upload_bytes_limited(file))
     try:
         chunks_added = ingest_single_file_to_bucket(target, bucket_id=bucket)
     except ValueError as exc:
@@ -441,9 +555,8 @@ def rag_search(req: RAGSearchRequest) -> dict[str, Any]:
 @app.post("/api/v1/upload/org-pdf")
 async def upload_org_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
     upload_dir = get_settings().resolved_output_dir / "_uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    target = upload_dir / f"{uuid4().hex[:8]}_{file.filename or 'org_chart.pdf'}"
-    target.write_bytes(await file.read())
+    target = _safe_upload_target(upload_dir, file.filename, default_name="org_chart.pdf", prefix=f"{uuid4().hex[:8]}_")
+    target.write_bytes(await _read_upload_bytes_limited(file))
     org_tree = parse_org_chart_pdf(target)
     return {
         "saved_path": str(target),
@@ -455,9 +568,8 @@ async def upload_org_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
 @app.post("/api/v1/upload/flowchart-image")
 async def upload_flowchart_image(file: UploadFile = File(...)) -> dict[str, Any]:
     upload_dir = get_settings().resolved_output_dir / "_uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    target = upload_dir / f"{uuid4().hex[:8]}_{file.filename or 'flowchart.png'}"
-    target.write_bytes(await file.read())
+    target = _safe_upload_target(upload_dir, file.filename, default_name="flowchart.png", prefix=f"{uuid4().hex[:8]}_")
+    target.write_bytes(await _read_upload_bytes_limited(file))
     flow = extract_production_flowchart(target)
     return {"saved_path": str(target), "production_flow": flow.model_dump()}
 
@@ -465,9 +577,8 @@ async def upload_flowchart_image(file: UploadFile = File(...)) -> dict[str, Any]
 @app.post("/api/v1/upload/trainees")
 async def upload_trainees(file: UploadFile = File(...)) -> dict[str, Any]:
     upload_dir = get_settings().resolved_output_dir / "_uploads"
-    upload_dir.mkdir(parents=True, exist_ok=True)
-    target = upload_dir / f"{uuid4().hex[:8]}_{file.filename or 'trainees.xlsx'}"
-    target.write_bytes(await file.read())
+    target = _safe_upload_target(upload_dir, file.filename, default_name="trainees.xlsx", prefix=f"{uuid4().hex[:8]}_")
+    target.write_bytes(await _read_upload_bytes_limited(file))
     trainees = parse_trainees_file(target)
     return {"saved_path": str(target), "count": len(trainees), "trainees": [t.model_dump() for t in trainees]}
 
@@ -591,6 +702,37 @@ def download_zip_bundle(task_id: str) -> StreamingResponse:
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="{task_id}_Bo_Ho_So_ISO.zip"'},
     )
+
+
+@app.get("/api/v1/observability/traces")
+def get_recent_observability_traces(limit: int = 25, event: str = "") -> dict[str, Any]:
+    """Đọc log JSONL telemetry siêu nhẹ (độ trễ, điểm RAG, tool calls, fallback) từ outputs/traces/."""
+    from src.core.telemetry import read_recent_traces
+
+    items = read_recent_traces(limit=limit, event_type=event)
+    return {"count": len(items), "traces": items}
+
+
+@app.get("/api/v1/observability/coherence-review")
+@app.post("/api/v1/observability/coherence-review")
+def run_observability_coherence_review(
+    run_rag_eval: bool = False,
+    with_llm: bool = False,
+    stage_patches: bool = False,
+) -> dict[str, Any]:
+    """Chạy System Coherence & Harmony Reviewer Agent (SK-17 — 100% read-only trên RAG & skills/*.md)."""
+    from src.agents.coherence_reviewer_agent import run_system_coherence_review
+
+    rep = run_system_coherence_review(
+        run_rag_eval=run_rag_eval,
+        llm_synthesis=with_llm,
+        propose_skill_patches=stage_patches,
+        record_trace=True,
+    )
+    return {
+        **rep.model_dump(),
+        "markdown": rep.to_markdown(),
+    }
 
 
 @app.get("/api/v1/projects")

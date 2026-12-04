@@ -1,4 +1,4 @@
-"""Hệ thống Bộ Nhớ Tạm 7 Ngày (Scientific Knowledge Staging Buffer) — Tự tổng hợp, phân loại khoa học, nhắc khi sắp hết hạn và duyệt nạp vào 6 Kho RAG."""
+"""Hàng chờ duyệt tri thức & bản vá Skill (`skill_patch` / tùy chọn Staging 7 ngày) — phân loại khoa học theo 7 Kho RAG."""
 
 from __future__ import annotations
 
@@ -448,7 +448,7 @@ class KnowledgeStagingStore:
         warn_before_hours: int = DEFAULT_EXPIRY_WARNING_HOURS,
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Tổng hợp Bản Tóm Tắt Bộ Nhớ Tạm 7 Ngày phân nhóm khoa học theo 6 Kho RAG để hỏi người dùng quyết định."""
+        """Tổng hợp Bản Tóm Tắt hàng chờ duyệt (vá Skill / Staging) phân nhóm khoa học theo 7 Kho RAG."""
         ts_now = now or datetime.now()
         expired_now = self.expire_overdue_items(now=ts_now)
         pending = self.list_items(status="pending", warn_before_hours=warn_before_hours, now=ts_now)

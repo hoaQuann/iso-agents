@@ -3,20 +3,65 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import date
 import hashlib
 import io
 import json
+import logging
 import math
 import re
+import time
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Iterator, TypeVar
 
 import httpx
 from pydantic import BaseModel
 
 from src.core.settings import get_settings, load_yaml_config
 
+logger = logging.getLogger("iso_agent.llm_router")
 T = TypeVar("T", bound=BaseModel)
+
+
+def normalize_gemini_model_id(name: str) -> str:
+    """Chuẩn hóa ID model Gemini API: bỏ tiền tố `models/` và tự đổi alias `gemini-4.0-*` -> `gemini-4-*`."""
+    cleaned = (name or "").strip()
+    if cleaned.lower().startswith("models/"):
+        cleaned = cleaned[len("models/") :].strip()
+    # Google AI Studio dùng `gemini-4-hydrogen` / `gemini-4-neon` (KHÔNG có `.0`)
+    cleaned = re.sub(r"^gemini-4\.0-([a-z0-9_-]+)$", r"gemini-4-\1", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _is_retryable_gemini_model_error(exc: Exception) -> bool:
+    """Nhận diện lỗi tạm thời/model quota (`404/429/500/503`) để tự động chuyển sang model kế tiếp trong chuỗi fallback."""
+    msg = str(exc or "").lower()
+    if any(auth in msg for auth in ("401", "403", "api_key_invalid", "permission_denied", "invalid api key")):
+        return False
+    retry_signals = (
+        "404", "not_found", "is not found",
+        "429", "resource_exhausted", "quota", "rate limit",
+        "503", "unavailable", "high demand", "overloaded",
+        "500", "internal", "deadline_exceeded",
+    )
+    return any(sig in msg for sig in retry_signals)
+
+# Ngân sách token cô lập theo từng phiên chạy workflow (per-run), không bị cộng dồn vĩnh viễn trên singleton!
+_RUN_BUDGET_CTX: ContextVar[dict[str, int] | None] = ContextVar("iso_agent_run_budget", default=None)
+
+
+@contextmanager
+def token_budget_scope(max_tokens: int | None = None) -> Iterator[dict[str, int]]:
+    """Tạo phạm vi ngân sách token riêng cho 1 lần chạy workflow/task (tự giải phóng khi kết thúc)."""
+    limit = max(1, int(max_tokens)) if max_tokens is not None else 400_000
+    state = {"used": 0, "max": limit}
+    token = _RUN_BUDGET_CTX.set(state)
+    try:
+        yield state
+    finally:
+        _RUN_BUDGET_CTX.reset(token)
 
 
 def _extract_json_payload(raw_text: str) -> str:
@@ -52,9 +97,19 @@ class GeminiRouter:
         self._provider_override = provider_override.strip().lower() if provider_override else None
         self._client: Any | None = None
         self.total_tokens_used: int = 0
+        self.daily_tokens_used: int = 0
+        self._budget_date: date = date.today()
         self.max_budget_tokens: int = int(
             self.model_config.get("guardrails", {}).get("max_total_tokens_per_run", 400000)
         )
+        self.daily_budget_tokens: int = max(
+            self.max_budget_tokens,
+            int(getattr(self.settings, "daily_token_budget", 4_000_000) or 4_000_000),
+        )
+        self.last_embedding_model_used: str = ""
+        self.last_model_used: str = ""
+        self.last_model_fallback_used: bool = False
+        self.last_ocr_report: dict[str, Any] = {}
 
     @property
     def provider(self) -> str:
@@ -133,24 +188,123 @@ class GeminiRouter:
         tier_cfg = self.model_config.get("tiers", {}).get(tier, {})
         env_key = tier_cfg.get("model_env", "")
         if env_key == "GEMINI_MODEL_PRO":
-            return self.settings.gemini_model_pro
+            return normalize_gemini_model_id(self.settings.gemini_model_pro)
         if env_key == "GEMINI_MODEL_FLASH":
-            return self.settings.gemini_model_flash
+            return normalize_gemini_model_id(self.settings.gemini_model_flash)
         if env_key == "GEMINI_MODEL_EMBEDDING":
-            return self.settings.gemini_model_embedding
-        return str(tier_cfg.get("default_model", self.settings.gemini_model_flash))
+            return normalize_gemini_model_id(self.settings.gemini_model_embedding)
+        return normalize_gemini_model_id(str(tier_cfg.get("default_model", self.settings.gemini_model_flash)))
+
+    def gemini_fallback_models_for_tier(self, tier: str) -> list[str]:
+        """Trả về chuỗi model Gemini có thứ tự ưu tiên (đã khử trùng & chuẩn hóa alias `4.0 -> 4`)."""
+        primary = self.resolve_model_name(tier)
+        if tier == "gemini_embedding":
+            return [primary]
+        env_raw = getattr(self.settings, "gemini_fallback_models", "gemini-4-hydrogen,gemini-2.5-flash") or ""
+        env_fallbacks = [normalize_gemini_model_id(x) for x in env_raw.replace(";", ",").split(",") if x.strip()]
+        yaml_fallbacks = [
+            normalize_gemini_model_id(str(x))
+            for x in (self.model_config.get("tiers", {}).get(tier, {}).get("fallback_models") or [])
+            if str(x).strip()
+        ]
+        defaults = ["gemini-4-hydrogen", "gemini-2.5-pro", "gemini-2.5-flash"] if tier == "gemini_pro" else ["gemini-4-hydrogen", "gemini-2.5-flash"]
+        chain: list[str] = []
+        for cand in [primary, *env_fallbacks, *yaml_fallbacks, *defaults]:
+            if cand and cand not in chain:
+                chain.append(cand)
+        return chain
+
+    def _call_gemini_generate_content(
+        self,
+        *,
+        tier: str,
+        contents: Any,
+        config: Any,
+    ) -> Any:
+        """Gọi `client.models.generate_content` qua chuỗi fallback tự động khi gặp `404/429/503`."""
+        client = self._get_client()
+        chain = self.gemini_fallback_models_for_tier(tier)
+        last_exc: Exception | None = None
+        for idx, mname in enumerate(chain):
+            try:
+                resp = client.models.generate_content(model=mname, contents=contents, config=config)
+                self.last_model_used = mname
+                self.last_model_fallback_used = idx > 0
+                return resp
+            except Exception as exc:
+                last_exc = exc
+                if idx + 1 < len(chain) and _is_retryable_gemini_model_error(exc):
+                    logger.warning(
+                        "Gemini model '%s' gặp lỗi tạm thời (%s) — tự động fallback sang '%s'.",
+                        mname,
+                        str(exc)[:120],
+                        chain[idx + 1],
+                    )
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError(f"Không có model Gemini khả dụng cho tier '{tier}'.")
+
+    def _maybe_roll_daily_budget(self, today: date | None = None) -> None:
+        """Tự động reset bộ đếm token hàng ngày khi sang ngày mới (chống treo server chạy dài ngày)."""
+        cur = today or date.today()
+        if cur != self._budget_date:
+            self._budget_date = cur
+            self.daily_tokens_used = 0
+            self.total_tokens_used = 0
+
+    def reset_run_budget(self) -> None:
+        """Đặt lại bộ đếm token của phiên chạy hiện tại."""
+        self.total_tokens_used = 0
+        scope = _RUN_BUDGET_CTX.get()
+        if scope is not None:
+            scope["used"] = 0
+
+    def _add_token_usage(self, count: int) -> None:
+        amount = max(0, int(count))
+        if amount == 0:
+            return
+        self._maybe_roll_daily_budget()
+        self.daily_tokens_used += amount
+        scope = _RUN_BUDGET_CTX.get()
+        if scope is not None:
+            scope["used"] += amount
+        else:
+            self.total_tokens_used += amount
+
+    def remaining_budget_ratio(self) -> float:
+        """Tỷ lệ ngân sách token còn lại (0.0..1.0): ưu tiên `token_budget_scope` per-run nếu đang chạy trong workflow."""
+        self._maybe_roll_daily_budget()
+        scope = _RUN_BUDGET_CTX.get()
+        if scope is not None:
+            max_b = max(1, int(scope["max"]))
+            used = max(0, int(scope["used"]))
+            return max(0.0, (max_b - used) / float(max_b))
+        max_b = max(1, int(self.max_budget_tokens))
+        used = max(0, int(self.total_tokens_used))
+        return max(0.0, (max_b - used) / float(max_b))
 
     def _check_budget(self) -> None:
-        if self.total_tokens_used > self.max_budget_tokens:
+        self._maybe_roll_daily_budget()
+        scope = _RUN_BUDGET_CTX.get()
+        if scope is not None:
+            if scope["used"] > scope["max"]:
+                raise RuntimeError(
+                    f"Đã vượt ngân sách token tối đa cho lượt workflow này ({scope['used']}/{scope['max']})."
+                )
+            return
+        if self.daily_tokens_used > self.daily_budget_tokens:
             raise RuntimeError(
-                f"Đã vượt ngân sách token tối đa cho phiên chạy ({self.total_tokens_used}/{self.max_budget_tokens})."
+                f"Đã vượt ngân sách token tối đa trong ngày {self._budget_date.isoformat()} "
+                f"({self.daily_tokens_used}/{self.daily_budget_tokens})."
             )
 
     def _record_usage(self, response: Any) -> None:
         usage = getattr(response, "usage_metadata", None)
         if usage is not None:
             total = getattr(usage, "total_token_count", 0) or 0
-            self.total_tokens_used += int(total)
+            self._add_token_usage(int(total))
 
     def _llama_cpp_chat(
         self,
@@ -196,7 +350,7 @@ class GeminiRouter:
             data = resp.json()
 
         usage = data.get("usage") or {}
-        self.total_tokens_used += int(usage.get("total_tokens", 0) or 0)
+        self._add_token_usage(int(usage.get("total_tokens", 0) or 0))
         choices = data.get("choices") or []
         if not choices:
             return ""
@@ -254,7 +408,7 @@ class GeminiRouter:
             resp.raise_for_status()
             data = resp.json()
 
-        self.total_tokens_used += int(data.get("prompt_eval_count", 0) or 0) + int(data.get("eval_count", 0) or 0)
+        self._add_token_usage(int(data.get("prompt_eval_count", 0) or 0) + int(data.get("eval_count", 0) or 0))
         return str((data.get("message") or {}).get("content", "")).strip()
 
     def generate_text(
@@ -287,17 +441,12 @@ class GeminiRouter:
 
         from google.genai import types  # type: ignore
 
-        client = self._get_client()
         config = types.GenerateContentConfig(
             system_instruction=system_instruction or None,
             temperature=temp,
             max_output_tokens=resolved_max_tokens,
         )
-        response = client.models.generate_content(
-            model=model_name,
-            contents=prompt,
-            config=config,
-        )
+        response = self._call_gemini_generate_content(tier=tier, contents=prompt, config=config)
         self._record_usage(response)
         return (response.text or "").strip()
 
@@ -357,7 +506,7 @@ class GeminiRouter:
                     resp.raise_for_status()
                     data = resp.json()
                 usage = data.get("usage") or {}
-                self.total_tokens_used += int(usage.get("total_tokens", 0) or 0)
+                self._add_token_usage(int(usage.get("total_tokens", 0) or 0))
                 choices = data.get("choices") or []
                 return str(((choices[0].get("message") or {}).get("content", "")) if choices else "").strip()
 
@@ -377,7 +526,7 @@ class GeminiRouter:
                 resp = client.post(f"{base_url}/api/chat", json=payload)
                 resp.raise_for_status()
                 data = resp.json()
-            self.total_tokens_used += int(data.get("prompt_eval_count", 0) or 0) + int(data.get("eval_count", 0) or 0)
+            self._add_token_usage(int(data.get("prompt_eval_count", 0) or 0) + int(data.get("eval_count", 0) or 0))
             return str((data.get("message") or {}).get("content", "")).strip()
 
         from google.genai import types  # type: ignore
@@ -399,13 +548,135 @@ class GeminiRouter:
             temperature=temp,
             max_output_tokens=resolved_max_tokens,
         )
-        response = client.models.generate_content(
-            model=model_name,
-            contents=contents,
-            config=config,
-        )
+        response = self._call_gemini_generate_content(tier=tier, contents=contents, config=config)
         self._record_usage(response)
         return (response.text or "").strip()
+
+    def generate_chat_with_tools(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tool_declarations: list[dict[str, Any]],
+        tool_handlers: dict[str, Any],
+        system_instruction: str = "",
+        tier: str = "gemini_flash",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        max_tool_rounds: int = 3,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """P1.2: Vòng lặp hội thoại có Native Function Calling (tối đa `max_tool_rounds` bước) cho Gemini Cloud.
+        Khi chạy dry-run, Ollama Local hoặc không có tool -> tự chuyển thẳng sang `generate_chat()` nhanh."""
+        if self.is_dry_run or self.is_ollama or not tool_declarations:
+            return (
+                self.generate_chat(
+                    messages,
+                    system_instruction=system_instruction,
+                    tier=tier,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                ),
+                [],
+            )
+
+        self._check_budget()
+        cleaned_turns: list[dict[str, str]] = []
+        for msg in messages:
+            role_raw = str(msg.get("role") or "user").strip().lower()
+            role = "assistant" if role_raw in ("assistant", "model") else "user"
+            content = str(msg.get("content") or "").strip()
+            if not content:
+                continue
+            if cleaned_turns and cleaned_turns[-1]["role"] == role:
+                cleaned_turns[-1]["content"] = f"{cleaned_turns[-1]['content']}\n\n{content}"
+            else:
+                cleaned_turns.append({"role": role, "content": content})
+        if not cleaned_turns:
+            return "", []
+        while len(cleaned_turns) > 1 and cleaned_turns[0]["role"] != "user":
+            cleaned_turns.pop(0)
+
+        from google.genai import types  # type: ignore
+
+        model_name = self.resolve_model_name(tier)
+        tier_cfg = self.model_config.get("tiers", {}).get(tier, {})
+        temp = temperature if temperature is not None else float(tier_cfg.get("temperature", 0.45))
+        resolved_max_tokens = int(max_tokens) if max_tokens is not None else int(tier_cfg.get("max_output_tokens", 2048))
+
+        fn_decls = [
+            types.FunctionDeclaration(
+                name=str(td["name"]),
+                description=str(td.get("description", "")),
+                parameters_json_schema=dict(td.get("parameters") or {"type": "object", "properties": {}}),
+            )
+            for td in tool_declarations
+        ]
+        tool_obj = types.Tool(function_declarations=fn_decls)
+
+        contents: list[Any] = [
+            types.Content(
+                role="model" if t["role"] == "assistant" else "user",
+                parts=[types.Part.from_text(text=t["content"])],
+            )
+            for t in cleaned_turns
+        ]
+        client = self._get_client()
+        tool_trace: list[dict[str, Any]] = []
+        rounds_cap = max(1, min(5, int(max_tool_rounds)))
+
+        for _ in range(rounds_cap + 1):
+            self._check_budget()
+            use_tools_this_round = len(tool_trace) < rounds_cap * 3
+            cfg = types.GenerateContentConfig(
+                system_instruction=system_instruction or None,
+                temperature=temp,
+                max_output_tokens=resolved_max_tokens,
+                tools=[tool_obj] if use_tools_this_round else None,
+            )
+            response = self._call_gemini_generate_content(tier=tier, contents=contents, config=cfg)
+            self._record_usage(response)
+
+            fn_calls = list(getattr(response, "function_calls", None) or [])
+            if not fn_calls:
+                return (getattr(response, "text", None) or "").strip(), tool_trace
+
+            # Gắn lượt phản hồi chứa function_call của model vào hội thoại
+            cands = getattr(response, "candidates", None) or []
+            if cands and getattr(cands[0], "content", None) is not None:
+                contents.append(cands[0].content)
+            else:
+                contents.append(types.Content(role="model", parts=[types.Part.from_text(text="")]))
+
+            resp_parts: list[Any] = []
+            for fc in fn_calls[:4]:
+                fname = str(getattr(fc, "name", "") or "").strip()
+                fargs = dict(getattr(fc, "args", None) or {})
+                handler = tool_handlers.get(fname)
+                if handler is None:
+                    out_payload: dict[str, Any] = {"ok": False, "error": f"Công cụ '{fname}' không được cấp phép."}
+                else:
+                    try:
+                        raw_out = handler(**fargs)
+                        out_payload = raw_out if isinstance(raw_out, dict) else {"ok": True, "result": raw_out}
+                    except Exception as exc:
+                        out_payload = {"ok": False, "error": str(exc)[:300]}
+                tool_trace.append({"tool": fname, "args": fargs, "ok": bool(out_payload.get("ok", True))})
+                resp_parts.append(types.Part.from_function_response(name=fname, response=out_payload))
+
+            contents.append(types.Content(role="user", parts=resp_parts))
+
+        # Chốt câu trả lời cuối cùng không kèm tool nếu đã chạm trần số vòng
+        self._check_budget()
+        final_resp = self._call_gemini_generate_content(
+            tier=tier,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction or None,
+                temperature=temp,
+                max_output_tokens=resolved_max_tokens,
+            ),
+        )
+        self._record_usage(final_resp)
+        return (getattr(final_resp, "text", None) or "").strip(), tool_trace
 
     def generate_structured(
         self,
@@ -466,11 +737,7 @@ class GeminiRouter:
             response_mime_type="application/json",
             response_schema=response_schema,
         )
-        response = client.models.generate_content(
-            model=model_name,
-            contents=contents,
-            config=config,
-        )
+        response = self._call_gemini_generate_content(tier=tier, contents=contents, config=config)
         self._record_usage(response)
         if getattr(response, "parsed", None) is not None:
             return response.parsed  # type: ignore[return-value]
@@ -535,20 +802,50 @@ class GeminiRouter:
         self._record_usage(response)
         return (response.text or "").strip()
 
+    @staticmethod
+    def _strip_outer_markdown_fence(text: str) -> str:
+        """Gỡ cặp ```markdown ... ``` bọc ngoài mà Gemini đôi khi tự thêm khi OCR PDF."""
+        cleaned = (text or "").strip()
+        m = re.match(r"^```(?:markdown|md)?\s*\r?\n([\s\S]*?)\r?\n```\s*$", cleaned, flags=re.IGNORECASE)
+        return m.group(1).strip() if m else cleaned
+
+    @staticmethod
+    def _merge_page_ranges(ranges: list[tuple[int, int]]) -> list[str]:
+        """Gộp các dải trang 1-based liền kề/chồng lấn thành chuỗi ngắn gọn, VD: [(17,20),(21,24)] -> ['17-24']."""
+        if not ranges:
+            return []
+        ordered = sorted((min(a, b), max(a, b)) for a, b in ranges)
+        merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+        for s, e in ordered[1:]:
+            if s <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        return [f"{a}" if a == b else f"{a}-{b}" for a, b in merged]
+
     def ocr_pdf_to_markdown(
         self,
         pdf_path: str | Path,
         *,
         system_instruction: str = "",
         batch_pages: int = 8,
-        max_batches: int = 20,
+        max_batches: int = 40,
         max_pages_ollama: int = 12,
+        max_retries_per_batch: int = 2,
+        retry_base_delay_seconds: float = 1.5,
+        min_batch_pages: int = 1,
+        inter_batch_delay_seconds: float = 0.0,
+        fail_on_incomplete: bool = False,
     ) -> tuple[str, str]:
-        """OCR PDF scan ảnh/dấu đỏ sang Markdown sạch chuẩn TCVN 6909:2001.
-        Tự động chia lô trang (mặc định 8 trang/lượt) cho PDF scan lớn (> 12 MB hoặc > 8 trang)
-        để vượt giới hạn payload 20 MB và không bị cắt cụt đầu ra trên Gemini Native PDF OCR.
-        Trả về (markdown_text, engine_name).
+        """OCR PDF scan ảnh/dấu đỏ sang Markdown sạch chuẩn TCVN 6909:2001 (chống rớt batch im lặng).
+
+        Cơ chế bảo vệ:
+        1. Dùng trọn chuỗi fallback `gemini_fallback_models_for_tier("gemini_vision")` + retry exponential backoff cho lỗi tạm thời (`429/500/503/timeout`), dừng ngay với `401/403`.
+        2. Tự động chia đôi batch (`8 -> 4 -> 2 -> 1` trang) nếu payload > 15 MB, gặp lỗi, trả rỗng hoặc bị cắt cụt `MAX_TOKENS`.
+        3. Cô lập lỗi theo từng batch (không vứt bỏ các batch đã OCR thành công) và ghi rõ `self.last_ocr_report` (`missing_page_ranges`, `coverage_ratio`, `is_complete`).
+        Trả về `(markdown_text, engine_name)`.
         """
+        self.last_ocr_report = {}
         if self.is_dry_run:
             return "", ""
 
@@ -562,6 +859,7 @@ class GeminiRouter:
             "- Giữ nguyên chính xác mọi Chương, Điều, Khoản, Điểm, mã tiêu chuẩn ISO/TCVN/QCVN và số hiệu văn bản.\n"
             "- Dùng tiêu đề Markdown (`##`, `###`) cho các Chương/Điều/Mục lớn.\n"
             "- Chuyển tất cả bảng biểu sang bảng Markdown (`| Cột | ... |`).\n"
+            "- Trả trực tiếp nội dung Markdown (KHÔNG bọc trong khối ```markdown ... ```).\n"
             "- Không tóm tắt làm mất ý, không tự bịa nội dung. Nếu đoạn nào quá mờ không đọc được, ghi `[KHÔNG ĐỌC RÕ TRÊN BẢN SCAN]`."
         )
 
@@ -573,37 +871,115 @@ class GeminiRouter:
                 import pymupdf  # type: ignore
 
                 page_mds: list[str] = []
+                failed_ollama: list[tuple[int, int]] = []
                 with pymupdf.open(str(path)) as pdf:
-                    for page in list(pdf)[:max_pages_ollama]:
-                        pix = page.get_pixmap(dpi=150)
-                        img_b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
-                        md = self._ollama_chat(
-                            model_name=vision_model,
-                            prompt=ocr_prompt,
-                            system_instruction=system_instruction,
-                            temperature=0.0,
-                            max_tokens=4096,
-                            images_b64=[img_b64],
-                        )
-                        if md:
-                            page_mds.append(md)
+                    all_pages = list(pdf)
+                    total_p = len(all_pages)
+                    target_p = min(total_p, max_pages_ollama)
+                    for idx, page in enumerate(all_pages[:target_p], start=1):
+                        try:
+                            pix = page.get_pixmap(dpi=150)
+                            img_b64 = base64.b64encode(pix.tobytes("png")).decode("ascii")
+                            md = self._strip_outer_markdown_fence(
+                                self._ollama_chat(
+                                    model_name=vision_model,
+                                    prompt=ocr_prompt,
+                                    system_instruction=system_instruction,
+                                    temperature=0.0,
+                                    max_tokens=4096,
+                                    images_b64=[img_b64],
+                                )
+                            )
+                            if md:
+                                page_mds.append(f"<!-- Trang {idx}-{idx} -->\n{md}")
+                            else:
+                                failed_ollama.append((idx, idx))
+                        except Exception as exc:
+                            logger.warning("Ollama Vision OCR lỗi trang %d/%d (%s): %s", idx, total_p, path.name, exc)
+                            failed_ollama.append((idx, idx))
+                if target_p < total_p:
+                    failed_ollama.append((target_p + 1, total_p))
+                missing_strs = self._merge_page_ranges(failed_ollama)
+                covered = target_p - sum(1 for a, b in failed_ollama if b <= target_p for _ in range(a, b + 1))
+                self.last_ocr_report = {
+                    "file_name": path.name,
+                    "total_pages": total_p,
+                    "target_pages": target_p,
+                    "covered_pages": max(0, covered),
+                    "missing_page_ranges": missing_strs,
+                    "failed_batches": [{"range": r, "reason": "ollama_vision_failed_or_truncated"} for r in missing_strs],
+                    "truncated_by_max_batches": target_p < total_p,
+                    "is_complete": len(missing_strs) == 0,
+                    "coverage_ratio": round(max(0, covered) / max(1, total_p), 4),
+                    "subdivided_count": 0,
+                    "models_used": [vision_model],
+                }
                 return "\n\n".join(page_mds).strip(), "ollama_vision_pdf_ocr_md"
-            except Exception:
+            except Exception as exc:
+                logger.warning("Ollama Vision OCR thất bại cho '%s': %s", path.name, exc)
                 return "", ""
 
         try:
             from google.genai import types  # type: ignore
             from pypdf import PdfReader, PdfWriter
+        except Exception as exc:
+            logger.warning("Thiếu thư viện google-genai/pypdf cho OCR PDF '%s': %s", path.name, exc)
+            return "", ""
 
+        try:
             client = self._get_client()
-            primary_model = self.resolve_model_name("gemini_vision")
-            candidate_models = list(dict.fromkeys([primary_model, "gemini-2.5-flash"]))
+            candidate_models = self.gemini_fallback_models_for_tier("gemini_vision")
+            models_used: set[str] = set()
+            retries = max(0, int(max_retries_per_batch))
+            base_delay = max(0.0, float(retry_base_delay_seconds))
+            min_span = max(1, int(min_batch_pages))
+            reader = PdfReader(str(path))
+            total_pages = len(reader.pages)
+            if total_pages == 0:
+                self.last_ocr_report = {
+                    "file_name": path.name,
+                    "total_pages": 0,
+                    "target_pages": 0,
+                    "covered_pages": 0,
+                    "missing_page_ranges": [],
+                    "failed_batches": [],
+                    "truncated_by_max_batches": False,
+                    "is_complete": True,
+                    "coverage_ratio": 1.0,
+                    "subdivided_count": 0,
+                    "models_used": [],
+                }
+                return "", ""
+        except Exception as exc:
+            logger.warning("Không thể mở/khởi tạo OCR cho '%s': %s", path.name, exc)
+            return "", ""
 
-            def _call_gemini_pdf_batch(pdf_bytes: bytes, page_label: str) -> str:
-                batch_prompt = f"{ocr_prompt}\n\n(Phạm vi đang đọc: {page_label})"
-                last_exc: Exception | None = None
-                for model_name in candidate_models:
+        def _slice_pdf_bytes(start_idx: int, end_idx: int) -> bytes:
+            if start_idx == 0 and end_idx == total_pages and path.stat().st_size <= 12 * 1024 * 1024:
+                return path.read_bytes()
+            writer = PdfWriter()
+            for pg_i in range(start_idx, end_idx):
+                writer.add_page(reader.pages[pg_i])
+            buf = io.BytesIO()
+            writer.write(buf)
+            return buf.getvalue()
+
+        def _is_max_tokens_finish(resp: Any) -> bool:
+            cands = getattr(resp, "candidates", None) or []
+            if not cands:
+                return False
+            fr = str(getattr(cands[0], "finish_reason", "") or "").upper()
+            return "MAX_TOKENS" in fr
+
+        def _call_gemini_pdf_batch(pdf_bytes: bytes, page_label: str) -> tuple[str, bool, str]:
+            """Trả về `(markdown_text, was_truncated_max_tokens, error_message)`."""
+            batch_prompt = f"{ocr_prompt}\n\n(Phạm vi đang đọc: {page_label})"
+            last_err = ""
+            for attempt in range(retries + 1):
+                saw_retryable = False
+                for idx_m, model_name in enumerate(candidate_models):
                     try:
+                        self._check_budget()
                         resp = client.models.generate_content(
                             model=model_name,
                             contents=[
@@ -617,58 +993,152 @@ class GeminiRouter:
                             ),
                         )
                         self._record_usage(resp)
-                        return (resp.text or "").strip()
+                        self.last_model_used = model_name
+                        self.last_model_fallback_used = idx_m > 0
+                        models_used.add(model_name)
+                        txt = self._strip_outer_markdown_fence(getattr(resp, "text", None) or "")
+                        truncated = _is_max_tokens_finish(resp)
+                        if txt:
+                            return txt, truncated, ""
+                        last_err = f"model '{model_name}' trả kết quả OCR rỗng"
+                        saw_retryable = True
                     except Exception as exc:
-                        last_exc = exc
-                        continue
-                if last_exc is not None:
-                    raise last_exc
-                return ""
-
-            reader = PdfReader(str(path))
-            total_pages = len(reader.pages)
-            file_size = path.stat().st_size
-
-            # File nhỏ (<= batch_pages và <= 12 MB): gửi trọn vẹn trong 1 lượt
-            if total_pages <= batch_pages and file_size <= 12 * 1024 * 1024:
-                md = _call_gemini_pdf_batch(path.read_bytes(), f"Trang 1–{total_pages}")
-                return md, "gemini_native_pdf_ocr_md"
-
-            # File PDF scan dài / dung lượng lớn (> 12 MB hoặc > batch_pages): tự động cắt từng lô trang bằng pypdf.PdfWriter
-            step = max(2, int(batch_pages))
-            collected: list[str] = []
-            batch_idx = 0
-            for start in range(0, total_pages, step):
-                if batch_idx >= max_batches:
+                        last_err = f"{model_name}: {str(exc)[:160]}"
+                        if not _is_retryable_gemini_model_error(exc):
+                            # Lỗi xác thực 401/403 hoặc vượt ngân sách token -> dừng ngay, không lặp vô ích
+                            return "", False, last_err
+                        saw_retryable = True
+                        logger.warning(
+                            "OCR PDF '%s' (%s) lỗi tạm thời trên '%s' (lần %d/%d): %s",
+                            path.name,
+                            page_label,
+                            model_name,
+                            attempt + 1,
+                            retries + 1,
+                            str(exc)[:120],
+                        )
+                if saw_retryable and attempt < retries and base_delay > 0:
+                    time.sleep(base_delay * (2**attempt))
+                elif not saw_retryable:
                     break
-                end = min(total_pages, start + step)
-                writer = PdfWriter()
-                for pg_i in range(start, end):
-                    writer.add_page(reader.pages[pg_i])
-                buf = io.BytesIO()
-                writer.write(buf)
-                batch_bytes = buf.getvalue()
-                # Nếu cụm trang vẫn quá 15 MB (ảnh scan cực nặng), chia nhỏ hơn nữa từng 2 trang
-                if len(batch_bytes) > 15 * 1024 * 1024 and (end - start) > 2:
-                    for sub_s in range(start, end, 2):
-                        sub_e = min(end, sub_s + 2)
-                        sub_w = PdfWriter()
-                        for pg_j in range(sub_s, sub_e):
-                            sub_w.add_page(reader.pages[pg_j])
-                        sub_buf = io.BytesIO()
-                        sub_w.write(sub_buf)
-                        sub_md = _call_gemini_pdf_batch(sub_buf.getvalue(), f"Trang {sub_s + 1}–{sub_e}/{total_pages}")
-                        if sub_md:
-                            collected.append(f"<!-- Trang {sub_s + 1}-{sub_e} -->\n{sub_md}")
-                else:
-                    batch_md = _call_gemini_pdf_batch(batch_bytes, f"Trang {start + 1}–{end}/{total_pages}")
-                    if batch_md:
-                        collected.append(f"<!-- Trang {start + 1}-{end} -->\n{batch_md}")
-                batch_idx += 1
+            return "", False, last_err or "OCR trả về rỗng"
 
-            return "\n\n".join(collected).strip(), "gemini_native_pdf_ocr_md"
-        except Exception:
-            return "", ""
+        collected: list[str] = []
+        covered_page_set: set[int] = set()
+        failed_ranges: list[tuple[int, int]] = []
+        failed_details: list[dict[str, str]] = []
+        subdivided_count = 0
+
+        def _ocr_page_range(start_idx: int, end_idx: int) -> None:
+            nonlocal subdivided_count
+            span = end_idx - start_idx
+            if span <= 0:
+                return
+            p_start, p_end = start_idx + 1, end_idx
+            label = f"Trang {p_start}–{p_end}/{total_pages}"
+            try:
+                slice_bytes = _slice_pdf_bytes(start_idx, end_idx)
+            except Exception as exc:
+                if span > min_span:
+                    mid = start_idx + (span // 2)
+                    subdivided_count += 1
+                    _ocr_page_range(start_idx, mid)
+                    _ocr_page_range(mid, end_idx)
+                    return
+                reason = f"Lỗi cắt trang PDF: {str(exc)[:140]}"
+                logger.warning("OCR PDF '%s' rớt %s — %s", path.name, label, reason)
+                failed_ranges.append((p_start, p_end))
+                failed_details.append({"range": f"{p_start}-{p_end}", "reason": reason})
+                return
+
+            # Nếu cụm trang nặng > 15 MB -> tự chia đôi trước khi gọi API (giới hạn inline payload 20 MB)
+            if len(slice_bytes) > 15 * 1024 * 1024 and span > min_span:
+                mid = start_idx + (span // 2)
+                subdivided_count += 1
+                logger.info("OCR PDF '%s' (%s) nặng %.1f MB -> tự chia đôi.", path.name, label, len(slice_bytes) / (1024 * 1024))
+                _ocr_page_range(start_idx, mid)
+                _ocr_page_range(mid, end_idx)
+                return
+
+            md, was_truncated, err = _call_gemini_pdf_batch(slice_bytes, label)
+            if md and (not was_truncated or span <= min_span):
+                tag = f"<!-- Trang {p_start}-{p_end} -->"
+                collected.append(f"{tag}\n{md}")
+                covered_page_set.update(range(p_start, p_end + 1))
+                if was_truncated:
+                    logger.warning("OCR PDF '%s' (%s) chạm giới hạn MAX_TOKENS ở mức nhỏ nhất (%d trang).", path.name, label, span)
+                return
+
+            # Lỗi tạm thời / trả rỗng / bị cắt cụt MAX_TOKENS -> tự chia đôi batch (8 -> 4 -> 2 -> 1) chống rớt trang!
+            is_auth_or_budget = any(
+                k in err.lower() for k in ("401", "403", "api_key_invalid", "permission_denied", "ngân sách token")
+            )
+            if span > min_span and not is_auth_or_budget:
+                mid = start_idx + (span // 2)
+                subdivided_count += 1
+                why = "chạm MAX_TOKENS" if was_truncated else (err or "rỗng")
+                logger.warning("OCR PDF '%s' (%s) chưa trọn vẹn (%s) -> tự chia đôi %d-%d và %d-%d.", path.name, label, why[:90], p_start, mid, mid + 1, p_end)
+                _ocr_page_range(start_idx, mid)
+                _ocr_page_range(mid, end_idx)
+                return
+
+            # Nếu chạm MAX_TOKENS ở leaf nhưng vẫn có text -> giữ text (đã xử lý trên); tới đây là thất bại thật
+            reason = err or "OCR trả về rỗng sau khi thử lại"
+            logger.warning("OCR PDF '%s' RỚT %s: %s", path.name, label, reason)
+            failed_ranges.append((p_start, p_end))
+            failed_details.append({"range": f"{p_start}-{p_end}", "reason": reason})
+
+        step = max(1, int(batch_pages))
+        max_target_pages = min(total_pages, step * max(1, int(max_batches)))
+        truncated_by_max_batches = max_target_pages < total_pages
+
+        for b_num, start in enumerate(range(0, max_target_pages, step)):
+            end = min(max_target_pages, start + step)
+            _ocr_page_range(start, end)
+            if inter_batch_delay_seconds > 0 and end < max_target_pages:
+                time.sleep(float(inter_batch_delay_seconds))
+            _ = b_num
+
+        if truncated_by_max_batches:
+            failed_ranges.append((max_target_pages + 1, total_pages))
+            failed_details.append(
+                {
+                    "range": f"{max_target_pages + 1}-{total_pages}",
+                    "reason": f"Vượt quá giới hạn max_batches={max_batches} (tối đa {max_target_pages}/{total_pages} trang).",
+                }
+            )
+            logger.warning(
+                "OCR PDF '%s' dừng ở trang %d/%d do chạm max_batches=%d.",
+                path.name,
+                max_target_pages,
+                total_pages,
+                max_batches,
+            )
+
+        missing_merged = self._merge_page_ranges(failed_ranges)
+        is_complete = len(missing_merged) == 0
+        self.last_ocr_report = {
+            "file_name": path.name,
+            "total_pages": total_pages,
+            "target_pages": max_target_pages,
+            "covered_pages": len(covered_page_set),
+            "missing_page_ranges": missing_merged,
+            "failed_batches": failed_details,
+            "truncated_by_max_batches": truncated_by_max_batches,
+            "is_complete": is_complete,
+            "coverage_ratio": round(len(covered_page_set) / max(1, total_pages), 4),
+            "subdivided_count": subdivided_count,
+            "models_used": sorted(models_used),
+        }
+
+        if fail_on_incomplete and not is_complete:
+            raise RuntimeError(
+                f"OCR PDF '{path.name}' chưa đầy đủ ({len(covered_page_set)}/{total_pages} trang; "
+                f"thiếu: {', '.join(missing_merged)})."
+            )
+
+        final_md = "\n\n".join(collected).strip()
+        return final_md, ("gemini_native_pdf_ocr_md" if final_md else "")
 
     def transcribe_audio_bytes(
         self,
@@ -690,8 +1160,7 @@ class GeminiRouter:
 
             gemini_router = self if not self.is_ollama else GeminiRouter(provider_override="gemini")
             client = gemini_router._get_client()
-            primary_model = gemini_router.resolve_model_name("gemini_flash")
-            for model_name in list(dict.fromkeys([primary_model, "gemini-2.5-flash"])):
+            for model_name in gemini_router.gemini_fallback_models_for_tier("gemini_flash"):
                 try:
                     resp = client.models.generate_content(
                         model=model_name,
@@ -703,10 +1172,14 @@ class GeminiRouter:
                     )
                     gemini_router._record_usage(resp)
                     return (resp.text or "").strip()
-                except Exception:
+                except Exception as exc:
+                    if not _is_retryable_gemini_model_error(exc):
+                        logger.warning("Gemini Audio lỗi không thể fallback (%s): %s", model_name, exc)
+                        break
+                    logger.warning("Gemini Audio lỗi trên '%s', thử model kế tiếp: %s", model_name, str(exc)[:120])
                     continue
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Phiên âm Gemini Audio thất bại: %s", exc)
         return ""
 
     def embed_texts(self, texts: list[str], dimensions: int = 256) -> list[list[float]]:
@@ -715,6 +1188,7 @@ class GeminiRouter:
             return []
 
         if self.is_dry_run:
+            self.last_embedding_model_used = f"hash_fallback_{dimensions}"
             return [self._deterministic_hash_embedding(t, dim=dimensions) for t in texts]
 
         if self.is_ollama:
@@ -730,6 +1204,7 @@ class GeminiRouter:
                         resp.raise_for_status()
                         rows = resp.json().get("data") or []
                         if len(rows) == len(texts):
+                            self.last_embedding_model_used = f"llama_cpp:{model_name}"
                             return [[float(x) for x in r["embedding"]] for r in rows]
                 else:
                     base_url = self.settings.ollama_base_url.rstrip("/")
@@ -746,9 +1221,11 @@ class GeminiRouter:
                         data = resp.json()
                         embeddings = data.get("embeddings")
                         if isinstance(embeddings, list) and len(embeddings) == len(texts):
+                            self.last_embedding_model_used = f"ollama:{model_name}"
                             return [[float(x) for x in vec] for vec in embeddings]
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Local embedding thất bại (%s) — dùng hash_fallback_%d.", exc, dimensions)
+            self.last_embedding_model_used = f"hash_fallback_{dimensions}"
             return [self._deterministic_hash_embedding(t, dim=dimensions) for t in texts]
 
         try:
@@ -757,9 +1234,11 @@ class GeminiRouter:
             result = client.models.embed_content(model=model_name, contents=texts)
             embeddings = getattr(result, "embeddings", None)
             if embeddings:
+                self.last_embedding_model_used = f"gemini:{model_name}"
                 return [list(e.values) for e in embeddings]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Gemini embedding thất bại (%s) — dùng hash_fallback_%d.", exc, dimensions)
+        self.last_embedding_model_used = f"hash_fallback_{dimensions}"
         return [self._deterministic_hash_embedding(t, dim=dimensions) for t in texts]
 
     @staticmethod

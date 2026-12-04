@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from src import __version__
 from src.core.skill_loader import get_skill_registry
 
 
@@ -28,7 +29,7 @@ def build_agent_card(base_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
             "chứng nhận hợp chuẩn/hợp quy (TCVN/QCVN) và đào tạo – đánh giá nội bộ chuẩn TCVN 6909:2001."
         ),
         "url": base_url,
-        "version": "0.1.0",
+        "version": __version__,
         "protocol": "A2A-JSON-RPC-1.0",
         "capabilities": {
             "streaming": True,

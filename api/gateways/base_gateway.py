@@ -8,17 +8,26 @@ Cung cấp lớp bảo mật Zero-Trust dùng chung cho mọi Adapter di động
 
 from __future__ import annotations
 
-import hashlib
-import hmac
-import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import hashlib
+import hmac
+from pathlib import Path
+import re
+import tempfile
+import time
 from typing import Any
 
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.core.llm_router import GeminiRouter, get_chat_router, get_gemini_router
+from src.core.settings import PROJECT_ROOT, load_yaml_config
+from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.graphs.main_workflow import ISOAgentOrchestrator, get_orchestrator
+from src.knowledge.ingestion import classify_document_to_bucket, ingest_text_to_bucket
+from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
+from src.knowledge.rag_pipeline import get_rag_pipeline
 from src.knowledge.staging_memory import KnowledgeStagingStore, get_staging_store
+from src.tools.markdown_converter import build_frontmatter_markdown, convert_file_to_structured_markdown
 
 
 def parse_allowed_user_ids(raw: str) -> set[str]:
@@ -151,9 +160,63 @@ class BaseMessagingGateway(ABC):
                 "session_id": session_id,
                 "reply": (
                     "Chào bạn! ISO Agent Platform (v3.0 Hybrid) đã kết nối với máy của bạn.\n"
-                    "- Nhắn câu hỏi ISO/QCVN/Luật VN bất kỳ (đồng bộ lịch sử với Web).\n"
+                    "- Nhắn câu hỏi bất kỳ (kiến thức chung + 7 kho ISO/QCVN/Luật VN + Sandbox Python).\n"
+                    "- Trí nhớ dài hạn hoạt động tự động (vĩnh viễn, không hết hạn 7 ngày).\n"
                     "- Gửi tin nhắn thoại (Voice) để hỏi bằng giọng nói.\n"
-                    "- Gõ `/digest` để xem & duyệt ngay các mục Bộ nhớ tạm 7 ngày."
+                    "- Gửi file `.md`/`.docx`/`.pdf` kèm caption `/import` (hoặc `/import <bucket_id>`) để nạp thẳng vào Kho RAG!\n"
+                    "- Lệnh nhanh: `/stats` (xem 7 kho RAG) • `/memory` (xem/xóa trí nhớ) • `/digest` (duyệt vá Skill)."
+                ),
+            }
+
+        if clean.lower() == "/stats":
+            rag = get_rag_pipeline()
+            rows = rag.db.fetchall("SELECT bucket, COUNT(*), COUNT(DISTINCT source_file) FROM rag_chunks GROUP BY bucket")
+            by_b = {str(r[0]): (int(r[1]), int(r[2])) for r in rows}
+            total_c = sum(v[0] for v in by_b.values())
+            total_f = sum(v[1] for v in by_b.values())
+            lines = [f"Thống kê 7 Kho Tri Thức RAG ({total_c} chunks | {total_f} tài liệu):"]
+            for bid in rag.list_buckets():
+                ch, fi = by_b.get(bid, (0, 0))
+                tag = " [mỏng]" if ch < 10 else ""
+                lines.append(f"- {bid}: {ch} chunks ({fi} file){tag}")
+            return {"allowed": True, "session_id": session_id, "reply": "\n".join(lines)}
+
+        if clean.lower() == "/memory" or clean.lower().startswith("/memory "):
+            mem = get_web_memory_store()
+            arg = clean[len("/memory") :].strip()
+            low_arg = arg.lower()
+            if low_arg in ("clear", "reset", "xoa het", "xóa hết"):
+                _, msg_vi = mem.delete_client_memory_fact(session_id, clear_all=True)
+                return {"allowed": True, "session_id": session_id, "reply": msg_vi}
+            m_del = re.match(r"^(?:del|delete|rm|xoa|xóa)\s+(\d+)$", low_arg)
+            if m_del:
+                _, msg_vi = mem.delete_client_memory_fact(session_id, index_1based=int(m_del.group(1)))
+                return {"allowed": True, "session_id": session_id, "reply": msg_vi}
+            recs = mem.get_client_memory(session_id, limit=3)
+            facts = [f for r in recs for f in r.get("learned_facts", [])]
+            if not facts:
+                return {
+                    "allowed": True,
+                    "session_id": session_id,
+                    "reply": "Hiện chưa có mục trí nhớ dài hạn nào được lưu riêng cho bạn. Cứ trò chuyện tự nhiên — bot sẽ tự nhớ các thông tin/ưu tiên quan trọng!",
+                }
+            lines = [f"Trí nhớ dài hạn đã lưu ({len(facts)} mục):"]
+            for idx, item in enumerate(facts, start=1):
+                lines.append(f"{idx}. {item[:180]}")
+            lines.append("\nĐể xóa 1 mục: `/memory del <số>` • Xóa tất cả: `/memory clear`")
+            return {"allowed": True, "session_id": session_id, "reply": "\n".join(lines)}
+
+        if clean.lower() == "/import" or clean.lower().startswith("/import "):
+            buckets_str = ", ".join(load_yaml_config("knowledge_buckets.yaml").get("buckets", {}).keys())
+            return {
+                "allowed": True,
+                "session_id": session_id,
+                "reply": (
+                    "Để nạp tài liệu thẳng vào Kho RAG từ Telegram:\n"
+                    "Gửi đính kèm tệp `.md`, `.docx`, `.txt`, `.xlsx` hoặc `.pdf` kèm chú thích (caption):\n"
+                    "- `/import` (tự đọc `target_bucket` trong YAML Frontmatter hoặc tự phân loại)\n"
+                    "- `/import kb_vietnam_laws` (chỉ định đích danh kho)\n"
+                    f"7 kho hợp lệ: {buckets_str}"
                 ),
             }
 
@@ -172,11 +235,15 @@ class BaseMessagingGateway(ABC):
             staging=self._get_staging(),
             router=self._router,
         )
-        return {
+        out: dict[str, Any] = {
             "allowed": True,
             "session_id": session_id,
             "reply": res["assistant_message"]["content"],
+            "tool_calls_used": res.get("tool_calls_used", []),
         }
+        if res.get("hitl_1_proposal"):
+            out["hitl_1_proposal"] = res["hitl_1_proposal"]
+        return out
 
     def handle_incoming_voice(
         self,
@@ -200,6 +267,124 @@ class BaseMessagingGateway(ABC):
         chat_res["transcript"] = transcript
         chat_res["reply"] = f"[Nội dung ghi âm]: {transcript}\n\n{chat_res['reply']}"
         return chat_res
+
+    def handle_incoming_document(
+        self,
+        user_id: str | int,
+        file_bytes: bytes,
+        file_name: str,
+        *,
+        caption: str = "",
+        save_copy: bool = True,
+        store: PersistentWebMemoryStore | None = None,
+    ) -> dict[str, Any]:
+        """P1.5: Xử lý tệp đính kèm (.md/.docx/.txt/.xlsx/.pdf) gửi qua Telegram:
+        - Caption bắt đầu bằng `/import` (hoặc chứa `nạp kho`): nạp thẳng vào 1 trong 7 kho RAG + lưu bản sao `.md`.
+        - Ngược lại: trích xuất văn bản sạch và hỏi đáp ngay trên nội dung tệp đó."""
+        if not self.is_user_allowed(user_id):
+            return {"allowed": False, "reply": ""}
+        if not file_bytes:
+            return {"allowed": True, "reply": "Tệp gửi lên bị rỗng."}
+        if len(file_bytes) > 20 * 1024 * 1024:
+            return {"allowed": True, "reply": "Tệp vượt quá giới hạn 20 MB của Telegram Gateway."}
+
+        safe_leaf = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(file_name or "document.md").name).strip(". ") or "document.md"
+        suffix = Path(safe_leaf).suffix.lower()
+        if suffix not in {".md", ".docx", ".txt", ".xlsx", ".pdf"}:
+            return {
+                "allowed": True,
+                "reply": f"Chưa hỗ trợ định dạng `{suffix}`. Hãy gửi `.md`, `.docx`, `.txt`, `.xlsx` hoặc `.pdf`.",
+            }
+
+        cap = (caption or "").strip()
+        is_import = cap.lower().startswith("/import") or ("nạp kho" in cap.lower()) or ("nap kho" in cap.lower())
+
+        with tempfile.TemporaryDirectory(prefix="tg_doc_") as td:
+            tmp_path = Path(td) / safe_leaf
+            tmp_path.write_bytes(file_bytes)
+            if suffix in (".md", ".txt"):
+                raw_text = tmp_path.read_text(encoding="utf-8", errors="replace")
+                engine = "telegram_markdown_direct"
+            else:
+                conv = convert_file_to_structured_markdown(tmp_path, router=self._get_router())
+                raw_text = conv.markdown_body
+                engine = conv.converter_engine
+
+        if not raw_text.strip():
+            return {"allowed": True, "reply": f"Không trích xuất được nội dung chữ từ `{safe_leaf}`."}
+
+        if is_import:
+            import yaml
+
+            kb_cfg = load_yaml_config("knowledge_buckets.yaml")
+            valid_buckets = set(kb_cfg.get("buckets", {}).keys())
+            norm = normalize_tcvn6909(raw_text).lstrip("\ufeff").strip()
+            fm_meta: dict[str, Any] = {}
+            body = norm
+            m_fm = re.match(r"^(?:---+|—\s*-*)\s*\r?\n([\s\S]*?)\r?\n(?:---+|—\s*-*)\s*(?:\r?\n|$)([\s\S]*)$", norm)
+            if m_fm:
+                raw_y = (
+                    m_fm.group(1)
+                    .replace("\u201c", '"')
+                    .replace("\u201d", '"')
+                    .replace("\u2018", "'")
+                    .replace("\u2019", "'")
+                )
+                try:
+                    parsed = yaml.safe_load(raw_y)
+                    if isinstance(parsed, dict):
+                        fm_meta = parsed
+                        body = m_fm.group(2).strip()
+                except Exception:
+                    pass
+
+            explicit_bkt = ""
+            parts = cap.split()
+            for tok in parts[1:] if cap.lower().startswith("/import") else parts:
+                if tok.strip() in valid_buckets:
+                    explicit_bkt = tok.strip()
+                    break
+
+            fm_bkt = str(fm_meta.get("target_bucket") or fm_meta.get("bucket") or "").strip()
+            bucket_id = explicit_bkt or (fm_bkt if fm_bkt in valid_buckets else classify_document_to_bucket(file_name=safe_leaf, text_preview=body[:2500]))
+
+            doc_code = str(fm_meta.get("doc_code") or "").strip()
+            source_name = f"{re.sub(r'[^0-9A-Za-zÀ-ỹ._-]+', '_', doc_code).strip('_')}.md" if doc_code else f"{Path(safe_leaf).stem}.md"
+            meta = {**{k: v for k, v in fm_meta.items() if k not in ("bucket", "source_file")}, "converter_engine": engine, "ingested_via": "telegram_import"}
+
+            if save_copy:
+                bdir = PROJECT_ROOT / kb_cfg["buckets"][bucket_id]["source_dir"]
+                bdir.mkdir(parents=True, exist_ok=True)
+                (bdir / source_name).write_text(build_frontmatter_markdown(markdown_body=body, metadata=meta), encoding="utf-8")
+
+            added = ingest_text_to_bucket(
+                raw_text=body,
+                source_name=source_name,
+                bucket_id=bucket_id,
+                extra_metadata=meta,
+                router=self._get_router(),
+            )
+            return {
+                "allowed": True,
+                "imported": True,
+                "bucket": bucket_id,
+                "source_name": source_name,
+                "chunks_added": added,
+                "reply": f"Đã nạp thành công `{source_name}` vào kho `{bucket_id}` (+{added} chunks, đồng bộ FTS5 sẵn sàng tra cứu ngay!).",
+            }
+
+        # Không phải /import -> đưa trích đoạn tệp vào hỏi đáp ngay trong phiên Telegram
+        question = cap or f"Hãy tóm tắt ngắn gọn các ý chính trong tệp `{safe_leaf}` giúp tôi."
+        combined_msg = f"{question}\n\n[Nội dung tệp đính kèm `{safe_leaf}`]:\n{normalize_tcvn6909(raw_text)[:6000]}"
+        session_id = f"TG-{str(user_id).strip()}"
+        res = run_chat_with_memory(
+            session_id=session_id,
+            user_message=combined_msg,
+            store=store,
+            staging=self._get_staging(),
+            router=self._router,
+        )
+        return {"allowed": True, "imported": False, "session_id": session_id, "reply": res["assistant_message"]["content"]}
 
     def handle_signed_callback(
         self,

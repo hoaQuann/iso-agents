@@ -1,6 +1,6 @@
 [project]
 name = "iso-agent-platform"
-version = "0.2.0"
+version = "0.3.0"
 description = "Hệ thống Multi-Agent AI soạn thảo tài liệu, báo cáo, hồ sơ chuẩn ISO / NSCL / Hợp chuẩn - Hợp quy / Đào tạo theo kiến trúc 6 lớp và chuẩn TCVN 6909:2001"
 readme = "README.md"
 requires-python = ">=3.11"

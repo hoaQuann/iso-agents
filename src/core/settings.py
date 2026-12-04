@@ -35,11 +35,19 @@ class PlatformSettings(BaseSettings):
     # ("auto" = theo LLM_PROVIDER | "gemini" = dùng tri thức chung Gemini cho chat tự nhiên | "ollama" = Local)
     chat_llm_provider: str = Field(default="auto", alias="CHAT_LLM_PROVIDER")
     chat_model_tier: str = Field(default="gemini_flash", alias="CHAT_MODEL_TIER")
+    # P1.2 / P4B: Bật Native Tool-Calling (11 tools) khi Chat dùng Gemini
+    enable_chat_tool_calling: bool = Field(default=True, alias="ENABLE_CHAT_TOOL_CALLING")
+    # P4B: Kiểm duyệt tuân thủ ngữ nghĩa nhẹ (gemini_flash) trong QA Critic (tự bỏ qua khi dry_run hoặc Ollama Local)
+    enable_semantic_qa_critic: bool = Field(default=True, alias="ENABLE_SEMANTIC_QA_CRITIC")
 
-    # Gemini API
+    # Gemini API (ID chính thức không có `.0`: `gemini-4-hydrogen`; tự chuẩn hóa nếu nhập `gemini-4.0-*`)
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_model_pro: str = Field(default="gemini-2.5-pro", alias="GEMINI_MODEL_PRO")
-    gemini_model_flash: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL_FLASH")
+    gemini_model_flash: str = Field(default="gemini-4-hydrogen", alias="GEMINI_MODEL_FLASH")
+    gemini_fallback_models: str = Field(
+        default="gemini-4-hydrogen,gemini-2.5-flash",
+        alias="GEMINI_FALLBACK_MODELS",
+    )
     gemini_model_embedding: str = Field(default="gemini-embedding-001", alias="GEMINI_MODEL_EMBEDDING")
     dry_run: bool = Field(default=False, alias="ISO_AGENT_DRY_RUN")
 
@@ -58,6 +66,12 @@ class PlatformSettings(BaseSettings):
 
     # Bảo mật tùy chọn khi chia sẻ Web Local qua Cloudflare Tunnel (để trống = mở tự do)
     access_password: str = Field(default="", alias="ACCESS_PASSWORD")
+    # Danh sách CORS origins (phân tách bằng dấu phẩy; mặc định "*" để tương thích Quick Tunnel local)
+    cors_allow_origins: str = Field(default="*", alias="CORS_ALLOW_ORIGINS")
+    # Giới hạn dung lượng file upload API (MB) chống cạn RAM/đĩa
+    max_upload_size_mb: int = Field(default=30, alias="MAX_UPLOAD_SIZE_MB")
+    # Trần ngân sách token hàng ngày cho server chạy dài ngày (tự reset mỗi ngày; mỗi lượt workflow vẫn có trần riêng 400k)
+    daily_token_budget: int = Field(default=4_000_000, alias="DAILY_TOKEN_BUDGET")
 
     # Đề xuất 4 (v3.0 Hybrid): Messaging Gateway Di động (Telegram) & Proactive Cron 48h
     enable_gateway: bool = Field(default=False, alias="ENABLE_GATEWAY")
@@ -66,6 +80,14 @@ class PlatformSettings(BaseSettings):
     gateway_hmac_secret: str = Field(default="", alias="GATEWAY_HMAC_SECRET")
     cron_digest_hour: int = Field(default=8, alias="CRON_DIGEST_HOUR")
     cron_digest_minute: int = Field(default=30, alias="CRON_DIGEST_MINUTE")
+
+    # Chế độ ghi nhớ hội thoại:
+    # - "direct_long_term" (mặc định): tự động ghi nhớ thẳng vào Trí nhớ Dài hạn (client_long_term_memory + FTS5 vĩnh viễn),
+    #   KHÔNG lưu tạm 7 ngày, KHÔNG hỏi duyệt, giữ 7 kho RAG sạch chỉ chứa tài liệu/luật gốc bạn nạp.
+    # - "staging_7d": bật lại chế độ cũ lưu tạm 7 ngày chờ duyệt nạp RAG.
+    chat_memory_mode: str = Field(default="direct_long_term", alias="CHAT_MEMORY_MODE")
+    # Tắt nhắc duyệt chủ động (giữ duyệt tay thầm lặng trong Tab 3 cho bản vá Skill `skill_patch`, không spam chat/Telegram)
+    enable_proactive_staging_reminders: bool = Field(default=False, alias="ENABLE_PROACTIVE_STAGING_REMINDERS")
 
     # Đề xuất 5 (v3.0 Hybrid): Sandboxed Programmatic Tool Calling (execute_code)
     sandbox_prefer_docker: bool = Field(default=False, alias="SANDBOX_PREFER_DOCKER")
@@ -93,7 +115,8 @@ class PlatformSettings(BaseSettings):
     postgres_dsn: str = Field(default="", alias="POSTGRES_DSN")
     qdrant_url: str = Field(default="", alias="QDRANT_URL")
 
-    # Observability
+    # Observability & JSONL Tracing siêu nhẹ (outputs/traces/YYYY-MM-DD.jsonl)
+    enable_trace_log: bool = Field(default=True, alias="ENABLE_TRACE_LOG")
     langfuse_enabled: bool = Field(default=False, alias="LANGFUSE_ENABLED")
     langfuse_public_key: str = Field(default="", alias="LANGFUSE_PUBLIC_KEY")
     langfuse_secret_key: str = Field(default="", alias="LANGFUSE_SECRET_KEY")
@@ -193,6 +216,23 @@ class PlatformSettings(BaseSettings):
         if raw in ("ollama", "local", "local_ollama", "llama_cpp", "llama-server"):
             return "ollama"
         return self.effective_llm_provider
+
+    @property
+    def effective_chat_memory_mode(self) -> str:
+        """Trả về 'direct_long_term' (mặc định: ghi nhớ dài hạn tự động) hoặc 'staging_7d' (chờ duyệt 7 ngày cũ)."""
+        raw = (self.chat_memory_mode or "direct_long_term").strip().lower()
+        if raw in ("staging", "staging_7d", "7d", "buffer"):
+            return "staging_7d"
+        return "direct_long_term"
+
+    @property
+    def parsed_cors_origins(self) -> list[str]:
+        """Tách CORS_ALLOW_ORIGINS thành danh sách origin sạch cho FastAPI CORSMiddleware."""
+        raw = (self.cors_allow_origins or "*").strip()
+        if not raw or raw == "*":
+            return ["*"]
+        items = [part.strip().rstrip("/") for part in raw.replace(";", ",").split(",") if part.strip()]
+        return items or ["*"]
 
     @property
     def effective_dry_run(self) -> bool:
