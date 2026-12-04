@@ -47,7 +47,7 @@ Tạo miễn phí 1 database PostgreSQL tại **Neon (`neon.tech`)**, **Supabase
    - Bắt buộc: `GEMINI_API_KEY`, `DATABASE_URL` *(hoặc `${{Postgres.DATABASE_URL}}` nếu dùng Postgres của Railway)*.
    - Khuyến nghị: `GEMINI_MODEL_FLASH=gemini-4-hydrogen`, `GEMINI_FALLBACK_MODELS=gemini-2.5-flash`, `CHAT_MEMORY_MODE=direct_long_term`, `ENABLE_CHAT_TOOL_CALLING=true`, `ENABLE_SEMANTIC_QA_CRITIC=true`, `ACCESS_PASSWORD`, `CORS_ALLOW_ORIGINS`.
    - Google Drive *(tùy chọn)*: `GDRIVE_AUTH_MODE=service_account`, `GDRIVE_ROOT_FOLDER_ID`, `GDRIVE_OUTPUT_FOLDER_ID`, `GDRIVE_SERVICE_ACCOUNT_JSON` *(để `local` nếu chưa dùng Drive)*.
-   - Telegram Bot Gateway *(tùy chọn — phù hợp Railway always-on)*: `ENABLE_GATEWAY=true`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS`, `GATEWAY_HMAC_SECRET`.
+   - Telegram Bot Gateway *(tùy chọn — phù hợp Railway always-on)*: `ENABLE_GATEWAY=true`, `TELEGRAM_BOT_TOKEN`, `GATEWAY_ALLOWED_USER_IDS`, `GATEWAY_HMAC_SECRET`.
    - Langfuse Cloud OTLP/HTTP v4 *(tùy chọn)*: `LANGFUSE_ENABLED=true`, `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASE_URL` (`https://cloud.langfuse.com` EU hoặc `https://us.cloud.langfuse.com` US).
    - *(Tùy chọn cài thêm Docling nặng đọc bảng PDF phức tạp)*: đặt Build Arg `INSTALL_DOCLING=true`.
 5. Vào **Settings → Networking → Generate Domain** để lấy URL Backend (VD: `https://iso-agents-production.up.railway.app`).

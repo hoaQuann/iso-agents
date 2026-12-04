@@ -134,13 +134,48 @@ class GoogleDriveTreeService:
         if mode == "service_account":
             from google.oauth2 import service_account  # type: ignore
 
-            if self.settings.gdrive_service_account_json.strip():
-                info = json.loads(self.settings.gdrive_service_account_json)
-                creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+            raw_sa = self.settings.gdrive_service_account_json.strip()
+            if raw_sa:
+                if raw_sa.startswith("{"):
+                    try:
+                        info = json.loads(raw_sa)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(
+                            f"Biến GDRIVE_SERVICE_ACCOUNT_JSON không phải JSON hợp lệ ({exc}). "
+                            "Hãy dán nguyên chuỗi JSON bắt đầu bằng '{' hoặc để trống và dùng GDRIVE_SERVICE_ACCOUNT_PATH."
+                        ) from exc
+                    creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+                else:
+                    # Hỗ trợ tự nhận diện khi người dùng điền đường dẫn file (VD: secrets/service_account.json)
+                    # hoặc chuỗi JSON mã hóa base64 vào GDRIVE_SERVICE_ACCOUNT_JSON.
+                    candidate_path = Path(raw_sa.strip('"').strip("'"))
+                    if not candidate_path.is_absolute():
+                        candidate_path = PROJECT_ROOT / candidate_path
+                    if candidate_path.is_file():
+                        creds = service_account.Credentials.from_service_account_file(str(candidate_path), scopes=scopes)
+                    else:
+                        import base64
+
+                        try:
+                            decoded = base64.b64decode(raw_sa, validate=True).decode("utf-8")
+                            info = json.loads(decoded)
+                            creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+                        except Exception as exc:
+                            raise ValueError(
+                                "GDRIVE_SERVICE_ACCOUNT_JSON không hợp lệ: không phải JSON ('{...}'), "
+                                "không phải base64 JSON, và không tìm thấy tệp tại đường dẫn đã khai báo. "
+                                "Khi chạy cục bộ, hãy để trống GDRIVE_SERVICE_ACCOUNT_JSON và dùng "
+                                "GDRIVE_SERVICE_ACCOUNT_PATH=secrets/service_account.json."
+                            ) from exc
             else:
                 sa_path = Path(self.settings.gdrive_service_account_path)
                 if not sa_path.is_absolute():
                     sa_path = PROJECT_ROOT / sa_path
+                if not sa_path.is_file():
+                    raise FileNotFoundError(
+                        f"Không tìm thấy tệp Service Account tại '{sa_path}'. "
+                        "Kiểm tra lại GDRIVE_SERVICE_ACCOUNT_PATH trong .env."
+                    )
                 creds = service_account.Credentials.from_service_account_file(str(sa_path), scopes=scopes)
             creds.refresh(Request())
         else:

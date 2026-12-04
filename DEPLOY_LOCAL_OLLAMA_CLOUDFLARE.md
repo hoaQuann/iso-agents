@@ -96,7 +96,27 @@ ACCESS_PASSWORD=mat-khau-nhom-cua-ban
 
 ---
 
-## 6. Mẹo vận hành mượt trên Laptop Windows
+## 6. Tự khởi động cùng Windows (Task Scheduler — `install_autostart_task.ps1`)
+
+Dùng script [scripts/install_autostart_task.ps1](scripts/install_autostart_task.ps1) để tự bật **Ollama + FastAPI Web UI + Telegram Bot Gateway** (`AtLogOn +15s`, chạy được khi dùng pin, không giới hạn 72h, tự khởi động lại tối đa 3 lần khi lỗi, ghi log vào `outputs/logs/` và tự dọn log > 14 ngày):
+
+```powershell
+# Cài chế độ Local (http://localhost:8000) và chạy ngay:
+.\scripts\install_autostart_task.ps1 -Action install -Mode local -StartNow
+
+# Chuyển sang mở kèm Cloudflare Tunnel (đọc CLOUDFLARE_TUNNEL_TOKEN trong .env; nếu trống tự tạo Quick Tunnel và lưu link vào outputs\logs\tunnel_url.txt):
+.\scripts\install_autostart_task.ps1 -Action install -Mode tunnel -StartNow
+
+# Quản lý hằng ngày:
+.\scripts\install_autostart_task.ps1 -Action status
+.\scripts\install_autostart_task.ps1 -Action stop
+.\scripts\install_autostart_task.ps1 -Action restart
+.\scripts\install_autostart_task.ps1 -Action uninstall
+```
+
+---
+
+## 7. Mẹo vận hành mượt trên Laptop Windows
 - **Cắm sạc & tắt Sleep:** Đặt *Power & Sleep → Put device to sleep = Never (Plugged in)* khi đang mở web/Telegram.
 - **Xem phân bổ GPU/RAM:** Chạy `ollama ps` trong PowerShell khác để xem cột `PROCESSOR` (`GPU/CPU`).
 - **Tài liệu đầy đủ công cụ, API & Telegram:** Xem [`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md).
