@@ -1,14 +1,14 @@
-# AGENTS.md — Quy Ước Kỹ Thuật Cho AI Coding Agents (`iso-agent-platform`)
+# AGENTS.md — Quy Ước Kỹ Thuật Cho AI Coding Agents (`iso-agent-platform` v0.3.0)
 
-Tài liệu này là bản chỉ dẫn ngắn gọn giúp mọi AI Coding Agent (Antigravity, Claude Code, Cursor, Codex, Copilot) làm việc chính xác và an toàn trên kho mã nguồn `iso-agent-platform`.
+Tài liệu này là bản chỉ dẫn nhanh giúp mọi AI Coding Agent (Antigravity, Claude Code, Cursor, Codex, Copilot) làm việc chính xác và an toàn trên `iso-agent-platform`. Để xem danh mục đầy đủ tham số công cụ, 38 REST endpoints & quy trình vận hành, đọc thêm [`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md).
 
 ## 1. Tổng Quan Kiến Trúc (6 Lớp — Blueprint v3.0 Hybrid)
-- **Lớp 1 — Clients & Gateways:** `public/` (Web SPA chính), `api/gateways/` (Telegram pure-`httpx` Long Polling, Fail-Closed Allowlist, HMAC-SHA256 callbacks `<= 64 bytes`), `ui/app.py` (Streamlit cục bộ tùy chọn).
-- **Lớp 2 — Multi-Agent Orchestration:** `src/graphs/main_workflow.py` (LangGraph `StateGraph`, HITL #1/#2, bỏ qua `intake->boss` khi HITL #1 đã duyệt), `src/agents/` (12 module agent gồm `boss_agent`, `specialist_agents`, `qa_critic_agent` + Semantic Compliance Critic, `sub_agent_runner` + Corrective RAG `<= 3` vòng, `chat_memory_agent` với 11 chat tools, `llm_modality_router_agent`, `skill_reflector`, `coherence_reviewer_agent` `SK-17`...).
-- **Lớp 3 — Hybrid LLM Router & 17 Skills:** `src/core/llm_router.py` (Cloud Gemini `gemini-4-hydrogen` + auto-fallback `gemini-2.5-flash` + alias `4.0 -> 4` + Local Ollama/llama-server + Native Tool-Calling `<= 4` vòng + `token_budget_scope` per-run & daily rolling reset), `src/core/hardware_profiler.py` (`green/yellow/red/cloud_managed`), `skills/01..17-*.md` (Progressive Disclosure + khóa SHA-256 YAML Frontmatter).
-- **Lớp 4 — 7 Kho RAG & Trí Nhớ Bền Vững:** `src/knowledge/db_adapter.py` (`DualDatabaseAdapter`: SQLite WAL + PostgreSQL), `rag_pipeline.py` (SQLite FTS5 `remove_diacritics 2` không dấu + Hybrid Vector/RRF + Standard-Code Boost), `persistent_store.py` (trí nhớ dài hạn `direct_long_term` mặc định + FTS5 cô lập `client_key`), `staging_memory.py` (duyệt tay thầm lặng cho `skill_patch`).
-- **Lớp 5 — FastAPI & Giao Thức:** `api/main.py`, `src/protocols/a2a_server.py` (`/.well-known/agent.json`), `src/protocols/mcp_client.py` (Google Drive Tree-First 3 Trụ cột).
-- **Lớp 6 — Guardrails, Sandbox, Telemetry & Evals:** `src/core/guardrails.py`, `src/tools/sandbox_executor.py` (`SK-16`: Docker Hardened / AST Subprocess), `src/tools/python_tool_vault.py` (Self-Growing Python Tool Vault + `call_tool` Python-gọi-Python + auto-quarantine), `src/core/telemetry.py` (JSONL trace tại `outputs/traces/`), `evals/test_suite.py`, `evals/rag_eval.py`.
+- **Lớp 1 — Clients & Gateways:** `public/` (Web SPA 4 tab chính), `api/gateways/` (Telegram pure-`httpx` Long Polling, Fail-Closed Allowlist, per-`chat_id` lock, offset lưu bền `gateway_kv_state`, nút inline HMAC-SHA256 `≤ 64 bytes` cho HITL #1 & `/digest`, lệnh `/stats`, `/memory`, `/import`, Voice-to-Action), `ui/app.py` (Streamlit cục bộ tùy chọn).
+- **Lớp 2 — Multi-Agent Orchestration:** `src/graphs/main_workflow.py` (LangGraph `StateGraph`, HITL #1/#2, `_route_start` bỏ qua `intake -> boss` khi HITL #1 đã duyệt), `src/agents/` (**12 module agent**: `intake_agent`, `drive_router_agent`, `boss_agent`, `sub_agent_runner` + **Corrective RAG `≤ 3` vòng**, `specialist_agents`, `formatter_agent`, `qa_critic_agent` + **Semantic Compliance Critic**, `chat_memory_agent` với **11 chat tools**, `drive_markdown_agent`, `llm_modality_router_agent`, `skill_reflector`, `coherence_reviewer_agent` `SK-17`).
+- **Lớp 3 — Hybrid LLM Router & 17 Skills:** `src/core/llm_router.py` (Cloud Gemini `gemini-4-hydrogen` + auto-fallback `gemini-2.5-flash` khi `404/429/500/503` + chuẩn hóa alias `4.0 -> 4` + Local Ollama/llama-server + Native Tool-Calling `≤ 4` vòng + `token_budget_scope` per-run & daily rolling reset + **Resilient OCR PDF scan** retry backoff & chia đôi lô `8→4→2→1` + gỡ fence ```` ```markdown ```` + `last_ocr_report`), `src/core/hardware_profiler.py` (`green/yellow/red/cloud_managed`), `skills/01..17-*.md` (Progressive Disclosure + khóa SHA-256 YAML Frontmatter).
+- **Lớp 4 — 7 Kho RAG & Trí Nhớ Bền Vững:** `src/knowledge/db_adapter.py` (`DualDatabaseAdapter`: SQLite WAL + PostgreSQL Pooler), `ingestion.py` (`filter_noisy_rag_chunks` chặn Mục lục dấu chấm/`---`/footer/trùng + **không khóa `drive_sync_registry` khi OCR thiếu trang**), `rag_pipeline.py` (SQLite FTS5 `remove_diacritics 2` + Hybrid Vector/RRF + Standard/Clause/Year Boost + phạt TOC/template + cân bằng thang điểm fallback), `persistent_store.py` (chế độ `direct_long_term` mặc định + nén nền khử mâu thuẫn + FTS5 cô lập `client_key`), `staging_memory.py` (duyệt tay thầm lặng cho `skill_patch`).
+- **Lớp 5 — FastAPI & Giao Thức:** `api/main.py` (38 routes gồm `/api/v1/tools/python-vault/*`, `/api/v1/observability/traces`, `/api/v1/observability/coherence-review`), `src/protocols/a2a_server.py` (`/.well-known/agent.json`), `src/protocols/mcp_client.py` (Google Drive API v3 Tree-First 3 Trụ cột).
+- **Lớp 6 — Guardrails, Sandbox, Vault, Telemetry & Evals:** `src/core/guardrails.py`, `src/tools/sandbox_executor.py` (`SK-16`: Docker Hardened / AST Subprocess, UTF-8 `stdin/stdout/stderr` an toàn Windows `-I`), `src/tools/python_tool_vault.py` (Self-Growing Python Tool Vault + `call_tool` Python-gọi-Python + auto-verify 100% test + auto-quarantine sau 3 lỗi), `src/core/telemetry.py` (**8 loại sự kiện JSONL** tại `outputs/traces/YYYY-MM-DD.jsonl`, tự dọn quá `TRACE_RETENTION_DAYS=30` ngày + tùy chọn đẩy **Langfuse OTLP/HTTP JSON** tới `/api/public/otel/v1/traces`, hỗ trợ cả `LANGFUSE_BASE_URL` & `LANGFUSE_HOST`), `evals/test_suite.py` (29 passed, 1 skipped), `evals/golden_qa.yaml` (30 câu), `evals/rag_eval.py`.
 
 ## 2. 7 `bucket_id` Hợp Lệ (Dùng Chính Xác)
 1. `kb_iso_standards` — Tiêu chuẩn ISO / HACCP gốc & hướng dẫn điều khoản
@@ -21,35 +21,40 @@ Tài liệu này là bản chỉ dẫn ngắn gọn giúp mọi AI Coding Agent 
 
 ## 3. Lệnh Chạy & Kiểm Thử Chuẩn (Windows PowerShell / Linux)
 ```powershell
-# Chạy toàn bộ bộ kiểm thử (đã cô lập DB tạm, KHÔNG đụng data/iso_agent.db thật)
+# Kiểm tra cú pháp & chạy toàn bộ bộ kiểm thử (cô lập DB tạm & OUTPUT_DIR tạm, LANGFUSE_ENABLED=false)
+uv run python -m compileall -q src api scripts evals
 uv run --extra dev pytest -v
 
-# Chạy RAG Evaluation Harness trên DB thật (chỉ đọc) hoặc DB seed sạch
+# Chạy RAG Evaluation Harness trên DB thật (chỉ đọc) hoặc cổng CI seeded
 uv run python evals/rag_eval.py
-uv run python evals/rag_eval.py --seed-db
+uv run python evals/rag_eval.py --save-baseline outputs/rag_baseline.json
+$env:ISO_AGENT_DRY_RUN='true'; uv run python evals/rag_eval.py --seed-db --min-gate-acc 0.90 --min-routing-acc 0.85 --min-hit5 0.85
+
+# Kiểm toán đồng nhất SK-17 (read-only trên RAG & skills/*.md) & cổng CI seeded
+uv run python scripts/run_coherence_review.py
+$env:ISO_AGENT_DRY_RUN='true'; uv run python scripts/run_coherence_review.py --seed-db --skip-rag-eval --no-trace --min-score 85 --fail-on-high
 
 # Xem thống kê & nạp tài liệu Markdown / DOCX / Google Docs đã chuẩn hóa
 uv run python scripts/import_curated_kb.py --stats
 uv run python scripts/import_curated_kb.py "<file_hoac_link_gdoc>" --dry-run
 uv run python scripts/import_curated_kb.py "<file_hoac_link_gdoc>" --save-copy
 
-# Kiểm tra / đồng nhất vector embedding (hỗ trợ --backup & --dry-run)
+# Đồng nhất vector embedding (tự bật/tắt Ollama tạm) & dọn nhiễu tùy chọn
 uv run python scripts/reindex_embeddings.py --dry-run
+uv run python scripts/reindex_embeddings.py --provider ollama --only-mismatched --auto-start-ollama --backup
 
-# Chạy System Coherence & Harmony Reviewer (SK-17 — read-only trên RAG & skills/*.md)
-uv run python scripts/run_coherence_review.py
-
-# Khởi chạy Local Server + Ollama + Cloudflare Tunnel
+# Khởi chạy Local Server + Ollama + Telegram + Cloudflare Tunnel
 .\scripts\start_local_tunnel.ps1
 ```
 
 ## 4. Ràng Buộc Bắt Buộc & Vùng Cấm (Non-Negotiable Rules)
-- **KHÔNG BAO GIỜ** đọc/in/commit bí mật (`.env`, `secrets/*.json`, `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, `GATEWAY_HMAC_SECRET`).
+- **KHÔNG BAO GIỜ** đọc/in/commit bí mật (`.env`, `secrets/*.json`, `TELEGRAM_BOT_TOKEN`, `GEMINI_API_KEY`, `GATEWAY_HMAC_SECRET`, `LANGFUSE_SECRET_KEY`). CI tự quét regex credential trên toàn bộ file tracked.
 - **KHÔNG BAO GIỜ** chạy `ingest_all_knowledge_buckets(clear_existing=True)` hay `DELETE FROM rag_chunks` trên `data/iso_agent.db` thật nếu người dùng chưa yêu cầu rõ ràng.
-- **KHÔNG** đẩy git (`git push`) trừ khi người dùng chủ động yêu cầu.
-- **Giữ lõi dependency gọn (`< 120 MB`):** Không thêm `numpy`, `torch`, `pandas`, `playwright` vào `[project.dependencies]` trong `pyproject.toml` (để tương thích Vercel Serverless limit).
-- **SQL tương thích kép:** Mọi truy vấn DB phải đi qua `DualDatabaseAdapter` và dùng placeholder `?` (tự chuyển thành `%s` trên PostgreSQL). Không gọi `sqlite3.connect()` thô trong `src/`.
+- **KHÔNG** chạy `git push` trừ khi người dùng chủ động yêu cầu.
+- **Giữ lõi dependency gọn (`< 120 MB`):** Không thêm `numpy`, `torch`, `pandas`, `playwright`, hay SDK Langfuse vào `[project.dependencies]` trong `pyproject.toml` (Vercel Serverless limit). Telemetry Langfuse dùng `httpx` OTLP/HTTP thuần.
+- **SQL tương thích kép:** Mọi truy vấn DB phải đi qua `DualDatabaseAdapter` và dùng placeholder `?` (tự chuyển sang `%s` trên PostgreSQL). Không gọi `sqlite3.connect()` thô trong `src/`.
 - **Chuẩn tiếng Việt TCVN 6909:2001 (Unicode NFC):** Mọi văn bản đầu ra và tài liệu nạp RAG phải qua `normalize_tcvn6909()`.
-- **Khóa bảo mật Skills (`skills/*.md`):** Mọi bản vá tự động phải qua `apply_skill_patch_safely()` (backup vào `skills/_history/` + giữ nguyên SHA-256 YAML Frontmatter).
+- **Biên an toàn tự tiến hóa:** Tool Python mới trong `python_tool_vault` chỉ tự kích hoạt `verified` sau **100% AST Whitelist + 100% unit test pass**; mọi bản vá tự động cho `skills/*.md` phải ở chế độ **duyệt tay thầm lặng** qua `knowledge_staging_buffer` + `apply_skill_patch_safely()` (backup `skills/_history/` + khóa SHA-256 YAML Frontmatter).
+- **Đồng bộ `SK-11` & số lượng Skills:** Khi thêm/đổi chat tool trong `chat_memory_agent._build_chat_tools()`, phải cập nhật đồng bộ `allowed_tools` trong `skills/11-conversational-memory-assistant.md` (CI `SK-17` sẽ bắt lệch ngay). Khi thêm Skill mới, cập nhật kiểm định số lượng skill trong `evals/test_suite.py` và `public/index.html`.
 - **Quản lý phiên bản duy nhất:** Sửa `__version__` trong `src/__init__.py` (và đồng bộ `pyproject.toml`).
-- **Ngữ cảnh nạp tri thức từ AI ngoài:** Xem thêm `docs/EXTERNAL_AI_KB_INGESTION_PROMPT.md`.
+- **Tài liệu bổ sung:** [`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md) • [`docs/EXTERNAL_AI_KB_INGESTION_PROMPT.md`](docs/EXTERNAL_AI_KB_INGESTION_PROMPT.md).

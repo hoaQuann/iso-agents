@@ -1959,8 +1959,8 @@ def test_telemetry_prune_langfuse_exporter_and_new_trace_hooks(
     from src.core.llm_router import GeminiRouter, reset_gemini_router
     from src.core.settings import get_settings
     from src.core.telemetry import (
-        _build_langfuse_ingestion_batch,
-        _send_langfuse_batch_sync,
+        _build_langfuse_otlp_payload,
+        _send_langfuse_otlp_sync,
         prune_old_traces,
         read_recent_traces,
     )
@@ -1984,11 +1984,11 @@ def test_telemetry_prune_langfuse_exporter_and_new_trace_hooks(
     assert not old_f.exists()
     assert edge_f.exists() and new_f.exists() and other_f.exists()
 
-    # 2. HTTP Langfuse exporter (mock httpx, 0 network call)
+    # 2. Langfuse OTLP/HTTP JSON exporter + hỗ trợ LANGFUSE_BASE_URL (mock httpx, 0 network call)
     captured: list[dict] = []
 
     class _FakeResp:
-        status_code = 207
+        status_code = 200
 
     class _FakeHttpClient:
         def __init__(self, *a, **kw):
@@ -2005,20 +2005,42 @@ def test_telemetry_prune_langfuse_exporter_and_new_trace_hooks(
             return _FakeResp()
 
     monkeypatch.setattr(httpx, "Client", _FakeHttpClient)
-    batch = _build_langfuse_ingestion_batch("workflow_plan", {"ts": "2026-12-04T12:00:00", "event": "workflow_plan", "task_id": "ISO-LF1", "doc_count": 5})
-    assert batch["batch"][0]["type"] == "trace-create"
-    assert batch["batch"][0]["body"]["sessionId"] == "ISO-LF1"
-    ok_lf = _send_langfuse_batch_sync(
+    otlp = _build_langfuse_otlp_payload(
+        "workflow_plan",
+        {"ts": "2026-12-04T12:00:00", "event": "workflow_plan", "task_id": "ISO-LF1", "doc_count": 5, "latency_ms": 125.0},
+    )
+    span = otlp["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+    assert len(span["traceId"]) == 32 and len(span["spanId"]) == 16
+    assert span["name"] == "workflow_plan"
+    assert int(span["endTimeUnixNano"]) - int(span["startTimeUnixNano"]) == 125_000_000
+    attr_map = {a["key"]: a["value"] for a in span["attributes"]}
+    assert attr_map["langfuse.session.id"]["stringValue"] == "ISO-LF1"
+    assert span["status"]["code"] == 1
+
+    otlp_err = _build_langfuse_otlp_payload("python_tool_run", {"tool_name": "x", "ok": False, "error": "boom"})
+    assert otlp_err["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["status"]["code"] == 2
+
+    ok_lf = _send_langfuse_otlp_sync(
         host="https://langfuse.example.com/",
         public_key="pk-lf-test",
         secret_key="sk-lf-test",
-        batch_payload=batch,
+        otlp_payload=otlp,
     )
     assert ok_lf is True
     assert len(captured) == 1
-    assert captured[0]["url"] == "https://langfuse.example.com/api/public/ingestion"
+    assert captured[0]["url"] == "https://langfuse.example.com/api/public/otel/v1/traces"
     exp_auth = "Basic " + base64.b64encode(b"pk-lf-test:sk-lf-test").decode("ascii")
     assert captured[0]["headers"]["Authorization"] == exp_auth
+
+    # Kiểm chứng alias LANGFUSE_BASE_URL (chuẩn Langfuse v3/v4)
+    monkeypatch.delenv("LANGFUSE_HOST", raising=False)
+    monkeypatch.setenv("LANGFUSE_BASE_URL", "https://cloud.langfuse.com")
+    get_settings.cache_clear()
+    try:
+        assert get_settings().effective_langfuse_host == "https://cloud.langfuse.com"
+    finally:
+        monkeypatch.delenv("LANGFUSE_BASE_URL", raising=False)
+        get_settings.cache_clear()
 
     # 3. Các điểm trace mới ghi JSONL đầy đủ (vào OUTPUT_DIR tạm của pytest)
     db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "trace_hooks.db")

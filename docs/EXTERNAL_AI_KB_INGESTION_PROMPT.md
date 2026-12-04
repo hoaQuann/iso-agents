@@ -131,8 +131,12 @@ Nguồn tài liệu cần nạp:
    ```powershell
    uv --directory "C:\Users\hoang\.gemini\antigravity\scratch\iso-agent-platform" run python scripts/import_curated_kb.py "<NGUON>" --save-copy --stats
    ```
-   *(Lưu ý: nếu server Ollama đang bật tại 127.0.0.1:11434 thì script sẽ tự tạo vector `bge-m3` thật; nếu muốn nạp qua API đang chạy thì thêm `--api http://localhost:8000`.)*
-5. Báo cáo lại ngắn gọn: tên file đã nạp, `bucket_id`, số chunk mới thêm, đường dẫn bản sao `.md`, và bảng thống kê tổng số chunk sau khi nạp.
+   *(Lưu ý v0.3.0: hệ thống tự chạy bộ lọc nhiễu `filter_noisy_rag_chunks()` để bỏ mục lục chấm bi `.....`, phân cách `---`, footer PDF ngắn `< 150` ký tự và chunk trùng hash. Nếu Ollama đang tắt lúc nạp, chunk sẽ tạm gắn `hash_fallback_256` — hãy chạy lệnh re-index `bge-m3` bên dưới ngay sau khi nạp. Nếu muốn nạp qua API đang chạy thì thêm `--api http://localhost:8000`.)*
+5. Nếu nạp lúc Ollama đang tắt (chế độ Local Hybrid), đồng bộ vector `ollama:bge-m3` cho các chunk mới:
+   ```powershell
+   uv --directory "C:\Users\hoang\.gemini\antigravity\scratch\iso-agent-platform" run python scripts/reindex_embeddings.py --provider ollama --only-mismatched --auto-start-ollama --backup
+   ```
+6. Báo cáo lại ngắn gọn: tên file đã nạp, `bucket_id`, số chunk mới thêm (và số chunk nhiễu đã lọc nếu có), đường dẫn bản sao `.md`, trạng thái `embedding_model`, và bảng thống kê tổng số chunk sau khi nạp.
 ```
 
 ---
@@ -154,4 +158,13 @@ uv --directory "C:\Users\hoang\.gemini\antigravity\scratch\iso-agent-platform" r
 
 # Nạp nguyên 1 thư mục nhiều file .md và .docx
 uv --directory "C:\Users\hoang\.gemini\antigravity\scratch\iso-agent-platform" run python scripts/import_curated_kb.py "C:\Users\hoang\Downloads\Kho_Tri_Thuc_Moi" --recursive --save-copy
+
+# Re-index vector bge-m3 (tự bật Ollama tạm rồi tự tắt, có backup DB)
+uv --directory "C:\Users\hoang\.gemini\antigravity\scratch\iso-agent-platform" run python scripts/reindex_embeddings.py --provider ollama --only-mismatched --auto-start-ollama --backup
+
+# Kiểm chứng chất lượng RAG & SK-17 sau khi nạp tri thức lớn
+uv --directory "C:\Users\hoang\.gemini\antigravity\scratch\iso-agent-platform" run python evals/rag_eval.py --min-hit5 0.85
+uv --directory "C:\Users\hoang\.gemini\antigravity\scratch\iso-agent-platform" run python scripts/run_coherence_review.py --skip-rag-eval
 ```
+
+> **Mẹo nhanh qua Telegram (v0.3.0):** Nếu đã bật Telegram Bot Gateway (`ENABLE_GATEWAY=true`), bạn có thể gửi thẳng file `.md` / `.docx` kèm caption `/import` hoặc gửi lệnh `/import <link Google Docs>` để nạp nhanh vào 7 kho RAG. Chi tiết toàn bộ 7 kho, bộ lọc nhiễu, OCR PDF scan chịu lỗi và công cụ Agent xem tại [AGENT_TOOLS_AND_OPERATIONS_GUIDE.md](AGENT_TOOLS_AND_OPERATIONS_GUIDE.md).

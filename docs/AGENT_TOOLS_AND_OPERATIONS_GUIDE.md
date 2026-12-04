@@ -1,0 +1,418 @@
+# Sổ Tay Chi Tiết Công Cụ, Agents & Vận Hành Triển Khai (`iso-agent-platform` v0.3.0)
+
+Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tích hợp, kiểm định và mở rộng** toàn bộ hệ thống Multi-Agent AI (`iso-agent-platform`, **Blueprint v3.0 Hybrid — Self-Evolving Agentic System**).
+
+---
+
+## Mục Lục
+
+1. [Kiến Trúc 6 Lớp & Luồng Phối Hợp Agents](#1-kiến-trúc-6-lớp--luồng-phối-hợp-agents)
+2. [Danh Mục 12 Module Agents & 17 Markdown Skills (`SK-01` → `SK-17`)](#2-danh-mục-12-module-agents--17-markdown-skills-sk-01--sk-17)
+3. [11 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)](#3-11-công-cụ-tự-chủ-cho-gemini-chat-sk-11-native-function-calling)
+4. [Self-Growing Python Tool Vault & Sandbox (`SK-16`)](#4-self-growing-python-tool-vault--sandbox-sk-16)
+5. [Công Cụ Nội Bộ Luồng Workflow, RAG, OCR & Xuất Word](#5-công-cụ-nội-bộ-luồng-workflow-rag-ocr--xuất-word)
+6. [Bảng Đầy Đủ 38 API Endpoints (`api/main.py` & A2A)](#6-bảng-đầy-đủ-38-api-endpoints-apimainpy--a2a)
+7. [Bảng Đầy Đủ 4 CLI Scripts & RAG Eval Harness](#7-bảng-đầy-đủ-4-cli-scripts--rag-eval-harness)
+8. [Vận Hành Telegram Gateway & Xác Thực HMAC](#8-vận-hành-telegram-gateway--xác-thực-hmac)
+9. [Giám Sát (JSONL Telemetry + Langfuse OTLP/HTTP) & CI/CD](#9-giám-sát-jsonl-telemetry--langfuse-otlphttp--cicd)
+10. [Bảng Tham Chiếu Toàn Bộ Biến Môi Trường (`.env`)](#10-bảng-tham-chiếu-toàn-bộ-biến-môi-trường-env)
+11. [Checklist Triển Khai, Mở Rộng Agent & Xử Lý Sự Cố](#11-checklist-triển-khai-mở-rộng-agent--xử-lý-sự-cố)
+
+---
+
+## 1. Kiến Trúc 6 Lớp & Luồng Phối Hợp Agents
+
+```mermaid
+flowchart TB
+    subgraph L1["Lớp 1 — Clients & Gateways"]
+        WEB["Web SPA (public/)\n4 Tabs + SSE Stream"]
+        TG["Telegram Bot Gateway\nLong Polling + Allowlist + HMAC"]
+        ST["Streamlit UI (ui/app.py)\nTùy chọn cục bộ"]
+    end
+
+    subgraph L2["Lớp 2 — Multi-Agent Orchestration (LangGraph)"]
+        CHAT["chat_memory_agent (SK-11)\nMulti-turn + 11 Native Tools"]
+        ING["intake_agent (SK-01)"] --> BOSS["boss_agent (SK-03)\nMaster Plan IMS"]
+        BOSS --> HITL1{{"HITL #1\nNgười dùng duyệt"}}
+        HITL1 -->|Duyệt| DR["drive_router_agent (SK-02, SK-04)"]
+        DR -->|">= 2 miền"| SUB["sub_agent_runner (<= 3 nhánh)\nCorrective RAG <= 3 vòng"]
+        SUB --> SPEC["specialist_agents (SK-05..08)"]
+        DR -->|"< 2 miền"| SPEC
+        SPEC --> FMT["formatter_agent (SK-09)\nTCVN 6909:2001 DOCX"]
+        FMT --> QA["qa_critic_agent (SK-10)\n3 Tầng + Semantic Critic"]
+        QA -->|"Lỗi (<= 3 vòng)"| SPEC
+        QA -->|"Sửa đạt (retry >= 1)"| REFL["skill_reflector (SK-15)\nĐề xuất skill_patch"]
+        QA -->|Đạt| HITL2{{"HITL #2\nTải .docx / .zip"}}
+    end
+
+    subgraph L3["Lớp 3 — Hybrid LLM Router & 17 Skills"]
+        RTR["GeminiRouter\ngemini-4-hydrogen -> gemini-2.5-flash\nOllama qwen2.5:7b + bge-m3"]
+        HWP["HardwareProfiler\ngreen / yellow / red / cloud_managed"]
+        SKL["SkillRegistry (skills/01..17-*.md)\nKhóa SHA-256 Frontmatter"]
+    end
+
+    subgraph L4["Lớp 4 — 7 Kho RAG & Trí Nhớ Bền Vững"]
+        DB[("DualDatabaseAdapter\nSQLite WAL / PostgreSQL Pooler")]
+        RAG["7 Kho RAG + FTS5 + bge-m3\nRRF + Boost + TOC/Template Filter"]
+        LTM["client_long_term_memory\n+ FTS5 Cold Archive + Lineage"]
+        VAULT["python_tool_vault\n4 built-in + AI self-growing"]
+    end
+
+    subgraph L6["Lớp 6 — Guardrails, Telemetry & SK-17"]
+        SBX["sandbox_executor (SK-16)\nAST Subprocess / Docker"]
+        TEL["telemetry.py\nJSONL 30 ngày + Langfuse OTLP/HTTP"]
+        COH["coherence_reviewer_agent (SK-17)\nKiểm toán 4 chiều (0..100)"]
+    end
+
+    L1 --> L2
+    L2 --> L3
+    L2 --> L4
+    L2 --> L6
+```
+
+**Tối ưu thông minh theo phần cứng (`HardwareProfiler`):**
+- Khi chạy **Ollama Local trên GPU VRAM 4 GB (như GTX 1650 — trạng thái `yellow`)**: tự giữ `effective_num_ctx=4096`, chạy **Sub-Agents tuần tự (`sequential_bounded`)** và **Specialist `max_workers=1`**, bỏ qua nạp `bge-m3` lúc đang chat (dùng FTS5 `< 40 ms` để tránh Ollama đẩy `qwen2.5:7b` khỏi VRAM), và tự bỏ qua **Semantic Compliance Critic** trên Ollama để giữ tốc độ phản hồi.
+- Khi chạy **Hybrid (Phương án A — `LLM_PROVIDER=ollama`, `CHAT_LLM_PROVIDER=gemini`)**: Chat dùng **`gemini-4-hydrogen`** (`+11 tools`, tự fallback sang `gemini-2.5-flash`, và hạ cánh xuống Ollama Local nếu mất mạng/hết quota), còn `bge-m3` embedding chạy miễn phí cục bộ.
+- Khi **HITL #1 đã duyệt (`hitl_1_approved=True` & có `master_plan`)**: `_route_start` nhảy thẳng vào `drive_router`, không chạy lặp `intake → boss`.
+
+---
+
+## 2. Danh Mục 12 Module Agents & 17 Markdown Skills (`SK-01` → `SK-17`)
+
+### 2.1. 12 Module Agent (`src/agents/`)
+
+| # | Tệp Python (`src/agents/`) | Skills sử dụng | Trách nhiệm cốt lõi |
+| :-: | :--- | :---: | :--- |
+| 1 | `intake_agent.py` | `SK-01` | Kiểm tra hợp lệ `CompanyProfile` 3 khối; gọi parser bóc PDF sơ đồ tổ chức, ảnh lưu đồ sản xuất, Excel học viên |
+| 2 | `drive_router_agent.py` | `SK-02`, `SK-04` | Quét cây Google Drive **Tree-First**, ghép template Trụ cột 01 và truy xuất RAG đa kho |
+| 3 | `boss_agent.py` | `SK-03` | Lập `MasterDocumentPlan`, phát hiện tích hợp **IMS** & lược bỏ quy trình trùng lặp, lập `sub_tasks` (`≤ 3` nhánh) |
+| 4 | `sub_agent_runner.py` | `SK-04` | Chạy tối đa **3 Dynamic Sub-Agents** (Read-Only, `Send()` song song hoặc tuần tự trên GPU nhỏ), **Corrective RAG `≤ 3` vòng**, dừng sớm khi token budget `< 25%`, gộp thành `research_brief_vi` |
+| 5 | `specialist_agents.py` | `SK-05`..`SK-08` | 4 chuyên gia soạn thảo `DocumentAST` (ISO/IMS, NSCL, Hợp chuẩn/Hợp quy, Đào tạo/ĐGNB); nhận `research_brief_vi`, gắn cờ `drafted_by` (`llm \| deterministic_fallback \| dry_run`) |
+| 6 | `formatter_agent.py` | `SK-09` | Chuyển `DocumentAST` → file `.docx` chuẩn **TCVN 6909:2001**, tự xoay ngang Landscape cho bảng `≥ 7` cột |
+| 7 | `qa_critic_agent.py` | `SK-10` | Kiểm duyệt 3 tầng (rò rỉ mẫu cũ, XML `.docx` & TCVN 6909, Gemini Vision PNG) + **Semantic Compliance Critic** (`gemini_flash`), vòng sửa tối đa 3 lần |
+| 8 | `chat_memory_agent.py` | `SK-11`, `SK-12` | Trợ lý Web/Telegram multi-turn, **2 tầng tri thức**, trí nhớ dài hạn `direct_long_term` + nén nền khử mâu thuẫn + **11 native chat tools** |
+| 9 | `drive_markdown_agent.py` | `SK-13` | Chuyển DOCX/XLSX/PDF/OCR → Markdown chuẩn TCVN 6909 kèm YAML Frontmatter, lưu bản sao `knowledge_base/_converted_markdown/` |
+| 10 | `llm_modality_router_agent.py` | `SK-14` | Nhận diện `modality_tag` (`NATIVE_MARKDOWN`, `STRUCTURED_DOCX`, `PDF_TEXT_LAYER`, `PDF_SCANNED_IMAGE`...); PDF scan tự chuyển Gemini OCR |
+| 11 | `skill_reflector.py` | `SK-15` | Chỉ chạy khi `retry_count ≥ 1` & `qa_passed_all=True`; rút bài học đề xuất `skill_patch` vào `knowledge_staging_buffer` (**không tự sửa file**) |
+| 12 | `coherence_reviewer_agent.py` | `SK-17` | Kiểm toán đồng nhất 4 chiều (`0..100` điểm, read-only), hỗ trợ `--stage-patches`, `--with-llm` và cổng CI `--min-score` / `--fail-on-high` |
+
+### 2.2. 17 Markdown Skills (`skills/01..17-*.md`)
+
+Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ (`skill_id`, `name`, `owner_agent`, `model_tier`, `allowed_tools`, `knowledge_buckets`, `handoff_targets`, `max_iterations`). Khi vá tự động qua `apply_skill_patch_safely()`, hệ thống **sao lưu bản gốc vào `skills/_history/`** và **khóa cứng SHA-256 của YAML Frontmatter** (cấm tuyệt đối sửa `allowed_tools` / `knowledge_buckets` — *No Privilege Escalation*).
+
+- `SK-01` (`01-intake-and-org-tree-scan.md`) • `gemini_flash` • `intake_agent`
+- `SK-02` (`02-drive-tree-navigation.md`) • `gemini_flash` • `drive_router_agent`
+- `SK-03` (`03-ims-integration-planner.md`) • `gemini_pro` • `boss_agent`
+- `SK-04` (`04-rag-multi-bucket-routing.md`) • `gemini_flash` • `drive_router_agent` *(đủ cả 7 `search_kb_*` + `multi_bucket_rag_search`)*
+- `SK-05` (`05-iso-document-tailoring.md`) • `gemini_pro` • `specialist_iso`
+- `SK-06` (`06-productivity-tools-pack.md`) • `gemini_pro` • `specialist_productivity`
+- `SK-07` (`07-conformity-tcvn-qcvn-pack.md`) • `gemini_pro` • `specialist_conformity`
+- `SK-08` (`08-training-and-audit-pack.md`) • `gemini_flash` • `specialist_training`
+- `SK-09` (`09-tcvn6909-docx-formatting.md`) • `gemini_flash` • `formatter_agent`
+- `SK-10` (`10-qa-critic-and-agent-handoff.md`) • `gemini_pro` • `qa_critic_agent`
+- `SK-11` (`11-conversational-memory-assistant.md`) • `gemini_flash` • `chat_memory_agent` *(đồng bộ 1:1 với 11 tools runtime)*
+- `SK-12` (`12-knowledge-curation-staging.md`) • `gemini_flash` • `chat_memory_agent`
+- `SK-13` (`13-drive-to-markdown-knowledge-pipeline.md`) • `gemini_flash` • `drive_markdown_agent`
+- `SK-14` (`14-modality-detection-and-llm-routing.md`) • `gemini_flash` • `llm_modality_router_agent`
+- `SK-15` (`15-skill-reflection-curation.md`) • `gemini_flash` • `skill_reflector`
+- `SK-16` (`16-programmatic-data-analysis.md`) • `gemini_flash` • `specialist_productivity`
+- `SK-17` (`17-system-coherence-reviewer.md`) • `gemini_flash` • `coherence_reviewer_agent`
+
+---
+
+## 3. 11 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)
+
+Được khai báo tại `_build_chat_tools()` trong `src/agents/chat_memory_agent.py`. Kích hoạt khi chat chạy bằng **Gemini** và `ENABLE_CHAT_TOOL_CALLING=true` (`max_tool_rounds=4`, tối đa 4 function calls/lượt).
+
+| # | Tên Tool | Tham số chính (`*` = bắt buộc) | Hành vi & Ràng buộc an toàn |
+| :-: | :--- | :--- | :--- |
+| 1 | `search_knowledge_base` | `query*`, `bucket=""`, `top_k=3` (`1..5`) | Tra cứu 7 kho RAG phân luồng (chỉ đọc); tự gộp trích dẫn vào `citations` của lượt chat |
+| 2 | `search_long_term_memory` | `query*` | Tìm lại hội thoại cũ (FTS5) + liệt kê `numbered_facts` kèm chỉ số `1-based`, cô lập theo `client_key` |
+| 3 | `save_memory_fact` | `fact*` (`≤ 320` ký tự) | Lưu thẳng 1 sự kiện/quy ước bền vững vào `client_long_term_memory` (tự chuẩn hóa NFC & khử trùng) |
+| 4 | `forget_memory_fact` | `index_1based*` | Xóa 1 mục trí nhớ dài hạn lỗi thời theo chỉ số 1-based (AI gọi `search_long_term_memory` trước) |
+| 5 | `inspect_google_drive_tree` | `folder_link_or_id=""` | Đọc sơ đồ cây thư mục Google Drive (Tree-First, `max_depth=4`, tối đa 2.800 ký tự preview) |
+| 6 | `fetch_drive_template_preview` | `file_id_or_keyword*` | Tìm biểu mẫu (`role_filter="template"`) và xem trước cấu trúc heading/bảng (`≤ 2.400` ký tự) |
+| 7 | `run_python_analysis` | `code*`, `input_json="{}"` | Chạy mã Python dùng 1 lần trong Sandbox AST/Docker (timeout `8s`, truyền đầu vào qua `INPUT_DATA`) |
+| 8 | `list_python_tools` | `category=""` | Liệt kê các tool Python `verified` trong `python_tool_vault` (kèm `input_schema`, `usage_count`, `pass_rate`) |
+| 9 | `run_saved_python_tool` | `tool_name*`, `input_json="{}"` | Thực thi ngay 1 tool `verified` trong `python_tool_vault` (hỗ trợ `call_tool` Python-gọi-Python) |
+| 10 | `register_python_tool` | `tool_name*`, `description*`, `code*`, `test_cases_json*`, `category="general_math"`, `input_schema_json="{}"` | AI tự đăng ký tool Python tái sử dụng mới; **CHỈ lưu `verified` nếu PASS 100% AST + 100% unit tests** |
+| 11 | `propose_iso_plan_hitl1` | `company_full_name*`, `tax_code*`, `hq_address*`, `certification_scope*`, `management_systems*`, `productivity_tools=[]` | Lập kế hoạch nháp bộ hồ sơ ISO/IMS & **DỪNG TẠI HITL #1** (`hitl_1_pending=True`, không tự xuất `.docx`). Trên Telegram tự gắn nút inline HMAC `[Duyệt chạy]` / `[Hủy]` |
+
+---
+
+## 4. Self-Growing Python Tool Vault & Sandbox (`SK-16`)
+
+### 4.1. Cơ chế cách ly 2 tầng (`src/tools/sandbox_executor.py`)
+1. **AST Whitelist Validator (luôn chạy trước — *Defense-in-Depth*):**
+   - **Chỉ cho phép import 11 module chuẩn:** `json`, `math`, `statistics`, `datetime`, `re`, `csv`, `collections`, `itertools`, `decimal`, `fractions`, `io`.
+   - **Chặn tuyệt đối:** `os`, `subprocess`, `sys`, `socket`, `pathlib`, `open`, `eval`, `exec`, `compile`, `__import__`, `getattr`/`setattr`/`delattr`, `globals`/`locals`/`vars`/`dir`, `type`, `object`, `super`, và mọi thuộc tính/biến dunder `__class__`/`__subclasses__`/`__globals__`.
+   - **Giới hạn cứng:** mã nguồn `≤ 25.000` ký tự, timeout `≤ 10s`, cắt `stdout/stderr` tại `8.000` ký tự.
+2. **Môi trường thực thi:**
+   - **Mặc định (`SANDBOX_PREFER_DOCKER=false`):** Subprocess Python cô lập (`python -I`, env rỗng không lộ `.env`/API key, `reconfigure(encoding='utf-8')` cho cả `stdin/stdout/stderr` + `ensure_ascii=True` an toàn tiếng Việt trên Windows).
+   - **Tùy chọn (`SANDBOX_PREFER_DOCKER=true`):** Docker container `--network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 64 --memory 256m --cpus 0.5`.
+
+### 4.2. Kho công cụ tái sử dụng (`src/tools/python_tool_vault.py`)
+- Quy tắc đặt tên: `^[a-z][a-z0-9_]{2,48}$`. Bắt buộc khai báo hàm cấp ngoài `def run(data):` trả về dữ liệu JSON-serializable và kèm **ít nhất 1 `test_case`** (hỗ trợ `expected_keys`, `expected_contains`, `expected_exact` với sai số số thực `1e-3`).
+- **Python gọi Python (`call_tool`):** Tool mới có thể gọi lại bất kỳ tool `verified` nào khác bằng `call_tool("ten_tool", payload)`. Hệ thống trích xuất phụ thuộc tĩnh từ AST, **chặn vòng lặp đệ quy (`cycle detection`)** và giới hạn độ sâu lồng **`MAX_CALL_TOOL_DEPTH = 4`**.
+- **Auto-Quarantine:** Nếu 1 tool lỗi **`≥ 3` lần liên tiếp** khi chạy thật (`QUARANTINE_FAILURE_THRESHOLD=3`), tự chuyển `status='quarantined'` và ghi `last_error` (chặn chạy cho tới khi được sửa & vượt lại 100% unit tests).
+
+**4 công cụ dựng sẵn (tự seed khi khởi tạo DB):**
+
+| Tên Tool (`tool_name`) | Nhóm (`category`) | Đầu vào (`input_data`) | Đầu ra chính |
+| :--- | :--- | :--- | :--- |
+| `calc_defect_rate_ppm` | `quality_spc` | `{"lots": [{"lot": "L1", "defects": 4, "total": 200}]}` | `per_lot`, `total_defects`, `total_inspected`, `overall_defect_pct`, `overall_ppm` |
+| `calc_process_capability_cpk` | `quality_spc` | `{"samples": [10.0, 10.1, 9.9, ...], "usl": 11.0, "lsl": 9.0}` | `n`, `mean`, `stdev`, `cp`, `cpk`, `verdict` |
+| `calc_pareto_80_20` | `quality_spc` | `{"counts": {"Xước": 50, "Sai KT": 32, ...}, "threshold_pct": 80}` | `total`, `vital_few`, `ranked` (`pct`, `cum_pct`) |
+| `calc_5s_audit_score` | `productivity_5s` | `{"scores": {"S1": 18, "S2": 17, "S3": 16, "S4": 15, "S5": 14}, "max_per_s": 20}` | `total_score`, `max_score`, `pct`, `grade`, `weakest_pillar` |
+
+**Ví dụ đăng ký tool Python gọi Python qua API (`POST /api/v1/tools/python-vault/register`):**
+```json
+{
+  "tool_name": "calc_lot_release_check",
+  "category": "quality_spc",
+  "description": "Đánh giá xuất xưởng lô hàng dựa trên PPM và Cpk.",
+  "code": "def run(data):\n    p = call_tool('calc_defect_rate_ppm', {'lots': data['lots']})\n    c = call_tool('calc_process_capability_cpk', {'samples': data['samples'], 'usl': data['usl'], 'lsl': data['lsl']})\n    return {'overall_ppm': p['overall_ppm'], 'cpk': c['cpk'], 'release_ok': p['overall_defect_pct'] <= 2.0 and c['cpk'] >= 1.33}",
+  "test_cases": [
+    {
+      "name": "pass_case",
+      "input": {
+        "lots": [{"lot": "A1", "defects": 1, "total": 200}],
+        "samples": [10.0, 10.1, 9.9, 10.0, 10.05, 9.95],
+        "usl": 11.0,
+        "lsl": 9.0
+      },
+      "expected_contains": {"overall_ppm": 5000.0, "release_ok": true},
+      "expected_keys": ["cpk"]
+    }
+  ]
+}
+```
+
+---
+
+## 5. Công Cụ Nội Bộ Luồng Workflow, RAG, OCR & Xuất Word
+
+- **Google Drive Tree-First MCP (`src/protocols/mcp_client.py` + `src/tools/drive_tree_tools.py`):** Hỗ trợ 3 chế độ `local` (thư mục `sample_drive_templates/`), `oauth2`, `service_account` (qua file JSON hoặc chuỗi env `GDRIVE_SERVICE_ACCOUNT_JSON`). Tự phân loại `asset_role` (`template`, `standard_methodology`, `vietnam_law`, `ignored`).
+- **Multimodal Parsers (`src/tools/multimodal_parsers.py`):**
+  - `parse_org_chart_pdf` — Bóc sơ đồ tổ chức PDF → cây `OrgTree` đa cấp.
+  - `extract_production_flowchart` — Đọc ảnh lưu đồ sản xuất bằng Gemini Vision / fallback.
+  - `parse_trainees_file` — Đọc danh sách học viên từ Excel `.xlsx` / CSV.
+- **TCVN 6909:2001 Word Engine (`src/formatting/`):**
+  - `normalize_tcvn6909` / `validate_tcvn6909_text` — Ép chuẩn Unicode NFC 16-bit tiếng Việt.
+  - `TCVN6909DocxEngine` — Xuất A4, lề `top/bottom=0.79"`, `left=1.18"`, `right=0.59"`, `gutter=0"`, `Times New Roman`, body `before/after=6pt`, `line_spacing=single`, 4 cấp `A. → I. → 1. → a.`, tự chèn Section Break Landscape cho bảng `≥ 7` cột, Banner Header/Footer căn giữa.
+  - `audit_docx_xml_compliance` — Kiểm định ngược trực tiếp trên XML của file `.docx`.
+  - `render_docx_preview_images` — Chuyển `.docx → PNG` qua LibreOffice *(nếu cài)* để Gemini Vision soi trực quan.
+- **7-Bucket Agentic RAG (`src/knowledge/rag_pipeline.py` & `ingestion.py`):**
+  - Chỉ mục **SQLite FTS5** (`tokenize='unicode61 remove_diacritics 2'`) khớp cả tiếng Việt có dấu & không dấu (`< 40 ms`).
+  - **Hybrid Vector + BM25 + RRF** (chuẩn hóa thang điểm fallback khi lệch chiều `embedding_dim`).
+  - **Standard / Law / Clause / Year Boost:** `+0.42` đúng mã chuẩn/số luật, `-0.25` sai chuẩn, `+0.14/-0.08` năm ban hành (`2026` vs `2015`), `+0.26/+0.16` khớp điều khoản gốc, chống boost chéo trong file tóm tắt đa chuẩn.
+  - **Phạt & lọc nhiễu 2 tầng:** Phạt `-0.65` Mục lục dấu chấm, `-0.35` rác `< 60` ký tự & biểu mẫu template khi hỏi điều khoản; `filter_noisy_rag_chunks()` chặn ngay lúc nạp (`---`, `> 22%` dấu `.`, footer PDF ngắn, trùng hash).
+  - **Corrective RAG (`sub_agent_runner.py`):** Tối đa **`3` vòng**, viết lại truy vấn bằng `gemini_flash` (Cloud) hoặc deterministic tiếng Việt (`< 1 ms`, dry-run/Ollama) khi không có hit hoặc `top_score < 0.45`.
+- **Resilient Batched PDF OCR (`src/core/llm_router.py:ocr_pdf_to_markdown`):**
+  - Chuỗi fallback `gemini_fallback_models_for_tier("gemini_vision")` + retry exponential backoff (`429/500/503/timeout`), dừng ngay với `401/403`.
+  - Tự chia đôi lô trang **`8 → 4 → 2 → 1`** khi payload `> 15 MB`, lỗi API, trả rỗng hoặc `MAX_TOKENS`; gỡ fence ```` ```markdown ````; mặc định `max_batches=40` (~320 trang).
+  - Cô lập lỗi theo từng batch, lưu `last_ocr_report` (`total_pages`, `covered_pages`, `missing_page_ranges`, `coverage_ratio`, `is_complete`, `subdivided_count`, `models_used`). Nếu thiếu trang, `sync_drive_folder_to_rag` **không khóa `drive_sync_registry`**.
+- **Guardrails & Token Budget (`src/core/guardrails.py`, `llm_router.py`):** Chống prompt injection, kiểm tra rò rỉ tên doanh nghiệp mẫu cũ, `token_budget_scope` (`ContextVar` per-run `400,000` token) + trần ngày `DAILY_TOKEN_BUDGET=4,000,000` tự reset khi sang ngày mới; chặn Path Traversal & `413` vượt `MAX_UPLOAD_SIZE_MB=30`.
+
+---
+
+## 6. Bảng Đầy Đủ 38 API Endpoints (`api/main.py` & A2A)
+
+> Nếu bật `ACCESS_PASSWORD` trong `.env`, gửi header `X-Access-Password: <mat_khau>` cho các API `/api/v1/*`.
+
+| Nhóm | Method & Đường dẫn | Chức năng |
+| :--- | :--- | :--- |
+| **Hệ thống & A2A** | `GET /health` | Trạng thái DB, LLM provider, model chính, `chat_model_fallback_chain`, Drive mode, Hardware profile |
+| | `GET /.well-known/agent.json` | A2A AgentCard chuẩn (phiên bản `0.3.0`, 17 skills) |
+| | `GET /api/v1/skills` | Danh sách đầy đủ 17 Markdown Skills |
+| | `GET /api/v1/projects` | 20 dự án gần nhất từ `client_projects` |
+| **Hội thoại & Trí nhớ** | `GET /api/v1/conversations` | Liệt kê các phiên trò chuyện |
+| | `POST /api/v1/conversations` | Tạo phiên mới |
+| | `GET /api/v1/conversations/{session_id}` | Đọc metadata + lịch sử tin nhắn + trạng thái workflow |
+| | `PATCH /api/v1/conversations/{session_id}` | Đổi tiêu đề / cập nhật phiên |
+| | `DELETE /api/v1/conversations/{session_id}` | Xóa phiên trò chuyện |
+| | `POST /api/v1/conversations/{session_id}/chat` | Gửi tin nhắn tới `SK-11` (trả reply, citations, `tool_calls_used`, `hitl_1_proposal`) |
+| | `GET /api/v1/memory/clients` | Xem danh sách `client_long_term_memory` |
+| **Google Drive & 7 Kho RAG** | `GET /api/v1/drive/tree` | Đọc sơ đồ cây Google Drive (Tree-First) |
+| | `POST /api/v1/rag/sync-from-drive` | Đồng bộ Drive → Markdown (`SK-14`+`SK-13`) → 7 Kho RAG (`sync_scope`, `force_resync`) |
+| | `GET /api/v1/rag/buckets` | Cấu hình & thống kê chunk của 7 kho RAG |
+| | `POST /api/v1/rag/ingest` | Nạp lại thư mục `knowledge_base/` (`clear_existing=True` — thận trọng trên DB thật!) |
+| | `POST /api/v1/rag/upload` | Tải 1 file lẻ vào kho RAG đích (giới hạn `MAX_UPLOAD_SIZE_MB`) |
+| | `POST /api/v1/rag/search` | Tìm kiếm đa kho RAG trực tiếp |
+| **Hàng chờ vá Skill** | `GET /api/v1/staging/digest` | Bản tóm tắt các mục đang chờ duyệt (`skill_patch` / `staging_7d`) |
+| | `GET /api/v1/staging/items` | Liệt kê chi tiết các mục trong `knowledge_staging_buffer` |
+| | `POST /api/v1/staging/review` | Phê duyệt (`approve` → vá an toàn + backup `_history/`) hoặc từ chối (`reject`) |
+| | `POST /api/v1/scheduler/run-digest` | Chạy thủ công 1 chu kỳ dọn & nhắc duyệt 48h |
+| **Sandbox & Python Vault** | `POST /api/v1/tools/sandbox-analyze` | Chạy mã Python dùng 1 lần trong Sandbox AST/Docker |
+| | `GET /api/v1/tools/python-vault` | Liệt kê các tool trong `python_tool_vault` (`?status=verified\|quarantined`) |
+| | `POST /api/v1/tools/python-vault/register` | Đăng ký & kiểm định (AST + 100% unit tests) tool Python mới |
+| | `POST /api/v1/tools/python-vault/{tool_name}/run` | Thực thi 1 tool `verified` trong kho |
+| | `POST /api/v1/tools/python-vault/verify-all` | Kiểm định hồi quy toàn bộ unit tests của mọi tool |
+| **Upload Đa phương thức** | `POST /api/v1/upload/org-pdf` | Bóc tách PDF sơ đồ tổ chức → `OrgTree` + ASCII tree |
+| | `POST /api/v1/upload/flowchart-image` | Trích xuất ảnh lưu đồ sản xuất → `ProductionFlow` |
+| | `POST /api/v1/upload/trainees` | Bóc bảng Excel/CSV danh sách học viên |
+| **Workflow HITL & Tải file** | `POST /api/v1/plan` | Pha 1: `intake → boss` → dừng tại **HITL #1** |
+| | `POST /api/v1/execute/{task_id}` | Pha 2 (Batch): Duyệt HITL #1 & xuất toàn bộ bộ hồ sơ `.docx` |
+| | `POST /api/v1/execute/{task_id}/doc/{doc_code}` | Pha 2 (Chống timeout Vercel): Xuất từng tài liệu lẻ & lưu bytes vào DB |
+| | `GET /api/v1/stream/{task_id}` | SSE stream `handoff_log` của task |
+| | `GET /api/v1/download/{task_id}/doc/{doc_code}` | Tải 1 file `.docx` trực tiếp từ DB bền vững |
+| | `GET /api/v1/download/{task_id}/bundle.zip` | Tải trọn bộ hồ sơ dạng `.zip` từ DB bền vững |
+| **Observability & SK-17** | `GET /api/v1/observability/traces` | Đọc log JSONL (`?limit=25&event=chat_turn`) |
+| | `GET` / `POST /api/v1/observability/coherence-review` | Chạy kiểm toán `SK-17` (`?run_rag_eval=false&with_llm=false&stage_patches=false`) |
+| **Web SPA tĩnh** | `GET /`, `/styles.css`, `/app.js`, `/config.js` | Phục vụ giao diện Web App từ `public/` khi chạy local/Docker |
+
+---
+
+## 7. Bảng Đầy Đủ 4 CLI Scripts & RAG Eval Harness
+
+| Script | Cờ / Tham số chính | Công dụng |
+| :--- | :--- | :--- |
+| `scripts/start_local_tunnel.ps1` | `-Port 8000`, `-OllamaModelsDir "D:\OllamaModels"`, `-TunnelToken "<token>"`, `-LocalOnly` | Xóa biến env cache cũ, tự bật Ollama (tối ưu GTX 1650), chạy FastAPI + Telegram Gateway, mở Cloudflare Tunnel HTTPS |
+| `scripts/import_curated_kb.py` | `<file\|dir\|gdoc_url>`, `--bucket <id>`, `--recursive`, `--dry-run`, `--save-copy`, `--stats`, `--json`, `--api <url>` | Nạp tài liệu `.md`/`.docx`/`.txt`/`.xlsx`/`.pdf` hoặc Google Docs vào 7 kho RAG; tự chuẩn hóa smart quotes YAML Frontmatter |
+| `scripts/reindex_embeddings.py` | `--provider ollama\|gemini`, `--only-mismatched`, `--batch-size 16`, `--auto-start-ollama`, `--keep-ollama-running`, `--ollama-models-dir`, `--clean-templates`, `--clean-toc`, `--clean-short`, `--clean-dups`, `--min-chars 150`, `--skip-embed`, `--backup`, `--vacuum`, `--dry-run` | Đồng nhất vector embedding (`ollama:bge-m3` 1024-dim hoặc `gemini-embedding-001`), dọn nhiễu tùy chọn, rebuild FTS5 & nén SQLite |
+| `scripts/run_coherence_review.py` | `--json`, `--with-llm`, `--stage-patches`, `--seed-db`, `--skip-rag-eval`, `--no-trace`, `--min-score <0..100>`, `--fail-on-high` | Chạy **SK-17** kiểm toán đồng nhất 4 chiều (100% read-only trên RAG & `skills/*.md`) |
+| `evals/rag_eval.py` | `--dataset`, `--seed-db`, `--use-vector`, `--save-baseline <path>`, `--compare <path>`, `--judge`, `--judge-limit 5`, `--min-gate-acc`, `--min-routing-acc`, `--min-hit5`, `--json` | Chấm định lượng 30 câu `golden_qa.yaml` (Gate, Routing, Hit@1/3/5, MRR@5, Latency, optional Gemini Judge) |
+
+---
+
+## 8. Vận Hành Telegram Gateway & Xác Thực HMAC
+
+1. Tạo bot qua `@BotFather` → lấy `TELEGRAM_BOT_TOKEN`.
+2. Lấy Telegram User ID của bạn qua `@userinfobot` → điền vào `GATEWAY_ALLOWED_USER_IDS` *(nhiều người cách nhau bằng dấu phẩy; **Fail-Closed**: nếu bật `ENABLE_GATEWAY=true` mà bỏ trống danh sách này, server từ chối khởi động!)*.
+3. Tạo chuỗi bí mật bất kỳ (≥ 24 ký tự) cho `GATEWAY_HMAC_SECRET` (dùng ký số HMAC-SHA256 cho nút inline `≤ 64 bytes`, chống giả mạo & hết hạn TTL).
+4. Đặt `ENABLE_GATEWAY=true` trong `.env` và khởi động lại backend.
+5. **Cơ chế an toàn & bền vững:**
+   - Polling offset lưu bền vào bảng `gateway_kv_state` (không lặp tin nhắn cũ khi restart).
+   - `asyncio.Lock` riêng theo từng `chat_id` (xử lý tuần tự đúng thứ tự lượt hỏi).
+   - Tự giữ trạng thái `typing...` mỗi `4.5s` trong lúc LLM suy luận.
+   - Đồng bộ chung DB phiên (`session_id = TG-<user_id>`) với Web SPA.
+
+**Lệnh & thao tác hỗ trợ:**
+- `/start`, `/help` — Hướng dẫn nhanh.
+- `/stats` — Thống kê 7 kho RAG.
+- `/memory`, `/memory del <số>`, `/memory clear` — Quản lý trí nhớ dài hạn cá nhân.
+- `/import` *(caption khi gửi file `.md`/`.docx`/`.txt`/`.xlsx`/`.pdf`)* — Nạp thẳng vào RAG (có thể chỉ định `/import kb_vietnam_laws`).
+- Gửi file **không có `/import`** → hỏi đáp ngay trên nội dung file đó.
+- Gửi **Voice Note** → Gemini Audio phiên âm → trả lời tự động.
+- `/digest` → duyệt nút inline HMAC cho các `skill_patch` chờ duyệt.
+- Nút inline `[Duyệt chạy xuất hồ sơ]` / `[Hủy kế hoạch]` → tự hiện khi AI gọi `propose_iso_plan_hitl1`.
+
+---
+
+## 9. Giám Sát (JSONL Telemetry + Langfuse OTLP/HTTP) & CI/CD
+
+### 9.1. 8 loại sự kiện JSONL (`outputs/traces/YYYY-MM-DD.jsonl`)
+| Sự kiện (`event`) | Nguồn phát | Trường chính được ghi (không chứa secret / tin nhắn đầy đủ) |
+| :--- | :--- | :--- |
+| `chat_turn` | `chat_memory_agent.py` | `channel`, `session_id`, `provider`, `model`, `latency_ms`, `routed_buckets`, `rag_hits_count`, `top_rag_score`, `tool_calls_used`, `fallback_triggered` |
+| `workflow_plan` | `main_workflow.py` | `task_id`, `session_id`, `is_integrated_ims`, `doc_count`, `deduplicated_count`, `sub_tasks_count`, `latency_ms` |
+| `workflow_execute` | `main_workflow.py` | `task_id`, `session_id`, `rendered_count`, `qa_passed_all`, `retry_count`, `staged_skill_patch_id`, `latency_ms` |
+| `workflow_doc` | `main_workflow.py` | `task_id`, `doc_code`, `qa_passed`, `issues_count`, `completed_count`, `total_count`, `latency_ms` |
+| `qa_critic` | `qa_critic_agent.py` | `task_id`, `doc_count`, `qa_passed_all`, `hard_errors_count`, `semantic_issues_count`, `retry_count`, `will_retry` |
+| `pdf_ocr` | `llm_router.py` | `file_name`, `engine`, `total_pages`, `covered_pages`, `missing_page_ranges`, `is_complete`, `coverage_ratio`, `subdivided_count`, `models_used`, `latency_ms` |
+| `python_tool_run` | `python_tool_vault.py` | `tool_name`, `version`, `ok`, `mode`, `dependencies`, `quarantined_now`, `latency_ms`, `error` |
+| `coherence_review` | `coherence_reviewer_agent.py` | `coherence_score`, `status`, `sub_scores`, `findings_count`, `high_findings`, `staged_patches_count` |
+
+- Tự động dọn file `YYYY-MM-DD.jsonl` cũ hơn `TRACE_RETENTION_DAYS` (mặc định **`30` ngày**, chạy tối đa 1 lần/ngày).
+
+### 9.2. Cài đặt Langfuse Cloud (OTLP/HTTP — miễn phí gói Hobby, `0` SDK nặng)
+> **Quan trọng:** Langfuse Cloud đã đóng API v3 `/api/public/ingestion` (trả `HTTP 410`) cho trace từ ngày **16/11/2026**. `src/core/telemetry.py` đã dùng chuẩn chính thức **OpenTelemetry OTLP/HTTP JSON (`POST /api/public/otel/v1/traces`)**.
+
+1. Đăng ký tại `https://cloud.langfuse.com` (**EU**) hoặc `https://us.cloud.langfuse.com` (**US**).
+2. Tạo Project (VD `iso-agent-platform`) → **Settings → API Keys → Create new API keys**.
+3. Dán vào `.env` (**không** dán vào chat / Git):
+   ```env
+   LANGFUSE_ENABLED=true
+   LANGFUSE_PUBLIC_KEY=pk-lf-xxxxxxxx
+   LANGFUSE_SECRET_KEY=sk-lf-xxxxxxxx
+   LANGFUSE_BASE_URL=https://cloud.langfuse.com   # dùng https://us.cloud.langfuse.com nếu đăng ký US (hỗ trợ cả LANGFUSE_HOST)
+   ```
+4. Khởi động lại server → mở **Tracing → Traces** trên Langfuse để xem các span có sẵn thanh `latency_ms`, `sessionId`, `tags` và trạng thái lỗi `ERROR` tự động.
+
+### 9.3. GitHub Actions CI (`.github/workflows/ci.yml`)
+Chạy tự động trên `push` / `pull_request` nhánh `main` (Python 3.12 + `uv`):
+1. **Secret Guard:** Cấm file `.env`, `secrets/*.json`, `*.db`/`*.bak_*` + quét regex key/token trên mọi file tracked.
+2. `compileall` kiểm tra cú pháp.
+3. `pytest -v` (`ISO_AGENT_DRY_RUN=true`, `LANGFUSE_ENABLED=false`).
+4. `evals/rag_eval.py --seed-db --min-gate-acc 0.90 --min-routing-acc 0.85 --min-hit5 0.85`.
+5. `scripts/run_coherence_review.py --seed-db --skip-rag-eval --no-trace --min-score 85 --fail-on-high`.
+
+---
+
+## 10. Bảng Tham Chiếu Toàn Bộ Biến Môi Trường (`.env`)
+
+| Nhóm | Biến môi trường | Mặc định | Ghi chú |
+| :--- | :--- | :--- | :--- |
+| **LLM Routing** | `LLM_PROVIDER` | `auto` (`gemini`) | `gemini` (Cloud) hoặc `ollama` (Local 0đ) |
+| | `CHAT_LLM_PROVIDER` | `auto` | `gemini` để chạy **Hybrid Phương án A** (chat cloud + nền local) |
+| | `CHAT_MODEL_TIER` | `gemini_flash` | Tier ưu tiên cho `SK-11` |
+| | `ENABLE_CHAT_TOOL_CALLING` | `true` | Bật 11 công cụ tự chủ khi chat bằng Gemini |
+| | `ENABLE_SEMANTIC_QA_CRITIC` | `true` | Bật Semantic Critic nhẹ (`gemini_flash`); tự skip ở dry-run/Ollama |
+| | `ISO_AGENT_DRY_RUN` | `false` | `true` để chạy offline tất định không gọi LLM |
+| **Gemini Cloud** | `GEMINI_API_KEY` | *(trống)* | Tự nhận cả AI Studio (`AIza...`) & Vertex Express (`AQ....`) |
+| | `GEMINI_MODEL_PRO` | `gemini-2.5-pro` | Dùng cho `boss_agent`, `specialists`, `qa_critic` |
+| | `GEMINI_MODEL_FLASH` | `gemini-4-hydrogen` | Không có `.0` (tự chuẩn hóa `4.0 → 4`) |
+| | `GEMINI_FALLBACK_MODELS` | `gemini-4-hydrogen,gemini-2.5-flash` | Chuỗi tự fallback khi `404/429/500/503` |
+| | `GEMINI_MODEL_EMBEDDING` | `gemini-embedding-001` | Dùng khi chạy embedding Cloud |
+| **Local AI** | `LOCAL_BACKEND` | `ollama` | `ollama` hoặc `llama_cpp` (OpenAI-compatible) |
+| | `OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Địa chỉ Ollama server |
+| | `LLAMA_CPP_BASE_URL` | `http://127.0.0.1:8080` | Khi dùng `LOCAL_BACKEND=llama_cpp` |
+| | `OLLAMA_MODEL_PRO` / `_FLASH` | `qwen2.5:7b` | Nên đặt cùng model trên GPU 4 GB để tránh swap |
+| | `OLLAMA_MODEL_VISION` | *(trống)* | Tùy chọn model vision local (VD `qwen2.5vl:3b`) |
+| | `OLLAMA_MODEL_EMBEDDING` | `bge-m3` | 1024 chiều, tối ưu tiếng Việt |
+| | `OLLAMA_NUM_CTX` / `_KEEP_ALIVE` | `4096` / `15m` | `HardwareProfiler` tự điều chỉnh theo VRAM |
+| **Bảo mật & Quota** | `ACCESS_PASSWORD` | *(trống)* | Mã khóa tùy chọn cho Web/API qua Cloudflare Tunnel |
+| | `CORS_ALLOW_ORIGINS` | `*` | Danh sách domain cách nhau bằng dấu phẩy |
+| | `MAX_UPLOAD_SIZE_MB` | `30` | Vượt trần trả HTTP `413` |
+| | `DAILY_TOKEN_BUDGET` | `4000000` | Trần token/ngày tự reset (mỗi run vẫn có trần riêng `400k`) |
+| **Trí nhớ** | `CHAT_MEMORY_MODE` | `direct_long_term` | `direct_long_term` (vĩnh viễn) hoặc `staging_7d` |
+| | `ENABLE_PROACTIVE_STAGING_REMINDERS` | `false` | Tắt spam nhắc duyệt 48h (giữ duyệt tay thầm lặng `skill_patch`) |
+| **Telegram** | `ENABLE_GATEWAY` | `false` | Bật/tắt Telegram bot polling |
+| | `TELEGRAM_BOT_TOKEN` | *(trống)* | Token từ `@BotFather` |
+| | `GATEWAY_ALLOWED_USER_IDS` | *(trống)* | **Bắt buộc** khi bật Gateway (Fail-Closed) |
+| | `GATEWAY_HMAC_SECRET` | *(trống)* | Khóa ký HMAC nút inline |
+| **Sandbox** | `SANDBOX_PREFER_DOCKER` | `false` | `false` = Subprocess AST nhẹ; `true` = Docker hardened |
+| | `SANDBOX_TIMEOUT_SECONDS` | `10.0` | Timeout tối đa mỗi lần chạy |
+| **Google Drive** | `GDRIVE_AUTH_MODE` | `local` | `local` \| `oauth2` \| `service_account` |
+| | `GDRIVE_ROOT_FOLDER_ID` | *(trống)* | Folder ID thư mục `ISO_AGENT_ROOT/` |
+| | `GDRIVE_OUTPUT_FOLDER_ID` | *(trống)* | Folder ID đầu ra (tùy chọn) |
+| | `GDRIVE_SERVICE_ACCOUNT_PATH` | `secrets/service_account.json` | Đường dẫn JSON cục bộ (gitignored) |
+| | `GDRIVE_SERVICE_ACCOUNT_JSON` | *(trống)* | Chuỗi JSON 1 dòng cho Cloud (Render/Vercel/Railway) |
+| | `GDRIVE_LOCAL_MIRROR_DIR` | `sample_drive_templates` | Thư mục mẫu offline |
+| **DB & Storage** | `SQLITE_DB_PATH` | `data/iso_agent.db` | Tự bật WAL mode, `busy_timeout=15000` |
+| | `DATABASE_URL` / `POSTGRES_URL` | *(trống)* | Chuỗi PostgreSQL Pooler (tự chuyển sang Postgres khi có) |
+| | `OUTPUT_DIR` | `outputs` | Thư mục xuất `.docx`, baseline & `traces/` |
+| **Observability** | `ENABLE_TRACE_LOG` | `true` | Bật/tắt ghi JSONL trace |
+| | `TRACE_RETENTION_DAYS` | `30` | Số ngày giữ file `YYYY-MM-DD.jsonl` |
+| | `LANGFUSE_ENABLED` | `false` | Bật đẩy OTLP/HTTP JSON chạy nền |
+| | `LANGFUSE_PUBLIC_KEY` / `_SECRET_KEY` | *(trống)* | Cặp khóa `pk-lf-...` / `sk-lf-...` |
+| | `LANGFUSE_BASE_URL` / `LANGFUSE_HOST` | `http://localhost:3000` | `https://cloud.langfuse.com` (EU) / `https://us.cloud.langfuse.com` (US) |
+
+---
+
+## 11. Checklist Triển Khai, Mở Rộng Agent & Xử Lý Sự Cố
+
+### 11.1. Checklist trước khi đưa hệ thống vào chạy chính thức
+- [ ] Điền đủ khóa bí mật trong `.env` (không commit `.env` hay `secrets/*.json`).
+- [ ] Kiểm tra `uv run --extra dev pytest -v` pass **100%** (`0` failed).
+- [ ] Kiểm tra `uv run python scripts/run_coherence_review.py` đạt **`≥ 85/100`**, `0` lỗi `HIGH`, `0` ghost tools, `SK-11 live parity: OK`, `PythonVault 100% pass`.
+- [ ] Kiểm tra `/health` xác nhận đúng `storage_mode`, `llm_provider`, `chat_llm_provider`, `active_model_chat = gemini-4-hydrogen`, `chat_model_fallback_chain`.
+- [ ] Kiểm tra đồng nhất vector embedding: `uv run python scripts/reindex_embeddings.py --dry-run` (`0` `hash_fallback_256` trên DB production).
+- [ ] Nếu nạp thêm tài liệu vào 6 kho mỏng (`kb_vietnam_laws`, `kb_conformity_regulations`, `kb_productivity_tools`, `kb_training_audit`, `kb_doc_control_and_ims`, `kb_formatting_tcvn6909`), chạy lại `evals/rag_eval.py --compare outputs/rag_baseline.json`.
+- [ ] Nếu có PDF scan cũ bị thiếu trang OCR (`TC_ISO_9001_2015`, `TC_ISO_14001_2015`, `TC_TCVN_ISO_13485_2017`), đồng bộ lại Drive với `force_resync: true` để hưởng cơ chế chia đôi lô `8→4→2→1` mới.
+
+### 11.2. Cách mở rộng thêm Agent / Skill / Tool đúng chuẩn
+1. **Thêm 1 Chat Tool mới:** Khai báo schema + handler trong `chat_memory_agent.py:_build_chat_tools()` → thêm đúng tên tool vào `allowed_tools` của `skills/11-conversational-memory-assistant.md` → thêm vào `KNOWN_WORKFLOW_TOOLS` trong `coherence_reviewer_agent.py` → chạy `run_coherence_review.py` xác nhận `SK-11 live parity: OK`.
+2. **Thêm 1 Markdown Skill mới (`SK-18`):** Tạo `skills/18-ten-skill.md` đủ YAML Frontmatter (`skill_id`, `name`, `owner_agent`, `model_tier`, `allowed_tools`, `knowledge_buckets`) → cập nhật số lượng skill trong `evals/test_suite.py` (`test_sixteen_markdown_skills_registry`, `test_fastapi_endpoints_and_a2a_card`) và nhãn tab 4 trong `public/index.html`.
+3. **Thêm 1 Python Tool tái sử dụng:** Không cần sửa code — gọi API `POST /api/v1/tools/python-vault/register` hoặc yêu cầu trực tiếp bot chat dùng `register_python_tool` (kèm `test_cases`).
+
+### 11.3. Xử lý sự cố thường gặp
+| Triệu chứng | Nguyên nhân & Cách khắc phục |
+| :--- | :--- |
+| Gemini báo `404` cho `gemini-4.0-hydrogen` | API chính thức là `gemini-4-hydrogen` (không có `.0`); `normalize_gemini_model_id()` tự chuẩn hóa. |
+| Gemini báo `503 UNAVAILABLE` / `429` | Hệ thống tự fallback sang `gemini-2.5-flash` (và sang Ollama Local khi chat Hybrid). Kiểm tra thêm `GEMINI_FALLBACK_MODELS`. |
+| Langfuse không hiện trace / `401` / `410` | Kiểm tra `LANGFUSE_ENABLED=true`, đúng vùng **EU** (`https://cloud.langfuse.com`) vs **US** (`https://us.cloud.langfuse.com`) trong `LANGFUSE_BASE_URL`, và đảm bảo chạy bản v0.3.0 OTLP/HTTP (`/api/public/otel/v1/traces`). |
+| Ollama báo `[WinError 10061]` khi re-index | Ollama chưa chạy — thêm cờ `--auto-start-ollama` vào `scripts/reindex_embeddings.py`. |
+| Telegram Gateway từ chối khởi động (`FAIL-CLOSED`) | Chưa điền `GATEWAY_ALLOWED_USER_IDS` trong `.env`. |
+| File PDF scan thiếu trang sau OCR | Kiểm tra trường `ocr_missing_pages` / log `pdf_ocr` trong `outputs/traces/`; đồng bộ lại (hệ thống không khóa `drive_sync_registry` khi thiếu trang) hoặc tách PDF nhỏ hơn. |
+| Tool trong `python_tool_vault` bị `quarantined` | Lỗi `≥ 3` lần liên tiếp; xem `last_error` qua `GET /api/v1/tools/python-vault`, sửa code/validation và đăng ký lại để khôi phục `verified`. |

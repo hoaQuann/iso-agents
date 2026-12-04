@@ -56,7 +56,7 @@ if (-not $LocalOnly -and -not $CloudflaredExe) {
 }
 
 # Xóa các biến môi trường cũ có thể bị VS Code terminal cache từ trước để backend luôn đọc đúng .env mới nhất
-foreach ($stalePrefix in @("GDRIVE_", "GEMINI_MODEL_", "GEMINI_FALLBACK_", "LLM_PROVIDER", "CHAT_LLM_", "CHAT_MODEL_", "CHAT_MEMORY_", "ENABLE_CHAT_TOOL_", "ENABLE_PROACTIVE_STAGING_", "ENABLE_TRACE_", "CORS_ALLOW_", "MAX_UPLOAD_SIZE_", "DAILY_TOKEN_", "LOCAL_BACKEND", "LOCAL_MODEL_", "OLLAMA_BASE_URL", "LLAMA_CPP_", "OLLAMA_MODEL_", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE", "ACCESS_PASSWORD", "ISO_AGENT_DRY_RUN", "ENABLE_GATEWAY", "TELEGRAM_", "GATEWAY_", "CRON_", "SANDBOX_")) {
+foreach ($stalePrefix in @("GDRIVE_", "GEMINI_MODEL_", "GEMINI_FALLBACK_", "LLM_PROVIDER", "CHAT_LLM_", "CHAT_MODEL_", "CHAT_MEMORY_", "ENABLE_CHAT_TOOL_", "ENABLE_SEMANTIC_QA_", "ENABLE_PROACTIVE_STAGING_", "ENABLE_TRACE_", "TRACE_RETENTION_", "LANGFUSE_", "CORS_ALLOW_", "MAX_UPLOAD_SIZE_", "DAILY_TOKEN_", "LOCAL_BACKEND", "LOCAL_MODEL_", "OLLAMA_BASE_URL", "LLAMA_CPP_", "OLLAMA_MODEL_", "OLLAMA_NUM_CTX", "OLLAMA_KEEP_ALIVE", "ACCESS_PASSWORD", "ISO_AGENT_DRY_RUN", "ENABLE_GATEWAY", "TELEGRAM_", "GATEWAY_", "CRON_", "SANDBOX_")) {
     Get-ChildItem Env: | Where-Object { $_.Name -like "$stalePrefix*" } | ForEach-Object {
         Remove-Item "Env:$($_.Name)" -ErrorAction SilentlyContinue
     }
