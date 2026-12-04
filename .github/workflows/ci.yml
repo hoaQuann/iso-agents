@@ -1,4 +1,4 @@
-name: CI — Tests, Secret Guard & RAG Eval
+name: CI — Tests, Secret Guard, RAG Eval & SK-17 Coherence
 
 on:
   push:
@@ -13,22 +13,54 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Guard against accidentally tracked secrets
-        run: |
-          if git ls-files --error-unmatch .env 2>/dev/null; then
-            echo "ERROR: .env must NEVER be committed!"
-            exit 1
-          fi
-          if git ls-files 'secrets/*.json' | grep -q .; then
-            echo "ERROR: Secret JSON files under secrets/ must NEVER be committed!"
-            exit 1
-          fi
-          echo "Secret guard passed."
-
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Guard against tracked secrets & leaked credential patterns
+        run: |
+          python - <<'PY'
+          import re, subprocess, sys
+          from pathlib import Path
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden_paths = (
+              re.compile(r"(?:^|/)\.env$"),
+              re.compile(r"^secrets/.*\.json$", re.I),
+              re.compile(r"\.(?:db|sqlite3|bak_.*)$", re.I),
+          )
+          secret_patterns = (
+              ("google_api_key", re.compile(r"AIza[0-9A-Za-z_\-]{20,}")),
+              ("vertex_express_key", re.compile(r"AQ\.[0-9A-Za-z_\-]{18,}")),
+              ("telegram_bot_token", re.compile(r"\b\d{8,12}:AA[0-9A-Za-z_\-]{25,}\b")),
+              ("openai_key", re.compile(r"\bsk-[0-9A-Za-z]{20,}\b")),
+              ("github_pat", re.compile(r"\b(?:ghp|github_pat)_[0-9A-Za-z_]{20,}\b")),
+              ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+          )
+          issues = 0
+          for rel in tracked:
+              for rx in forbidden_paths:
+                  if rx.search(rel):
+                      print(f"ERROR: Forbidden tracked file: {rel}")
+                      issues += 1
+              p = Path(rel)
+              if not p.is_file() or p.stat().st_size > 2_000_000:
+                  continue
+              if p.suffix.lower() in {".docx", ".pdf", ".xlsx", ".png", ".jpg", ".zip", ".woff2"}:
+                  continue
+              text = p.read_text(encoding="utf-8", errors="ignore")
+              for label, rx in secret_patterns:
+                  for m in rx.finditer(text):
+                      val = m.group(0)
+                      if rel == "evals/test_suite.py" and "fake" in val.lower():
+                          continue
+                      print(f"ERROR: Potential leaked secret [{label}] in {rel} (len={len(val)})")
+                      issues += 1
+          if issues:
+              sys.exit(1)
+          print(f"Secret guard passed ({len(tracked)} tracked files scanned).")
+          PY
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -40,7 +72,19 @@ jobs:
         run: uv run python -m compileall -q src api scripts evals
 
       - name: Run pytest verification suite
+        env:
+          ISO_AGENT_DRY_RUN: "true"
+          LANGFUSE_ENABLED: "false"
         run: uv run --extra dev pytest -v
 
       - name: Run offline RAG Eval Harness (seeded baseline gate)
-        run: uv run python evals/rag_eval.py --seed-db --min-routing-acc 0.85 --min-gate-acc 0.90
+        env:
+          ISO_AGENT_DRY_RUN: "true"
+          LANGFUSE_ENABLED: "false"
+        run: uv run python evals/rag_eval.py --seed-db --min-gate-acc 0.90 --min-routing-acc 0.85 --min-hit5 0.85
+
+      - name: Run SK-17 System Coherence & Harmony Reviewer gate
+        env:
+          ISO_AGENT_DRY_RUN: "true"
+          LANGFUSE_ENABLED: "false"
+        run: uv run python scripts/run_coherence_review.py --seed-db --skip-rag-eval --no-trace --min-score 85 --fail-on-high

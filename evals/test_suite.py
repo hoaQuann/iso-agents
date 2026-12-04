@@ -22,6 +22,7 @@ os.environ["CHAT_MODEL_TIER"] = "gemini_flash"
 os.environ["CHAT_MEMORY_MODE"] = "direct_long_term"
 os.environ["ENABLE_PROACTIVE_STAGING_REMINDERS"] = "false"
 os.environ["ISO_AGENT_DRY_RUN"] = "true"
+os.environ["LANGFUSE_ENABLED"] = "false"
 os.environ["GDRIVE_AUTH_MODE"] = "local"
 os.environ["GDRIVE_ROOT_FOLDER_ID"] = ""
 os.environ["ACCESS_PASSWORD"] = ""
@@ -1938,6 +1939,129 @@ def test_ocr_pdf_batch_retry_subdivide_fence_strip_and_sync_guard(
         monkeypatch.setenv("GDRIVE_LOCAL_MIRROR_DIR", "sample_drive_templates")
         monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
         reset_gemini_router()
+
+
+def test_telemetry_prune_langfuse_exporter_and_new_trace_hooks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng nâng cấp Telemetry:
+    - Tự dọn file `YYYY-MM-DD.jsonl` quá hạn (> 30 ngày), giữ file mới và bỏ qua file không đúng mẫu ngày.
+    - HTTP Langfuse exporter siêu nhẹ gửi đúng `POST /api/public/ingestion` + Basic Auth khi `LANGFUSE_ENABLED=true`.
+    - Các điểm trace mới (`python_tool_run`, `workflow_plan`, `workflow_execute`, `workflow_doc`, `qa_critic`, `pdf_ocr`) đều ghi JSONL chuẩn.
+    """
+    import base64
+    from datetime import date, timedelta
+    import httpx
+    from types import SimpleNamespace
+    from pypdf import PdfWriter
+
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.core.settings import get_settings
+    from src.core.telemetry import (
+        _build_langfuse_ingestion_batch,
+        _send_langfuse_batch_sync,
+        prune_old_traces,
+        read_recent_traces,
+    )
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+    from src.tools.python_tool_vault import PythonToolVault
+
+    # 1. Tự dọn trace > 30 ngày
+    tdir = tmp_path / "trace_prune"
+    tdir.mkdir(parents=True, exist_ok=True)
+    ref = date(2026, 12, 4)
+    old_f = tdir / f"{(ref - timedelta(days=45)).isoformat()}.jsonl"
+    edge_f = tdir / f"{(ref - timedelta(days=30)).isoformat()}.jsonl"
+    new_f = tdir / f"{(ref - timedelta(days=2)).isoformat()}.jsonl"
+    other_f = tdir / "notes.jsonl"
+    for p in (old_f, edge_f, new_f, other_f):
+        p.write_text('{"event":"test"}\n', encoding="utf-8")
+
+    removed = prune_old_traces(retention_days=30, trace_dir=tdir, today=ref)
+    assert removed == 1
+    assert not old_f.exists()
+    assert edge_f.exists() and new_f.exists() and other_f.exists()
+
+    # 2. HTTP Langfuse exporter (mock httpx, 0 network call)
+    captured: list[dict] = []
+
+    class _FakeResp:
+        status_code = 207
+
+    class _FakeHttpClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return None
+
+        def post(self, url: str, json: dict, headers: dict):
+            captured.append({"url": url, "json": json, "headers": headers})
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "Client", _FakeHttpClient)
+    batch = _build_langfuse_ingestion_batch("workflow_plan", {"ts": "2026-12-04T12:00:00", "event": "workflow_plan", "task_id": "ISO-LF1", "doc_count": 5})
+    assert batch["batch"][0]["type"] == "trace-create"
+    assert batch["batch"][0]["body"]["sessionId"] == "ISO-LF1"
+    ok_lf = _send_langfuse_batch_sync(
+        host="https://langfuse.example.com/",
+        public_key="pk-lf-test",
+        secret_key="sk-lf-test",
+        batch_payload=batch,
+    )
+    assert ok_lf is True
+    assert len(captured) == 1
+    assert captured[0]["url"] == "https://langfuse.example.com/api/public/ingestion"
+    exp_auth = "Basic " + base64.b64encode(b"pk-lf-test:sk-lf-test").decode("ascii")
+    assert captured[0]["headers"]["Authorization"] == exp_auth
+
+    # 3. Các điểm trace mới ghi JSONL đầy đủ (vào OUTPUT_DIR tạm của pytest)
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "trace_hooks.db")
+    vault = PythonToolVault(adapter=db)
+    r_run = vault.run_tool("calc_5s_audit_score", {"scores": {"S1": 18, "S2": 18, "S3": 16, "S4": 15, "S5": 15}})
+    assert r_run["ok"] is True
+
+    store = PersistentWebMemoryStore(adapter=db)
+    orch = ISOAgentOrchestrator(web_store=store)
+    p_res = orch.create_plan_hitl1(_sample_complex_profile(), session_id="SES-TRC")
+    first_code = p_res["master_plan"].documents[0].doc_code
+    orch.execute_single_document(p_res["task_id"], first_code)
+    orch.approve_and_execute(p_res["task_id"])
+
+    # pdf_ocr trace
+    pdf_p = tmp_path / "trc_1p.pdf"
+    w = PdfWriter()
+    w.add_blank_page(width=595, height=842)
+    with pdf_p.open("wb") as fh:
+        w.write(fh)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeTraceOcrKey1234567890123")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    reset_gemini_router()
+    try:
+        r_ocr = GeminiRouter()
+        r_ocr._client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=lambda **kw: SimpleNamespace(
+                    text="## Điều 4\nNội dung OCR trace.",
+                    candidates=[SimpleNamespace(finish_reason="STOP")],
+                    usage_metadata=None,
+                )
+            )
+        )
+        r_ocr.ocr_pdf_to_markdown(pdf_p, retry_base_delay_seconds=0.0)
+    finally:
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        reset_gemini_router()
+
+    get_settings.cache_clear()
+    events = {e.get("event") for e in read_recent_traces(limit=60)}
+    assert {"python_tool_run", "workflow_plan", "workflow_doc", "workflow_execute", "qa_critic", "pdf_ocr"} <= events
 
 
 def test_agent9_sk14_modality_detection_and_hybrid_ollama_to_gemini_routing(

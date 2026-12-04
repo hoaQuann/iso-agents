@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -24,6 +25,7 @@ from src.agents.sub_agent_runner import (
 )
 from src.core.llm_router import get_gemini_router, token_budget_scope
 from src.core.state import CompanyProfile, HandoffMessage, ISOAgentGraphState, MasterDocumentPlan
+from src.core.telemetry import record_trace_event
 from src.knowledge.memory import ClientMemoryStore
 from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
 from src.protocols.mcp_client import DriveMCPClient
@@ -179,6 +181,7 @@ class ISOAgentOrchestrator:
         hitl_1_feedback: str = "",
     ) -> dict[str, Any]:
         """Pha 1 (Intake -> Boss -> HITL #1) kèm lưu bền vững vào PersistentWebMemoryStore."""
+        t0 = time.perf_counter()
         tid = task_id or f"ISO-{uuid4().hex[:8].upper()}"
         sid = session_id or f"SES-{tid}"
         self.store.ensure_session(sid, title=profile.company_full_name[:55])
@@ -212,6 +215,20 @@ class ISOAgentOrchestrator:
                 ),
                 metadata={"event": "hitl_1_plan", "task_id": tid},
             )
+        record_trace_event(
+            "workflow_plan",
+            payload={
+                "task_id": tid,
+                "session_id": sid,
+                "status": str(result.get("status", "")),
+                "is_integrated_ims": bool(plan.is_integrated_ims) if plan is not None else False,
+                "doc_count": len(plan.documents) if plan is not None else 0,
+                "deduplicated_count": len(plan.deduplicated_items) if plan is not None else 0,
+                "sub_tasks_count": len(result.get("sub_tasks") or []),
+                "validation_errors_count": len(result.get("validation_errors") or []),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            },
+        )
         return result
 
     def _resolve_task_state(self, task_id: str, updated_state: dict[str, Any] | None = None) -> tuple[str, dict[str, Any]]:
@@ -236,6 +253,7 @@ class ISOAgentOrchestrator:
         updated_state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Pha 2 (Batch): Phê duyệt HITL #1 -> Sản xuất toàn bộ hồ sơ -> Lưu file .docx bền vững vào DB."""
+        t0 = time.perf_counter()
         sid, base = self._resolve_task_state(task_id, updated_state=updated_state)
         base["hitl_1_approved"] = True
         config = {"configurable": {"thread_id": f"{task_id}-exec"}}
@@ -257,12 +275,26 @@ class ISOAgentOrchestrator:
             ),
             metadata={"event": "hitl_2_complete", "task_id": task_id},
         )
+        record_trace_event(
+            "workflow_execute",
+            payload={
+                "task_id": task_id,
+                "session_id": sid,
+                "status": str(result.get("status", "")),
+                "rendered_count": len(result.get("rendered_files") or {}),
+                "qa_passed_all": bool(result.get("qa_passed_all", False)),
+                "retry_count": int(result.get("retry_count", 0)),
+                "staged_skill_patch_id": str(result.get("staged_skill_patch_id") or ""),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            },
+        )
         return result
 
     def execute_single_document(self, task_id: str, doc_code: str) -> dict[str, Any]:
         """Chạy riêng lẻ 1 mã tài liệu (Drive/RAG -> Specialist -> Formatter TCVN 6909 -> QA 3 tầng -> Lưu DB).
         Thiết kế chuyên biệt để Web UI gọi từng tài liệu trên Vercel Free Plan không bao giờ bị Timeout!
         """
+        t0 = time.perf_counter()
         sid, base = self._resolve_task_state(task_id)
         plan: MasterDocumentPlan = base["master_plan"]
         target_doc = next((d for d in plan.documents if d.doc_code == doc_code), None)
@@ -334,6 +366,19 @@ class ISOAgentOrchestrator:
         self.store.save_workflow_state(sid, base)
 
         qa_rep = sub_state["qa_reports"][doc_code]
+        record_trace_event(
+            "workflow_doc",
+            payload={
+                "task_id": task_id,
+                "session_id": sid,
+                "doc_code": doc_code,
+                "qa_passed": bool(qa_rep.passed),
+                "issues_count": len(qa_rep.issues),
+                "completed_count": len(done_codes),
+                "total_count": len(all_codes),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            },
+        )
         return {
             "task_id": task_id,
             "session_id": sid,

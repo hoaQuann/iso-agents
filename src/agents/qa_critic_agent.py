@@ -13,6 +13,7 @@ from src.core.llm_router import GeminiRouter, get_gemini_router
 from src.core.settings import get_settings, load_yaml_config
 from src.core.skill_loader import get_skill_registry
 from src.core.state import CompanyProfile, HandoffMessage, ISOAgentGraphState, QAIssue, QAReport
+from src.core.telemetry import record_trace_event
 from src.formatting.tcvn6909_docx_engine import audit_docx_xml_compliance
 from src.formatting.visual_preview import render_docx_preview_images
 
@@ -259,6 +260,27 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
         )
         if all_passed
         else f"Phát hiện {len(all_error_messages)} lỗi cần xử lý (vòng {next_retry}/{max_retries})."
+    )
+
+    sem_warnings = sum(
+        1
+        for rep in qa_reports.values()
+        for iss in rep.issues
+        if iss.layer == "semantic_compliance"
+    )
+    record_trace_event(
+        "qa_critic",
+        payload={
+            "task_id": task_id,
+            "session_id": str(state.get("session_id") or ""),
+            "doc_count": len(qa_reports),
+            "qa_passed_all": all_passed,
+            "hard_errors_count": len(all_error_messages),
+            "semantic_issues_count": sem_warnings,
+            "retry_count": next_retry,
+            "will_retry": will_retry,
+            "staged_skill_patch_id": staged_skill_patch["candidate_id"] if staged_skill_patch else "",
+        },
     )
 
     return {

@@ -115,8 +115,9 @@ class PlatformSettings(BaseSettings):
     postgres_dsn: str = Field(default="", alias="POSTGRES_DSN")
     qdrant_url: str = Field(default="", alias="QDRANT_URL")
 
-    # Observability & JSONL Tracing siêu nhẹ (outputs/traces/YYYY-MM-DD.jsonl)
+    # Observability & JSONL Tracing siêu nhẹ (outputs/traces/YYYY-MM-DD.jsonl) + tùy chọn HTTP Langfuse
     enable_trace_log: bool = Field(default=True, alias="ENABLE_TRACE_LOG")
+    trace_retention_days: int = Field(default=30, alias="TRACE_RETENTION_DAYS")
     langfuse_enabled: bool = Field(default=False, alias="LANGFUSE_ENABLED")
     langfuse_public_key: str = Field(default="", alias="LANGFUSE_PUBLIC_KEY")
     langfuse_secret_key: str = Field(default="", alias="LANGFUSE_SECRET_KEY")

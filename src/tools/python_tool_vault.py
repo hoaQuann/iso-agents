@@ -20,10 +20,12 @@ from datetime import datetime
 import hashlib
 import json
 import re
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
 
+from src.core.telemetry import record_trace_event
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.tools.sandbox_executor import run_sandboxed_analysis, validate_code_ast_safety
@@ -637,6 +639,7 @@ class PythonToolVault:
         timeout_seconds: float = 8.0,
     ) -> dict[str, Any]:
         """Thực thi 1 tool `verified` trong Sandbox, tự cập nhật telemetry & tự cách ly nếu lỗi >= 3 lần liên tiếp."""
+        t0 = time.perf_counter()
         rec = self.get_tool(tool_name)
         if rec is None:
             return {"ok": False, "error": f"Không tìm thấy Python tool '{tool_name}' trong kho."}
@@ -669,6 +672,18 @@ class PythonToolVault:
                 """,
                 (now, rec["tool_name"]),
             )
+            record_trace_event(
+                "python_tool_run",
+                payload={
+                    "tool_name": rec["tool_name"],
+                    "version": rec["version"],
+                    "ok": True,
+                    "mode": mode,
+                    "dependencies": list(peer_codes.keys()),
+                    "quarantined_now": False,
+                    "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                },
+            )
             return {
                 "ok": True,
                 "tool_name": rec["tool_name"],
@@ -692,6 +707,20 @@ class PythonToolVault:
             WHERE tool_name = ?
             """,
             (new_consec, new_status, err_msg[:380], now, rec["tool_name"]),
+        )
+        record_trace_event(
+            "python_tool_run",
+            payload={
+                "tool_name": rec["tool_name"],
+                "version": rec["version"],
+                "ok": False,
+                "mode": mode,
+                "dependencies": list(peer_codes.keys()),
+                "status": new_status,
+                "quarantined_now": new_status == "quarantined",
+                "error": err_msg[:160],
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            },
         )
         return {
             "ok": False,

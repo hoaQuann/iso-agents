@@ -849,6 +849,7 @@ class GeminiRouter:
         if self.is_dry_run:
             return "", ""
 
+        t_ocr_start = time.perf_counter()
         path = Path(pdf_path)
         if not path.exists():
             return "", ""
@@ -914,6 +915,16 @@ class GeminiRouter:
                     "subdivided_count": 0,
                     "models_used": [vision_model],
                 }
+                from src.core.telemetry import record_trace_event
+
+                record_trace_event(
+                    "pdf_ocr",
+                    payload={
+                        **self.last_ocr_report,
+                        "engine": "ollama_vision_pdf_ocr_md",
+                        "latency_ms": round((time.perf_counter() - t_ocr_start) * 1000.0, 1),
+                    },
+                )
                 return "\n\n".join(page_mds).strip(), "ollama_vision_pdf_ocr_md"
             except Exception as exc:
                 logger.warning("Ollama Vision OCR thất bại cho '%s': %s", path.name, exc)
@@ -1130,6 +1141,23 @@ class GeminiRouter:
             "subdivided_count": subdivided_count,
             "models_used": sorted(models_used),
         }
+        from src.core.telemetry import record_trace_event
+
+        record_trace_event(
+            "pdf_ocr",
+            payload={
+                "file_name": path.name,
+                "engine": "gemini_native_pdf_ocr_md",
+                "total_pages": total_pages,
+                "covered_pages": len(covered_page_set),
+                "missing_page_ranges": missing_merged,
+                "is_complete": is_complete,
+                "coverage_ratio": self.last_ocr_report["coverage_ratio"],
+                "subdivided_count": subdivided_count,
+                "models_used": sorted(models_used),
+                "latency_ms": round((time.perf_counter() - t_ocr_start) * 1000.0, 1),
+            },
+        )
 
         if fail_on_incomplete and not is_complete:
             raise RuntimeError(
