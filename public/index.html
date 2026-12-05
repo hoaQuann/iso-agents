@@ -316,6 +316,104 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             <div id="stagingReviewStatus" class="hint-text"></div>
           </div>
 
+          <!-- CARD A2: CỔNG KIỂM DUYỆT TỰ HỌC SK-18 (LEARNING GOVERNOR) & BẢN ĐỒ MẪU 0-TOKEN -->
+          <div class="card" id="learningGovernorCard">
+            <div class="sub-box-header">
+              <div>
+                <h3>Cổng Kiểm Duyệt Tự Học (SK-18 — Learning Governor)</h3>
+                <p class="hint-text" style="margin: 2px 0 0;">Tự chạy ngầm sau <code>SK-15</code> &amp; định kỳ <strong>08:30 hằng ngày</strong>. Chặn cứng Knowledge Poisoning, Prompt Injection, Secret/PII, leo thang Frontmatter; <strong>không bao giờ tự sửa <code>skills/*.md</code></strong>.</p>
+              </div>
+              <div class="inline-checks">
+                <button type="button" id="btnRefreshGovernor" class="btn btn-secondary btn-sm">Tải lại báo cáo</button>
+                <button type="button" id="btnRunLearningGovernor" class="btn btn-primary btn-sm">Chạy kiểm duyệt SK-18 ngay</button>
+              </div>
+            </div>
+            <div class="inline-checks" style="margin-bottom: 10px;">
+              <label class="check-label"><input type="checkbox" id="govAutoReject" checked /> Tự chặn mục vi phạm / nhiễm độc (<code>auto_reject_blocked</code>)</label>
+              <label class="check-label"><input type="checkbox" id="govVaultAudit" checked /> Kiểm định hồi quy AST + Sandbox toàn bộ Python Tool Vault</label>
+            </div>
+            <div id="govKpiGrid" class="gov-kpi-grid">
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="govKpiScore">—</div><div class="gov-kpi-lbl">Điểm quản trị SK-18</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="govKpiStatus">—</div><div class="gov-kpi-lbl">Trạng thái gần nhất</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="govKpiStats">—</div><div class="gov-kpi-lbl">Rà / Khuyến nghị / Chặn</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="govKpiMaps">0</div><div class="gov-kpi-lbl">Bản đồ slot .docx (0-token)</div></div>
+            </div>
+            <p id="govSummaryBanner" class="summary-banner" style="margin-top: 10px;">Đang tải sổ kiểm toán SK-18...</p>
+            <div id="govStatusText" class="hint-text"></div>
+            <div id="govVerdictsBox" class="hidden" style="margin-top: 10px;"></div>
+
+            <div class="grid-2" style="margin-top: 10px;">
+              <details class="gov-details" open>
+                <summary>Lịch sử báo cáo kiểm toán SK-18 (<code>learning_audit_reports</code>)</summary>
+                <div id="govReportsTableWrap" style="margin-top: 8px;"></div>
+              </details>
+              <details class="gov-details">
+                <summary>Bản đồ slot <code>.docx</code> đã tự học — tái sử dụng 0-token (<code>template_slot_maps</code>)</summary>
+                <div id="govSlotMapsWrap" style="margin-top: 8px;"></div>
+              </details>
+            </div>
+          </div>
+
+          <!-- CARD A3: HỌC TỪ FILE .DOCX NGƯỜI DÙNG ĐÃ CHỈNH TAY (EDIT-DELTA LEARNER — ẨN PII) -->
+          <div class="card" id="editDeltaCard">
+            <h3>Học Từ File <code>.docx</code> Bạn Đã Chỉnh Tay (Edit-Delta Learner — Tự Ẩn PII)</h3>
+            <p class="hint-text">So sánh bản <code>.docx</code> AI xuất ra với bản bạn đã chỉnh sửa &amp; chốt để tự cập nhật <code>template_slot_maps</code> (tái dùng 0-token cho khách hàng sau) và đề xuất <code>skill_patch</code> đi qua cổng kiểm duyệt <strong>SK-18</strong>. Toàn bộ tên công ty, MST, email, SĐT đều được tự động che trước khi lưu.</p>
+            <form id="editDeltaForm">
+              <div class="grid-2">
+                <div class="field">
+                  <label>File <code>.docx</code> bạn đã chỉnh tay &amp; duyệt *</label>
+                  <input id="edApprovedFile" type="file" accept=".docx" required />
+                </div>
+                <div class="field">
+                  <label>File <code>.docx</code> AI đã xuất <em>(để trống nếu nhập Task ID + Mã tài liệu bên dưới)</em></label>
+                  <input id="edAiFile" type="file" accept=".docx" />
+                </div>
+              </div>
+              <div class="grid-3" style="margin-top: 8px;">
+                <div class="field">
+                  <label>Task ID (tự lấy bản AI từ DB)</label>
+                  <input id="edTaskId" type="text" placeholder="VD: ISO-0786B300" />
+                </div>
+                <div class="field">
+                  <label>Mã tài liệu (<code>doc_code</code>)</label>
+                  <input id="edDocCode" type="text" placeholder="VD: QD-01" />
+                </div>
+                <div class="field">
+                  <label>Skill đích đề xuất</label>
+                  <select id="edTargetSkill">
+                    <option value="SK-05" selected>SK-05 — Soạn/may đo ISO &amp; IMS</option>
+                    <option value="SK-06">SK-06 — Công cụ NSCL (5S/Lean/KPI)</option>
+                    <option value="SK-07">SK-07 — Hợp chuẩn / Hợp quy</option>
+                    <option value="SK-08">SK-08 — Đào tạo &amp; ĐGNB ISO 19011</option>
+                    <option value="SK-09">SK-09 — Trình bày Word TCVN 6909</option>
+                  </select>
+                </div>
+              </div>
+              <details class="gov-details" style="margin-top: 8px;">
+                <summary>Tùy chọn nâng cao (ẩn PII theo tên/MST &amp; gắn file mẫu gốc Drive)</summary>
+                <div class="grid-3" style="margin-top: 8px;">
+                  <div class="field">
+                    <label>File mẫu gốc Drive <code>.docx</code> (để khóa đúng SHA-256)</label>
+                    <input id="edSourceTplFile" type="file" accept=".docx" />
+                  </div>
+                  <div class="field">
+                    <label>Tên công ty cần ẩn PII</label>
+                    <input id="edCompanyName" type="text" placeholder="Tự lấy từ DB nếu có Task ID" />
+                  </div>
+                  <div class="field">
+                    <label>Mã số thuế cần ẩn PII</label>
+                    <input id="edTaxCode" type="text" placeholder="VD: 0312345678" />
+                  </div>
+                </div>
+              </details>
+              <div class="action-bar">
+                <button type="submit" id="btnSubmitEditDelta" class="btn btn-primary">Phân tích Diff &amp; Học bài học (qua SK-18)</button>
+              </div>
+              <div id="editDeltaStatus" class="hint-text"></div>
+              <div id="editDeltaResultBox" class="hidden" style="margin-top: 10px;"></div>
+            </form>
+          </div>
+
           <!-- CARD B: DÁN LINK GOOGLE DRIVE -> TỰ ĐỒNG BỘ VÀO 7 KHO RAG (3 TRỤ CỘT) -->
           <div class="card">
             <h3 id="driveSyncHeading">Đồng bộ trực tiếp thư mục Google Drive (3 Trụ cột) → 7 Kho Tri Thức RAG</h3>
@@ -386,7 +484,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
         </div>
       </section>
 
-      <!-- TAB 4: 16 SKILLS MARKDOWN & TRÍ NHỚ DÀI HẠN -->
+      <!-- TAB 4: 18 SKILLS MARKDOWN & TRÍ NHỚ DÀI HẠN -->
       <section id="tab-skills" class="tab-panel">
         <div class="builder-scroll">
           <div class="card">

@@ -818,53 +818,114 @@ def list_learned_template_slot_maps(limit: int = 100) -> dict[str, Any]:
 @app.post("/api/v1/learning/edit-delta")
 async def upload_approved_docx_edit_delta(
     approved_file: UploadFile = File(...),
-    task_id: str = Form(...),
-    doc_code: str = Form(...),
+    ai_file: UploadFile | None = File(default=None),
+    source_template_file: UploadFile | None = File(default=None),
+    task_id: str = Form(""),
+    doc_code: str = Form(""),
     target_skill_id: str = Form("SK-05"),
+    company_full_name: str = Form(""),
+    tax_code: str = Form(""),
 ) -> dict[str, Any]:
-    """Nạp file `.docx` người dùng đã chỉnh tay & chốt để rút Edit-Delta, cập nhật `template_slot_maps` và gửi SK-18 kiểm duyệt."""
+    """Nạp file `.docx` người dùng đã chỉnh tay & chốt để rút Edit-Delta, cập nhật `template_slot_maps` và gửi SK-18 kiểm duyệt.
+
+    Hỗ trợ 2 cách truyền bản AI gốc:
+    1. Upload trực tiếp `ai_file` (.docx AI xuất ra) — không bắt buộc nhớ `task_id`/`doc_code`.
+    2. Nhập `task_id` + `doc_code` — hệ thống tự lấy bản `.docx` AI đã lưu trong DB cùng `CompanyProfile`.
+    """
     import tempfile
     from src.agents.learning_governor_agent import ingest_user_approved_docx_delta
+    from src.core.state import CompanyProfile, ScopeInfo
+
+    max_mb = max(1, int(getattr(get_settings(), "max_upload_size_mb", 30) or 30))
+    max_bytes = max_mb * 1024 * 1024
 
     fname = approved_file.filename or "approved.docx"
     if not fname.lower().endswith(".docx"):
-        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ tệp .docx đã chỉnh sửa.")
-
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ tệp .docx đã chỉnh sửa (approved_file).")
     raw_bytes = await approved_file.read()
-    max_mb = max(1, int(getattr(get_settings(), "max_upload_size_mb", 30) or 30))
-    if len(raw_bytes) > max_mb * 1024 * 1024:
-        raise HTTPException(status_code=413, detail=f"Tệp vượt quá giới hạn {max_mb} MB.")
+    if len(raw_bytes) > max_bytes:
+        raise HTTPException(status_code=413, detail=f"Tệp approved_file vượt quá giới hạn {max_mb} MB.")
+
+    tid = task_id.strip()
+    dcode = doc_code.strip()
+    has_ai_upload = bool(ai_file is not None and (ai_file.filename or "").strip())
 
     mem_store = get_web_memory_store()
-    stored_ai = mem_store.get_generated_docx_bytes(task_id.strip(), doc_code.strip())
-    if stored_ai is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Không tìm thấy bản .docx AI đã xuất cho task_id='{task_id}', doc_code='{doc_code}'.",
-        )
-    ai_fname, _sub, ai_bytes = stored_ai
+    session_id = f"SES-{tid or 'EDIT-DELTA'}"
+    profile: CompanyProfile | None = None
+    src_tpl_path = ""
+    ai_fname = f"{dcode or 'ai_draft'}.docx"
+    ai_bytes = b""
 
-    loaded = mem_store.load_workflow_state_by_task(task_id.strip())
-    session_id = loaded[0] if loaded else f"SES-{task_id.strip()}"
-    st_dict = loaded[1] if loaded else {}
-    profile = st_dict.get("company_profile")
-    ast_obj = (st_dict.get("drafted_asts") or {}).get(doc_code.strip())
-    src_tpl_path = getattr(ast_obj, "source_template_local_path", "") if ast_obj is not None else ""
+    if tid:
+        loaded = mem_store.load_workflow_state_by_task(tid)
+        if loaded:
+            session_id = loaded[0]
+            st_dict = loaded[1] or {}
+            profile = st_dict.get("company_profile")
+            if dcode:
+                ast_obj = (st_dict.get("drafted_asts") or {}).get(dcode)
+                src_tpl_path = getattr(ast_obj, "source_template_local_path", "") if ast_obj is not None else ""
+
+    if has_ai_upload and ai_file is not None:
+        up_ai_name = ai_file.filename or "ai_draft.docx"
+        if not up_ai_name.lower().endswith(".docx"):
+            raise HTTPException(status_code=400, detail="Chỉ hỗ trợ tệp .docx cho bản AI gốc (ai_file).")
+        ai_bytes = await ai_file.read()
+        if len(ai_bytes) > max_bytes:
+            raise HTTPException(status_code=413, detail=f"Tệp ai_file vượt quá giới hạn {max_mb} MB.")
+        ai_fname = up_ai_name
+    elif tid and dcode:
+        stored_ai = mem_store.get_generated_docx_bytes(tid, dcode)
+        if stored_ai is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Không tìm thấy bản .docx AI đã xuất cho task_id='{tid}', doc_code='{dcode}'. Hãy tải kèm file AI gốc (.docx).",
+            )
+        ai_fname, _sub, ai_bytes = stored_ai
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Vui lòng tải kèm file .docx AI gốc (ai_file) HOẶC nhập đủ cả task_id và doc_code.",
+        )
+
+    tpl_bytes = b""
+    tpl_fname = ""
+    if source_template_file is not None and (source_template_file.filename or "").strip():
+        tpl_fname = source_template_file.filename or "template.docx"
+        if not tpl_fname.lower().endswith(".docx"):
+            raise HTTPException(status_code=400, detail="Chỉ hỗ trợ tệp .docx cho file mẫu gốc (source_template_file).")
+        tpl_bytes = await source_template_file.read()
+        if len(tpl_bytes) > max_bytes:
+            raise HTTPException(status_code=413, detail=f"Tệp source_template_file vượt quá giới hạn {max_mb} MB.")
+
+    if profile is None and (company_full_name.strip() or tax_code.strip()):
+        profile = CompanyProfile(
+            company_full_name=company_full_name.strip() if len(company_full_name.strip()) >= 2 else "Doanh nghiệp",
+            tax_code=tax_code.strip() if len(tax_code.strip()) >= 5 else "0000000000",
+            hq_address="N/A",
+            scopes=ScopeInfo(assessment_scope="N/A"),
+        )
 
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
-        ai_path = _safe_upload_target(td, ai_fname or f"{doc_code}.docx", default_name="ai_draft.docx")
+        ai_path = _safe_upload_target(td, ai_fname or "ai_draft.docx", default_name="ai_draft.docx")
         ap_path = _safe_upload_target(td, f"approved_{fname}", default_name="approved.docx")
         ai_path.write_bytes(ai_bytes)
         ap_path.write_bytes(raw_bytes)
+        effective_tpl: Path | str | None = src_tpl_path or None
+        if tpl_bytes:
+            tpl_path = _safe_upload_target(td, f"tpl_{tpl_fname}", default_name="tpl_source.docx")
+            tpl_path.write_bytes(tpl_bytes)
+            effective_tpl = tpl_path
         return ingest_user_approved_docx_delta(
             ai_docx_path=ai_path,
             approved_docx_path=ap_path,
-            source_template_path=src_tpl_path or None,
+            source_template_path=effective_tpl,
             profile=profile,
             session_id=session_id,
-            task_id=task_id.strip(),
-            doc_code=doc_code.strip(),
+            task_id=tid or "UPLOAD-DELTA",
+            doc_code=dcode or Path(ai_fname).stem[:32],
             target_skill_id=target_skill_id.strip() or "SK-05",
         )
 

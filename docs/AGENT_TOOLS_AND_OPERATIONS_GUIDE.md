@@ -266,7 +266,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | **Kiểm duyệt tự học (`SK-18`)** | `POST /api/v1/learning/governor/review` | Chạy `SK-18` rà hàng chờ học liên tục (`auto_reject_blocked`, `allow_auto_apply_low_risk=false`, `run_vault_audit`, `with_llm_brief`) |
 | | `GET /api/v1/learning/governor/reports` | Xem lịch sử báo cáo kiểm toán từ `learning_audit_reports` (`?limit=20`) |
 | | `GET /api/v1/learning/template-maps` | Liệt kê bản đồ slot `.docx` đã học trong `template_slot_maps` (`?limit=50`) |
-| | `POST /api/v1/learning/edit-delta` | Upload cặp `.docx` (AI sinh & người dùng đã duyệt) để học diff ẩn PII & gửi qua cổng `SK-18` |
+| | `POST /api/v1/learning/edit-delta` | Nạp file `.docx` bạn đã duyệt (kèm `ai_file` `.docx` trực tiếp **hoặc** `task_id`+`doc_code` từ DB, tùy chọn `source_template_file`, `company_full_name`, `tax_code`) để học diff ẩn PII & gửi qua cổng `SK-18` *(có giao diện sẵn trên Web UI Tab 3)* |
 | **Web SPA tĩnh** | `GET /`, `/styles.css`, `/app.js`, `/config.js` | Phục vụ giao diện Web App từ `public/` khi chạy local/Docker |
 
 ---

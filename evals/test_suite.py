@@ -3255,11 +3255,31 @@ def test_sk18_learning_governor_dedup_slot_cache_edit_delta_and_projects(tmp_pat
         assert "0101112222" not in dd["after_excerpt"]
         assert "Khách Một" not in dd["after_excerpt"]
 
-    # 6) REST API endpoints SK-18
+    # 6) REST API endpoints SK-18 (bao gồm upload trực tiếp cặp ai_file + approved_file cho Edit-Delta UI Tab 3)
     client = TestClient(app)
     assert client.post("/api/v1/learning/governor/review", json={"run_vault_audit": False}).status_code == 200
     assert client.get("/api/v1/learning/governor/reports?limit=5").status_code == 200
     assert client.get("/api/v1/learning/template-maps?limit=10").status_code == 200
+    assert (
+        client.post(
+            "/api/v1/learning/edit-delta",
+            files={"approved_file": ("approved.docx", ap_p.read_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+        ).status_code
+        == 400
+    )
+    up_ed = client.post(
+        "/api/v1/learning/edit-delta",
+        files={
+            "approved_file": ("approved.docx", ap_p.read_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            "ai_file": ("ai.docx", ai_p.read_bytes(), "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        },
+        data={"doc_code": "QD-01", "company_full_name": "Công ty TNHH Khách Một", "tax_code": "0101112222"},
+    )
+    assert up_ed.status_code == 200
+    up_json = up_ed.json()
+    assert up_json["ok"] is True and up_json["delta"]["changed_slots_count"] == 2
+    for dd in up_json["delta"]["deltas"]:
+        assert "Khách Một" not in dd["after_excerpt"] and "0101112222" not in dd["after_excerpt"]
 
 
 def test_sk18_auto_hooks_scheduler_and_qa_post_reflect(

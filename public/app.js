@@ -666,7 +666,271 @@ async function loadKnowledgeTab() {
     chips.appendChild(btn);
   }
 
-  await loadStagingDigest();
+  await Promise.all([loadStagingDigest(), loadLearningGovernorHub()]);
+}
+
+function _govStatusBadge(status) {
+  const s = String(status || "").toLowerCase();
+  if (s === "healthy") return '<span class="pill pill-ok">HEALTHY</span>';
+  if (s === "blocked_poisoning") return '<span class="pill pill-danger">ĐÃ CHẶN POISONING</span>';
+  if (s === "action_required") return '<span class="pill pill-warn">CẦN DUYỆT</span>';
+  return `<span class="pill pill-info">${escapeHtml(status || "—")}</span>`;
+}
+
+function _govVerdictBadge(verdict) {
+  const v = String(verdict || "").toLowerCase();
+  if (v === "reject_auto") return '<span class="pill pill-danger">reject_auto</span>';
+  if (v === "approve_recommended") return '<span class="pill pill-ok">approve_recommended</span>';
+  if (v === "auto_approved") return '<span class="pill pill-info">auto_approved</span>';
+  return `<span class="pill pill-warn">${escapeHtml(verdict || "defer")}</span>`;
+}
+
+function renderGovernorVerdicts(report) {
+  const box = document.getElementById("govVerdictsBox");
+  if (!box || !report) return;
+  const verdicts = report.candidate_verdicts || [];
+  const pyAudit = report.python_audit || {};
+  const ragH = report.rag_health || {};
+  const recs = report.recommendations_vi || [];
+  const metaBits = [
+    `Phiên: <code>${escapeHtml(report.report_id || "—")}</code>`,
+    `Nguồn: <code>${escapeHtml(report.trigger_source || "—")}</code>`,
+    pyAudit.details_vi ? `Vault: ${escapeHtml(pyAudit.details_vi)}` : "",
+    typeof ragH.total_chunks === "number"
+      ? `RAG: ${ragH.total_chunks} chunks (FTS5=${ragH.fts5_synced ? "OK" : "LỆCH"}, hash=${((ragH.hash_fallback_ratio || 0) * 100).toFixed(1)}%)`
+      : "",
+  ].filter(Boolean).join(" &bull; ");
+
+  const rowsHtml = verdicts.length
+    ? verdicts.map((v) => {
+        const viols = (v.violation_codes || []).length
+          ? `<div style="margin-top:2px;"><span class="pill pill-danger">${escapeHtml(v.violation_codes.join(", "))}</span></div>`
+          : "";
+        const reasons = (v.reasons_vi || []).slice(0, 2).map((r) => escapeHtml(r)).join(" • ");
+        return `<tr>
+          <td><code>${escapeHtml(v.candidate_id)}</code><br/><span class="hint-text">${escapeHtml(v.entry_type)} → ${escapeHtml(v.target_id || "")}</span></td>
+          <td>${_govVerdictBadge(v.verdict)}<br/><span class="hint-text">action=${escapeHtml(v.executed_action || "none")} • ×${escapeHtml(v.occurrence_count || 1)}</span></td>
+          <td>${Math.round(Number(v.confidence_score || 0) * 100)}%</td>
+          <td>${reasons || "—"}${viols}</td>
+        </tr>`;
+      }).join("")
+    : '<tr><td colspan="4" class="hint-text">Không có ứng viên pending nào trong phiên kiểm duyệt này.</td></tr>';
+
+  const recsHtml = recs.length
+    ? `<ul class="clean-list" style="margin-top:6px;">${recs.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>`
+    : "";
+
+  box.innerHTML = `
+    <div class="sub-box">
+      <div class="sub-box-title">Chi tiết kiểm duyệt SK-18 (${escapeHtml(report.report_id || "")})</div>
+      <div class="hint-text" style="margin-bottom:6px;">${metaBits}</div>
+      <table class="data-table">
+        <thead><tr><th>Ứng viên</th><th>Phán quyết SK-18</th><th>Tin cậy</th><th>Lý do / Mã vi phạm</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+      ${recsHtml}
+    </div>`;
+  box.classList.remove("hidden");
+}
+
+async function viewGovernorReportDetail(reportId) {
+  const statusEl = document.getElementById("govStatusText");
+  try {
+    if (statusEl) statusEl.textContent = `Đang tải chi tiết báo cáo ${reportId}...`;
+    const res = await api(`/api/v1/learning/governor/reports?report_id=${encodeURIComponent(reportId)}`);
+    if (res && res.report) {
+      renderGovernorVerdicts(res.report);
+      const banner = document.getElementById("govSummaryBanner");
+      if (banner && res.report.handoff_summary_vi) {
+        banner.textContent = res.report.handoff_summary_vi;
+      }
+    }
+    if (statusEl) statusEl.textContent = "";
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Lỗi tải báo cáo ${reportId}: ${err.message}`;
+  }
+}
+
+async function loadLearningGovernorHub() {
+  const scoreEl = document.getElementById("govKpiScore");
+  const stEl = document.getElementById("govKpiStatus");
+  const statsEl = document.getElementById("govKpiStats");
+  const mapsEl = document.getElementById("govKpiMaps");
+  const bannerEl = document.getElementById("govSummaryBanner");
+  const repWrap = document.getElementById("govReportsTableWrap");
+  const mapWrap = document.getElementById("govSlotMapsWrap");
+  if (!scoreEl || !repWrap || !mapWrap) return;
+
+  try {
+    const [repRes, mapRes] = await Promise.all([
+      api("/api/v1/learning/governor/reports?limit=10"),
+      api("/api/v1/learning/template-maps?limit=30"),
+    ]);
+    const reports = repRes.reports || [];
+    const maps = mapRes.template_maps || [];
+    mapsEl.textContent = String(maps.length);
+
+    if (reports.length) {
+      const latest = reports[0];
+      scoreEl.textContent = `${latest.governance_score}/100`;
+      stEl.innerHTML = _govStatusBadge(latest.status);
+      statsEl.textContent = `${latest.reviewed_count} / ${latest.recommended_count} / ${latest.rejected_count}`;
+      bannerEl.textContent =
+        latest.handoff_summary_vi ||
+        `Phiên ${latest.report_id} (${latest.trigger_source}, ${latest.created_at}): ${latest.governance_score}/100.`;
+
+      repWrap.innerHTML = `
+        <table class="data-table">
+          <thead><tr><th>Mã / Thời gian</th><th>Nguồn</th><th>Điểm</th><th>Rà / KN / Chặn</th><th></th></tr></thead>
+          <tbody>
+            ${reports.map((r) => `
+              <tr>
+                <td><code>${escapeHtml(r.report_id)}</code><br/><span class="hint-text">${escapeHtml(String(r.created_at || "").replace("T", " "))}</span></td>
+                <td><code>${escapeHtml(r.trigger_source)}</code></td>
+                <td><strong>${escapeHtml(r.governance_score)}</strong> ${_govStatusBadge(r.status)}</td>
+                <td>${r.reviewed_count} / ${r.recommended_count} / ${r.rejected_count}</td>
+                <td><button type="button" class="btn btn-secondary btn-sm btn-gov-detail" data-rid="${escapeHtml(r.report_id)}">Xem</button></td>
+              </tr>`).join("")}
+          </tbody>
+        </table>`;
+      repWrap.querySelectorAll(".btn-gov-detail").forEach((b) => {
+        b.onclick = () => viewGovernorReportDetail(b.dataset.rid);
+      });
+    } else {
+      scoreEl.textContent = "—";
+      stEl.innerHTML = '<span class="pill pill-info">CHƯA CHẠY</span>';
+      statsEl.textContent = "0 / 0 / 0";
+      bannerEl.textContent = "Chưa có báo cáo SK-18 nào. Bấm «Chạy kiểm duyệt SK-18 ngay» hoặc chờ cron 08:30 hằng ngày.";
+      repWrap.innerHTML = '<p class="hint-text">Chưa có lịch sử kiểm toán.</p>';
+    }
+
+    if (maps.length) {
+      mapWrap.innerHTML = `
+        <table class="data-table">
+          <thead><tr><th>File mẫu <code>.docx</code></th><th>Slots</th><th>Tái dùng</th><th>Nguồn</th></tr></thead>
+          <tbody>
+            ${maps.map((m) => `
+              <tr>
+                <td title="${escapeHtml(m.template_sha256)}">${escapeHtml(m.template_name)}<br/><span class="hint-text">${escapeHtml((m.roles || []).join(", ") || "—")}</span></td>
+                <td>${m.mapped_slots}/${m.total_slots}</td>
+                <td><strong>${m.hit_count}×</strong></td>
+                <td><code>${escapeHtml(m.verified_by)}</code></td>
+              </tr>`).join("")}
+          </tbody>
+        </table>`;
+    } else {
+      mapWrap.innerHTML = '<p class="hint-text">Chưa có bản đồ slot nào. Sẽ tự học sau khi bạn xuất file <code>.docx</code> ở chế độ Clone (Tab 2) hoặc nạp Edit-Delta bên dưới.</p>';
+    }
+  } catch (err) {
+    bannerEl.textContent = `Không tải được dữ liệu SK-18: ${err.message}`;
+  }
+}
+
+async function runLearningGovernorNow() {
+  const btn = document.getElementById("btnRunLearningGovernor");
+  const statusEl = document.getElementById("govStatusText");
+  const autoReject = Boolean(document.getElementById("govAutoReject")?.checked);
+  const vaultAudit = Boolean(document.getElementById("govVaultAudit")?.checked);
+
+  btn.disabled = true;
+  statusEl.textContent = "Đang chạy Agent 13 (SK-18 Learning Governor)...";
+  try {
+    const rep = await api("/api/v1/learning/governor/review", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        trigger_source: "web_tab3",
+        auto_reject_blocked: autoReject,
+        allow_auto_apply_low_risk: false,
+        run_vault_audit: vaultAudit,
+      }),
+    });
+    renderGovernorVerdicts(rep);
+    statusEl.textContent = `Hoàn tất phiên ${rep.report_id}: điểm ${rep.governance_score}/100 | rà ${rep.reviewed_count} | tự chặn ${rep.rejected_count} (poisoning: ${rep.poisoning_blocked_count}) | khuyến nghị duyệt ${rep.recommended_count}.`;
+    await Promise.all([loadStagingDigest(), loadLearningGovernorHub()]);
+  } catch (err) {
+    statusEl.textContent = `Lỗi chạy SK-18: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function submitEditDeltaForm(e) {
+  e.preventDefault();
+  const approvedInput = document.getElementById("edApprovedFile");
+  const aiInput = document.getElementById("edAiFile");
+  const tplInput = document.getElementById("edSourceTplFile");
+  const taskId = (document.getElementById("edTaskId")?.value || "").trim();
+  const docCode = (document.getElementById("edDocCode")?.value || "").trim();
+  const targetSkill = document.getElementById("edTargetSkill")?.value || "SK-05";
+  const companyName = (document.getElementById("edCompanyName")?.value || "").trim();
+  const taxCode = (document.getElementById("edTaxCode")?.value || "").trim();
+  const statusEl = document.getElementById("editDeltaStatus");
+  const resBox = document.getElementById("editDeltaResultBox");
+  const btn = document.getElementById("btnSubmitEditDelta");
+
+  const approvedFile = approvedInput?.files?.[0];
+  const aiFile = aiInput?.files?.[0];
+  if (!approvedFile) {
+    statusEl.textContent = "Vui lòng chọn file .docx bạn đã chỉnh tay & duyệt.";
+    return;
+  }
+  if (!aiFile && !(taskId && docCode)) {
+    statusEl.textContent = "Vui lòng chọn kèm file .docx AI đã xuất HOẶC nhập đủ cả Task ID và Mã tài liệu.";
+    return;
+  }
+
+  const fd = new FormData();
+  fd.append("approved_file", approvedFile);
+  if (aiFile) fd.append("ai_file", aiFile);
+  if (tplInput?.files?.[0]) fd.append("source_template_file", tplInput.files[0]);
+  fd.append("task_id", taskId);
+  fd.append("doc_code", docCode);
+  fd.append("target_skill_id", targetSkill);
+  if (companyName) fd.append("company_full_name", companyName);
+  if (taxCode) fd.append("tax_code", taxCode);
+
+  btn.disabled = true;
+  statusEl.textContent = "Đang so sánh diff .docx, ẩn PII và kiểm duyệt qua SK-18...";
+  resBox.classList.add("hidden");
+  try {
+    const res = await api("/api/v1/learning/edit-delta", { method: "POST", body: fd });
+    const delta = res.delta || {};
+    const diffs = delta.deltas || [];
+    const stagedIds = res.staged_candidate_ids || [];
+    const blocked = res.blocked_patches || [];
+    const smap = res.saved_template_map || {};
+
+    statusEl.textContent = `Hoàn tất Edit-Delta: phát hiện ${delta.changed_slots_count || 0} slot thay đổi | đã lưu ${smap.mapped_slots || 0} slot vào template_slot_maps | đẩy ${stagedIds.length} đề xuất vào hàng chờ | SK-18 chặn ${blocked.length}.`;
+
+    const diffRows = diffs.slice(0, 20).map((d) => `
+      <tr>
+        <td><code>${escapeHtml(d.slot_id)}</code><br/><span class="hint-text">${escapeHtml(d.change_type || d.inferred_role || "")}</span></td>
+        <td class="diff-excerpt">${escapeHtml(d.before_excerpt || "")}</td>
+        <td class="diff-excerpt">${escapeHtml(d.after_excerpt || "")}</td>
+      </tr>`).join("");
+
+    const badges = [
+      smap.template_name ? `<span class="pill pill-ok">Đã cập nhật slot map: ${escapeHtml(smap.template_name)} (${smap.mapped_slots}/${smap.total_slots} slots)</span>` : "",
+      stagedIds.length ? `<span class="pill pill-info">Đề xuất chờ duyệt Tab 3: ${escapeHtml(stagedIds.join(", "))}</span>` : "",
+      blocked.length ? `<span class="pill pill-danger">SK-18 đã chặn ${blocked.length} mục vi phạm chính sách</span>` : "",
+    ].filter(Boolean).join(" ");
+
+    resBox.innerHTML = `
+      <div class="sub-box">
+        <div class="sub-box-title">Kết quả Edit-Delta (đã tự động ẩn PII)</div>
+        ${badges ? `<div style="margin-bottom:8px; display:flex; flex-wrap:wrap; gap:6px;">${badges}</div>` : ""}
+        ${diffRows
+          ? `<table class="data-table"><thead><tr><th>Slot</th><th>Trước (AI xuất — ẩn PII)</th><th>Sau (Bạn duyệt — ẩn PII)</th></tr></thead><tbody>${diffRows}</tbody></table>`
+          : '<p class="hint-text">Hai tệp không có chênh lệch nội dung text đáng kể.</p>'}
+      </div>`;
+    resBox.classList.remove("hidden");
+    await Promise.all([loadStagingDigest(), loadLearningGovernorHub()]);
+  } catch (err) {
+    statusEl.textContent = `Lỗi Edit-Delta: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 async function loadStagingDigest() {
@@ -918,6 +1182,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnRefreshDrive").onclick = loadKnowledgeTab;
   document.getElementById("btnSyncDriveToRag").onclick = runSyncDriveToRag;
   document.getElementById("btnRefreshStaging").onclick = loadStagingDigest;
+  document.getElementById("btnRefreshGovernor").onclick = loadLearningGovernorHub;
+  document.getElementById("btnRunLearningGovernor").onclick = runLearningGovernorNow;
+  document.getElementById("editDeltaForm").onsubmit = submitEditDeltaForm;
   document.getElementById("btnSubmitStagingReview").onclick = submitStagingDecisions;
   document.getElementById("btnApproveAllStaging").onclick = () => {
     document.querySelectorAll("#stagingReviewList .stg-decision").forEach((s) => {

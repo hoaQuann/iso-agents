@@ -468,8 +468,16 @@ body {
 .divider { border: none; border-top: 1px solid var(--border); margin: 16px 0; }
 .hidden { display: none !important; }
 
+.gov-kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.gov-kpi-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: #f8fafc; }
+.gov-kpi-val { font-size: 18px; font-weight: 700; color: var(--primary); line-height: 1.25; }
+.gov-kpi-lbl { font-size: 11px; color: var(--muted); margin-top: 3px; }
+.gov-details { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; background: #f8fafc; font-size: 12.5px; }
+.gov-details > summary { cursor: pointer; font-weight: 600; color: var(--primary); }
+.diff-excerpt { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; }
+
 @media (max-width: 900px) {
   .app-shell { grid-template-columns: 1fr; }
   .sidebar { display: none; }
-  .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  .grid-2, .grid-3, .gov-kpi-grid { grid-template-columns: 1fr; }
 }
