@@ -326,7 +326,7 @@ def sync_drive_folder_to_rag(
     override_bucket: str | None = None,
     sync_scope: str = "auto",
     force_resync: bool = False,
-    max_depth: int = 5,
+    max_depth: int = 10,
     db: DualDatabaseAdapter | None = None,
     router: GeminiRouter | None = None,
 ) -> dict[str, Any]:
@@ -472,8 +472,39 @@ def sync_drive_folder_to_rag(
                 extra_meta["legal_domain"] = conv_res.get("legal_domain") or "general"
                 extra_meta["effective_status"] = "in_force"
 
+            ocr_is_complete = bool(conv_res.get("ocr_is_complete", True))
+            ocr_missing_pages = list(conv_res.get("ocr_missing_pages") or [])
+            md_doc_text = str(conv_res["markdown_document"])
+            if conv_res.get("used_gemini_ocr") and not ocr_is_complete:
+                prev_row = adapter.fetchone(
+                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(content)), 0) FROM rag_chunks WHERE bucket = ? AND source_file = ?",
+                    (target_bucket, rel_path),
+                )
+                prev_cnt = int(prev_row[0] or 0) if prev_row else 0
+                prev_chars = int(prev_row[1] or 0) if prev_row else 0
+                if prev_cnt > 0 and len(md_doc_text) < int(prev_chars * 0.90):
+                    skipped_files.append(
+                        {
+                            "file": rel_path,
+                            "asset_role": asset_role,
+                            "bucket": target_bucket,
+                            "reason": (
+                                f"Giữ nguyên {prev_cnt} chunks cũ (đầy đủ hơn): OCR mới thiếu trang "
+                                f"({', '.join(ocr_missing_pages[:8])}) chỉ thu được {len(md_doc_text):,} < {prev_chars:,} ký tự."
+                            ),
+                        }
+                    )
+                    logger.warning(
+                        "Drive sync '%s': bỏ qua ghi đè OCR thiếu trang (%d chars < %d chars cũ / %d chunks).",
+                        rel_path,
+                        len(md_doc_text),
+                        prev_chars,
+                        prev_cnt,
+                    )
+                    continue
+
             added = ingest_text_to_bucket(
-                raw_text=str(conv_res["markdown_document"]),
+                raw_text=md_doc_text,
                 source_name=rel_path,
                 bucket_id=target_bucket,
                 extra_metadata=extra_meta,
@@ -481,8 +512,6 @@ def sync_drive_folder_to_rag(
                 router=llm_router,
             )
 
-            ocr_is_complete = bool(conv_res.get("ocr_is_complete", True))
-            ocr_missing_pages = list(conv_res.get("ocr_missing_pages") or [])
             ocr_warning = ""
             if conv_res.get("used_gemini_ocr") and not ocr_is_complete:
                 # KHÔNG chốt `drive_sync_registry` khi OCR thiếu trang để lần đồng bộ kế tiếp tự động thử lại!

@@ -2,14 +2,21 @@
 
 const MGMT_OPTIONS = [
   "ISO 9001:2015",
+  "ISO 9001:2026",
   "ISO 14001:2015",
+  "ISO 14001:2026",
   "ISO 45001:2018",
   "ISO 22000:2018",
   "HACCP (TCVN 5603:2023)",
+  "ISO 13485:2017",
   "ISO/IEC 17025:2017",
   "ISO/IEC 27001:2022",
   "ISO 50001:2018",
+  "SA 8000:2026",
+  "VietGAP (TCVN 11892-1:2026)",
 ];
+
+const DEFAULT_MGMT_CHECKED = new Set(["ISO 9001:2015", "ISO 14001:2015"]);
 
 const PROD_TOOL_OPTIONS = ["5S", "Kaizen", "Lean", "KPI", "MFCA", "TPM", "Six Sigma", "7 QC Tools"];
 
@@ -90,7 +97,7 @@ function escapeHtml(text) {
 function initCheckGrids() {
   const mgmtWrap = document.getElementById("mgmtSystemsGroup");
   mgmtWrap.innerHTML = MGMT_OPTIONS.map(
-    (s, i) => `<label class="check-label"><input type="checkbox" name="mgmt_sys" value="${s}" ${i < 2 ? "checked" : ""} /> ${s}</label>`
+    (s) => `<label class="check-label"><input type="checkbox" name="mgmt_sys" value="${s}" ${DEFAULT_MGMT_CHECKED.has(s) ? "checked" : ""} /> ${s}</label>`
   ).join("");
 
   const prodWrap = document.getElementById("prodToolsGroup");
@@ -379,7 +386,15 @@ async function sendChatMessage(e) {
  * ============================================================================ */
 
 function collectProfileFromForm() {
-  const mgmt = Array.from(document.querySelectorAll('input[name="mgmt_sys"]:checked')).map((el) => el.value);
+  const mgmtChecked = Array.from(document.querySelectorAll('input[name="mgmt_sys"]:checked')).map((el) => el.value);
+  const mgmtCustomEl = document.getElementById("fMgmtCustom");
+  const mgmtCustom = mgmtCustomEl
+    ? mgmtCustomEl.value
+        .split(/[,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  const mgmt = Array.from(new Set([...mgmtChecked, ...mgmtCustom]));
   const tools = Array.from(document.querySelectorAll('input[name="prod_tool"]:checked')).map((el) => el.value);
 
   const conformities = [];
@@ -443,6 +458,8 @@ function collectProfileFromForm() {
     productivity_tools: tools,
     conformity_standards: conformities,
     integration_preference: document.getElementById("fIntegrationPref").value,
+    template_mode: (document.getElementById("fTemplateMode") && document.getElementById("fTemplateMode").value) || "hls_scratch",
+    template_folder_override: ((document.getElementById("fTemplateFolder") && document.getElementById("fTemplateFolder").value) || "").trim(),
     deliverable_modes: modes,
     employee_count: parseInt(document.getElementById("fEmpCount").value || "1", 10),
     department_count: parseInt(document.getElementById("fDeptCount").value || "1", 10),
@@ -472,17 +489,32 @@ function renderHitlPlan(taskId, plan, generatedDocs = []) {
       const statusCell = done
         ? `<a class="btn btn-success btn-sm" href="${apiUrl(`/api/v1/download/${taskId}/doc/${encodeURIComponent(d.doc_code)}`)}">Tải .docx (${done.qa_passed ? "QA Đạt" : "Cảnh báo"})</a>`
         : `<span class="pill pill-info" id="doc-status-${escapeHtml(d.doc_code)}">Chờ phê duyệt</span>`;
+      const tplHint = d.selected_template_path
+        ? `<div class="hint-text" style="margin-top:2px;font-size:11px;opacity:0.85;">Mẫu Drive: <code>${escapeHtml(d.selected_template_path)}</code></div>`
+        : "";
+      const actionBadge = d.action === "CLONE_TEMPLATE" ? "CLONE MẪU GỐC" : d.action;
       return `
         <tr>
+          <td style="text-align:center;"><input type="checkbox" class="plan-doc-check" value="${escapeHtml(d.doc_code)}" checked /></td>
           <td><strong>${escapeHtml(d.doc_code)}</strong></td>
-          <td>${escapeHtml(d.doc_title)}</td>
-          <td><span class="pill pill-info">${escapeHtml(d.action)}</span></td>
+          <td>${escapeHtml(d.doc_title)}${tplHint}</td>
+          <td><span class="pill pill-info">${escapeHtml(actionBadge)}</span></td>
           <td>${escapeHtml(d.owner_specialist)}</td>
           <td>${escapeHtml((d.rag_buckets || []).join(", "))}</td>
           <td>${statusCell}</td>
         </tr>`;
     })
     .join("");
+
+  const selectAllEl = document.getElementById("chkPlanSelectAll");
+  if (selectAllEl) {
+    selectAllEl.checked = true;
+    selectAllEl.onchange = () => {
+      document.querySelectorAll(".plan-doc-check").forEach((cb) => {
+        cb.checked = selectAllEl.checked;
+      });
+    };
+  }
 
   const dedupBox = document.getElementById("dedupBox");
   const dedupList = document.getElementById("dedupList");
@@ -538,16 +570,26 @@ async function runStep2PerDocExecution() {
   const fill = document.getElementById("progressBarFill");
   const text = document.getElementById("progressText");
 
+  const checkedCodes = new Set(
+    Array.from(document.querySelectorAll(".plan-doc-check:checked")).map((cb) => cb.value)
+  );
+  const allDocs = state.activePlan.documents || [];
+  const docs = checkedCodes.size > 0 ? allDocs.filter((d) => checkedCodes.has(d.doc_code)) : [];
+  if (docs.length === 0) {
+    alert("Vui lòng tích chọn ít nhất 1 tài liệu trong bảng HITL #1 để xuất.");
+    return;
+  }
+
   btn.disabled = true;
   wrap.classList.remove("hidden");
+  fill.style.width = "0%";
 
-  const docs = state.activePlan.documents;
   let completed = 0;
 
   try {
     for (const d of docs) {
       const cell = document.getElementById(`doc-status-${d.doc_code}`);
-      if (cell) cell.textContent = "Đang soạn & QA...";
+      if (cell) cell.textContent = d.action === "CLONE_TEMPLATE" ? "Đang clone & sửa mẫu..." : "Đang soạn & QA...";
       text.textContent = `Đang sản xuất ${completed + 1}/${docs.length}: ${d.doc_code} — ${d.doc_title}...`;
 
       const res = await api(`/api/v1/execute/${state.activeTaskId}/doc/${encodeURIComponent(d.doc_code)}`, {
@@ -559,7 +601,9 @@ async function runStep2PerDocExecution() {
 
       if (cell) {
         const qaOk = res.qa_report && res.qa_report.passed;
-        cell.outerHTML = `<a class="btn btn-success btn-sm" href="${apiUrl(`/api/v1/download/${state.activeTaskId}/doc/${encodeURIComponent(d.doc_code)}`)}">Tải .docx (${qaOk ? "QA Đạt" : "Cảnh báo"})</a>`;
+        const warnCount = ((res.qa_report && res.qa_report.issues) || []).length;
+        const badge = qaOk ? "QA Đạt" : `Cảnh báo (${warnCount})`;
+        cell.outerHTML = `<a class="btn btn-success btn-sm" href="${apiUrl(`/api/v1/download/${state.activeTaskId}/doc/${encodeURIComponent(d.doc_code)}`)}">Tải .docx (${badge})</a>`;
       }
     }
 

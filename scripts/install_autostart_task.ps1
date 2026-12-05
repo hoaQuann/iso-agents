@@ -12,15 +12,19 @@
     .\scripts\install_autostart_task.ps1 -Action install -Mode tunnel -StartNow
 
 .EXAMPLE
-    # Kiểm tra trạng thái / Dừng sạch / Khởi động lại / Gỡ bỏ:
+    # Kiểm tra trạng thái / Bật-Tắt 1 chạm / Tạm dừng tự khởi động / Gỡ bỏ:
     .\scripts\install_autostart_task.ps1 -Action status
-    .\scripts\install_autostart_task.ps1 -Action stop
+    .\scripts\install_autostart_task.ps1 -Action start -OpenBrowser
+    .\scripts\install_autostart_task.ps1 -Action stop          # Tắt sạch FastAPI + Bot + Tunnel + Ollama
+    .\scripts\install_autostart_task.ps1 -Action toggle        # Đang bật -> tắt sạch; đang tắt -> bật
+    .\scripts\install_autostart_task.ps1 -Action pause         # Tắt sạch + tạm ngắt tự khởi động Windows
+    .\scripts\install_autostart_task.ps1 -Action resume        # Bật lại tự khởi động + chạy ngay
     .\scripts\install_autostart_task.ps1 -Action restart
     .\scripts\install_autostart_task.ps1 -Action uninstall
 #>
 
 param(
-    [ValidateSet("install", "start", "stop", "restart", "status", "uninstall")]
+    [ValidateSet("install", "start", "stop", "restart", "toggle", "pause", "resume", "status", "uninstall")]
     [string]$Action = "install",
     [ValidateSet("local", "tunnel")]
     [string]$Mode = "local",
@@ -28,7 +32,9 @@ param(
     [int]$Port = 8000,
     [int]$DelaySeconds = 15,
     [string]$OllamaModelsDir = "D:\OllamaModels",
-    [switch]$StartNow
+    [switch]$StartNow,
+    [switch]$KeepOllama,
+    [switch]$OpenBrowser
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,13 +42,24 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $LauncherPath = Join-Path $ProjectRoot "scripts\start_local_tunnel.ps1"
 $LogDir = Join-Path $ProjectRoot "outputs\logs"
 
+function Test-BackendHealthy {
+    try {
+        $h = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2
+        return ($h.status -eq "ok")
+    } catch {
+        return $false
+    }
+}
+
 function Stop-IsoAgentProcesses {
+    param([switch]$IncludeOllama)
+
     $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($existing) {
         try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue } catch {}
     }
 
-    # Dừng launcher PowerShell, uvicorn api.main:app và cloudflared trỏ đúng cổng $Port (tránh orphan process)
+    # Dừng launcher PowerShell, uvicorn api.main:app và cloudflared (Quick & Named Tunnel)
     $wmiProcs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue
     foreach ($p in $wmiProcs) {
         $cmd = [string]$p.CommandLine
@@ -50,9 +67,27 @@ function Stop-IsoAgentProcesses {
         if ($p.ProcessId -eq $PID) { continue }
         if ($cmd -like "*start_local_tunnel.ps1*" -or
             ($cmd -like "*uvicorn*" -and $cmd -like "*api.main:app*" -and $cmd -like "*$Port*") -or
-            ($cmd -like "*cloudflared*" -and $cmd -like "*127.0.0.1:$Port*")) {
+            ($cmd -like "*cloudflared*" -and ($cmd -like "*127.0.0.1:$Port*" -or $cmd -like "*tunnel*run*"))) {
             try {
                 & taskkill /PID $p.ProcessId /T /F 2>$null | Out-Null
+            } catch {}
+        }
+    }
+
+    # Xóa link Quick Tunnel cũ đã hết hiệu lực
+    $urlFile = Join-Path $LogDir "tunnel_url.txt"
+    if (Test-Path $urlFile) {
+        Remove-Item -Path $urlFile -Force -ErrorAction SilentlyContinue
+    }
+
+    # Dừng Ollama để giải phóng toàn bộ RAM / VRAM GPU trên laptop
+    if ($IncludeOllama) {
+        $ollProcs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.ProcessName -in @("ollama", "ollama app", "ollama_llama_server")
+        }
+        foreach ($op in $ollProcs) {
+            try {
+                & taskkill /PID $op.Id /T /F 2>$null | Out-Null
             } catch {}
         }
     }
@@ -95,38 +130,104 @@ switch ($Action) {
         Show-Status
     }
     "stop" {
-        Write-Host "Đang dừng Task '$TaskName' và tiến trình backend cổng $Port..." -ForegroundColor Yellow
-        Stop-IsoAgentProcesses
+        $stopOll = -not $KeepOllama
+        $label = if ($stopOll) { "FastAPI + Telegram Bot + Tunnel + Ollama (giữ lịch tự khởi động)" } else { "FastAPI + Telegram Bot + Tunnel (giữ Ollama)" }
+        Write-Host "Đang shut down sạch: $label..." -ForegroundColor Yellow
+        Stop-IsoAgentProcesses -IncludeOllama:$stopOll
         Start-Sleep -Seconds 1
         Show-Status
+    }
+    "pause" {
+        Write-Host "Đang shut down sạch & tạm vô hiệu hóa Task '$TaskName' (lần mở máy sau sẽ KHÔNG tự chạy)..." -ForegroundColor Yellow
+        Stop-IsoAgentProcesses -IncludeOllama:(-not $KeepOllama)
+        $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($existing) {
+            try { Disable-ScheduledTask -TaskName $TaskName | Out-Null } catch {
+                Write-Warning "Không thể vô hiệu hóa Task '$TaskName': $($_.Exception.Message)"
+            }
+        }
+        Start-Sleep -Seconds 1
+        Show-Status
+    }
+    "resume" {
+        $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($existing) {
+            try { Enable-ScheduledTask -TaskName $TaskName | Out-Null } catch {}
+        }
+        & $PSCommandPath -Action start -TaskName $TaskName -Port $Port -OpenBrowser:$OpenBrowser
+    }
+    "toggle" {
+        if (Test-BackendHealthy) {
+            Write-Host "[TOGGLE] Hệ thống ĐANG CHẠY -> thực hiện SHUT DOWN sạch..." -ForegroundColor Yellow
+            & $PSCommandPath -Action stop -TaskName $TaskName -Port $Port -KeepOllama:$KeepOllama
+        } else {
+            Write-Host "[TOGGLE] Hệ thống ĐANG TẮT -> thực hiện KHỞI ĐỘNG..." -ForegroundColor Cyan
+            $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            if (-not $existing) {
+                & $PSCommandPath -Action install -Mode $Mode -TaskName $TaskName -Port $Port -OllamaModelsDir $OllamaModelsDir -StartNow -OpenBrowser:$OpenBrowser
+            } else {
+                & $PSCommandPath -Action start -TaskName $TaskName -Port $Port -OpenBrowser:$OpenBrowser
+            }
+        }
     }
     "start" {
         $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         if (-not $task) {
-            Write-Error "Chưa cài đặt Task '$TaskName'. Hãy chạy: .\scripts\install_autostart_task.ps1 -Action install -StartNow"
+            Write-Host "Chưa có Task '$TaskName' -> tự động cài đặt chế độ '$Mode'..." -ForegroundColor Yellow
+            & $PSCommandPath -Action install -Mode $Mode -TaskName $TaskName -Port $Port -OllamaModelsDir $OllamaModelsDir -StartNow -OpenBrowser:$OpenBrowser
+            return
+        }
+        if ($task.State -eq "Disabled") {
+            try { Enable-ScheduledTask -TaskName $TaskName | Out-Null } catch {}
+        }
+        if (Test-BackendHealthy) {
+            Write-Host "Hệ thống ISO Agent đã đang chạy sẵn tại http://localhost:$Port." -ForegroundColor Green
+            Show-Status
+            if ($OpenBrowser) {
+                Start-Process "http://localhost:$Port"
+            }
+            return
         }
         Start-ScheduledTask -TaskName $TaskName
-        Write-Host "Đã kích hoạt Task '$TaskName'. Đang chờ backend sẵn sàng..." -ForegroundColor Yellow
+        Write-Host "Đã kích hoạt Task '$TaskName'. Đang chờ Ollama + Backend sẵn sàng..." -ForegroundColor Yellow
         $ok = $false
         for ($i = 0; $i -lt 45; $i++) {
             Start-Sleep -Seconds 1
-            try {
-                $h = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2
-                if ($h.status -eq "ok") { $ok = $true; break }
-            } catch {}
+            if (Test-BackendHealthy) { $ok = $true; break }
+        }
+        $argStr = ($task.Actions | Select-Object -First 1).Arguments
+        $isTunnel = -not ($argStr -like "*-LocalOnly*")
+        if ($ok -and $isTunnel) {
+            $urlFile = Join-Path $LogDir "tunnel_url.txt"
+            Write-Host "Đang chờ Cloudflare Tunnel cấp link HTTPS..." -ForegroundColor Yellow
+            for ($j = 0; $j -lt 16; $j++) {
+                if (Test-Path $urlFile) { break }
+                Start-Sleep -Seconds 1
+            }
+            if (Test-Path $urlFile) {
+                $pubUrl = (Get-Content $urlFile -Raw).Trim()
+                if ($pubUrl) {
+                    try { Set-Clipboard -Value $pubUrl } catch {}
+                    Write-Host ">>> Link HTTPS công khai (đã copy vào Clipboard): $pubUrl" -ForegroundColor Green
+                }
+            }
         }
         Show-Status
+        if ($ok -and $OpenBrowser) {
+            Start-Process "http://localhost:$Port"
+        }
         if (-not $ok) {
             Write-Warning "Chưa thấy /health phản hồi sau 45 giây. Xem log tại $LogDir\autostart.log"
         }
     }
     "restart" {
+        # Giữ Ollama ấm để restart nhanh (~5 giây), trừ khi caller muốn tắt hẳn qua -Action stop
         Stop-IsoAgentProcesses
         Start-Sleep -Seconds 1
-        & $PSCommandPath -Action start -TaskName $TaskName -Port $Port
+        & $PSCommandPath -Action start -TaskName $TaskName -Port $Port -OpenBrowser:$OpenBrowser
     }
     "uninstall" {
-        Stop-IsoAgentProcesses
+        Stop-IsoAgentProcesses -IncludeOllama:(-not $KeepOllama)
         $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         if ($existing) {
             Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
@@ -177,7 +278,7 @@ switch ($Action) {
         Write-Host "Đã đăng ký Windows Scheduled Task '$TaskName' (User=$currentUser, Trigger=AtLogOn +${DelaySeconds}s, Mode=$Mode, BatterySafe=True, TimeLimit=Unlimited)." -ForegroundColor Green
 
         if ($StartNow) {
-            & $PSCommandPath -Action start -TaskName $TaskName -Port $Port
+            & $PSCommandPath -Action start -TaskName $TaskName -Port $Port -OpenBrowser:$OpenBrowser
         } else {
             Show-Status
         }

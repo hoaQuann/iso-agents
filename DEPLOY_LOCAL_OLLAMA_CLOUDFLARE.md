@@ -109,10 +109,22 @@ Dùng script [scripts/install_autostart_task.ps1](scripts/install_autostart_task
 
 # Quản lý hằng ngày:
 .\scripts\install_autostart_task.ps1 -Action status
-.\scripts\install_autostart_task.ps1 -Action stop
+.\scripts\install_autostart_task.ps1 -Action stop       # Shut down sạch (gồm cả Ollama, giữ lịch boot)
+.\scripts\install_autostart_task.ps1 -Action toggle     # Đang bật -> tắt sạch; đang tắt -> bật
+.\scripts\install_autostart_task.ps1 -Action pause      # Tắt sạch + tạm vô hiệu hóa tự chạy Windows
+.\scripts\install_autostart_task.ps1 -Action resume     # Bật lại tự chạy + khởi động ngay
 .\scripts\install_autostart_task.ps1 -Action restart
 .\scripts\install_autostart_task.ps1 -Action uninstall
 ```
+
+**Bộ 4 nút nhấn `.bat` 1 cú đúp chuột (ngay tại thư mục gốc dự án):**
+
+| Tệp nút nhấn | Tác dụng |
+| :--- | :--- |
+| [ISO_ON.bat](ISO_ON.bat) | Bật chế độ Local (`Ollama + Web UI + Telegram Bot`) và tự mở http://localhost:8000 |
+| [ISO_OFF.bat](ISO_OFF.bat) | **Shut down sạch** toàn bộ (`FastAPI + Bot + Tunnel + Ollama` giải phóng RAM/GPU), vẫn giữ lịch tự chạy lần mở máy sau |
+| [ISO_TOGGLE.bat](ISO_TOGGLE.bat) | Công tắc 1 chạm duy nhất: đang tắt → bật + mở Web; đang bật → shut down sạch |
+| [ISO_TUNNEL.bat](ISO_TUNNEL.bat) | Mở link HTTPS công khai qua Cloudflare Tunnel *(tự copy link vào Clipboard & cảnh báo nếu `ACCESS_PASSWORD` trống)* |
 
 ---
 

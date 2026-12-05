@@ -21,7 +21,7 @@ _service = GoogleDriveTreeService()
 
 
 @mcp.tool()
-def drive_get_directory_tree(max_depth: int = 5) -> str:
+def drive_get_directory_tree(max_depth: int = 10) -> str:
     """Đọc toàn bộ sơ đồ cây thư mục Google Drive (bắt buộc gọi trước khi chọn mẫu)."""
     tree = _service.get_directory_tree(max_depth=max_depth)
     return json.dumps(tree, ensure_ascii=False, indent=2)
@@ -30,7 +30,7 @@ def drive_get_directory_tree(max_depth: int = 5) -> str:
 @mcp.tool()
 def drive_search_tree_nodes(keywords: list[str], top_k: int = 5) -> str:
     """Tìm các file mẫu phù hợp nhất dựa trên sơ đồ cây thư mục đã quét."""
-    tree = _service.get_directory_tree(max_depth=5)
+    tree = _service.get_directory_tree(max_depth=10)
     matches = _service.search_tree_nodes(tree["nodes"], keywords=keywords, top_k=top_k)
     return json.dumps(matches, ensure_ascii=False, indent=2)
 
@@ -52,7 +52,7 @@ def drive_upload_deliverables(local_files: list[str], project_folder_name: str) 
 @mcp.resource("gdrive://tree/index")
 def drive_tree_resource() -> str:
     """Resource trả về sơ đồ cây thư mục dạng ASCII chuẩn hóa."""
-    tree = _service.get_directory_tree(max_depth=5)
+    tree = _service.get_directory_tree(max_depth=10)
     return str(tree["ascii_tree"])
 
 

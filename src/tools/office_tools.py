@@ -12,43 +12,55 @@ from src.formatting.tcvn6909_validator import normalize_tcvn6909, validate_tcvn6
 def inspect_template_file(file_path: str | Path) -> dict[str, Any]:
     """Đọc nội dung mẫu, phát hiện mã hóa cũ TCVN3/VNI, trích xuất placeholder và tên công ty mẫu cũ."""
     path = Path(file_path)
-    if not path.exists():
+    if not path.exists() or path.name.startswith("~$") or path.suffix.lower() in (".tmp", ".bak", ".lock"):
         return {"exists": False, "path": str(path), "text": "", "legacy_company_names": [], "placeholders": []}
 
     raw_text = ""
     suffix = path.suffix.lower()
-    if suffix in (".md", ".txt"):
-        raw_text = path.read_text(encoding="utf-8", errors="ignore")
-    elif suffix == ".docx":
-        from docx import Document
+    try:
+        if suffix in (".md", ".txt"):
+            raw_text = path.read_text(encoding="utf-8", errors="ignore")
+        elif suffix == ".docx":
+            from docx import Document
 
-        doc = Document(str(path))
-        lines = [p.text for p in doc.paragraphs if p.text.strip()]
-        for sec in doc.sections:
-            for tbl in sec.header.tables:
+            doc = Document(str(path))
+            lines = [p.text for p in doc.paragraphs if p.text.strip()]
+            for sec in doc.sections:
+                for tbl in sec.header.tables:
+                    for row in tbl.rows:
+                        lines.append(" | ".join(c.text.strip() for c in row.cells))
+            for tbl in doc.tables:
                 for row in tbl.rows:
                     lines.append(" | ".join(c.text.strip() for c in row.cells))
-        for tbl in doc.tables:
-            for row in tbl.rows:
-                lines.append(" | ".join(c.text.strip() for c in row.cells))
-        raw_text = "\n".join(lines)
-    elif suffix == ".pdf":
-        from pypdf import PdfReader
+            raw_text = "\n".join(lines)
+        elif suffix == ".pdf":
+            from pypdf import PdfReader
 
-        reader = PdfReader(str(path))
-        raw_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-    elif suffix == ".xlsx":
-        import openpyxl
+            reader = PdfReader(str(path))
+            raw_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        elif suffix == ".xlsx":
+            import openpyxl
 
-        wb = openpyxl.load_workbook(str(path), data_only=True)
-        lines = []
-        for name in wb.sheetnames:
-            ws = wb[name]
-            for row in ws.iter_rows(values_only=True):
-                vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
-                if vals:
-                    lines.append(" | ".join(vals))
-        raw_text = "\n".join(lines)
+            wb = openpyxl.load_workbook(str(path), data_only=True)
+            lines = []
+            for name in wb.sheetnames:
+                ws = wb[name]
+                for row in ws.iter_rows(values_only=True):
+                    vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                    if vals:
+                        lines.append(" | ".join(vals))
+            raw_text = "\n".join(lines)
+    except Exception as exc:
+        return {
+            "exists": False,
+            "path": str(path),
+            "file_name": path.name,
+            "error": str(exc)[:200],
+            "text": "",
+            "legacy_company_names": [],
+            "placeholders": [],
+            "text_preview": "",
+        }
 
     val_res = validate_tcvn6909(raw_text)
     clean_text = normalize_tcvn6909(raw_text)
@@ -74,5 +86,5 @@ def inspect_template_file(file_path: str | Path) -> dict[str, Any]:
         "legacy_encoding_detected": val_res.has_legacy_encoding_suspects,
         "legacy_company_names": legacy_unique,
         "placeholders": placeholders,
-        "text_preview": clean_text[:3000],
+        "text_preview": clean_text[:12000],
     }

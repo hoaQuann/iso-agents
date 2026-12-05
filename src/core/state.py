@@ -26,6 +26,11 @@ class IntegrationPreference(str, Enum):
     SEPARATE = "separate"                 # Tách riêng từng hệ thống
 
 
+class TemplateMode(str, Enum):
+    HLS_SCRATCH = "hls_scratch"                   # Soạn mới từ khung HLS chuẩn hệ thống (7 tài liệu)
+    DRIVE_TEMPLATE_CLONE = "drive_template_clone" # Clone nguyên file .docx mẫu trên Drive & sửa trực tiếp in-place
+
+
 class ConformityType(str, Enum):
     HOP_CHUAN = "Hợp chuẩn (TCVN / TCCS)"
     HOP_QUY = "Hợp quy (QCVN)"
@@ -155,6 +160,11 @@ class CompanyProfile(BaseModel):
     productivity_tools: list[str] = Field(default_factory=list)
     conformity_standards: list[ConformityStandardItem] = Field(default_factory=list)
     integration_preference: IntegrationPreference = IntegrationPreference.AUTO_INTEGRATE
+    template_mode: TemplateMode = TemplateMode.HLS_SCRATCH
+    template_folder_override: str = Field(
+        default="",
+        description="Tùy chọn: tên thư mục con (VD: ISO_9001_2026) hoặc link/ID thư mục mẫu Google Drive khi dùng drive_template_clone",
+    )
 
     # Khối C: Nhánh đầu ra (chọn 1 trong 2, hoặc cả hai)
     deliverable_modes: list[DeliverableMode] = Field(
@@ -243,11 +253,12 @@ class DocumentPlanItem(BaseModel):
         "specialist_conformity",
         "specialist_training",
     ]
-    action: Literal["MERGE", "TAILOR", "CREATE"] = "TAILOR"
+    action: Literal["MERGE", "TAILOR", "CREATE", "CLONE_TEMPLATE"] = "TAILOR"
     standards_covered: list[str] = Field(default_factory=list)
     rag_buckets: list[str] = Field(default_factory=list)
     applicable_fields: list[str] = Field(default_factory=list)
     drive_folder_hint: str = ""
+    output_subfolder: str = ""
     selected_template_id: str | None = None
     selected_template_path: str | None = None
     rationale: str = ""
@@ -365,8 +376,16 @@ class DocumentAST(BaseModel):
     legacy_names_to_check: list[str] = Field(default_factory=list)
     drafted_by: str = Field(
         default="deterministic_fallback",
-        description="Nguồn sinh nội dung thực tế: 'llm' | 'deterministic_fallback' | 'dry_run'",
+        description="Nguồn sinh nội dung thực tế: 'llm' | 'deterministic_fallback' | 'dry_run' | 'template_clone_llm' | 'template_clone_deterministic'",
     )
+    template_mode_in_place: bool = Field(
+        default=False,
+        description="True nếu tài liệu được clone trực tiếp từ file .docx mẫu gốc trên Drive và giữ nguyên layout XML.",
+    )
+    source_template_local_path: str = Field(default="", description="Đường dẫn cục bộ tới file .docx mẫu gốc để clone.")
+    source_template_filename: str = Field(default="", description="Tên file gốc trên Google Drive.")
+    template_edit_plan_json: str = Field(default="", description="Bản kế hoạch thay thế/căn chỉnh JSON (TemplateEditPlan) áp lên file .docx mẫu.")
+    template_tailored_summary: str = Field(default="", description="Tóm tắt ngắn gọn số vị trí đã thay thế & điều chỉnh.")
 
 
 # ==============================================================================

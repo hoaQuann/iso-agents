@@ -13,7 +13,7 @@ class DriveMCPClient:
     def __init__(self) -> None:
         self._service = GoogleDriveTreeService()
 
-    def get_directory_tree(self, max_depth: int = 5, *, folder_id_override: str = "") -> dict[str, Any]:
+    def get_directory_tree(self, max_depth: int = 10, *, folder_id_override: str = "") -> dict[str, Any]:
         return self._service.get_directory_tree(max_depth=max_depth, folder_id_override=folder_id_override)
 
     def search_tree_nodes(

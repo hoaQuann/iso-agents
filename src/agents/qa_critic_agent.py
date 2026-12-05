@@ -76,6 +76,7 @@ def run_semantic_compliance_check(
         "Hãy rà soát ngắn gọn, khách quan:\n"
         "1. Có bỏ sót điều khoản/nội dung cốt lõi nào bắt buộc cho loại tài liệu này không (`missing_clauses`)?\n"
         "2. Có trích dẫn số hiệu Luật/Nghị định/Thông tư/QCVN nào đáng ngờ/hết hiệu lực/có dấu hiệu bịa đặt không (`suspicious_legal_refs`)?\n"
+        f"   LƯU Ý QUAN TRỌNG: Mọi tiêu chuẩn/phiên bản đã khai báo trong mục 'Tiêu chuẩn áp dụng' ({stds_txt} — kể cả các bản mới/dự thảo như ISO 9001:2026, ISO 14001:2026, SA 8000:2026, TCVN 11892-1:2026) là HỢP LỆ theo yêu cầu dự án; TUYỆT ĐỐI KHÔNG đưa chúng vào `suspicious_legal_refs`.\n"
         "   Chỉ đặt `fabricated_citation_high_confidence=true` nếu CHẮC CHẮN trích dẫn bị bịa đặt rõ ràng.\n"
         "3. Chấm `coherence_score` (1..5) về độ mạch lạc, nhất quán thuật ngữ và phù hợp phạm vi doanh nghiệp."
     )
@@ -105,16 +106,40 @@ def run_semantic_compliance_check(
             )
         )
     if chk.suspicious_legal_refs:
-        sev = "error" if chk.fabricated_citation_high_confidence else "warning"
-        out.append(
-            QAIssue(
-                layer="semantic_compliance",
-                severity=sev,  # type: ignore[arg-type]
-                doc_code=doc_code,
-                message=f"Semantic QA: trích dẫn pháp lý/tiêu chuẩn cần kiểm chứng: {'; '.join(chk.suspicious_legal_refs[:4])}",
-                suggestion="Xác minh lại số hiệu văn bản gốc trong kho `kb_vietnam_laws` / `kb_conformity_regulations`.",
+        # Lọc bỏ báo giả khi LLM gắn cờ chính tiêu chuẩn/phiên bản người dùng đã khai báo (VD: ISO 9001:2026)
+        import re as _re
+
+        declared_raw = [
+            *list(standards_covered or []),
+            *list(profile.management_systems or []),
+            *(c.standard_code for c in (profile.conformity_standards or [])),
+        ]
+        declared_tokens: set[str] = set()
+        for item in declared_raw:
+            norm = _re.sub(r"\s+", " ", str(item or "")).strip().lower()
+            if norm:
+                declared_tokens.add(norm)
+            for code, yr in _re.findall(r"\b(\d{4,5}(?:-\d+)?)\s*[:\-]\s*(20\d{2})\b", norm):
+                declared_tokens.add(f"{code}:{yr}")
+
+        def _is_declared_standard(ref_text: str) -> bool:
+            low = _re.sub(r"\s+", " ", str(ref_text or "")).strip().lower()
+            if not low:
+                return True
+            return any(tok in low for tok in declared_tokens)
+
+        filtered_refs = [r for r in chk.suspicious_legal_refs if not _is_declared_standard(r)]
+        if filtered_refs:
+            sev = "error" if chk.fabricated_citation_high_confidence else "warning"
+            out.append(
+                QAIssue(
+                    layer="semantic_compliance",
+                    severity=sev,  # type: ignore[arg-type]
+                    doc_code=doc_code,
+                    message=f"Semantic QA: trích dẫn pháp lý/tiêu chuẩn cần kiểm chứng: {'; '.join(filtered_refs[:4])}",
+                    suggestion="Xác minh lại số hiệu văn bản gốc trong kho `kb_vietnam_laws` / `kb_conformity_regulations`.",
+                )
             )
-        )
     if chk.coherence_score <= 2:
         out.append(
             QAIssue(
@@ -150,8 +175,14 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
         issues: list[QAIssue] = []
 
         # Tầng 1: Kiểm tra chống rò rỉ tên doanh nghiệp mẫu cũ & đối chiếu thông tin CompanyProfile
+        is_in_place_clone = bool(ast is not None and getattr(ast, "template_mode_in_place", False))
         if ast is not None:
-            full_text = extract_all_text_from_ast(ast)
+            if is_in_place_clone:
+                from src.formatting.docx_template_tailor import extract_full_text_from_docx
+
+                full_text = extract_full_text_from_docx(docx_path)
+            else:
+                full_text = extract_all_text_from_ast(ast)
             issues.extend(
                 check_template_leakage(
                     full_text,
@@ -159,22 +190,23 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
                     legacy_company_names=ast.legacy_names_to_check,
                 )
             )
-            req_fields = list(field_cfg.get(ast.doc_type, {}).get("required_fields", []))
-            issues.extend(
-                verify_company_consistency(
-                    full_text,
-                    profile,
-                    doc_code=doc_code,
-                    required_fields=req_fields,
+            if not is_in_place_clone:
+                req_fields = list(field_cfg.get(ast.doc_type, {}).get("required_fields", []))
+                issues.extend(
+                    verify_company_consistency(
+                        full_text,
+                        profile,
+                        doc_code=doc_code,
+                        required_fields=req_fields,
+                    )
                 )
-            )
             # Tầng 1B (P4B): Semantic Compliance Critic gọn nhẹ bằng Gemini Flash (bỏ qua khi dry_run/Ollama)
             issues.extend(
                 run_semantic_compliance_check(
                     doc_code=doc_code,
                     doc_title=str(getattr(ast, "doc_title", "") or getattr(ast, "title", "") or doc_code),
                     standards_covered=list(getattr(ast, "standards_covered", None) or profile.management_systems),
-                    full_text=full_text,
+                    full_text=full_text[:6000],
                     profile=profile,
                     router=router,
                     system_instruction=skill.build_system_prompt(),
@@ -183,6 +215,12 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
 
         # Tầng 2: Kiểm định XML trực tiếp trên file .docx (A4, lề, gutter, Banner width/center, TCVN 6909:2001)
         xml_issues = audit_docx_xml_compliance(docx_path, doc_code=doc_code)
+        if is_in_place_clone:
+            # Chế độ bám sát file mẫu gốc cố tình GIỮ NGUYÊN lề/khổ/banner gốc -> hạ lỗi layout thành cảnh báo thông tin
+            for xi in xml_issues:
+                if xi.layer == "docx_layout_xml" and xi.severity == "error":
+                    xi.severity = "warning"
+                    xi.suggestion = xi.suggestion or "Giữ nguyên bố cục gốc từ file mẫu Drive (chế độ Clone In-Place)."
         issues.extend(xml_issues)
 
         # Tầng 3: Kiểm tra trực quan bằng Gemini Vision (khi có LibreOffice tạo ảnh PNG)

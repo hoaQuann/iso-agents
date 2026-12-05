@@ -37,11 +37,14 @@ _COMBINING_VI_MARKS = {0x0300, 0x0301, 0x0302, 0x0303, 0x0306, 0x0309, 0x031B, 0
 
 # Các ký hiệu kỹ thuật ISO / hành chính phổ biến được phép đi kèm văn bản TCVN 6909:2001
 _ALLOWED_ISO_TECHNICAL_SYMBOLS = {
+    0x00AB,  # « (ngoặc kép kiểu Pháp phổ biến trong biểu mẫu Word Việt Nam)
     0x00B0,  # ° (độ)
     0x00B1,  # ±
     0x00B2,  # ² (m²)
     0x00B3,  # ³ (m³)
+    0x00BB,  # »
     0x00D7,  # ×
+    0x00F7,  # ÷
     0x2013,  # – (en-dash)
     0x2014,  # — (em-dash)
     0x2018,  # ‘
@@ -50,11 +53,13 @@ _ALLOWED_ISO_TECHNICAL_SYMBOLS = {
     0x201D,  # ” (Bảng 13 TCVN 6909:2001)
     0x2022,  # •
     0x2026,  # …
-    0x2192,  # →
-    0x2264,  # ≤
-    0x2265,  # ≥
+    0x2190, 0x2192, 0x2194,          # ← → ↔ (mũi tên lưu đồ)
+    0x2248, 0x2260, 0x2264, 0x2265,  # ≈ ≠ ≤ ≥
     0x2500, 0x2502, 0x2514, 0x251C,  # Ký tự vẽ cây thư mục / sơ đồ cây văn bản
-    0x2610, 0x2611, 0x2713,          # Ô tích checkbox trong biểu mẫu ISO
+    0x25A0, 0x25A1, 0x25AA,          # ■ □ ▪ (ô vuông tích chọn trong biểu mẫu Word)
+    0x25CB, 0x25CF,                  # ○ ● (dấu đầu dòng tròn)
+    0x2610, 0x2611, 0x2612,          # ☐ ☑ ☒ (ô tích checkbox ISO)
+    0x2713, 0x2714, 0x2717,          # ✓ ✔ ✗
 }
 
 # Dấu hiệu mã font cũ TCVN3 (ABC) còn sót từ file Word cũ

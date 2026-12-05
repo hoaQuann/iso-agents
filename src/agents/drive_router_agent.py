@@ -22,7 +22,7 @@ def run_drive_rag_router_agent(state: ISOAgentGraphState) -> dict[str, Any]:
     rag = get_rag_pipeline()
 
     if not tree_nodes:
-        tree_info = drive.get_directory_tree(max_depth=5)
+        tree_info = drive.get_directory_tree(max_depth=10)
         tree_nodes = tree_info["nodes"]
 
     template_contexts: dict[str, dict[str, Any]] = {}
@@ -31,27 +31,31 @@ def run_drive_rag_router_agent(state: ISOAgentGraphState) -> dict[str, Any]:
     updated_plan = plan.model_copy(deep=True)
 
     for doc_item in updated_plan.documents:
-        # 1. Chọn đúng file mẫu từ sơ đồ cây Drive đã đọc trước
-        search_kws = [
-            doc_item.doc_code,
-            doc_item.drive_folder_hint,
-            doc_item.doc_type,
-            doc_item.doc_title,
-        ] + doc_item.standards_covered
-        candidates = drive.search_tree_nodes(tree_nodes, keywords=search_kws, top_k=3)
-        if candidates:
-            chosen = candidates[0]
-            doc_item.selected_template_id = chosen["id"]
-            doc_item.selected_template_path = chosen["path"]
-            tpl_info = drive.fetch_and_inspect_template(chosen["id"])
+        # 1. Nếu tài liệu đã ghim sẵn file mẫu cụ thể (chế độ CLONE_TEMPLATE — Phương án A), giữ nguyên file đó!
+        if doc_item.selected_template_id:
+            tpl_info = drive.fetch_and_inspect_template(doc_item.selected_template_id)
         else:
-            tpl_info = {
-                "exists": False,
-                "file_name": "(Soạn mới từ khung RAG)",
-                "legacy_company_names": [],
-                "placeholders": [],
-                "text_preview": "",
-            }
+            # Chọn đúng file mẫu từ sơ đồ cây Drive đã đọc trước
+            search_kws = [
+                doc_item.doc_code,
+                doc_item.drive_folder_hint,
+                doc_item.doc_type,
+                doc_item.doc_title,
+            ] + doc_item.standards_covered
+            candidates = drive.search_tree_nodes(tree_nodes, keywords=search_kws, top_k=3)
+            if candidates:
+                chosen = candidates[0]
+                doc_item.selected_template_id = chosen["id"]
+                doc_item.selected_template_path = chosen["path"]
+                tpl_info = drive.fetch_and_inspect_template(chosen["id"])
+            else:
+                tpl_info = {
+                    "exists": False,
+                    "file_name": "(Soạn mới từ khung RAG)",
+                    "legacy_company_names": [],
+                    "placeholders": [],
+                    "text_preview": "",
+                }
         template_contexts[doc_item.doc_code] = tpl_info
 
         # 2. Định tuyến & gọi song song nhiều kho RAG theo phân luồng rõ ràng

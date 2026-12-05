@@ -18,9 +18,15 @@ from src.core.state import (
     IntegrationPreference,
     ISOAgentGraphState,
     MasterDocumentPlan,
+    TemplateMode,
 )
 from src.knowledge.rag_pipeline import get_rag_pipeline
 from src.protocols.mcp_client import DriveMCPClient
+from src.tools.drive_tree_tools import (
+    _derive_template_doc_code,
+    _strip_vi_accents_drive,
+    discover_template_files_for_standards,
+)
 
 
 def _slug_code(raw: str) -> str:
@@ -255,6 +261,97 @@ def build_deterministic_master_plan(profile: CompanyProfile) -> MasterDocumentPl
     )
 
 
+def _infer_doc_type_from_template_name(file_name: str, rel_path: str) -> str:
+    txt = _strip_vi_accents_drive(f"{rel_path} {file_name}")
+    if any(k in txt for k in ("quyet dinh", " qd ", "qd.", "qd-", "qd_")) or txt.startswith("qd"):
+        return "decision"
+    if any(k in txt for k in ("so tay", "bctc", "chinh sach", "muc tieu")):
+        return "ims_manual"
+    if any(k in txt for k in ("dao tao", "diem danh", "hoc vien", "de kiem tra")):
+        return "training_audit"
+    if any(k in txt for k in ("san xuat", "sx", "luu do")):
+        return "procedure_production"
+    return "procedure_common"
+
+
+def _is_direct_drive_folder_override(raw: str) -> bool:
+    val = (raw or "").strip()
+    if not val:
+        return False
+    if "drive.google.com" in val.lower() or val.startswith("local::"):
+        return True
+    # Google Drive Folder ID thuần (thường 25–44 ký tự không có khoảng trắng / dấu gạch chéo / dấu chấm)
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{22,60}", val)) and ("iso" not in val.lower())
+
+
+def build_template_clone_master_plan(
+    profile: CompanyProfile,
+    tree_nodes: list[dict[str, Any]],
+    *,
+    scanned_override_root: bool = False,
+) -> tuple[MasterDocumentPlan, int]:
+    """Lập kế hoạch HITL #1 theo Phương án A: quét đủ toàn bộ file `.docx` mẫu thực tế trên Google Drive
+    (VD: `01_TAI_LIEU_MAU_TEMPLATES/02_He_Thong_ISO_Don_Le/ISO_9001_2026/...`) để clone & sửa in-place."""
+    systems = list(profile.management_systems or [])
+    is_ims = len(systems) >= 2 and profile.integration_preference == IntegrationPreference.AUTO_INTEGRATE
+    discovered = discover_template_files_for_standards(
+        tree_nodes,
+        systems,
+        folder_override="" if scanned_override_root else profile.template_folder_override,
+        scanned_override_root=scanned_override_root,
+        include_ims_folder=is_ims,
+        max_files=300,
+    )
+    if not discovered:
+        return MasterDocumentPlan(is_integrated_ims=is_ims, documents=[], deduplicated_items=[]), 0
+
+    docs: list[DocumentPlanItem] = []
+    used_codes: set[str] = set()
+    for idx, item in enumerate(discovered, start=1):
+        node = item["node"]
+        fname = str(node.get("name", ""))
+        fpath = str(node.get("path", fname))
+        matched_std = str(item.get("matched_standard") or (", ".join(systems) if systems else "ISO"))
+        rel_sub = str(item.get("relative_subfolder") or "01_Tai_Lieu_Mau")
+        doc_code = _derive_template_doc_code(fname, idx, used_codes)
+        doc_type = _infer_doc_type_from_template_name(fname, fpath)
+        title = re.sub(r"\.docx$", "", fname, flags=re.IGNORECASE).strip() or doc_code
+        docs.append(
+            DocumentPlanItem(
+                doc_code=doc_code,
+                doc_title=title,
+                doc_type=doc_type,
+                owner_specialist="specialist_training" if doc_type == "training_audit" else "specialist_iso",
+                action="CLONE_TEMPLATE",
+                standards_covered=[matched_std] if matched_std else systems,
+                rag_buckets=["kb_iso_standards", "kb_doc_control_and_ims"],
+                applicable_fields=_applicable_fields_for(doc_type),
+                drive_folder_hint=rel_sub,
+                output_subfolder=rel_sub,
+                selected_template_id=str(node.get("id") or ""),
+                selected_template_path=fpath,
+                rationale=f"Clone trực tiếp & giữ nguyên layout từ mẫu Drive: {fpath}",
+            )
+        )
+
+    hint_note = f" (thư mục chỉ định: '{profile.template_folder_override.strip()}')" if profile.template_folder_override.strip() else ""
+    summary = (
+        f"Chế độ bám sát file mẫu gốc (Clone & Edit In-Place){hint_note}: "
+        f"tìm thấy {len(docs)} tệp .docx hợp lệ trên Google Drive cho {', '.join(systems) or 'hồ sơ'}. "
+        f"AI sẽ giữ nguyên 100% bố cục, bảng biểu, Header/Footer & TextBox gốc — chỉ thay thông tin doanh nghiệp mới "
+        f"và căn chỉnh nội dung theo điều khoản tiêu chuẩn trong RAG. Bỏ tick nếu muốn bỏ qua file nào trước khi bấm Bước 2."
+    )
+    return (
+        MasterDocumentPlan(
+            is_integrated_ims=is_ims,
+            summary_vi=summary,
+            documents=docs,
+            deduplicated_items=[],
+        ),
+        len(docs),
+    )
+
+
 def run_boss_agent(state: ISOAgentGraphState) -> dict[str, Any]:
     """Bước 1: Đọc cây Google Drive trước -> Tra cứu quy tắc IMS -> Lập MasterDocumentPlan chờ HITL #1."""
     task_id = state["task_id"]
@@ -264,8 +361,14 @@ def run_boss_agent(state: ISOAgentGraphState) -> dict[str, Any]:
     rag = get_rag_pipeline()
     router = get_gemini_router()
 
-    # 1. BẮT BUỘC đọc sơ đồ cây thư mục Google Drive trước (Tree-First)
-    tree_info = drive.get_directory_tree(max_depth=5)
+    # 1. BẮT BUỘC đọc sơ đồ cây thư mục Google Drive trước (Tree-First, max_depth=10 cho cây mẫu nhiều tầng)
+    use_clone_mode = profile.template_mode == TemplateMode.DRIVE_TEMPLATE_CLONE
+    direct_folder_override = (
+        profile.template_folder_override.strip()
+        if (use_clone_mode and _is_direct_drive_folder_override(profile.template_folder_override))
+        else ""
+    )
+    tree_info = drive.get_directory_tree(max_depth=10, folder_id_override=direct_folder_override)
     ascii_tree = tree_info["ascii_tree"]
     tree_nodes = tree_info["nodes"]
 
@@ -276,8 +379,25 @@ def run_boss_agent(state: ISOAgentGraphState) -> dict[str, Any]:
         top_k=3,
     )
 
-    # 3. Dựng kế hoạch cơ sở chuẩn xác theo quy tắc HLS & Field Applicability
-    plan = build_deterministic_master_plan(profile)
+    # 3. Dựng kế hoạch theo chế độ được chọn (Phương án A: Clone toàn bộ mẫu Drive | Mặc định: HLS 7 file)
+    if use_clone_mode:
+        clone_plan, matched_count = build_template_clone_master_plan(
+            profile,
+            tree_nodes,
+            scanned_override_root=bool(direct_folder_override),
+        )
+        if matched_count > 0:
+            plan = clone_plan
+        else:
+            plan = build_deterministic_master_plan(profile)
+            plan.summary_vi = (
+                f"[Lưu ý] Không tìm thấy tệp .docx mẫu khớp với {', '.join(profile.management_systems) or 'yêu cầu'}"
+                + (f" tại '{profile.template_folder_override.strip()}'" if profile.template_folder_override.strip() else " trong Trụ cột 01 trên Drive")
+                + " — hệ thống tạm chuyển sang chế độ soạn mới theo khung HLS.\n"
+                + plan.summary_vi
+            )
+    else:
+        plan = build_deterministic_master_plan(profile)
 
     # 4. Nếu có Gemini API thật và có phản hồi điều chỉnh HITL #1 -> tinh chỉnh tóm tắt/kế hoạch bằng Gemini Pro
     feedback = state.get("hitl_1_feedback", "").strip()
