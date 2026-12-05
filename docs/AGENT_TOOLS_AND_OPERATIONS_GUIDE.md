@@ -7,12 +7,12 @@ Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tí
 ## Mục Lục
 
 1. [Kiến Trúc 6 Lớp & Luồng Phối Hợp Agents](#1-kiến-trúc-6-lớp--luồng-phối-hợp-agents)
-2. [Danh Mục 12 Module Agents & 17 Markdown Skills (`SK-01` → `SK-17`)](#2-danh-mục-12-module-agents--17-markdown-skills-sk-01--sk-17)
-3. [11 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)](#3-11-công-cụ-tự-chủ-cho-gemini-chat-sk-11-native-function-calling)
+2. [Danh Mục 13 Module Agents & 18 Markdown Skills (`SK-01` → `SK-18`)](#2-danh-mục-13-module-agents--18-markdown-skills-sk-01--sk-18)
+3. [12 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)](#3-12-công-cụ-tự-chủ-cho-gemini-chat-sk-11-native-function-calling)
 4. [Self-Growing Python Tool Vault & Sandbox (`SK-16`)](#4-self-growing-python-tool-vault--sandbox-sk-16)
 5. [Công Cụ Nội Bộ Luồng Workflow, RAG, OCR & Xuất Word](#5-công-cụ-nội-bộ-luồng-workflow-rag-ocr--xuất-word)
-6. [Bảng Đầy Đủ 38 API Endpoints (`api/main.py` & A2A)](#6-bảng-đầy-đủ-38-api-endpoints-apimainpy--a2a)
-7. [Bảng Đầy Đủ 4 CLI Scripts & RAG Eval Harness](#7-bảng-đầy-đủ-4-cli-scripts--rag-eval-harness)
+6. [Bảng Đầy Đủ 42 API Endpoints (`api/main.py` & A2A)](#6-bảng-đầy-đủ-42-api-endpoints-apimainpy--a2a)
+7. [Bảng Đầy Đủ 6 CLI Scripts & RAG Eval Harness](#7-bảng-đầy-đủ-6-cli-scripts--rag-eval-harness)
 8. [Vận Hành Telegram Gateway & Xác Thực HMAC](#8-vận-hành-telegram-gateway--xác-thực-hmac)
 9. [Giám Sát (JSONL Telemetry + Langfuse OTLP/HTTP) & CI/CD](#9-giám-sát-jsonl-telemetry--langfuse-otlphttp--cicd)
 10. [Bảng Tham Chiếu Toàn Bộ Biến Môi Trường (`.env`)](#10-bảng-tham-chiếu-toàn-bộ-biến-môi-trường-env)
@@ -31,7 +31,7 @@ flowchart TB
     end
 
     subgraph L2["Lớp 2 — Multi-Agent Orchestration (LangGraph)"]
-        CHAT["chat_memory_agent (SK-11)\nMulti-turn + 11 Native Tools"]
+        CHAT["chat_memory_agent (SK-11)\nMulti-turn + 12 Native Tools"]
         ING["intake_agent (SK-01)"] --> BOSS["boss_agent (SK-03)\nMaster Plan IMS"]
         BOSS --> HITL1{{"HITL #1\nNgười dùng duyệt"}}
         HITL1 -->|Duyệt| DR["drive_router_agent (SK-02, SK-04)"]
@@ -45,23 +45,24 @@ flowchart TB
         QA -->|Đạt| HITL2{{"HITL #2\nTải .docx / .zip"}}
     end
 
-    subgraph L3["Lớp 3 — Hybrid LLM Router & 17 Skills"]
-        RTR["GeminiRouter\ngemini-4-hydrogen -> gemini-2.5-flash\nOllama qwen2.5:7b + bge-m3"]
+    subgraph L3["Lớp 3 — Hybrid LLM Router & 18 Skills"]
+        RTR["GeminiRouter\ngemini-2.5-flash -> gemini-4-hydrogen\nOllama qwen2.5:7b + bge-m3"]
         HWP["HardwareProfiler\ngreen / yellow / red / cloud_managed"]
-        SKL["SkillRegistry (skills/01..17-*.md)\nKhóa SHA-256 Frontmatter"]
+        SKL["SkillRegistry (skills/01..18-*.md)\nKhóa SHA-256 Frontmatter"]
     end
 
     subgraph L4["Lớp 4 — 7 Kho RAG & Trí Nhớ Bền Vững"]
-        DB[("DualDatabaseAdapter\nSQLite WAL / PostgreSQL Pooler")]
+        DB[("DualDatabaseAdapter\nSQLite WAL / PostgreSQL Pooler\n13 bảng + 2 FTS5")]
         RAG["7 Kho RAG + FTS5 + bge-m3\nRRF + Boost + TOC/Template Filter"]
         LTM["client_long_term_memory\n+ FTS5 Cold Archive + Lineage"]
-        VAULT["python_tool_vault\n4 built-in + AI self-growing"]
+        VAULT["python_tool_vault + template_slot_maps\n4 built-in + slot cache 0-token"]
     end
 
-    subgraph L6["Lớp 6 — Guardrails, Telemetry & SK-17"]
+    subgraph L6["Lớp 6 — Guardrails, Telemetry, SK-17 & SK-18"]
         SBX["sandbox_executor (SK-16)\nAST Subprocess / Docker"]
         TEL["telemetry.py\nJSONL 30 ngày + Langfuse OTLP/HTTP"]
         COH["coherence_reviewer_agent (SK-17)\nKiểm toán 4 chiều (0..100)"]
+        GOV["learning_governor_agent (SK-18)\nCổng kiểm duyệt tự học + Handoff"]
     end
 
     L1 --> L2
@@ -72,14 +73,14 @@ flowchart TB
 
 **Tối ưu thông minh theo phần cứng (`HardwareProfiler`):**
 - Khi chạy **Ollama Local trên GPU VRAM 4 GB (như GTX 1650 — trạng thái `yellow`)**: tự giữ `effective_num_ctx=4096`, chạy **Sub-Agents tuần tự (`sequential_bounded`)** và **Specialist `max_workers=1`**, bỏ qua nạp `bge-m3` lúc đang chat (dùng FTS5 `< 40 ms` để tránh Ollama đẩy `qwen2.5:7b` khỏi VRAM), và tự bỏ qua **Semantic Compliance Critic** trên Ollama để giữ tốc độ phản hồi.
-- Khi chạy **Hybrid (Phương án A — `LLM_PROVIDER=ollama`, `CHAT_LLM_PROVIDER=gemini`)**: Chat dùng **`gemini-4-hydrogen`** (`+11 tools`, tự fallback sang `gemini-2.5-flash`, và hạ cánh xuống Ollama Local nếu mất mạng/hết quota), còn `bge-m3` embedding chạy miễn phí cục bộ.
+- Khi chạy **Hybrid (Phương án A — `LLM_PROVIDER=ollama`, `CHAT_LLM_PROVIDER=gemini`)**: Chat & `CLONE_TEMPLATE` dùng Cloud Gemini **`gemini-2.5-flash`** (`+12 tools`, tự fallback sang `gemini-4-hydrogen`, và hạ cánh xuống Ollama Local nếu mất mạng/hết quota), còn `bge-m3` embedding chạy miễn phí cục bộ.
 - Khi **HITL #1 đã duyệt (`hitl_1_approved=True` & có `master_plan`)**: `_route_start` nhảy thẳng vào `drive_router`, không chạy lặp `intake → boss`.
 
 ---
 
-## 2. Danh Mục 12 Module Agents & 17 Markdown Skills (`SK-01` → `SK-17`)
+## 2. Danh Mục 13 Module Agents & 18 Markdown Skills (`SK-01` → `SK-18`)
 
-### 2.1. 12 Module Agent (`src/agents/`)
+### 2.1. 13 Module Agent (`src/agents/`)
 
 | # | Tệp Python (`src/agents/`) | Skills sử dụng | Trách nhiệm cốt lõi |
 | :-: | :--- | :---: | :--- |
@@ -90,13 +91,14 @@ flowchart TB
 | 5 | `specialist_agents.py` | `SK-05`..`SK-08` | 4 chuyên gia soạn thảo `DocumentAST` (ISO/IMS, NSCL, Hợp chuẩn/Hợp quy, Đào tạo/ĐGNB); nhận `research_brief_vi`, gắn cờ `drafted_by` (`llm \| deterministic_fallback \| dry_run`) |
 | 6 | `formatter_agent.py` | `SK-09` | Chuyển `DocumentAST` → file `.docx` chuẩn **TCVN 6909:2001**, tự xoay ngang Landscape cho bảng `≥ 7` cột |
 | 7 | `qa_critic_agent.py` | `SK-10` | Kiểm duyệt 3 tầng (rò rỉ mẫu cũ, XML `.docx` & TCVN 6909, Gemini Vision PNG) + **Semantic Compliance Critic** (`gemini_flash`), vòng sửa tối đa 3 lần |
-| 8 | `chat_memory_agent.py` | `SK-11`, `SK-12` | Trợ lý Web/Telegram multi-turn, **2 tầng tri thức**, trí nhớ dài hạn `direct_long_term` + nén nền khử mâu thuẫn + **11 native chat tools** |
+| 8 | `chat_memory_agent.py` | `SK-11`, `SK-12` | Trợ lý Web/Telegram multi-turn, **2 tầng tri thức**, trí nhớ dài hạn `direct_long_term` + nén nền khử mâu thuẫn + **12 native chat tools** |
 | 9 | `drive_markdown_agent.py` | `SK-13` | Chuyển DOCX/XLSX/PDF/OCR → Markdown chuẩn TCVN 6909 kèm YAML Frontmatter, lưu bản sao `knowledge_base/_converted_markdown/` |
 | 10 | `llm_modality_router_agent.py` | `SK-14` | Nhận diện `modality_tag` (`NATIVE_MARKDOWN`, `STRUCTURED_DOCX`, `PDF_TEXT_LAYER`, `PDF_SCANNED_IMAGE`...); PDF scan tự chuyển Gemini OCR |
 | 11 | `skill_reflector.py` | `SK-15` | Chỉ chạy khi `retry_count ≥ 1` & `qa_passed_all=True`; rút bài học đề xuất `skill_patch` vào `knowledge_staging_buffer` (**không tự sửa file**) |
 | 12 | `coherence_reviewer_agent.py` | `SK-17` | Kiểm toán đồng nhất 4 chiều (`0..100` điểm, read-only), hỗ trợ `--stage-patches`, `--with-llm` và cổng CI `--min-score` / `--fail-on-high` |
+| 13 | `learning_governor_agent.py` | `SK-18` | Cổng kiểm duyệt tự học: 5 tool nội bộ (`gov_*`), rulebook `configs/learning_governance_rules.yaml`, chặn Poisoning/Injection/Secret/PII/Frontmatter escape, kiểm định Python AST+Sandbox, lưu `learning_audit_reports` & phát `HandoffMessage` về `boss_agent` |
 
-### 2.2. 17 Markdown Skills (`skills/01..17-*.md`)
+### 2.2. 18 Markdown Skills (`skills/01..18-*.md`)
 
 Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ (`skill_id`, `name`, `owner_agent`, `model_tier`, `allowed_tools`, `knowledge_buckets`, `handoff_targets`, `max_iterations`). Khi vá tự động qua `apply_skill_patch_safely()`, hệ thống **sao lưu bản gốc vào `skills/_history/`** và **khóa cứng SHA-256 của YAML Frontmatter** (cấm tuyệt đối sửa `allowed_tools` / `knowledge_buckets` — *No Privilege Escalation*).
 
@@ -110,17 +112,18 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 - `SK-08` (`08-training-and-audit-pack.md`) • `gemini_flash` • `specialist_training`
 - `SK-09` (`09-tcvn6909-docx-formatting.md`) • `gemini_flash` • `formatter_agent`
 - `SK-10` (`10-qa-critic-and-agent-handoff.md`) • `gemini_pro` • `qa_critic_agent`
-- `SK-11` (`11-conversational-memory-assistant.md`) • `gemini_flash` • `chat_memory_agent` *(đồng bộ 1:1 với 11 tools runtime)*
+- `SK-11` (`11-conversational-memory-assistant.md`) • `gemini_flash` • `chat_memory_agent` *(đồng bộ 1:1 với 12 tools runtime)*
 - `SK-12` (`12-knowledge-curation-staging.md`) • `gemini_flash` • `chat_memory_agent`
 - `SK-13` (`13-drive-to-markdown-knowledge-pipeline.md`) • `gemini_flash` • `drive_markdown_agent`
 - `SK-14` (`14-modality-detection-and-llm-routing.md`) • `gemini_flash` • `llm_modality_router_agent`
 - `SK-15` (`15-skill-reflection-curation.md`) • `gemini_flash` • `skill_reflector`
 - `SK-16` (`16-programmatic-data-analysis.md`) • `gemini_flash` • `specialist_productivity`
 - `SK-17` (`17-system-coherence-reviewer.md`) • `gemini_flash` • `coherence_reviewer_agent`
+- `SK-18` (`18-learning-governor-gatekeeper.md`) • `gemini_flash` • `learning_governor_agent` *(5 internal tools `gov_*`, khóa bảo vệ manual-only cho `SK-10`/`SK-15`/`SK-17`/`SK-18`)*
 
 ---
 
-## 3. 11 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)
+## 3. 12 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)
 
 Được khai báo tại `_build_chat_tools()` trong `src/agents/chat_memory_agent.py`. Kích hoạt khi chat chạy bằng **Gemini** và `ENABLE_CHAT_TOOL_CALLING=true` (`max_tool_rounds=4`, tối đa 4 function calls/lượt).
 
@@ -137,6 +140,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | 9 | `run_saved_python_tool` | `tool_name*`, `input_json="{}"` | Thực thi ngay 1 tool `verified` trong `python_tool_vault` (hỗ trợ `call_tool` Python-gọi-Python) |
 | 10 | `register_python_tool` | `tool_name*`, `description*`, `code*`, `test_cases_json*`, `category="general_math"`, `input_schema_json="{}"` | AI tự đăng ký tool Python tái sử dụng mới; **CHỈ lưu `verified` nếu PASS 100% AST + 100% unit tests** |
 | 11 | `propose_iso_plan_hitl1` | `company_full_name*`, `tax_code*`, `hq_address*`, `certification_scope*`, `management_systems*`, `productivity_tools=[]` | Lập kế hoạch nháp bộ hồ sơ ISO/IMS & **DỪNG TẠI HITL #1** (`hitl_1_pending=True`, không tự xuất `.docx`). Trên Telegram tự gắn nút inline HMAC `[Duyệt chạy]` / `[Hủy]` |
+| 12 | `review_learning_governance` | `auto_reject_blocked=False`, `run_vault_audit=True` | Gọi Agent 13 (`SK-18` Learning Governor) kiểm duyệt hàng chờ `skill_patch`, chặn Knowledge Poisoning/PII/Secret, rà Python Vault & trả tóm tắt báo cáo gửi `boss_agent` |
 
 ---
 
@@ -216,15 +220,15 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 
 ---
 
-## 6. Bảng Đầy Đủ 38 API Endpoints (`api/main.py` & A2A)
+## 6. Bảng Đầy Đủ 42 API Endpoints (`api/main.py` & A2A)
 
 > Nếu bật `ACCESS_PASSWORD` trong `.env`, gửi header `X-Access-Password: <mat_khau>` cho các API `/api/v1/*`.
 
 | Nhóm | Method & Đường dẫn | Chức năng |
 | :--- | :--- | :--- |
 | **Hệ thống & A2A** | `GET /health` | Trạng thái DB, LLM provider, model chính, `chat_model_fallback_chain`, Drive mode, Hardware profile |
-| | `GET /.well-known/agent.json` | A2A AgentCard chuẩn (phiên bản `0.3.0`, 17 skills) |
-| | `GET /api/v1/skills` | Danh sách đầy đủ 17 Markdown Skills |
+| | `GET /.well-known/agent.json` | A2A AgentCard chuẩn (phiên bản `0.3.0`, 18 skills) |
+| | `GET /api/v1/skills` | Danh sách đầy đủ 18 Markdown Skills |
 | | `GET /api/v1/projects` | 20 dự án gần nhất từ `client_projects` |
 | **Hội thoại & Trí nhớ** | `GET /api/v1/conversations` | Liệt kê các phiên trò chuyện |
 | | `POST /api/v1/conversations` | Tạo phiên mới |
@@ -259,18 +263,24 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | | `GET /api/v1/download/{task_id}/bundle.zip` | Tải trọn bộ hồ sơ dạng `.zip` từ DB bền vững |
 | **Observability & SK-17** | `GET /api/v1/observability/traces` | Đọc log JSONL (`?limit=25&event=chat_turn`) |
 | | `GET` / `POST /api/v1/observability/coherence-review` | Chạy kiểm toán `SK-17` (`?run_rag_eval=false&with_llm=false&stage_patches=false`) |
+| **Kiểm duyệt tự học (`SK-18`)** | `POST /api/v1/learning/governor/review` | Chạy `SK-18` rà hàng chờ học liên tục (`auto_reject_blocked`, `allow_auto_apply_low_risk=false`, `run_vault_audit`, `with_llm_brief`) |
+| | `GET /api/v1/learning/governor/reports` | Xem lịch sử báo cáo kiểm toán từ `learning_audit_reports` (`?limit=20`) |
+| | `GET /api/v1/learning/template-maps` | Liệt kê bản đồ slot `.docx` đã học trong `template_slot_maps` (`?limit=50`) |
+| | `POST /api/v1/learning/edit-delta` | Upload cặp `.docx` (AI sinh & người dùng đã duyệt) để học diff ẩn PII & gửi qua cổng `SK-18` |
 | **Web SPA tĩnh** | `GET /`, `/styles.css`, `/app.js`, `/config.js` | Phục vụ giao diện Web App từ `public/` khi chạy local/Docker |
 
 ---
 
-## 7. Bảng Đầy Đủ 4 CLI Scripts & RAG Eval Harness
+## 7. Bảng Đầy Đủ 6 CLI Scripts & RAG Eval Harness
 
 | Script | Cờ / Tham số chính | Công dụng |
 | :--- | :--- | :--- |
 | `scripts/start_local_tunnel.ps1` | `-Port 8000`, `-OllamaModelsDir "D:\OllamaModels"`, `-TunnelToken "<token>"`, `-LocalOnly` | Xóa biến env cache cũ, tự bật Ollama (tối ưu GTX 1650), chạy FastAPI + Telegram Gateway, mở Cloudflare Tunnel HTTPS |
+| `scripts/install_autostart_task.ps1` | `-Action install\|start\|stop\|toggle\|pause\|resume\|restart\|status\|uninstall`, `-Mode local\|tunnel`, `-KeepOllama`, `-OpenBrowser` | Quản lý Windows Task Scheduler & shut down sạch cả FastAPI + Bot + Tunnel + Ollama (gắn với 4 nút `.bat`) |
 | `scripts/import_curated_kb.py` | `<file\|dir\|gdoc_url>`, `--bucket <id>`, `--recursive`, `--dry-run`, `--save-copy`, `--stats`, `--json`, `--api <url>` | Nạp tài liệu `.md`/`.docx`/`.txt`/`.xlsx`/`.pdf` hoặc Google Docs vào 7 kho RAG; tự chuẩn hóa smart quotes YAML Frontmatter |
 | `scripts/reindex_embeddings.py` | `--provider ollama\|gemini`, `--only-mismatched`, `--batch-size 16`, `--auto-start-ollama`, `--keep-ollama-running`, `--ollama-models-dir`, `--clean-templates`, `--clean-toc`, `--clean-short`, `--clean-dups`, `--min-chars 150`, `--skip-embed`, `--backup`, `--vacuum`, `--dry-run` | Đồng nhất vector embedding (`ollama:bge-m3` 1024-dim hoặc `gemini-embedding-001`), dọn nhiễu tùy chọn, rebuild FTS5 & nén SQLite |
 | `scripts/run_coherence_review.py` | `--json`, `--with-llm`, `--stage-patches`, `--seed-db`, `--skip-rag-eval`, `--no-trace`, `--min-score <0..100>`, `--fail-on-high` | Chạy **SK-17** kiểm toán đồng nhất 4 chiều (100% read-only trên RAG & `skills/*.md`) |
+| `scripts/run_learning_governor.py` | `--trigger`, `--no-auto-reject`, `--auto-apply-low-risk`, `--skip-vault`, `--llm-brief`, `--no-save`, `--no-trace`, `--json`, `--min-score` | Chạy **SK-18** kiểm duyệt hàng chờ tự học, xuất `HandoffMessage` về `boss_agent` & lưu `learning_audit_reports` |
 | `evals/rag_eval.py` | `--dataset`, `--seed-db`, `--use-vector`, `--save-baseline <path>`, `--compare <path>`, `--judge`, `--judge-limit 5`, `--min-gate-acc`, `--min-routing-acc`, `--min-hit5`, `--json` | Chấm định lượng 30 câu `golden_qa.yaml` (Gate, Routing, Hit@1/3/5, MRR@5, Latency, optional Gemini Judge) |
 
 ---
@@ -301,7 +311,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 
 ## 9. Giám Sát (JSONL Telemetry + Langfuse OTLP/HTTP) & CI/CD
 
-### 9.1. 8 loại sự kiện JSONL (`outputs/traces/YYYY-MM-DD.jsonl`)
+### 9.1. 9 loại sự kiện JSONL (`outputs/traces/YYYY-MM-DD.jsonl`)
 | Sự kiện (`event`) | Nguồn phát | Trường chính được ghi (không chứa secret / tin nhắn đầy đủ) |
 | :--- | :--- | :--- |
 | `chat_turn` | `chat_memory_agent.py` | `channel`, `session_id`, `provider`, `model`, `latency_ms`, `routed_buckets`, `rag_hits_count`, `top_rag_score`, `tool_calls_used`, `fallback_triggered` |
@@ -312,6 +322,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | `pdf_ocr` | `llm_router.py` | `file_name`, `engine`, `total_pages`, `covered_pages`, `missing_page_ranges`, `is_complete`, `coverage_ratio`, `subdivided_count`, `models_used`, `latency_ms` |
 | `python_tool_run` | `python_tool_vault.py` | `tool_name`, `version`, `ok`, `mode`, `dependencies`, `quarantined_now`, `latency_ms`, `error` |
 | `coherence_review` | `coherence_reviewer_agent.py` | `coherence_score`, `status`, `sub_scores`, `findings_count`, `high_findings`, `staged_patches_count` |
+| `learning_governor` | `learning_governor_agent.py` | `report_id`, `trigger_source`, `governance_score`, `status`, `reviewed_count`, `auto_approved_count`, `recommended_count`, `rejected_count`, `poisoning_blocked_count`, `template_maps_count` |
 
 - Tự động dọn file `YYYY-MM-DD.jsonl` cũ hơn `TRACE_RETENTION_DAYS` (mặc định **`30` ngày**, chạy tối đa 1 lần/ngày).
 
@@ -346,7 +357,7 @@ Chạy tự động trên `push` / `pull_request` nhánh `main` (Python 3.12 + `
 | **LLM Routing** | `LLM_PROVIDER` | `auto` (`gemini`) | `gemini` (Cloud) hoặc `ollama` (Local 0đ) |
 | | `CHAT_LLM_PROVIDER` | `auto` | `gemini` để chạy **Hybrid Phương án A** (chat cloud + nền local) |
 | | `CHAT_MODEL_TIER` | `gemini_flash` | Tier ưu tiên cho `SK-11` |
-| | `ENABLE_CHAT_TOOL_CALLING` | `true` | Bật 11 công cụ tự chủ khi chat bằng Gemini |
+| | `ENABLE_CHAT_TOOL_CALLING` | `true` | Bật 12 công cụ tự chủ khi chat bằng Gemini |
 | | `ENABLE_SEMANTIC_QA_CRITIC` | `true` | Bật Semantic Critic nhẹ (`gemini_flash`); tự skip ở dry-run/Ollama |
 | | `ISO_AGENT_DRY_RUN` | `false` | `true` để chạy offline tất định không gọi LLM |
 | **Gemini Cloud** | `GEMINI_API_KEY` | *(trống)* | Tự nhận cả AI Studio (`AIza...`) & Vertex Express (`AQ....`) |

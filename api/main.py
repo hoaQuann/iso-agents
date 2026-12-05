@@ -181,7 +181,7 @@ class DriveSyncRequest(BaseModel):
     override_bucket: str | None = None
     sync_scope: str = "auto"  # "auto" | "standards_and_laws" | "all_except_ignored"
     force_resync: bool = False
-    max_depth: int = 5
+    max_depth: int = 10
 
 
 class StagingDecisionItem(BaseModel):
@@ -386,7 +386,7 @@ def list_client_long_term_memory(q: str = "", limit: int = 15) -> list[dict[str,
 
 
 @app.get("/api/v1/drive/tree")
-def get_drive_tree(max_depth: int = 5, folder_link_or_id: str = "") -> dict[str, Any]:
+def get_drive_tree(max_depth: int = 10, folder_link_or_id: str = "") -> dict[str, Any]:
     return DriveMCPClient().get_directory_tree(max_depth=max_depth, folder_id_override=folder_link_or_id)
 
 
@@ -733,6 +733,120 @@ def run_observability_coherence_review(
         **rep.model_dump(),
         "markdown": rep.to_markdown(),
     }
+
+
+class LearningGovernorRequest(BaseModel):
+    trigger_source: str = "api"
+    auto_reject_blocked: bool = True
+    allow_auto_apply_low_risk: bool = False
+    run_vault_audit: bool = True
+    python_candidate_code: str = ""
+    python_candidate_tests: list[dict[str, Any]] | None = None
+    enable_llm_brief: bool = False
+
+
+@app.post("/api/v1/learning/governor/review")
+def run_learning_governor_endpoint(req: LearningGovernorRequest | None = None) -> dict[str, Any]:
+    """Chạy Agent 13 (SK-18 Learning Governor): kiểm duyệt hàng chờ tự học, code Python, RAG/FTS5 và xuất HandoffMessage gửi Agent Mẹ."""
+    from src.agents.learning_governor_agent import (
+        format_governor_report_markdown,
+        run_learning_governor,
+    )
+
+    body = req or LearningGovernorRequest()
+    rep = run_learning_governor(
+        trigger_source=body.trigger_source,
+        auto_reject_blocked=body.auto_reject_blocked,
+        allow_auto_apply_low_risk=body.allow_auto_apply_low_risk,
+        run_vault_audit=body.run_vault_audit,
+        python_candidate_code=body.python_candidate_code,
+        python_candidate_tests=body.python_candidate_tests,
+        enable_llm_brief=body.enable_llm_brief,
+        save_report=True,
+        emit_trace=True,
+    )
+    return {
+        **rep.model_dump(mode="json"),
+        "markdown": format_governor_report_markdown(rep),
+    }
+
+
+@app.get("/api/v1/learning/governor/reports")
+def list_learning_governor_reports(limit: int = 20, report_id: str = "") -> dict[str, Any]:
+    """Xem sổ cái lịch sử báo cáo kiểm duyệt tự học (`learning_audit_reports`) gửi Agent Mẹ."""
+    from src.knowledge.learning_store import get_learning_store
+
+    store = get_learning_store()
+    if report_id.strip():
+        detail = store.get_audit_report(report_id.strip())
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy báo cáo '{report_id}'.")
+        return {"report": detail}
+    items = store.list_audit_reports(limit=limit)
+    return {"count": len(items), "reports": items}
+
+
+@app.get("/api/v1/learning/template-maps")
+def list_learned_template_slot_maps(limit: int = 100) -> dict[str, Any]:
+    """Liệt kê các bản đồ vị trí slot `.docx` đã tự học theo `template_sha256`."""
+    from src.knowledge.learning_store import get_learning_store
+
+    items = get_learning_store().list_template_slot_maps(limit=limit)
+    return {"count": len(items), "template_maps": items}
+
+
+@app.post("/api/v1/learning/edit-delta")
+async def upload_approved_docx_edit_delta(
+    approved_file: UploadFile = File(...),
+    task_id: str = Form(...),
+    doc_code: str = Form(...),
+    target_skill_id: str = Form("SK-05"),
+) -> dict[str, Any]:
+    """Nạp file `.docx` người dùng đã chỉnh tay & chốt để rút Edit-Delta, cập nhật `template_slot_maps` và gửi SK-18 kiểm duyệt."""
+    import tempfile
+    from src.agents.learning_governor_agent import ingest_user_approved_docx_delta
+
+    fname = approved_file.filename or "approved.docx"
+    if not fname.lower().endswith(".docx"):
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ tệp .docx đã chỉnh sửa.")
+
+    raw_bytes = await approved_file.read()
+    max_mb = max(1, int(getattr(get_settings(), "max_upload_size_mb", 30) or 30))
+    if len(raw_bytes) > max_mb * 1024 * 1024:
+        raise HTTPException(status_code=413, detail=f"Tệp vượt quá giới hạn {max_mb} MB.")
+
+    mem_store = get_web_memory_store()
+    stored_ai = mem_store.get_generated_docx_bytes(task_id.strip(), doc_code.strip())
+    if stored_ai is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Không tìm thấy bản .docx AI đã xuất cho task_id='{task_id}', doc_code='{doc_code}'.",
+        )
+    ai_fname, _sub, ai_bytes = stored_ai
+
+    loaded = mem_store.load_workflow_state_by_task(task_id.strip())
+    session_id = loaded[0] if loaded else f"SES-{task_id.strip()}"
+    st_dict = loaded[1] if loaded else {}
+    profile = st_dict.get("company_profile")
+    ast_obj = (st_dict.get("drafted_asts") or {}).get(doc_code.strip())
+    src_tpl_path = getattr(ast_obj, "source_template_local_path", "") if ast_obj is not None else ""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        ai_path = _safe_upload_target(td, ai_fname or f"{doc_code}.docx", default_name="ai_draft.docx")
+        ap_path = _safe_upload_target(td, f"approved_{fname}", default_name="approved.docx")
+        ai_path.write_bytes(ai_bytes)
+        ap_path.write_bytes(raw_bytes)
+        return ingest_user_approved_docx_delta(
+            ai_docx_path=ai_path,
+            approved_docx_path=ap_path,
+            source_template_path=src_tpl_path or None,
+            profile=profile,
+            session_id=session_id,
+            task_id=task_id.strip(),
+            doc_code=doc_code.strip(),
+            target_skill_id=target_skill_id.strip() or "SK-05",
+        )
 
 
 @app.get("/api/v1/projects")

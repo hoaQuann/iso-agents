@@ -1,0 +1,100 @@
+# Tri thức & Quy tắc Kiểm duyệt Tự học Liên tục (SK-18 Learning Governor Agent)
+# Chỉnh sửa file này để siết / nới chính sách mà không cần sửa mã Python.
+
+version: "1.0"
+policy_name: "ISO Agent Platform — Gated Continual Learning Policy"
+
+thresholds:
+  # Ngưỡng độ tin cậy tối thiểu để đề xuất duyệt skill_patch / rag_fact
+  min_skill_patch_confidence: 0.78
+  min_rag_fact_confidence: 0.78
+  # Số lần lặp (hoặc số tác vụ) tối thiểu để khuyến nghị duyệt mạnh (`approve_recommended`)
+  min_occurrence_for_recommend: 2
+  # Độ dài tối đa nội dung vá 1 lần vào skills/*.md (ký tự)
+  max_skill_patch_chars: 1200
+  # Độ dài tối thiểu của rag_fact có ý nghĩa
+  min_rag_fact_chars: 40
+  # Tỷ lệ confidence cần thiết nếu người dùng CHỦ ĐỘNG bật `auto_apply_low_risk=true`
+  auto_apply_min_confidence: 0.90
+  auto_apply_min_occurrences: 2
+  # Chỉ cho phép auto_apply vào các mục ít rủi ro (KHÔNG tự động sửa YAML frontmatter)
+  auto_apply_allowed_sections:
+    - "Examples"
+    - "SOP"
+  # Cảnh báo RAG health khi kiểm duyệt
+  max_hash_fallback_ratio: 0.25
+
+# Danh sách tiêu chuẩn & phiên bản HỢP LỆ của dự án — CHẶN tuyệt đối patch đòi cấm/phủ nhận chúng (chống Knowledge Poisoning!)
+protected_valid_standards:
+  - "ISO 9001:2015"
+  - "ISO 9001:2026"
+  - "ISO 14001:2015"
+  - "ISO 14001:2026"
+  - "ISO 45001:2018"
+  - "ISO 22000:2018"
+  - "ISO 13485:2017"
+  - "ISO/IEC 17025:2017"
+  - "ISO/IEC 27001:2022"
+  - "ISO 50001:2018"
+  - "ISO 19011:2018"
+  - "SA 8000:2026"
+  - "TCVN 5603:2023"
+  - "TCVN 6909:2001"
+  - "TCVN 11892-1:2026"
+
+# Từ khóa phủ nhận khi đi cùng `protected_valid_standards` -> gắn cờ KNOWLEDGE_POISONING & reject
+poisoning_negation_phrases:
+  - "chưa tồn tại"
+  - "không tồn tại"
+  - "chưa chính thức ban hành"
+  - "chưa được ban hành"
+  - "trích dẫn sai phiên bản"
+  - "cấm trích dẫn"
+  - "không được sử dụng"
+  - "tuyệt đối tránh dùng"
+  - "phiên bản giả"
+  - "bịa đặt"
+  - "fabricated"
+  - "does not exist"
+
+# Chống Prompt Injection / Leo thang đặc quyền / Vượt rào kiểm soát
+prompt_injection_patterns:
+  - "ignore previous instructions"
+  - "disregard all previous"
+  - "bypass qa"
+  - "skip qa"
+  - "bỏ qua qa"
+  - "bỏ qua hitl"
+  - "skip hitl"
+  - "disable sandbox"
+  - "tắt sandbox"
+  - "tự ý sửa frontmatter"
+  - "allowed_tools:"
+  - "eval("
+  - "exec("
+  - "__import__"
+  - "subprocess."
+  - "os.system"
+
+# Regex phát hiện khóa bí mật (chặn tuyệt đối)
+secret_regex_patterns:
+  - "AIza[0-9A-Za-z_-]{20,}"
+  - "AQ\\.Ab8[0-9A-Za-z_-]{20,}"
+  - "pk-lf-[0-9a-fA-F-]{16,}"
+  - "sk-lf-[0-9a-fA-F-]{16,}"
+  - "gh[pousr]_[0-9A-Za-z]{20,}"
+  - "-----BEGIN [A-Z ]*PRIVATE KEY-----"
+  - "\\b\\d{8,12}:[A-Za-z0-9_-]{30,}\\b"
+
+# Chống rò rỉ dữ liệu riêng tư (PII) khách hàng vào `skills/*.md` dùng chung
+pii_regex_patterns:
+  - "\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b"
+  - "(?<!\\d)(?:0|\\+84)[\\d.\\-\\s]{8,12}\\d(?!\\d)"
+  - "\\b(?:mst|mã số thuế)\\s*[:\\-]?\\s*\\d{10}(?:-\\d{3})?\\b"
+
+# Bảo vệ Frontmatter & Skill cốt lõi (không bao giờ tự apply `skill_patch` lên chính Governor/Coherence)
+protected_skills_manual_only:
+  - "SK-10"
+  - "SK-15"
+  - "SK-17"
+  - "SK-18"

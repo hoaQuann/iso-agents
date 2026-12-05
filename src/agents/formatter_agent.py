@@ -45,6 +45,56 @@ def run_formatter_agent(state: ISOAgentGraphState) -> dict[str, Any]:
 
     for doc_code, ast in asts.items():
         ast_to_render = ast.model_copy(deep=True)
+        target_dir = out_root / (ast_to_render.output_subfolder or "00_Chung")
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        # Phương án A: Clone nguyên file .docx mẫu gốc & áp dụng TemplateEditPlan in-place (giữ nguyên layout XML!)
+        if ast_to_render.template_mode_in_place and ast_to_render.source_template_local_path:
+            src_tpl = Path(ast_to_render.source_template_local_path)
+            if src_tpl.is_file():
+                from src.formatting.docx_template_tailor import (
+                    TemplateEditPlan,
+                    clone_and_apply_template_edits,
+                )
+                from src.formatting.tcvn6909_validator import normalize_tcvn6909
+
+                plan_obj = (
+                    TemplateEditPlan.model_validate_json(ast_to_render.template_edit_plan_json)
+                    if ast_to_render.template_edit_plan_json
+                    else TemplateEditPlan()
+                )
+                orig_stem = Path(ast_to_render.source_template_filename or src_tpl.name).stem
+                clean_stem = _safe_filename(normalize_tcvn6909(orig_stem))
+                out_path = target_dir / f"{clean_stem}.docx"
+                clone_and_apply_template_edits(
+                    src_tpl,
+                    out_path,
+                    plan_obj,
+                    target_company_name=profile.company_full_name,
+                )
+                # Tự học bản đồ slot theo SHA-256 khi file được LLM may đo thành công (Tầng 2 Tự Học)
+                if ast_to_render.drafted_by == "template_clone_llm":
+                    try:
+                        from src.formatting.docx_edit_delta import (
+                            compute_file_sha256,
+                            infer_slot_map_from_tailored_docx,
+                        )
+                        from src.knowledge.learning_store import get_learning_store
+
+                        learned_map, total_slots = infer_slot_map_from_tailored_docx(src_tpl, out_path, profile)
+                        if learned_map:
+                            get_learning_store().upsert_template_slot_map(
+                                template_sha256=compute_file_sha256(src_tpl),
+                                template_name=ast_to_render.source_template_filename or src_tpl.name,
+                                slot_map=learned_map,
+                                total_slots=total_slots,
+                                verified_by="auto_llm",
+                            )
+                    except Exception:
+                        pass
+                rendered_files[doc_code] = str(out_path)
+                continue
+
         # Tự động nhúng hình ảnh sơ đồ cây tổ chức & lưu đồ sản xuất vào Sổ tay (ims_manual)
         if ast_to_render.doc_type == "ims_manual":
             if org_png_path and org_png_path.exists():
@@ -76,8 +126,6 @@ def run_formatter_agent(state: ISOAgentGraphState) -> dict[str, Any]:
                         ),
                     )
 
-        target_dir = out_root / (ast_to_render.output_subfolder or "00_Chung")
-        target_dir.mkdir(parents=True, exist_ok=True)
         fname = f"{_safe_filename(doc_code)}_{_safe_filename(ast_to_render.doc_title)}.docx"
         rendered_path = engine.render(ast_to_render, target_dir / fname)
         rendered_files[doc_code] = str(rendered_path)

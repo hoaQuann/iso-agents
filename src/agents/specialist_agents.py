@@ -562,6 +562,58 @@ def _draft_single_document(
     """Soạn thảo 1 tài liệu bằng Gemini/Ollama Structured Output (có fallback tất định siêu sạch + ghi nhận rõ nguồn `drafted_by`)."""
     skill_id = SPECIALIST_SKILL_MAP.get(doc_item.owner_specialist, "SK-05")
     skill = get_skill_registry().get(skill_id)
+
+    # Phương án A (CLONE_TEMPLATE): đọc trọn file .docx gốc -> lập TemplateEditPlan sửa trực tiếp giữ nguyên layout!
+    if doc_item.action == "CLONE_TEMPLATE" and tpl_ctx.get("exists"):
+        from pathlib import Path as _Path
+
+        local_tpl = _Path(str(tpl_ctx.get("path", "")))
+        if local_tpl.is_file() and local_tpl.suffix.lower() == ".docx":
+            from src.core.llm_router import get_chat_router
+            from src.formatting.docx_template_tailor import build_template_edit_plan
+
+            # Ở chế độ Hybrid (LLM_PROVIDER=ollama, CHAT_LLM_PROVIDER=gemini), ưu tiên dùng
+            # router Gemini Cloud (`gemini_flash`) cho TemplateEditPlan (cần ngữ cảnh tới 22.000 ký tự).
+            tpl_router = router
+            tpl_tier = skill.model_tier
+            if getattr(router, "is_ollama", False):
+                try:
+                    chat_r = get_chat_router()
+                    if (not chat_r.is_dry_run) and (not chat_r.is_ollama):
+                        tpl_router = chat_r
+                        tpl_tier = "gemini_flash"
+                except Exception:
+                    pass
+
+            edit_plan, drafted_by, detected_legacy = build_template_edit_plan(
+                template_docx_path=local_tpl,
+                profile=profile,
+                doc_item=doc_item,
+                rag_hits=rag_hits,
+                router=tpl_router,
+                prior_qa=prior_qa,
+                research_brief_vi=research_brief_vi,
+                system_instruction=skill.build_system_prompt(),
+                tier=tpl_tier,
+                extra_legacy_names=list(tpl_ctx.get("legacy_company_names", []) or []),
+            )
+            return DocumentAST(
+                doc_code=doc_item.doc_code,
+                doc_title=doc_item.doc_title,
+                doc_type=doc_item.doc_type,
+                output_subfolder=doc_item.output_subfolder or doc_item.drive_folder_hint or "01_Tai_Lieu_Mau",
+                banner=_make_banner(profile, doc_item),
+                blocks=[],
+                rag_citations=[f"[{h['bucket']}] {h['source_file']}" for h in rag_hits[:4]],
+                legacy_names_to_check=detected_legacy,
+                drafted_by=drafted_by,
+                template_mode_in_place=True,
+                source_template_local_path=str(local_tpl),
+                source_template_filename=str(tpl_ctx.get("file_name") or local_tpl.name),
+                template_edit_plan_json=edit_plan.model_dump_json(),
+                template_tailored_summary=edit_plan.summary_vi,
+            )
+
     base_ast = _build_deterministic_ast(profile, doc_item, tpl_ctx, rag_hits)
 
     if router.is_dry_run:
@@ -592,7 +644,7 @@ def _draft_single_document(
         f"- Trường dữ liệu áp dụng: {doc_item.applicable_fields}\n"
         f"- Thông tin doanh nghiệp:\n{profile.model_dump_json(indent=2)}\n\n"
         f"- Nội dung file mẫu tham khảo từ Google Drive (TUYỆT ĐỐI XÓA SẠCH tên công ty mẫu cũ {tpl_ctx.get('legacy_company_names', [])}):\n"
-        f"{str(tpl_ctx.get('text_preview', ''))[:1500]}\n\n"
+        f"{str(tpl_ctx.get('text_preview', ''))[:4000]}\n\n"
         f"{brief_section}"
         f"- Tri thức truy xuất từ kho RAG phân luồng:\n{rag_snippet}\n"
         f"{qa_feedback}\n\n"

@@ -50,7 +50,7 @@
           <button class="tab-btn active" data-tab="chat">1. Trò chuyện (Có trí nhớ)</button>
           <button class="tab-btn" data-tab="builder">2. Biểu mẫu 3 Khối & HITL</button>
           <button class="tab-btn" data-tab="knowledge" id="tabBtnKnowledge">3. Drive, RAG & Vá Skill</button>
-          <button class="tab-btn" data-tab="skills">4. 17 Skills & Trí nhớ dài hạn</button>
+          <button class="tab-btn" data-tab="skills">4. 18 Skills & Trí nhớ dài hạn</button>
         </nav>
       </header>
 
@@ -133,6 +133,10 @@
               <div class="field">
                 <label>Hệ thống quản lý tiên tiến triển khai</label>
                 <div id="mgmtSystemsGroup" class="multi-check-grid"></div>
+                <div class="field" style="margin-top: 10px;">
+                  <label for="fMgmtCustom">Tiêu chuẩn / phiên bản khác (tùy chọn, ngăn cách bằng dấu phẩy)</label>
+                  <input type="text" id="fMgmtCustom" placeholder="VD: IATF 16949:2016, ISO 37001:2025, FSC-STD-40-004" />
+                </div>
               </div>
               <div class="field">
                 <label>Công cụ cải tiến năng suất chất lượng (NSCL)</label>
@@ -143,6 +147,17 @@
                     <option value="auto_integrate" selected>Tích hợp IMS & lược bỏ tài liệu trùng lặp (Khuyên dùng)</option>
                     <option value="separate">Tách riêng từng hệ thống độc lập</option>
                   </select>
+                </div>
+                <div class="field" style="margin-top: 12px;">
+                  <label for="fTemplateMode">Chế độ soạn tài liệu (nguồn biểu mẫu)</label>
+                  <select id="fTemplateMode">
+                    <option value="drive_template_clone" selected>Bám sát 100% file mẫu .docx trên Drive (Clone &amp; sửa trực tiếp — giữ nguyên layout)</option>
+                    <option value="hls_scratch">Soạn mới theo khung HLS chuẩn hệ thống (7 tài liệu tích hợp)</option>
+                  </select>
+                </div>
+                <div class="field" style="margin-top: 8px;" id="templateFolderWrap">
+                  <label for="fTemplateFolder">Thư mục mẫu Drive cụ thể (tùy chọn)</label>
+                  <input type="text" id="fTemplateFolder" placeholder="Để trống = tự khớp theo chuẩn (VD: ISO_9001_2026) hoặc dán link thư mục Drive" />
                 </div>
               </div>
             </div>
@@ -253,8 +268,9 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             <table class="data-table">
               <thead>
                 <tr>
+                  <th style="width: 36px; text-align: center;"><input type="checkbox" id="chkPlanSelectAll" checked title="Chọn / bỏ chọn tất cả" /></th>
                   <th>Mã tài liệu</th>
-                  <th>Tên tài liệu</th>
+                  <th>Tên tài liệu &amp; file mẫu Drive</th>
                   <th>Hành động</th>
                   <th>Agent</th>
                   <th>Kho RAG</th>

@@ -109,4 +109,4 @@ def reflect_on_qa_recovery(
     except KeyError:
         proposal.target_skill_id = inferred_skill
 
-    return store.stage_skill_patch(session_id=session_id or task_id, proposal=proposal)
+    return store.stage_skill_patch(session_id=session_id or task_id, proposal=proposal, task_id=task_id)

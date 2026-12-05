@@ -283,6 +283,26 @@ def _build_chat_tools(
                 "required": ["company_full_name", "tax_code", "hq_address", "certification_scope", "management_systems"],
             },
         },
+        {
+            "name": "review_learning_governance",
+            "description": (
+                "Gọi Agent 13 (SK-18 Learning Governor) kiểm duyệt hàng chờ tự học (skill_patch, rag_fact), "
+                "chặn Knowledge Poisoning/PII/secret/injection, kiểm định Python Tool Vault và nhận báo cáo gửi Agent Mẹ."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "auto_reject_blocked": {
+                        "type": "boolean",
+                        "description": "True để tự từ chối các ứng viên vi phạm rào chắn cứng (poisoning/PII/secret). Mặc định true.",
+                    },
+                    "run_vault_audit": {
+                        "type": "boolean",
+                        "description": "True để kiểm định hồi quy Python Tool Vault. Mặc định true.",
+                    },
+                },
+            },
+        },
     ]
 
     def _tool_search_kb(query: str, bucket: str = "", top_k: int = 3) -> dict[str, Any]:
@@ -336,7 +356,7 @@ def _build_chat_tools(
         return {"ok": ok, "message": msg}
 
     def _tool_drive_tree(folder_link_or_id: str = "") -> dict[str, Any]:
-        tree = DriveMCPClient().get_directory_tree(max_depth=4, folder_id_override=folder_link_or_id or "")
+        tree = DriveMCPClient().get_directory_tree(max_depth=10, folder_id_override=folder_link_or_id or "")
         return {
             "ok": True,
             "mode": tree.get("mode"),
@@ -349,7 +369,7 @@ def _build_chat_tools(
         if not query_val:
             return {"ok": False, "error": "Cần truyền file_id hoặc từ khóa tên biểu mẫu."}
         client = DriveMCPClient()
-        tree = client.get_directory_tree(max_depth=4)
+        tree = client.get_directory_tree(max_depth=10)
         nodes = list(tree.get("nodes") or [])
         target_id = query_val
         matched_meta: dict[str, Any] | None = next((n for n in nodes if str(n.get("id") or "") == query_val), None)
@@ -496,6 +516,37 @@ def _build_chat_tools(
             "note": "Đã dừng tại cổng HITL #1 chờ người dùng xác nhận phê duyệt trước khi tạo file Word.",
         }
 
+    def _tool_review_learning_governance(
+        auto_reject_blocked: bool = True,
+        run_vault_audit: bool = True,
+    ) -> dict[str, Any]:
+        from src.agents.learning_governor_agent import run_learning_governor
+
+        rep = run_learning_governor(
+            trigger_source=f"chat:{client_key}",
+            auto_reject_blocked=bool(auto_reject_blocked),
+            allow_auto_apply_low_risk=False,  # Chat tool luôn giữ cổng duyệt tay cho skill_patch!
+            run_vault_audit=bool(run_vault_audit),
+            enable_llm_brief=False,
+            save_report=True,
+            emit_trace=True,
+            db=mem.db,
+        )
+        return {
+            "ok": True,
+            "report_id": rep.report_id,
+            "governance_score": rep.governance_score,
+            "status": rep.status,
+            "reviewed_count": rep.reviewed_count,
+            "recommended_count": rep.recommended_count,
+            "rejected_count": rep.rejected_count,
+            "deferred_count": rep.deferred_count,
+            "poisoning_blocked_count": rep.poisoning_blocked_count,
+            "template_maps_count": rep.template_maps_count,
+            "parent_brief_vi": rep.parent_brief_vi,
+            "recommendations_vi": rep.recommendations_vi,
+        }
+
     handlers = {
         "search_knowledge_base": _tool_search_kb,
         "search_long_term_memory": _tool_search_mem,
@@ -508,6 +559,7 @@ def _build_chat_tools(
         "run_saved_python_tool": _tool_run_saved_python_tool,
         "register_python_tool": _tool_register_python_tool,
         "propose_iso_plan_hitl1": _tool_propose_iso_plan_hitl1,
+        "review_learning_governance": _tool_review_learning_governance,
     }
     return declarations, handlers
 
@@ -757,7 +809,7 @@ def run_chat_with_memory(
     ):
         override_link = drive_url_match.group(0).rstrip(".,);") if drive_url_match else ""
         try:
-            tree_data = DriveMCPClient().get_directory_tree(max_depth=4, folder_id_override=override_link)
+            tree_data = DriveMCPClient().get_directory_tree(max_depth=10, folder_id_override=override_link)
             drive_tree_preview = (
                 f"[Chế độ Drive: {tree_data.get('mode')} | Tổng số mục: {tree_data.get('total_nodes')}]\n"
                 f"{tree_data.get('ascii_tree', '')}"

@@ -365,6 +365,22 @@ class ISOAgentOrchestrator:
         self._persist_artifacts_to_db(sid, sub_state)  # type: ignore[arg-type]
         self.store.save_workflow_state(sid, base)
 
+        # Đồng bộ lịch sử dự án vào `client_projects` (khớp với nhánh batch `_run_finalize_node`)
+        try:
+            proj_status = (
+                "completed"
+                if (done_codes.issuperset(all_codes) and base["qa_passed_all"])
+                else ("completed-with-warnings" if done_codes.issuperset(all_codes) else "working")
+            )
+            ClientMemoryStore(db=self.store.db).save_project(
+                task_id=task_id,
+                profile=base["company_profile"],
+                status=proj_status,
+                output_dir=str(base.get("output_directory", "")),
+            )
+        except Exception as exc:
+            logger.warning("Không thể lưu lịch sử dự án '%s' vào client_projects: %s", task_id, exc)
+
         qa_rep = sub_state["qa_reports"][doc_code]
         record_trace_event(
             "workflow_doc",

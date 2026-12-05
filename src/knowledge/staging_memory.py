@@ -132,19 +132,46 @@ class KnowledgeStagingStore:
         self.db.ensure_column("knowledge_staging_buffer", "entry_type", "TEXT NOT NULL DEFAULT 'rag_fact'")
         self.db.ensure_column("knowledge_staging_buffer", "payload_json", "TEXT NOT NULL DEFAULT '{}'")
 
+    @staticmethod
+    def _normalize_skill_patch_root_key(
+        target_skill_id: str,
+        root_cause_category: str,
+        proposed_section: str,
+        trigger_err: str,
+    ) -> str:
+        """Tạo khóa chuẩn hóa theo nguyên nhân gốc (bỏ mã tài liệu `[BM-HT-...]`, `Task ISO-...`, dấu tiếng Việt)
+        để gom các `skill_patch` lặp lại trên nhiều file thành 1 đề xuất kèm `occurrence_count`."""
+        import unicodedata as _ud
+
+        cleaned = (trigger_err or "").replace("đ", "d").replace("Đ", "D")
+        cleaned = _ud.normalize("NFD", cleaned)
+        cleaned = "".join(ch for ch in cleaned if _ud.category(ch) != "Mn").lower()
+        # Bỏ prefix mã tài liệu kiểu [BM-HT-01-12-2], [TPL-03-...], task ISO-XXXXXXXX
+        cleaned = re.sub(r"\[[a-z0-9._\-]{2,40}\]", " ", cleaned)
+        cleaned = re.sub(r"\biso-[0-9a-f]{4,12}\b", " ", cleaned)
+        # Bỏ hậu tố giải thích dài trong ngoặc đơn và gom khoảng trắng
+        cleaned = re.sub(r"\([^)]{0,120}\)", " ", cleaned)
+        tokens = [t for t in re.findall(r"[0-9a-z:]+", cleaned) if len(t) >= 2]
+        core = " ".join(tokens[:12])
+        raw_key = f"sp_root:{target_skill_id.upper()}:{root_cause_category.lower()}:{proposed_section.lower()}:{core}"
+        return hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:24]
+
     def stage_skill_patch(
         self,
         *,
         session_id: str,
         proposal: Any,
+        task_id: str = "",
         now: datetime | None = None,
         ttl_days: int = DEFAULT_STAGING_TTL_DAYS,
     ) -> dict[str, Any] | None:
-        """Đưa 1 đề xuất bản vá Skill (`SkillPatchProposal`) vào Bộ nhớ tạm 7 ngày chờ người duyệt."""
+        """Đưa 1 đề xuất bản vá Skill (`SkillPatchProposal`) vào Bộ nhớ tạm 7 ngày chờ người duyệt.
+        Tự gộp trùng theo `root_cause_hash` (tăng `occurrence_count`, lưu `source_tasks`) để tránh spam Tab 3."""
         ts_now = now or datetime.now()
         payload_dict = proposal.model_dump(mode="json") if hasattr(proposal, "model_dump") else dict(proposal)
         target_skill_id = str(payload_dict.get("target_skill_id", "SK-05")).strip()
         proposed_section = str(payload_dict.get("proposed_section", "Negative Constraints")).strip()
+        root_cat = str(payload_dict.get("root_cause_category", "edge_case_sop")).strip()
         addition = normalize_tcvn6909(str(payload_dict.get("markdown_addition", "")).strip())
         trigger_err = normalize_tcvn6909(str(payload_dict.get("trigger_error_summary", "")).strip())
         confidence = float(payload_dict.get("confidence_score", 0.8))
@@ -152,20 +179,86 @@ class KnowledgeStagingStore:
         if not addition or confidence < 0.75:
             return None
 
-        title = normalize_tcvn6909(f"[Skill Patch {target_skill_id} — {proposed_section}] {trigger_err[:80]}")
-        dedup_hash = hashlib.sha1(f"skill_patch:{target_skill_id}:{addition.lower()}".encode("utf-8")).hexdigest()[:24]
-        existing = self.db.fetchone(
-            "SELECT candidate_id FROM knowledge_staging_buffer WHERE dedup_hash = ? AND status = 'pending'",
-            (dedup_hash,),
-        )
-        if existing is not None:
-            return None
+        exact_hash = hashlib.sha1(f"skill_patch:{target_skill_id}:{addition.lower()}".encode("utf-8")).hexdigest()[:24]
+        root_hash = self._normalize_skill_patch_root_key(target_skill_id, root_cat, proposed_section, trigger_err)
+        task_tag = (task_id or str(payload_dict.get("source_task_id") or "") or session_id).strip()
 
-        cid = f"SKP-{uuid4().hex[:8].upper()}"
+        # Tìm pending skill_patch trùng nội dung HOẶC trùng nguyên nhân gốc
+        existing_row = self.db.fetchone(
+            """
+            SELECT candidate_id, title, confidence_score, payload_json
+            FROM knowledge_staging_buffer
+            WHERE entry_type = 'skill_patch' AND status = 'pending' AND dedup_hash IN (?, ?)
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (root_hash, exact_hash),
+        )
         created_iso = ts_now.isoformat(timespec="seconds")
         expires_iso = (ts_now + timedelta(days=ttl_days)).isoformat(timespec="seconds")
+
+        if existing_row is not None:
+            ex_cid, _ex_title, ex_conf, ex_pjson = existing_row
+            try:
+                ex_payload = json.loads(ex_pjson or "{}")
+            except Exception:
+                ex_payload = {}
+            occ = int(ex_payload.get("occurrence_count", 1)) + 1
+            src_sessions = list(dict.fromkeys([*(ex_payload.get("source_sessions") or []), session_id]))[-20:]
+            src_tasks = list(dict.fromkeys([*(ex_payload.get("source_tasks") or []), task_tag]))[-20:]
+            ex_payload["occurrence_count"] = occ
+            ex_payload["source_sessions"] = src_sessions
+            ex_payload["source_tasks"] = src_tasks
+            ex_payload["root_cause_hash"] = root_hash
+            ex_payload["last_seen_at"] = created_iso
+            new_conf = round(max(float(ex_conf or 0.0), confidence), 3)
+            ex_payload["confidence_score"] = new_conf
+            base_err = normalize_tcvn6909(str(ex_payload.get("trigger_error_summary") or trigger_err))
+            merged_title = normalize_tcvn6909(
+                f"[Skill Patch {target_skill_id} — {proposed_section}] (×{occ}) {base_err[:74]}"
+            )
+            merged_preview = (
+                f"Skill đích: {target_skill_id} (Mục: {proposed_section}) | Tần suất lặp: ×{occ} ({len(src_tasks)} tác vụ)\n"
+                f"Lỗi QA kích hoạt: {base_err}\n"
+                f"Nội dung đề xuất bổ sung:\n{ex_payload.get('markdown_addition', addition)}"
+            )
+            self.db.execute(
+                """
+                UPDATE knowledge_staging_buffer
+                SET title = ?, synthesized_content = ?, confidence_score = ?, expires_at = ?, payload_json = ?
+                WHERE candidate_id = ?
+                """,
+                (
+                    merged_title,
+                    merged_preview,
+                    new_conf,
+                    expires_iso,
+                    json.dumps(ex_payload, ensure_ascii=False),
+                    ex_cid,
+                ),
+            )
+            return {
+                "candidate_id": ex_cid,
+                "entry_type": "skill_patch",
+                "target_skill_id": target_skill_id,
+                "title": merged_title,
+                "suggested_bucket": "skill_evolution",
+                "expires_at": expires_iso,
+                "occurrence_count": occ,
+                "merged": True,
+                "payload": ex_payload,
+            }
+
+        payload_dict["occurrence_count"] = int(payload_dict.get("occurrence_count") or 1)
+        payload_dict["source_sessions"] = [session_id]
+        payload_dict["source_tasks"] = [task_tag]
+        payload_dict["root_cause_hash"] = root_hash
+        payload_dict["exact_hash"] = exact_hash
+        payload_dict["last_seen_at"] = created_iso
+
+        title = normalize_tcvn6909(f"[Skill Patch {target_skill_id} — {proposed_section}] {trigger_err[:80]}")
+        cid = f"SKP-{uuid4().hex[:8].upper()}"
         synth_preview = (
-            f"Skill đích: {target_skill_id} (Mục: {proposed_section})\n"
+            f"Skill đích: {target_skill_id} (Mục: {proposed_section}) | Tần suất: ×{payload_dict['occurrence_count']}\n"
             f"Lỗi QA kích hoạt: {trigger_err}\n"
             f"Nội dung đề xuất bổ sung:\n{addition}"
         )
@@ -186,7 +279,7 @@ class KnowledgeStagingStore:
                 trigger_err[:320],
                 created_iso,
                 expires_iso,
-                dedup_hash,
+                root_hash,
                 json.dumps(payload_dict, ensure_ascii=False),
             ),
         )
@@ -197,6 +290,8 @@ class KnowledgeStagingStore:
             "title": title,
             "suggested_bucket": "skill_evolution",
             "expires_at": expires_iso,
+            "occurrence_count": payload_dict["occurrence_count"],
+            "merged": False,
             "payload": payload_dict,
         }
 
