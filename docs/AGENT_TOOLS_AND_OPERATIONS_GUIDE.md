@@ -246,7 +246,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | **Hàng chờ vá Skill** | `GET /api/v1/staging/digest` | Bản tóm tắt các mục đang chờ duyệt (`skill_patch` / `staging_7d`) |
 | | `GET /api/v1/staging/items` | Liệt kê chi tiết các mục trong `knowledge_staging_buffer` |
 | | `POST /api/v1/staging/review` | Phê duyệt (`approve` → vá an toàn + backup `_history/`) hoặc từ chối (`reject`) |
-| | `POST /api/v1/scheduler/run-digest` | Chạy thủ công 1 chu kỳ dọn & nhắc duyệt 48h |
+| | `POST /api/v1/scheduler/run-digest` | Chạy thủ công 1 chu kỳ kiểm duyệt `SK-18` → dọn & nhắc duyệt 48h (`?run_governor=&run_vault_audit=true&send_notifications=true`) |
 | **Sandbox & Python Vault** | `POST /api/v1/tools/sandbox-analyze` | Chạy mã Python dùng 1 lần trong Sandbox AST/Docker |
 | | `GET /api/v1/tools/python-vault` | Liệt kê các tool trong `python_tool_vault` (`?status=verified\|quarantined`) |
 | | `POST /api/v1/tools/python-vault/register` | Đăng ký & kiểm định (AST + 100% unit tests) tool Python mới |
@@ -359,6 +359,7 @@ Chạy tự động trên `push` / `pull_request` nhánh `main` (Python 3.12 + `
 | | `CHAT_MODEL_TIER` | `gemini_flash` | Tier ưu tiên cho `SK-11` |
 | | `ENABLE_CHAT_TOOL_CALLING` | `true` | Bật 12 công cụ tự chủ khi chat bằng Gemini |
 | | `ENABLE_SEMANTIC_QA_CRITIC` | `true` | Bật Semantic Critic nhẹ (`gemini_flash`); tự skip ở dry-run/Ollama |
+| | `ENABLE_AUTO_LEARNING_GOVERNOR` | `true` | Tự chạy `SK-18` ngay sau `SK-15` & cron thầm lặng `08:30` trước Telegram digest (không tự sửa `skills/*.md`) |
 | | `ISO_AGENT_DRY_RUN` | `false` | `true` để chạy offline tất định không gọi LLM |
 | **Gemini Cloud** | `GEMINI_API_KEY` | *(trống)* | Tự nhận cả AI Studio (`AIza...`) & Vertex Express (`AQ....`) |
 | | `GEMINI_MODEL_PRO` | `gemini-2.5-pro` | Dùng cho `boss_agent`, `specialists`, `qa_critic` |

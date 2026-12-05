@@ -466,10 +466,17 @@ class BaseMessagingGateway(ABC):
             return 0
 
         sent_count = 0
+        gov = digest.get("governor_summary") if isinstance(digest.get("governor_summary"), dict) else None
+        gov_line = ""
+        if gov and "governance_score" in gov:
+            gov_line = (
+                f"\n[SK-18: {gov.get('governance_score')}/100 • tự chặn {gov.get('rejected_count', 0)} "
+                f"(poisoning: {gov.get('poisoning_blocked_count', 0)}) • khuyến nghị duyệt {gov.get('recommended_count', 0)}]"
+            )
         for uid in sorted(self.config.allowed_user_ids):
             header = (
                 f"[NHẮC DUYỆT STAGING 48H] Có {len(urgent)}/{digest.get('total_pending', len(urgent))} mục "
-                "trong Bộ nhớ tạm 7 ngày sắp hết hạn:"
+                f"trong Bộ nhớ tạm 7 ngày sắp hết hạn:{gov_line}"
             )
             await self.send_text(uid, header)
             for item in urgent[:8]:

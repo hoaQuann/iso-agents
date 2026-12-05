@@ -271,6 +271,11 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
 
     prior_errors = list(state.get("prior_qa_errors", []) or [])
     staged_skill_patch: dict[str, Any] | None = None
+    gov_handoff: HandoffMessage | None = None
+    gov_report_id = ""
+    gov_verdict_label = ""
+    gov_rejected_patch = False
+    gov_note_vi = ""
 
     # Skill Reflector Hook (SK-15): chỉ chạy khi đã từng gặp lỗi (retry_count >= 1) và vòng này đã sửa đạt (all_passed)
     if all_passed and retry_count >= 1 and prior_errors:
@@ -289,10 +294,66 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
             logger.warning("Skill Reflector hook (SK-15) lỗi cho task '%s': %s", task_id, exc)
             staged_skill_patch = None
 
+        # Auto Learning Governor Hook (SK-18 — nhẹ, không chạy lại Python Vault để giữ độ trễ thấp < 20ms)
+        if staged_skill_patch:
+            try:
+                from src.core.settings import get_settings
+
+                if get_settings().enable_auto_learning_governor:
+                    from src.agents.learning_governor_agent import run_learning_governor
+                    from src.knowledge.staging_memory import get_staging_store
+
+                    gov_rep = run_learning_governor(
+                        trigger_source="qa_post_reflect",
+                        auto_reject_blocked=True,
+                        allow_auto_apply_low_risk=False,
+                        run_vault_audit=False,
+                        enable_llm_brief=False,
+                        save_report=True,
+                        emit_trace=True,
+                        db=get_staging_store().db,
+                    )
+                    gov_report_id = gov_rep.report_id
+                    cid = str(staged_skill_patch["candidate_id"])
+                    matched_v = next((v for v in gov_rep.candidate_verdicts if v.candidate_id == cid), None)
+                    gov_issues: list[str] = []
+                    if matched_v is not None:
+                        gov_verdict_label = matched_v.verdict
+                        if matched_v.executed_action == "rejected":
+                            gov_rejected_patch = True
+                            v_codes = ", ".join(matched_v.violation_codes) or "POLICY_BLOCK"
+                            gov_issues = [f"Chặn `{cid}`: {v_codes}"]
+                            gov_note_vi = f" SK-18 (`{gov_report_id}`) đã tự động chặn/loại bỏ `{cid}` ({v_codes})."
+                        else:
+                            gov_note_vi = (
+                                f" SK-18 (`{gov_report_id}`) chấm `{matched_v.verdict}` — chờ duyệt tay tại Tab 3."
+                            )
+                    gov_handoff = HandoffMessage(
+                        task_id=task_id,
+                        from_agent="learning_governor_agent",
+                        to_agent="boss_agent",
+                        skill_used="SK-18",
+                        status="completed",
+                        retry_count=next_retry,
+                        summary_vi=gov_rep.handoff_summary_vi,
+                        issues=gov_issues,
+                        artifacts=[],
+                    )
+            except Exception as exc:
+                logger.warning("Learning Governor hook (SK-18) lỗi cho task '%s': %s", task_id, exc)
+
+    effective_staged_patch_id = (
+        str(staged_skill_patch["candidate_id"]) if (staged_skill_patch and not gov_rejected_patch) else ""
+    )
+
     summary = (
         f"Kiểm duyệt 3 tầng ĐẠT 100% cho toàn bộ {len(qa_reports)} tài liệu (chuẩn TCVN 6909:2001, A4/Margins/Banner hợp lệ, không sót mẫu cũ)."
         + (
-            f" Đã rút kinh nghiệm đề xuất bản vá kỹ năng `{staged_skill_patch['candidate_id']}` vào hàng chờ duyệt vá Skill (Tab 3)."
+            (
+                f" Đã rút kinh nghiệm `{staged_skill_patch['candidate_id']}`.{gov_note_vi}"
+                if gov_note_vi
+                else f" Đã rút kinh nghiệm đề xuất bản vá kỹ năng `{staged_skill_patch['candidate_id']}` vào hàng chờ duyệt vá Skill (Tab 3)."
+            )
             if staged_skill_patch
             else ""
         )
@@ -317,28 +378,34 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
             "semantic_issues_count": sem_warnings,
             "retry_count": next_retry,
             "will_retry": will_retry,
-            "staged_skill_patch_id": staged_skill_patch["candidate_id"] if staged_skill_patch else "",
+            "staged_skill_patch_id": effective_staged_patch_id,
+            "governor_report_id": gov_report_id,
+            "governor_verdict": gov_verdict_label,
         },
     )
+
+    handoffs: list[HandoffMessage] = [
+        HandoffMessage(
+            task_id=task_id,
+            from_agent="qa_critic_agent",
+            to_agent=target_agent,
+            skill_used=skill.skill_id,
+            status=msg_status,
+            retry_count=next_retry,
+            summary_vi=summary,
+            issues=all_error_messages[:10],
+            artifacts=list(rendered_files.values()),
+        )
+    ]
+    if gov_handoff is not None:
+        handoffs.append(gov_handoff)
 
     return {
         "qa_reports": qa_reports,
         "qa_passed_all": all_passed,
         "retry_count": next_retry,
         "prior_qa_errors": prior_errors if all_passed else (prior_errors + all_error_messages[:10]),
-        "staged_skill_patch_id": staged_skill_patch["candidate_id"] if staged_skill_patch else "",
+        "staged_skill_patch_id": effective_staged_patch_id,
         "status": "working" if will_retry else "awaiting-hitl-2",
-        "handoff_log": [
-            HandoffMessage(
-                task_id=task_id,
-                from_agent="qa_critic_agent",
-                to_agent=target_agent,
-                skill_used=skill.skill_id,
-                status=msg_status,
-                retry_count=next_retry,
-                summary_vi=summary,
-                issues=all_error_messages[:10],
-                artifacts=list(rendered_files.values()),
-            )
-        ],
+        "handoff_log": handoffs,
     }

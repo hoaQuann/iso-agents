@@ -743,6 +743,7 @@ def run_learning_governor(
     emit_trace: bool = True,
     db: DualDatabaseAdapter | None = None,
     router: GeminiRouter | None = None,
+    now: datetime | None = None,
 ) -> LearningGovernorReport:
     """Chạy 1 phiên kiểm duyệt tự học hoàn chỉnh của Agent 13 (`SK-18`) và phát `HandoffMessage` cho Agent Mẹ."""
     adapter = db or DualDatabaseAdapter()
@@ -751,7 +752,7 @@ def run_learning_governor(
     vault = PythonToolVault(adapter=adapter)
     rules = load_governance_rules()
 
-    staging.expire_overdue_items()
+    staging.expire_overdue_items(now=now)
     pending_items = staging.list_items(status="pending", limit=100)
 
     verdicts: list[CandidateVerdict] = []

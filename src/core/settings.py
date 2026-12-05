@@ -88,6 +88,8 @@ class PlatformSettings(BaseSettings):
     chat_memory_mode: str = Field(default="direct_long_term", alias="CHAT_MEMORY_MODE")
     # Tắt nhắc duyệt chủ động (giữ duyệt tay thầm lặng trong Tab 3 cho bản vá Skill `skill_patch`, không spam chat/Telegram)
     enable_proactive_staging_reminders: bool = Field(default=False, alias="ENABLE_PROACTIVE_STAGING_REMINDERS")
+    # Tự động chạy cổng kiểm duyệt học liên tục SK-18 (ngay sau SK-15 và cron 08:30 hằng ngày; KHÔNG tự sửa skills/*.md)
+    enable_auto_learning_governor: bool = Field(default=True, alias="ENABLE_AUTO_LEARNING_GOVERNOR")
 
     # Đề xuất 5 (v3.0 Hybrid): Sandboxed Programmatic Tool Calling (execute_code)
     sandbox_prefer_docker: bool = Field(default=False, alias="SANDBOX_PREFER_DOCKER")

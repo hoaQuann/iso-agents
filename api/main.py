@@ -52,19 +52,29 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Khởi động & tắt sạch Messaging Gateway (Telegram Fail-Closed) và Proactive Cron Engine khi ENABLE_GATEWAY=true."""
     global _ACTIVE_GATEWAY, _ACTIVE_SCHEDULER
     settings = get_settings()
-    if settings.enable_gateway and not settings.is_vercel:
-        from api.gateways.telegram_adapter import TelegramGatewayAdapter
-        from api.scheduler import ProactiveCronEngine
+    if not settings.is_vercel:
+        if settings.enable_gateway:
+            from api.gateways.telegram_adapter import TelegramGatewayAdapter
 
-        gw = TelegramGatewayAdapter.from_settings()
-        gw.start_background_polling()
-        _ACTIVE_GATEWAY = gw
-        # Chỉ bật Cron nhắc duyệt tự động 08:30 nếu người dùng chủ động bật ENABLE_PROACTIVE_STAGING_REMINDERS=true
-        if settings.enable_proactive_staging_reminders:
+            gw = TelegramGatewayAdapter.from_settings()
+            gw.start_background_polling()
+            _ACTIVE_GATEWAY = gw
+
+        # Bật Cron 08:30 khi bật kiểm duyệt tự động SK-18 (chạy thầm lặng) hoặc nhắc duyệt Telegram chủ động
+        if settings.enable_auto_learning_governor or (
+            settings.enable_proactive_staging_reminders and _ACTIVE_GATEWAY is not None
+        ):
+            from api.scheduler import ProactiveCronEngine
+
             sched = ProactiveCronEngine(
-                gateway=gw,
+                gateway=_ACTIVE_GATEWAY,
                 digest_hour=settings.cron_digest_hour,
                 digest_minute=settings.cron_digest_minute,
+                run_governor=settings.enable_auto_learning_governor,
+                run_vault_audit=True,
+                send_gateway_notifications=bool(
+                    settings.enable_proactive_staging_reminders and _ACTIVE_GATEWAY is not None
+                ),
             )
             sched.start()
             _ACTIVE_SCHEDULER = sched
@@ -268,6 +278,7 @@ def health() -> dict[str, Any]:
         "scheduler_enabled": bool(_ACTIVE_SCHEDULER is not None),
         "chat_memory_mode": settings.effective_chat_memory_mode,
         "proactive_staging_reminders": settings.enable_proactive_staging_reminders,
+        "auto_learning_governor_enabled": settings.enable_auto_learning_governor,
         "skills_count": len(get_skill_registry().list_all()),
         "auth_required": bool((settings.access_password or "").strip()),
         "storage_mode": settings.storage_mode,
@@ -495,13 +506,22 @@ def verify_all_python_vault_tools() -> dict[str, Any]:
 
 
 @app.post("/api/v1/scheduler/run-digest")
-async def trigger_proactive_digest_now(warn_before_hours: int = 48) -> dict[str, Any]:
-    """Chạy ngay 1 chu kỳ dọn Staging 7 ngày & gửi cảnh báo 48h qua Gateway (nếu đang bật)."""
+async def trigger_proactive_digest_now(
+    warn_before_hours: int = 48,
+    run_governor: bool | None = None,
+    run_vault_audit: bool = True,
+    send_notifications: bool = True,
+) -> dict[str, Any]:
+    """Chạy ngay 1 chu kỳ kiểm duyệt SK-18 -> dọn Staging 7 ngày & gửi cảnh báo 48h qua Gateway (tùy chọn)."""
     from api.scheduler import run_daily_staging_digest_once
 
     return await run_daily_staging_digest_once(
         gateway=_ACTIVE_GATEWAY,
         warn_before_hours=warn_before_hours,
+        run_governor=run_governor,
+        run_vault_audit=run_vault_audit,
+        send_notifications=send_notifications,
+        trigger_source="api_scheduler_run_digest",
     )
 
 

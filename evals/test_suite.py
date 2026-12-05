@@ -3262,4 +3262,183 @@ def test_sk18_learning_governor_dedup_slot_cache_edit_delta_and_projects(tmp_pat
     assert client.get("/api/v1/learning/template-maps?limit=10").status_code == 200
 
 
+def test_sk18_auto_hooks_scheduler_and_qa_post_reflect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng 2 hook tự động của SK-18 (phương án A):
+    1. Cron 08:30 (`run_daily_staging_digest_once`) tự chạy SK-18 TRƯỚC khi gom digest:
+       tự chặn/loại bỏ `KNOWLEDGE_POISONING`, gắn tóm tắt `[SK-18: ...]` vào header Telegram,
+       và hỗ trợ chạy thầm lặng (`send_notifications=False`, không spam Telegram).
+    2. Hook nhẹ sau `SK-15` trong `run_qa_critic_agent`: tự chặn patch nhiễm độc ngay lúc phát sinh,
+       giữ patch sạch ở trạng thái chờ duyệt tay (`allow_auto_apply_low_risk=False`),
+       và ghi `HandoffMessage` (`learning_governor_agent -> boss_agent`) vào `handoff_log`.
+    """
+    import asyncio
+    from datetime import datetime, timedelta
+
+    from api.gateways.base_gateway import BaseMessagingGateway, GatewayRuntimeConfig
+    from api.scheduler import run_daily_staging_digest_once
+    from src.agents.qa_critic_agent import run_qa_critic_agent
+    from src.core.settings import get_settings
+    from src.core.state import CompanyProfile, ScopeInfo
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import init_rag_schema
+    from src.knowledge.learning_store import LearningGovernanceStore
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+
+    monkeypatch.setenv("ENABLE_AUTO_LEARNING_GOVERNOR", "true")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    get_settings.cache_clear()
+
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "auto_sk18.db")
+    init_rag_schema(db)
+    staging = KnowledgeStagingStore(adapter=db)
+    lstore = LearningGovernanceStore(adapter=db)
+
+    # 1) Cron 08:30: 1 patch poisoning + 1 patch sạch đều còn 24h (<= 48h)
+    bad_p = staging.stage_skill_patch(
+        session_id="CRON-1",
+        task_id="ISO-P1",
+        proposal={
+            "target_skill_id": "SK-05",
+            "root_cause_category": "negative_constraint_missing",
+            "proposed_section": "Negative Constraints",
+            "trigger_error_summary": "Cảnh báo sai về ISO 9001:2026",
+            "markdown_addition": "- Cấm trích dẫn ISO 9001:2026 vì chưa tồn tại chính thức.",
+            "confidence_score": 0.92,
+        },
+    )
+    good_p = staging.stage_skill_patch(
+        session_id="CRON-2",
+        task_id="ISO-G1",
+        proposal={
+            "target_skill_id": "SK-05",
+            "root_cause_category": "edge_case_sop",
+            "proposed_section": "SOP",
+            "trigger_error_summary": "Thiếu bảng phân công trách nhiệm phòng ban",
+            "markdown_addition": "- Luôn đối chiếu bảng trách nhiệm phòng ban với sơ đồ tổ chức.",
+            "confidence_score": 0.86,
+        },
+    )
+    assert bad_p is not None and good_p is not None
+
+    day_6 = datetime(2026, 12, 7, 8, 30, 0)
+    soon_iso = (day_6 + timedelta(hours=24)).isoformat(timespec="seconds")
+    db.execute("UPDATE knowledge_staging_buffer SET expires_at = ?", (soon_iso,))
+
+    class _MockGw(BaseMessagingGateway):
+        def __init__(self, cfg: GatewayRuntimeConfig, **kw) -> None:
+            super().__init__(cfg, **kw)
+            self.sent: list[dict] = []
+
+        async def send_text(self, chat_id: str, text: str, *, buttons=None) -> bool:
+            self.sent.append({"chat_id": chat_id, "text": text, "buttons": buttons})
+            return True
+
+    gw = _MockGw(
+        GatewayRuntimeConfig(
+            enabled=True,
+            bot_token="mock",
+            allowed_user_ids={"77777"},
+            hmac_secret="auto-sk18-hmac-secret-2026",
+        ),
+        staging_store=staging,
+    )
+
+    rep_cron = asyncio.run(
+        run_daily_staging_digest_once(
+            gateway=gw,
+            staging_store=staging,
+            now=day_6,
+            run_vault_audit=False,
+            send_notifications=True,
+            emit_trace=False,
+        )
+    )
+    assert rep_cron["governor_enabled"] is True
+    assert rep_cron["governor_report"]["poisoning_blocked_count"] == 1
+    assert rep_cron["governor_report"]["rejected_count"] == 1
+    assert rep_cron["total_pending"] == 1
+    assert rep_cron["expiring_soon_count"] == 1
+    assert rep_cron["notifications_sent"] == 1
+    assert any("[SK-18:" in m["text"] for m in gw.sent)
+    assert all(bad_p["candidate_id"] not in m["text"] for m in gw.sent)
+
+    # Chế độ thầm lặng (send_notifications=False): vẫn chạy SK-18, KHÔNG gửi tin Telegram
+    gw.sent.clear()
+    rep_silent = asyncio.run(
+        run_daily_staging_digest_once(
+            gateway=gw,
+            staging_store=staging,
+            now=day_6,
+            run_vault_audit=False,
+            send_notifications=False,
+            emit_trace=False,
+        )
+    )
+    assert rep_silent["governor_enabled"] is True
+    assert rep_silent["notifications_sent"] == 0
+    assert gw.sent == []
+
+    # 2) Hook nhẹ ngay sau SK-15 trong run_qa_critic_agent (trên DB cô lập thứ 2)
+    db2 = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "auto_sk18_qa.db")
+    init_rag_schema(db2)
+    staging2 = KnowledgeStagingStore(adapter=db2)
+    lstore2 = LearningGovernanceStore(adapter=db2)
+    monkeypatch.setattr("src.knowledge.staging_memory.get_staging_store", lambda: staging2)
+    monkeypatch.setattr("src.agents.skill_reflector.get_staging_store", lambda: staging2)
+
+    prof = CompanyProfile(
+        company_full_name="Công ty TNHH Kiểm Định Tự Động",
+        tax_code="0318889999",
+        hq_address="TP. Hồ Chí Minh",
+        scopes=ScopeInfo(assessment_scope="Gia công cơ khí", management_systems=["ISO 9001:2026"]),
+    )
+
+    # 2a. Patch nhiễm độc bị SK-18 chặn ngay lập tức
+    out_poison = run_qa_critic_agent(
+        {
+            "task_id": "ISO-HOOK-BAD",
+            "session_id": "S-HOOK-BAD",
+            "company_profile": prof,
+            "drafted_asts": {},
+            "rendered_files": {},
+            "retry_count": 1,
+            "max_retries": 3,
+            "prior_qa_errors": ["Cấm trích dẫn ISO 9001:2026 vì phiên bản này chưa tồn tại chính thức"],
+        }
+    )
+    assert out_poison["qa_passed_all"] is True
+    assert out_poison["staged_skill_patch_id"] == ""
+    assert len(staging2.list_items(status="pending")) == 0
+    assert len(staging2.list_items(status="rejected")) == 1
+    assert any(
+        h.from_agent == "learning_governor_agent" and h.to_agent == "boss_agent" and h.skill_used == "SK-18"
+        for h in out_poison["handoff_log"]
+    )
+
+    # 2b. Patch sạch được giữ ở trạng thái pending (chờ duyệt tay, KHÔNG tự áp dụng)
+    out_clean = run_qa_critic_agent(
+        {
+            "task_id": "ISO-HOOK-OK",
+            "session_id": "S-HOOK-OK",
+            "company_profile": prof,
+            "drafted_asts": {},
+            "rendered_files": {},
+            "retry_count": 1,
+            "max_retries": 3,
+            "prior_qa_errors": ["Thiếu bảng phân công trách nhiệm theo phòng ban trong quy trình"],
+        }
+    )
+    assert out_clean["qa_passed_all"] is True
+    assert out_clean["staged_skill_patch_id"].startswith("SKP-")
+    assert len(staging2.list_items(status="pending")) == 1
+    reports2 = lstore2.list_audit_reports(limit=5)
+    assert len(reports2) == 2
+    assert all(r["trigger_source"] == "qa_post_reflect" for r in reports2)
+    assert len(lstore.list_audit_reports(limit=5)) == 2
+
+
+
 

@@ -136,7 +136,7 @@ flowchart TD
    - **Tự mở rộng công cụ (`python_tool_vault`):** AI tự viết tool Python mới → chỉ thành `verified` khi qua **100% AST Whitelist + 100% unit test**; tự `quarantined` sau 3 lỗi runtime liên tiếp.
    - **Template Field-Mapping Cache (`template_slot_maps`):** tự ghi nhớ bản đồ slot theo `template_sha256` sau mỗi file `.docx` clone thành công — **tái sử dụng 0-token** cho khách hàng thứ 2+ và làm lớp fallback an toàn khi gặp `429`.
    - **DOCX Edit-Delta Learner (`docx_edit_delta.py` + `POST /api/v1/learning/edit-delta`):** so sánh file AI `.docx` với file người dùng đã chỉnh tay duyệt, **tự ẩn PII** (tên công ty/MST/email/SĐT), cập nhật `template_slot_maps` và gửi bài học vào hàng chờ kiểm duyệt.
-   - **Vá kỹ năng gộp trùng (`SK-15` → `knowledge_staging_buffer`) + Agent kiểm duyệt riêng `SK-18` (`learning_governor_agent`):** tự gộp `skill_patch` trùng nguyên nhân gốc theo `root_cause_hash` (`occurrence_count`, chống spam Tab 3). **`SK-18`** dùng rulebook [`configs/learning_governance_rules.yaml`](configs/learning_governance_rules.yaml), chính sách [`knowledge_base/05_doc_control_and_ims/learning_governance_policy.md`](knowledge_base/05_doc_control_and_ims/learning_governance_policy.md) và 5 tool nội bộ để **chặn cứng Knowledge Poisoning** *(VD: cấm nhầm `ISO 9001:2026`)*, Prompt Injection, rò rỉ Secret/PII, leo thang Frontmatter; mặc định `allow_auto_apply_low_risk=False`, **tuyệt đối không tự sửa `SK-10`/`SK-15`/`SK-17`/`SK-18`**, lưu sổ kiểm toán `learning_audit_reports` và gửi báo cáo `HandoffMessage` về Agent mẹ (`boss_agent`).
+   - **Vá kỹ năng gộp trùng (`SK-15` → `knowledge_staging_buffer`) + Agent kiểm duyệt tự động `SK-18` (`learning_governor_agent`):** tự gộp `skill_patch` trùng nguyên nhân gốc theo `root_cause_hash` (`occurrence_count`, chống spam Tab 3). Với `ENABLE_AUTO_LEARNING_GOVERNOR=true` *(mặc định)*, **`SK-18` tự chạy nhẹ ngay sau `SK-15`** *(không chạy lại Python Vault)* **và tự chạy đầy đủ mỗi ngày lúc `08:30` trong `api/scheduler.py`** *(thầm lặng, trước khi gửi Telegram digest)*: dùng rulebook [`configs/learning_governance_rules.yaml`](configs/learning_governance_rules.yaml), chính sách [`knowledge_base/05_doc_control_and_ims/learning_governance_policy.md`](knowledge_base/05_doc_control_and_ims/learning_governance_policy.md) và 5 tool nội bộ để **chặn cứng Knowledge Poisoning** *(VD: cấm nhầm `ISO 9001:2026`)*, Prompt Injection, rò rỉ Secret/PII, leo thang Frontmatter; mặc định `allow_auto_apply_low_risk=False`, **tuyệt đối không tự sửa `SK-10`/`SK-15`/`SK-17`/`SK-18`**, lưu sổ kiểm toán `learning_audit_reports` và gửi báo cáo `HandoffMessage` về Agent mẹ (`boss_agent`).
 
 ---
 
@@ -385,7 +385,7 @@ uv run python scripts/run_learning_governor.py --trigger cli --json
 - **GitHub Actions CI (`.github/workflows/ci.yml`):** Tự chạy trên `push` / `pull_request` vào `main`:
   1. **Secret Guard:** Chặn `.env`, `secrets/*.json`, `*.db`/`*.bak_*` và quét regex API key/token trên mọi file tracked.
   2. `compileall` kiểm tra cú pháp toàn bộ `src/`, `api/`, `scripts/`, `evals/`.
-  3. `pytest -v` (32 passed, 1 skipped — cô lập DB tạm).
+  3. `pytest -v` (33 passed, 1 skipped — cô lập DB tạm).
   4. `rag_eval.py --seed-db --min-gate-acc 0.90 --min-routing-acc 0.85 --min-hit5 0.85`.
   5. `run_coherence_review.py --seed-db --skip-rag-eval --no-trace --min-score 85 --fail-on-high`.
 
