@@ -7,20 +7,23 @@ Hệ thống Multi-Agent AI xây dựng theo **Kiến trúc 6 Lớp (Blueprint v
 - **Đào tạo – Đánh giá nội bộ:** ISO 19011:2018, chương trình đào tạo, danh sách học viên, checklist.
 - **Chuẩn hóa tiếng Việt 100%:** Bộ mã dựng sẵn **TCVN 6909:2001 (Unicode NFC)** & engine xuất Word `.docx` chuẩn A4/lề/phân cấp 4 tầng (`A. → I. → 1. → a.`)/Landscape Section/Banner Header-Footer.
 
-### Điểm nổi bật ở phiên bản `0.3.0`
+### Điểm nổi bật hiện tại (`v0.3.0` + Self-Evolving v0.4 & Auto-Housekeeping)
 - **Bám sát 100% file `.docx` mẫu gốc trên Drive (*Phương án A — Clone & Edit In-Place*):** Chế độ `drive_template_clone` (bật sẵn ở Mục 2, hỗ trợ cả fallback `hls_scratch` 7 file) tự quét cây Drive sâu tới **`max_depth=10`**, tối đa **`max_files=300` file `.docx`**, tự loại file khóa/tạm MS Office (`~$*`, `*.tmp`, `Thumbs.db`), giữ nguyên **100% layout XML gốc** (font, viền bảng, ô gộp `gridSpan`/`vMerge`, Header/Footer mọi section, TextBox/Shape `w:txbxContent`, field code `PAGE`/`NUMPAGES`, nhãn đậm trước `:`, chữ IN HOA tiêu ngữ), hỗ trợ **tick chọn/bỏ chọn từng file tại HITL #1** và giữ nguyên cây thư mục con khi xuất `bundle.zip`.
 - **Hỗ trợ đa phiên bản tiêu chuẩn `2026` & tùy chỉnh tự do:** Sẵn checkbox `ISO 9001:2015`, `ISO 9001:2026`, `ISO 14001:2015`, `ISO 14001:2026`, `ISO 45001:2018`, `ISO 22000:2018`, `HACCP (TCVN 5603:2023)`, `ISO 13485:2017`, `ISO/IEC 17025:2017`, `ISO/IEC 27001:2022`, `ISO 50001:2018`, `SA 8000:2026`, `VietGAP (TCVN 11892-1:2026)` + ô nhập tự do `fMgmtCustom`; bộ khớp mẫu Drive & RAG tự bỏ dấu tiếng Việt, tách CamelCase, hiểu viết tắt ISO (`qd`/`qt`/`st`/`hdkppn`) và **ưu tiên đúng năm phiên bản**.
-- **Tự khởi động Windows & Bộ 4 nút nhấn `.bat` 1 chạm:** `ISO_ON.bat`, `ISO_OFF.bat` *(shut down sạch cả FastAPI + Telegram Bot + Tunnel + Ollama giải phóng RAM/VRAM, giữ nguyên lịch boot)*, `ISO_TOGGLE.bat`, `ISO_TUNNEL.bat` + `scripts/install_autostart_task.ps1` (`install/start/stop/toggle/pause/resume/restart/status/uninstall`).
-- **Hybrid AI linh hoạt (Phương án A):** Chạy tách biệt bộ não Chat Cloud **`gemini-4-hydrogen`** *(chuẩn hóa tự động alias `gemini-4.0-* → gemini-4-*`, chuỗi tự fallback `gemini-4-hydrogen → gemini-2.5-flash → Ollama Local` khi gặp `404/429/500/503`)* song song với tác vụ nền **Ollama Local (`qwen2.5:7b` + `bge-m3`, 0đ API)** hoặc chạy 100% Cloud Gemini / 100% Local.
-- **16 Module Agent (`src/agents/`) & 20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`):** Progressive Disclosure + khóa băm **SHA-256 YAML Frontmatter** chống leo thang đặc quyền (`apply_skill_patch_safely` + backup `skills/_history/` + **rollback 1 chạm**), **Eval-Gated Skill Evolution** (`SK-15` v2 gom cụm lỗi `>= 2` + **Shadow A/B Replay** + **Compaction** + **Scorecard per-task/per-round**), **Agent 13 (`SK-18` Learning Governor)**, **Agent 14 (`SK-19` Python Tool Optimizer & Auto-Repair)** và **Agent 15 (`SK-20` Read-Only Core Code Advisor — 0 ghi tệp mã nguồn)**.
+- **Tự khởi động Windows & Bộ 4 nút nhấn `.bat` 1 chạm:** `ISO_ON.bat`, `ISO_OFF.bat` *(shut down sạch cả FastAPI + Telegram Bot + Tunnel + Ollama giải phóng RAM/VRAM, giữ nguyên lịch boot)*, `ISO_TOGGLE.bat`, `ISO_TUNNEL.bat` + `scripts/install_autostart_task.ps1` (`install/start/stop/toggle/pause/resume/restart/status/uninstall`, auto-restart khi crash, không giới hạn 72h).
+- **Hybrid AI linh hoạt + Circuit Breaker `429/503`:** Chạy tách biệt bộ não Chat Cloud mặc định **`gemini-2.5-flash`** *(chuỗi tự fallback `gemini-2.5-flash → gemini-4-hydrogen → Ollama Local`, tự chuẩn hóa alias `gemini-4.0-* → gemini-4-*`, **Circuit Breaker tự nghỉ `180s` sau `2` lỗi `429/503` liên tiếp** chống kẹt deadline)* song song với tác vụ nền **Ollama Local (`qwen2.5:7b` + `bge-m3`, 0đ API, `keep_alive=15m`)** hoặc 100% Cloud Gemini / 100% Local Offline.
+- **16 Module Agent (`src/agents/`) & 20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`):** Progressive Disclosure + khóa băm **SHA-256 YAML Frontmatter** chống leo thang đặc quyền (`apply_skill_patch_safely` + backup `skills/_history/` + **rollback 1 chạm**), **Eval-Gated Skill Evolution** (`SK-15` v2 gom cụm lỗi `≥ 2` + **Shadow A/B Replay** 21 ca + **Compaction** + **Scorecard `per-doc` / `final-pass` / `per-round`**), **Agent 13 (`SK-18` Learning Governor)**, **Agent 14 (`SK-19` Python Tool Optimizer & Auto-Repair)** và **Agent 15 (`SK-20` Read-Only Core Code Advisor — `0` ghi tệp mã nguồn)**.
 - **13 Công cụ tự chủ (Native Function Calling `≤ 4` vòng):** Tra cứu 7 kho RAG, tìm/lưu/xóa trí nhớ dài hạn, quét cây & xem trước mẫu Google Drive, chạy Sandbox Python, liệt kê/chạy/đăng ký tool trong **Python Tool Vault**, đề xuất kế hoạch hồ sơ **HITL #1** (dừng chờ duyệt tay), gọi cổng kiểm duyệt tự học **`review_learning_governance` (`SK-18`)**, và tối ưu/sửa lỗi/rollback Python tool **`optimize_or_repair_python_tool` (`SK-19`)**.
-- **Self-Growing Python Tool Vault v2 (`10` builtin ISO tools + `call_tool`):** AI tự viết, kiểm định bắt buộc **100% AST Whitelist** (chặn `ast.Pow` mũ `> 10.000`, nhân lặp `> 1.000.000`, giới hạn RAM subprocess) + **100% unit tests**, lưu lịch sử `python_tool_versions` (**Champion vs Challenger** + **rollback 1 chạm**), ghi `tool_failure_events` ẩn PII, hỗ trợ **Python gọi Python** (chống cycle, độ sâu `≤ 4`), tự cách ly `quarantined` sau 3 lỗi liên tiếp và sửa lỗi có trần `≤ 2` lượt/tool/ngày qua `SK-19` → `SK-18` → duyệt tay.
+- **Self-Growing Python Tool Vault v2 (`10` builtin ISO tools + `call_tool`):** AI tự viết, kiểm định bắt buộc **100% AST Whitelist** (chặn `ast.Pow` mũ `> 10.000`, nhân lặp `> 1.000.000`, giới hạn RAM tiến trình con Windows JobObject / Linux `RLIMIT_AS` `384 MB`) + **100% unit tests**, lưu lịch sử `python_tool_versions` (**Champion vs Challenger** `N=5` + **rollback 1 chạm**), ghi `tool_failure_events` ẩn PII (trần `50`/tool), hỗ trợ **Python gọi Python** (chống cycle, độ sâu `≤ 4`), tự cách ly `quarantined` sau `3` lỗi liên tiếp và tự sửa tối đa **`≤ 2` lượt/tool/ngày** qua `SK-19` → `SK-18` → duyệt tay.
+- **Tab 3 Diff & Governance Studio (Web SPA 4 tab):** Duyệt thủ công trực quan `skill_patch` *(kèm **Shadow A/B badge**)*, `skill_compaction` *(delta dòng/token + unified diff màu)* và `tool_upgrade` *(bảng **Champion vs Challenger** + diff)*; kèm bảng **Skill Effectiveness Scorecard**, **Python Tool Vault v2**, **`SK-20` Code Advisor (`CHỈ ĐỌC — KHÔNG TỰ SỬA CODE LÕI`)**, **Edit-Delta `.docx` Learner**, và **Housekeeping (`Dry-Run` / `Dọn ngay`)**.
+- **7 Kho RAG SQLite FTS5 + Hybrid Vector (`bge-m3` `1024`-dim) + RAM Cache:** Khớp tiếng Việt không dấu (`remove_diacritics 2`), RRF + Standard/Clause/Year Boost, **Adaptive embedding sub-batch (`16→8→4→2→1`)**, **non-destructive vector guard**, **RAM bucket snapshot cache (2-tier fast-tag) & query-embedding LRU cache** (`FTS5` avg `~71 ms` / `Hit@5 100%`; `Hybrid bge-m3` `p95 ~339 ms` / `Hit@1 96.2%` / `Hit@3 100%` / `MRR@5 0.9808`), lọc nhiễu Mục lục dấu chấm & trùng lặp ngay lúc nạp.
 - **Corrective RAG (`≤ 3` vòng) + Semantic Compliance Critic + `SK-17` Coherence Reviewer:** Tự viết lại truy vấn khi điểm RAG `< 0.45`, rà sót điều khoản/trích dẫn pháp lý bằng `gemini_flash`, và kiểm toán đồng nhất toàn hệ thống `0..100` điểm.
-- **7 Kho RAG SQLite FTS5 + Hybrid Vector (`bge-m3` 1024-dim):** Khớp tiếng Việt không dấu (`remove_diacritics 2`), RRF + Standard/Clause/Year Boost, phạt & tự lọc nhiễu Mục lục dấu chấm (`.....`), biểu mẫu template, footer PDF lặp và trùng lặp hash ngay lúc nạp.
 - **OCR PDF scan chống rớt batch:** Tự fallback model + retry exponential backoff, tự chia đôi lô trang (`8 → 4 → 2 → 1`) khi lỗi/rỗng/`MAX_TOKENS`, gỡ fence ```` ```markdown ````, báo cáo `last_ocr_report`, và **không khóa `drive_sync_registry`** nếu thiếu trang.
-- **Trí nhớ dài hạn trực tiếp (`direct_long_term`):** Lưu vĩnh viễn sự kiện/quy ước quan trọng vào `client_long_term_memory` + nén nền khử mâu thuẫn + tra cứu FTS5 xuyên phiên cô lập theo `client_key` (giữ 7 kho RAG sạch). Hàng chờ `knowledge_staging_buffer` giữ duyệt tay thầm lặng cho `skill_patch`.
-- **Telegram Gateway di động & Web SPA:** Long polling pure-`httpx`, Fail-Closed Allowlist, **nút inline duyệt HITL #1 ký HMAC-SHA256 (`≤ 64 bytes`)**, Voice-to-Action, `/stats`, `/memory`, `/import` file đính kèm, `/digest`.
-- **Observability, Eval Harness & CI/CD:** 18 loại sự kiện JSONL Telemetry v2 (`latency_ms` + `prompt/completion/total_tokens`) tại `outputs/traces/YYYY-MM-DD.jsonl` (tự dọn quá `30` ngày, gồm `learning_governor`, `web_research`, `tool_evolution`, `python_tool_promote`, `python_tool_rollback`, `skill_shadow_eval`, `skill_scorecard`, `skill_rollback`, `code_advisor`, `housekeeping`), tùy chọn đẩy **Langfuse Cloud chuẩn OTLP/HTTP (`POST /api/public/otel/v1/traces`, kèm `gen_ai.usage.*`, 0 SDK nặng)**, Golden QA 30 câu + Shadow A/B 21 ca (`evals/skill_shadow_cases.yaml`), và GitHub Actions CI (`secret regex guard` + `compileall` + `pytest` + `rag_eval` + `SK-17`).
+- **Trí nhớ dài hạn trực tiếp (`direct_long_term`):** Lưu vĩnh viễn sự kiện/quy ước quan trọng vào `client_long_term_memory` + nén nền khử mâu thuẫn + tra cứu FTS5 xuyên phiên cô lập theo `client_key` (giữ 7 kho RAG sạch). Hàng chờ `knowledge_staging_buffer` giữ duyệt tay thầm lặng cho `skill_patch` / `skill_compaction` / `tool_upgrade` (và `rag_fact` tùy chọn).
+- **Bảo trì tự động dài hạn (Housekeeping) & Catch-up Cron:** Tự chạy `08:30` hằng ngày **và tự chạy bù sau `15s` khi bật laptop trễ** (`cron_catchup_boot`, idempotent); tự dọn `_template_cache`, thư mục `outputs/ISO-*` tạm, giữ `2` bộ `.bak_*`, dọn log/trace/snapshot/audit quá hạn và chạy `PRAGMA wal_checkpoint(PASSIVE)` + `PRAGMA optimize`.
+- **Sidecar Crawler Worker `v1.2` (tùy chọn, tách khỏi lõi Python `< 120 MB`):** Node.js / TypeScript ([`services/crawler-worker/`](services/crawler-worker/README.md)), mặc định **fail-closed (`enabled: false, sources: []`)**, tích hợp mẫu tuân thủ Crawlee v4, Scrapy v2.20 & Scrapling v0.5.2 (bắt buộc `robots.txt`, chống SSRF, AutoThrottle, 4 cầu chì CloseSpider, `.xml.gz` bomb guard, lọc HTML chống Indirect Prompt Injection, adaptive selectors, pause/resume nguyên tử, `--dev-cache`).
+- **Telegram Gateway di động:** Long polling pure-`httpx`, Fail-Closed Allowlist, **nút inline duyệt HITL #1 ký HMAC-SHA256 (`≤ 64 bytes`)**, Voice-to-Action, `/stats`, `/memory`, `/import` file đính kèm, `/digest`.
+- **Observability, Eval Harness & CI/CD:** 18 loại sự kiện JSONL Telemetry v2 (`latency_ms` + `prompt/completion/total_tokens`) tại `outputs/traces/YYYY-MM-DD.jsonl` (tự dọn quá `30` ngày), tùy chọn đẩy **Langfuse Cloud chuẩn OTLP/HTTP (`POST /api/public/otel/v1/traces`, kèm `gen_ai.usage.*`, 0 SDK nặng)**, Golden QA 30 câu + Shadow A/B 21 ca (`evals/skill_shadow_cases.yaml`), bundle lõi chỉ **`17` core dependencies** (`< 120 MB` Vercel), và GitHub Actions CI (`secret regex guard` + `compileall` + `pytest` `40 passed, 1 skipped` + `rag_eval` + `SK-17`).
 
 ### Bản đồ tài liệu hướng dẫn
 | Tài liệu | Mục đích sử dụng |
@@ -39,16 +42,17 @@ Hệ thống Multi-Agent AI xây dựng theo **Kiến trúc 6 Lớp (Blueprint v
 ## Mục Lục
 
 1. [Cài Đặt, Chạy Nhanh & Bộ 4 Nút Nhấn 1 Chạm](#1-cài-đặt-chạy-nhanh--bộ-4-nút-nhấn-1-chạm)
-2. [Cách Thức Hoạt Động Của Hệ Thống (2 Chế Độ Soạn Thảo, Chat & Tự Học)](#2-cách-thức-hoạt-động-của-hệ-thống-2-chế-độ-soạn-thảo-chat--tự-học)
+2. [Cách Thức Hoạt Động, Web UI 4 Tab, Tự Tiến Hóa & Housekeeping](#2-cách-thức-hoạt-động-web-ui-4-tab-tự-tiến-hóa--housekeeping)
 3. [Hướng Dẫn Cấu Trúc Google Drive (3 Trụ Cột Chuẩn)](#3-hướng-dẫn-cấu-trúc-google-drive-3-trụ-cột-chuẩn)
 4. [Hướng Dẫn Thiết Kế File Để AI Quét & Chuyển Sang Markdown Chính Xác](#4-hướng-dẫn-thiết-kế-file-để-ai-quét--chuyển-sang-markdown-chính-xác)
 5. [Cấp Quyền Google Drive & Lấy Folder ID](#5-cấp-quyền-google-drive--lấy-folder-id)
 6. [Pipeline Agents & Tổ Hợp Skills: Drive → Markdown → 7 Kho RAG](#6-pipeline-agents--tổ-hợp-skills-drive--markdown--7-kho-rag)
 7. [Nạp Kho Tri Thức, Trí Nhớ Dài Hạn & Telegram Bot](#7-nạp-kho-tri-thức-trí-nhớ-dài-hạn--telegram-bot)
-8. [Bản Đồ 7 Kho RAG, 20 Skills, 13 Chat Tools & Python Tool Vault](#8-bản-đồ-7-kho-rag-20-skills-13-chat-tools--python-tool-vault)
+8. [Bản Đồ 7 Kho RAG, 16 Agents, 20 Skills, 13 Chat Tools & Python Tool Vault](#8-bản-đồ-7-kho-rag-16-agents-20-skills-13-chat-tools--python-tool-vault)
 9. [Hướng Dẫn Chỉnh Sửa, Tùy Biến & Mở Rộng Dự Án](#9-hướng-dẫn-chỉnh-sửa-tùy-biến--mở-rộng-dự-án)
-10. [Observability (JSONL + Langfuse OTLP), Eval Harness & CI/CD](#10-observability-jsonl--langfuse-otlp-eval-harness--cicd)
-11. [Cấu Trúc Mã Nguồn & Cơ Sở Dữ Liệu](#11-cấu-trúc-mã-nguồn--cơ-sở-dữ-liệu)
+10. [Observability, Eval Harness, Hiệu Năng Live & Nhật Ký Nâng Cấp](#10-observability-eval-harness-hiệu-năng-live--nhật-ký-nâng-cấp)
+11. [Cấu Trúc Mã Nguồn & Cơ Sở Dữ Liệu (21 Bảng)](#11-cấu-trúc-mã-nguồn--cơ-sở-dữ-liệu-21-bảng)
+12. [Nguyên Tắc An Toàn, Bảo Mật & Vận Hành Dài Hạn](#12-nguyên-tắc-an-toàn-bảo-mật--vận-hành-dài-hạn)
 
 ---
 
@@ -101,7 +105,7 @@ uv run uvicorn api.main:app --reload --port 8000
 
 ---
 
-## 2. Cách Thức Hoạt Động Của Hệ Thống (2 Chế Độ Soạn Thảo, Chat & Tự Học)
+## 2. Cách Thức Hoạt Động, Web UI 4 Tab, Tự Tiến Hóa & Housekeeping
 
 ### 2.1. Hai chế độ soạn thảo hồ sơ ISO ở Web UI — Tab 2
 
@@ -130,14 +134,51 @@ flowchart TD
     QA -->|Đạt / Hết vòng| OUT["Lưu DB + bundle.zip + Google Drive (tùy chọn)"]
 ```
 
-### 2.2. Chu trình Chat / Telegram & Cơ chế tự học có cổng kiểm duyệt (`SK-18`)
-1. **Hội thoại 2 kênh (Web Tab 1 & Telegram):** Mọi câu hỏi đi qua `chat_memory_agent` (`SK-11`) — nạp `hot memory` (`client_long_term_memory` + tóm tắt phiên + FTS5 xuyên phiên), gọi tự chủ tối đa `4` vòng trên **12 Chat Tools** (RAG, Drive, Python Sandbox, Python Tool Vault, đề xuất `HITL #1`, và `review_learning_governance`).
-2. **5 vòng lặp tự học đi qua cổng kiểm duyệt `SK-18` (Learning Governor Gatekeeper):**
+### 2.2. Chu trình Chat / Telegram & 7 vòng lặp tự tiến hóa có kiểm duyệt (`Self-Evolving v0.4`)
+1. **Hội thoại 2 kênh (Web Tab 1 & Telegram):** Mọi câu hỏi đi qua `chat_memory_agent` (`SK-11`) — nạp `hot memory` (`client_long_term_memory` + tóm tắt phiên + FTS5 xuyên phiên), gọi tự chủ tối đa `4` vòng trên **13 Chat Tools** (RAG, Drive, Python Sandbox, Python Tool Vault, đề xuất `HITL #1`, `review_learning_governance`, và `optimize_or_repair_python_tool`).
+2. **7 vòng lặp tự tiến hóa & giám sát (không bao giờ tự ghi đè code lõi hay `skills/*.md` khi chưa được duyệt):**
    - **Trí nhớ khách hàng (`direct_long_term`):** tự trích & nén quy tắc/sở thích vào `client_long_term_memory` (cô lập theo `client_key`, không trộn vào 7 kho RAG).
-   - **Tự mở rộng công cụ (`python_tool_vault`):** AI tự viết tool Python mới → chỉ thành `verified` khi qua **100% AST Whitelist + 100% unit test**; tự `quarantined` sau 3 lỗi runtime liên tiếp.
+   - **Python Tool Vault v2 & `SK-19` Optimizer/Auto-Repair:** AI tự viết tool mới → chỉ thành `verified` khi qua **100% AST Whitelist + 100% unit test** trong Sandbox (`384 MB` RAM cap, chặn `ast.Pow > 10.000`, nhân lặp `> 1.000.000`); tự `quarantined` sau `3` lỗi runtime liên tiếp; ghi `tool_failure_events` ẩn PII (trần `50`/tool). Khi có lỗi hoặc bản tốt hơn, **`SK-19`** sinh regression test, benchmark **Champion vs Challenger (`N=5`)** (trần cứng **`≤ 2` lượt/tool/ngày** trong DB), rồi đẩy `tool_upgrade` (`TUP-*`) qua `SK-18` lên Tab 3 chờ duyệt tay; hỗ trợ **rollback 1 chạm** về bản `archived` đạt `pass_rate = 100%`.
    - **Template Field-Mapping Cache (`template_slot_maps`):** tự ghi nhớ bản đồ slot theo `template_sha256` sau mỗi file `.docx` clone thành công — **tái sử dụng 0-token** cho khách hàng thứ 2+ và làm lớp fallback an toàn khi gặp `429`.
-   - **DOCX Edit-Delta Learner (`docx_edit_delta.py` + `POST /api/v1/learning/edit-delta` + Web UI Tab 3):** ngay trên **Tab 3**, bạn có thể tải cặp `.docx` *(bản bạn đã duyệt + bản AI xuất ra, hoặc nhập `Task ID` + `doc_code` để tự lấy bản AI từ DB)*; hệ thống so diff, **tự ẩn PII** (tên công ty/MST/email/SĐT), cập nhật `template_slot_maps` và lọc cứng qua `SK-18`.
-   - **Vá kỹ năng gộp trùng (`SK-15` → `knowledge_staging_buffer`) + Bảng điều khiển kiểm duyệt `SK-18` trên Tab 3:** tự gộp `skill_patch` trùng nguyên nhân gốc theo `root_cause_hash` (`occurrence_count`, chống spam Tab 3). Với `ENABLE_AUTO_LEARNING_GOVERNOR=true` *(mặc định)*, **`SK-18` tự chạy nhẹ ngay sau `SK-15`** *(không chạy lại Python Vault)* **và tự chạy đầy đủ mỗi ngày lúc `08:30` trong `api/scheduler.py`** *(thầm lặng, trước khi gửi Telegram digest)*; ngoài ra bạn có thể bấm **«Chạy kiểm duyệt SK-18 ngay»**, xem lịch sử `learning_audit_reports` & danh sách `template_slot_maps` ngay trên **Tab 3**. Rulebook [`configs/learning_governance_rules.yaml`](configs/learning_governance_rules.yaml), chính sách [`knowledge_base/05_doc_control_and_ims/learning_governance_policy.md`](knowledge_base/05_doc_control_and_ims/learning_governance_policy.md) và 5 tool nội bộ **chặn cứng Knowledge Poisoning** *(VD: cấm nhầm `ISO 9001:2026`)*, Prompt Injection, rò rỉ Secret/PII, leo thang Frontmatter; mặc định `allow_auto_apply_low_risk=False`, **tuyệt đối không tự sửa `SK-10`/`SK-15`/`SK-17`/`SK-18`**, và gửi báo cáo `HandoffMessage` về Agent mẹ (`boss_agent`).
+   - **DOCX Edit-Delta Learner (`docx_edit_delta.py` + `POST /api/v1/learning/edit-delta` + Tab 3):** tải cặp `.docx` *(bản bạn đã chỉnh tay + bản AI xuất, hoặc nhập `Task ID` + `doc_code` để lấy từ DB)*; hệ thống so diff, **tự ẩn PII** (tên công ty/MST/email/SĐT), cập nhật `template_slot_maps` và đề xuất `skill_patch` (`origin='user_edit_delta'`, đi qua `SK-18`).
+   - **Eval-Gated Skill Evolution (`SK-15` v2 + `skill_evolution_engine.py`):**
+     - **Gom cụm lỗi (`skill_failure_clusters`):** dùng Jaccard bigram (`≥ 0.55`), **chỉ đề xuất `skill_patch` (`SKP-*`) khi lỗi lặp `≥ 2` lần trên `≥ 2` tác vụ/tài liệu khác nhau** *(ngoại lệ: sửa tay trực tiếp từ người dùng `user_edit_delta` được chuyển ngay)* → loại bỏ spam từ lỗi đơn lẻ.
+     - **Shadow A/B Replay (`evals/skill_shadow_cases.yaml`, 21 ca):** chấm điểm `0..100` (`score_before → score_after`, chạy trong RAM, `0` ghi đĩa), kiểm tra trùng lặp, khóa SHA-256 frontmatter, và mâu thuẫn cực tính tiếng Việt NFC.
+     - **Skill Compaction (`SKC-*`):** khi file skill tích tụ `≥ 4` khối `[Skill Patch]` hoặc `> 150` dòng, tự gộp gọn, khử trùng lặp và đẩy diff chờ duyệt.
+     - **Skill Effectiveness Scorecard (`skill_metrics_snapshots`):** chụp định kỳ hằng ngày lúc `08:30` (và catch-up), theo dõi **`first_pass_qa_rate_per_doc` (`(task_id, doc_code)`)**, **`final_pass_qa_rate_per_doc`**, **`per-round`**, `avg_retry`, số dòng/patch, cùng **rollback 1 chạm** từ `skills/_history/` (chống path traversal + tự lưu bản `pre_rollback`).
+   - **Cổng kiểm duyệt `SK-18` (Learning Governor Gatekeeper):** tự chạy nhẹ ngay sau `SK-15` và chạy đầy đủ mỗi ngày lúc `08:30` *(kèm catch-up)*. Rulebook [`configs/learning_governance_rules.yaml`](configs/learning_governance_rules.yaml) + `strip_invisible_ai_chars()` + **8 regex chống Prompt Injection biến thể** chặn cứng Knowledge Poisoning *(VD: phủ nhận `ISO 9001:2026`)*, Secret/PII, leo thang Frontmatter; mặc định `allow_auto_apply_low_risk=False`, khóa `manual_only` cho **`SK-10`, `SK-15`, `SK-17`, `SK-18`, `SK-19`, `SK-20`**, lưu `learning_audit_reports` và gửi `HandoffMessage` về `boss_agent`.
+   - **Cố vấn mã nguồn chỉ-đọc `SK-20` (`code_advisor_agent.py`, `READ_ONLY_MODE = True`):** 4 bộ phân tích tất định stdlib (`adv_scan_code_quality`, `adv_correlate_trace_hotspots`, `adv_check_config_doc_parity`, `adv_check_dependency_budget`), **`0` ghi tệp mã nguồn**, **chặn đọc `.env`**, lưu đề xuất có `unified_diff_draft` + `verify_command` vào `code_improvement_proposals` (chống trùng theo `fingerprint`, tôn trọng cờ `dismissed`).
+
+### 2.3. Hướng dẫn nhanh Web UI 4 Tab (http://localhost:8000)
+
+| Tab | Chức năng chính | Thao tác thường dùng |
+| :--- | :--- | :--- |
+| **Tab 1 — Trò chuyện (Có trí nhớ)** | Chat đa lượt qua `SK-11` (**13 Chat Tools**), trích dẫn kho RAG, đính kèm file/ảnh/âm thanh, chọn lọc kho RAG theo chip. | Tạo phiên mới, hỏi điều khoản ISO/luật VN, nhờ AI tính SPC/OEE/FMEA/AQL bằng Python Vault, hoặc yêu cầu lập kế hoạch hồ sơ nháp (`HITL #1`). |
+| **Tab 2 — Biểu mẫu 3 Khối & HITL** | Nhập hồ sơ doanh nghiệp (Khối A/B/C), upload PDF sơ đồ tổ chức, ảnh lưu đồ, Excel học viên; chạy 2 bước `HITL #1 → HITL #2`. | Chọn chế độ `drive_template_clone` (khuyên dùng) hoặc `hls_scratch`, bấm **Bước 1** để tick file `.docx` (khuyên 10–15 file/lượt), bấm **Bước 2** để xuất từng file & tải `bundle.zip`. |
+| **Tab 3 — Drive, RAG & Vá Skill *(Diff & Governance Studio)*** | Trung tâm nạp tri thức & quản trị tự tiến hóa có duyệt tay. | 1) **Diff Studio:** xem diff tô màu `+`/`-`, **Shadow A/B badge**, bảng **Champion vs Challenger** → `Duyệt` / `Loại bỏ`.<br>2) **Cổng `SK-18` & Housekeeping:** chạy kiểm duyệt ngay, xem `learning_audit_reports`, `template_slot_maps`, bấm `Xem trước (Dry-Run)` / `Dọn dẹp ngay`.<br>3) **Skill Scorecard (`SK-01..SK-20`):** xem `per-doc` / `final-pass` / `per-round`, lưu Snapshot, `Compact`, `Lịch sử & Rollback 1 chạm`.<br>4) **Python Tool Vault v2 (`SK-19`):** `Verify All`, `Quét tự sửa SK-19`, xem phiên bản/lỗi ẩn PII, `Rollback 1 chạm`.<br>5) **`SK-20` Code Advisor (`CHỈ ĐỌC`):** lọc `P0/P1/P2`, xem nháp diff + lệnh verify, bấm `Accept` / `Dismiss` *(chỉ đổi cờ DB, 0 sửa file)*.<br>6) **Edit-Delta `.docx`**, **Đồng bộ Google Drive**, **Upload RAG lẻ & Test tìm kiếm RAG**. |
+| **Tab 4 — 20 Skills & Trí nhớ dài hạn** | Xem hồ sơ dài hạn của các doanh nghiệp (`client_long_term_memory`) và danh mục 20 Markdown Skills (kèm badge `v1.0.0`, `owner_agent`, `model_tier`, kho RAG, đích bàn giao). | Kiểm tra AI đã ghi nhớ đúng quy ước khách hàng chưa và đối chiếu phiên bản Skill đang nạp. |
+
+### 2.4. Bảo trì tự động dài hạn (`Housekeeping`) & Catch-Up Cron (`08:30`)
+Module [`src/core/housekeeping.py`](src/core/housekeeping.py) chạy tự động trong [`api/scheduler.py`](api/scheduler.py) mỗi ngày lúc **`08:30`** (`CRON_DIGEST_HOUR`/`MINUTE`). Nếu laptop tắt/ngủ qua mốc `08:30`, **`ProactiveCronEngine` tự chạy bù đúng 1 lần sau `15s` khởi động** (`trigger_source='cron_catchup_boot'`, không làm chậm `/health`, restart lại trong ngày sẽ tự bỏ qua).
+
+| Đối tượng được dọn | Ngưỡng mặc định | Biến `.env` tùy chỉnh | Cam kết bảo vệ (KHÔNG BAO GIỜ XÓA) |
+| :--- | :--- | :--- | :--- |
+| `outputs/_template_cache/` | `> 30` ngày hoặc tổng `> 150 MB` *(xóa cũ nhất trước)* | `HOUSEKEEPING_TEMPLATE_CACHE_DAYS`, `HOUSEKEEPING_TEMPLATE_CACHE_MAX_MB` | File mẫu mới dùng gần đây |
+| `outputs/ISO-*_*` | `> 30` ngày *(file `.docx` đã lưu trong DB)* | `HOUSEKEEPING_OUTPUT_DIR_DAYS` | Thư mục không khớp tiền tố `ISO-*_*`, `logs/`, `traces/` |
+| `data/<db>.bak_*` | Giữ **`2` bộ** gần nhất *(gồm `-wal`/`-shm` đi kèm)* | `HOUSEKEEPING_KEEP_DB_BACKUPS` *(tối thiểu `1`)* | `data/iso_agent.db` đang chạy (`-wal`, `-shm`) |
+| `outputs/logs/*.log` | `> 14` ngày; `autostart.log > 2 MB` cắt giữ `256 KB` cuối | `HOUSEKEEPING_LOG_RETENTION_DAYS` | Log gần nhất |
+| `skills/_history/*.md` | Giữ **`15` bản/skill** | `HOUSEKEEPING_KEEP_SKILL_BACKUPS` *(tối thiểu `3`)* | Toàn bộ `skills/01..20-*.md` |
+| `outputs/traces/*.jsonl` | `> 30` ngày | `TRACE_RETENTION_DAYS` | Trace trong cửa sổ 30 ngày |
+| Bảng DB lịch sử | `skill_metrics_snapshots` `> 90` ngày; `learning_audit_reports` `> 180` ngày; `staging` `expired/rejected` `> 60` ngày | `HOUSEKEEPING_SNAPSHOT_RETENTION_DAYS`, `HOUSEKEEPING_AUDIT_RETENTION_DAYS`, `HOUSEKEEPING_STAGING_ARCHIVE_DAYS` | Bản snapshot mới nhất mỗi skill, `10` báo cáo audit gần nhất, staging `pending`/`approved`, toàn bộ `code_improvement_proposals` *(giữ cờ `dismissed`)* |
+| SQLite WAL | `PRAGMA wal_checkpoint(PASSIVE)` + `PRAGMA optimize` | `ENABLE_AUTO_HOUSEKEEPING`, `ENABLE_CRON_CATCHUP_ON_BOOT` | Không chặn reader/writer; tự bỏ qua trên PostgreSQL |
+
+```powershell
+# Xem trước an toàn (mặc định dry_run=true, không xóa gì)
+Invoke-RestMethod -Method POST "http://127.0.0.1:8000/api/v1/scheduler/housekeeping"
+
+# Thực thi dọn dẹp ngay qua API
+Invoke-RestMethod -Method POST "http://127.0.0.1:8000/api/v1/scheduler/housekeeping?dry_run=false"
+```
 
 ---
 
@@ -241,10 +282,11 @@ flowchart LR
     SK13 --> FLT["filter_noisy_rag_chunks\nLọc Mục lục, '---', footer, trùng"]
     FLT --> SK04["SK-04: Ingestion & RAG Router\n7 Kho + FTS5 + bge-m3 1024-dim\nKhông khóa sync nếu OCR thiếu trang"]
     SK04 --> DB[("SQLite WAL / PostgreSQL\nrag_chunks + rag_chunks_fts")]
-    CHAT["Web & Telegram Chat\nSK-11 (12 Tools)"] --> LTM["Trí nhớ Dài hạn trực tiếp\nclient_long_term_memory + FTS5"]
-    QA["QA Critic & SK-17\nSK-10 / SK-15 / SK-17"] -->|skill_patch gộp trùng| STG["Hàng chờ kiểm duyệt\nknowledge_staging_buffer"]
-    STG --> SK18["SK-18: Learning Governor\nChặn Poisoning/PII/Secret + Handoff boss_agent"]
-    SK18 -->|Người dùng duyệt| SKM["skills/*.md\n(khóa SHA-256 + backup _history)"]
+    CHAT["Web & Telegram Chat\nSK-11 (13 Tools)"] --> LTM["Trí nhớ Dài hạn trực tiếp\nclient_long_term_memory + FTS5"]
+    QA["QA Critic & Evolution\nSK-10 / SK-15 v2 / SK-17 / SK-19"] -->|SKP / SKC / TUP| STG["Hàng chờ kiểm duyệt\nknowledge_staging_buffer"]
+    STG --> SK18["SK-18: Learning Governor\nChặn Poisoning/Injection/PII/Secret"]
+    SK18 -->|Duyệt tay Tab 3 Diff Studio| SKM["skills/*.md & Vault v2\n(khóa SHA-256 + rollback 1 chạm)"]
+    ADV["SK-20: Code Advisor\nCHỈ ĐỌC (0 ghi file)"] --> CIP[("code_improvement_proposals")]
 ```
 
 - **Lọc nhiễu tự động lúc nạp (`filter_noisy_rag_chunks`):** Tự loại bỏ chunk chỉ là dấu phân cách (`---`), Mục lục dấu chấm (`> 22%` dấu `.` hoặc `≥ 3` cụm `.....`), footer PDF lặp/bản quyền ngắn (`< 120` ký tự), và khử trùng lặp hash trong cùng file.
@@ -287,7 +329,7 @@ flowchart LR
 
 ---
 
-## 8. Bản Đồ 7 Kho RAG, 20 Skills, 13 Chat Tools & Python Tool Vault
+## 8. Bản Đồ 7 Kho RAG, 16 Agents, 20 Skills, 13 Chat Tools & Python Tool Vault
 
 > Xem tham số chi tiết, payload mẫu JSON và toàn bộ 61 REST endpoints trong [**`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`**](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md).
 
@@ -303,7 +345,30 @@ flowchart LR
 | 6 | `kb_formatting_tcvn6909` | `knowledge_base/06_formatting_tcvn6909` | Chuẩn bộ mã tiếng Việt TCVN 6909:2001, lề A4, đề mục `A./I./1./a.`, Banner |
 | 7 | `kb_vietnam_laws` | `knowledge_base/07_vietnam_laws` | Luật, Nghị định (`NĐ-CP`), Thông tư (`TT-...`) Việt Nam còn hiệu lực |
 
-### 8.2. 20 Markdown Skills (`skills/01..20-*.md`, `version: "1.0.0"`)
+### 8.2. 16 Module Agent (`src/agents/`) — Đầu vào, Chức năng & Đầu ra
+
+| # | Module (`src/agents/*.py`) | Skills | Đầu vào chính | Đầu ra / Tác động chính |
+| :-: | :--- | :---: | :--- | :--- |
+| 1 | `intake_agent.py` | `SK-01` | Biểu mẫu 3 khối, PDF sơ đồ tổ chức, ảnh lưu đồ, Excel học viên | `CompanyProfile` hợp lệ, cây `OrgTree`, danh sách học viên |
+| 2 | `drive_router_agent.py` | `SK-02`, `SK-04` | Cây Google Drive 3 Trụ cột, chuẩn áp dụng, câu truy vấn | Ánh xạ template Trụ cột 01 + kết quả RAG đa kho |
+| 3 | `boss_agent.py` | `SK-03` | `CompanyProfile`, cây mẫu Drive | `MasterDocumentPlan` (IMS lược trùng / danh mục `.docx` Clone) dừng tại **HITL #1** |
+| 4 | `sub_agent_runner.py` | `SK-04` | Tối đa `3` nhánh `sub_tasks` *(read-only)* | `research_brief_vi` tổng hợp sau **Corrective RAG `≤ 3` vòng** |
+| 5 | `specialist_agents.py` | `SK-05..08` | `DocumentPlanItem`, `research_brief_vi`, mẫu `.docx` | `DocumentAST` / `TemplateEditPlan` cho 4 chuyên môn (ISO, NSCL, HC/HQ, Đào tạo) |
+| 6 | `formatter_agent.py` | `SK-09` | `DocumentAST` / file mẫu `.docx` | File `.docx` chuẩn **TCVN 6909:2001** (tự xoay Landscape bảng `≥ 7` cột) |
+| 7 | `qa_critic_agent.py` | `SK-10` | `.docx` đã xuất, `CompanyProfile` | Báo cáo QA 3 tầng + Semantic Critic, retry `≤ 3` vòng, emit trace kèm `doc_code` |
+| 8 | `chat_memory_agent.py` | `SK-11`, `SK-12` | Tin nhắn Web/Telegram, file/thoại đính kèm | Câu trả lời có trích dẫn, gọi **13 Chat Tools**, lưu `client_long_term_memory` |
+| 9 | `drive_markdown_agent.py` | `SK-13` | File `.docx`/`.xlsx`/`.pdf`/OCR | Markdown chuẩn TCVN 6909 + YAML Frontmatter + bản sao `_converted_markdown/` |
+| 10 | `llm_modality_router_agent.py` | `SK-14` | Metadata & mẫu trang tệp | `modality_tag` (văn bản giữ Local 0đ, PDF scan chuyển Gemini Vision OCR) |
+| 11 | `skill_reflector.py` | `SK-15` | Lỗi QA đã sửa đạt (`retry_count ≥ 1`) | Gom cụm lỗi (`≥ 2` tác vụ/tài liệu) → đề xuất `skill_patch` (`SKP-*`) vào Staging |
+| 12 | `skill_evolution_engine.py` | `SK-15` | `skills/*.md`, 21 shadow cases, JSONL traces | **Shadow A/B** (`0..100`), **Compaction** (`SKC-*`), **Scorecard `per-doc`/`final-pass`/`per-round`** |
+| 13 | `coherence_reviewer_agent.py` | `SK-17` | Skills, Vault, RAG, Traces *(read-only)* | Điểm đồng nhất `0..100` (4 chiều) + phát hiện `high/medium/low` |
+| 14 | `learning_governor_agent.py` | `SK-18` | Hàng chờ Staging, Python Vault, rulebook YAML | Chặn Poisoning/Injection/Secret/PII, lưu `learning_audit_reports` + `HandoffMessage` |
+| 15 | `python_tool_optimizer_agent.py` | `SK-19` | `tool_failure_events`, mã `challenger` | Regression test, benchmark **Champion vs Challenger**, đẩy `TUP-*` (`≤ 2` lượt/ngày) |
+| 16 | `code_advisor_agent.py` | `SK-20` | AST `src/`/`api/`/`.ts`, traces, docs, `pyproject.toml` | **CHỈ ĐỌC (`0` ghi file):** đề xuất `P0/P1/P2` + diff nháp vào `code_improvement_proposals` |
+
+### 8.3. 20 Markdown Skills (`skills/01..20-*.md`, `version: "1.0.0"`)
+
+> `GET /api/v1/skills` trả đầy đủ `version` (`"1.0.0"`) và `eval_suite_ref` (`7` skill lõi: `SK-03/04/05/09/10/11/15`). Mọi bản vá qua Staging đều **khóa cứng SHA-256 YAML Frontmatter** và tự sao lưu vào `skills/_history/`.
 
 | Mã | Tệp Skill (`skills/*.md`) | `owner_agent` | Tier | Vai trò chính |
 | :---: | :--- | :--- | :---: | :--- |
@@ -316,21 +381,28 @@ flowchart LR
 | `SK-07` | `07-conformity-tcvn-qcvn-pack.md` | `specialist_conformity` | `pro` | Lập đa bộ hồ sơ Hợp chuẩn (TCVN) & Hợp quy (QCVN) |
 | `SK-08` | `08-training-and-audit-pack.md` | `specialist_training` | `flash` | Soạn gói Đào tạo nhận thức, ĐGNB ISO 19011 & danh sách học viên |
 | `SK-09` | `09-tcvn6909-docx-formatting.md` | `formatter_agent` | `flash` | Render `.docx` chuẩn A4/lề/spacing/4 cấp đề mục/Landscape/Banner TCVN 6909 |
-| `SK-10` | `10-qa-critic-and-agent-handoff.md` | `qa_critic_agent` | `pro` | Kiểm duyệt 3 tầng + **Semantic Compliance Critic** (`gemini_flash`), tự sửa tối đa 3 vòng |
+| `SK-10` | `10-qa-critic-and-agent-handoff.md` | `qa_critic_agent` | `pro` | Kiểm duyệt 3 tầng + **Semantic Compliance Critic** (`gemini_flash`), tự sửa tối đa 3 vòng *(manual-only)* |
 | `SK-11` | `11-conversational-memory-assistant.md` | `chat_memory_agent` | `flash` | Trợ lý Web/Telegram 2 tầng tri thức, trí nhớ dài hạn & **13 công cụ tự chủ** |
-| `SK-12` | `12-knowledge-curation-staging.md` | `chat_memory_agent` | `flash` | Quản lý hàng chờ duyệt tay (`skill_patch` & tùy chọn `staging_7d`) |
+| `SK-12` | `12-knowledge-curation-staging.md` | `chat_memory_agent` | `flash` | Quản lý hàng chờ duyệt tay (`skill_patch`, `skill_compaction`, `tool_upgrade`, `staging_7d`) |
 | `SK-13` | `13-drive-to-markdown-knowledge-pipeline.md` | `drive_markdown_agent` | `flash` | Chuyển DOCX/XLSX/PDF/OCR → Markdown chuẩn TCVN 6909 + YAML Frontmatter |
 | `SK-14` | `14-modality-detection-and-llm-routing.md` | `llm_modality_router_agent` | `flash` | Nhận diện định dạng file: văn bản giữ Local 0đ, PDF scan tự chuyển Gemini OCR |
-| `SK-15` | `15-skill-reflection-curation.md` | `skill_reflector` | `flash` | Tự rút bài học sau khi QA vượt lỗi (`retry_count ≥ 1`), đề xuất `skill_patch` |
+| `SK-15` | `15-skill-reflection-curation.md` | `skill_reflector` | `flash` | **v2:** gom cụm lỗi QA (`≥ 2` tác vụ/tài liệu), gắn **Shadow A/B**, đề xuất vá/nén Skill *(manual-only)* |
 | `SK-16` | `16-programmatic-data-analysis.md` | `specialist_productivity` | `flash` | Phân tích dữ liệu & tính toán định lượng trong Sandbox AST / Docker cô lập |
-| `SK-17` | `17-system-coherence-reviewer.md` | `coherence_reviewer_agent` | `flash` | Kiểm toán đồng nhất 4 chiều (`0..100` điểm): Skills ↔ Tools ↔ Vault ↔ RAG ↔ Telemetry |
-| `SK-18` | `18-learning-governor-gatekeeper.md` | `learning_governor_agent` | `flash` | Cổng kiểm duyệt tự học: chặn Poisoning/Injection/Secret/PII, kiểm định Python AST+Sandbox, báo cáo `HandoffMessage` về `boss_agent` |
-| `SK-19` | `19-python-tool-optimizer-repair.md` | `python_tool_optimizer_agent` | `pro` | Tối ưu & tự sửa lỗi Python Tool Vault (Champion vs Challenger, trần `≤ 2` lượt/tool/ngày, đẩy Staging duyệt tay) |
-| `SK-20` | `20-repo-health-code-advisor.md` | `code_advisor_agent` | `flash` | **CHỈ ĐỌC (0 ghi file):** quét AST chất lượng code, điểm nóng trace, parity cấu hình/tài liệu & ngân sách Vercel (`< 120 MB`) |
+| `SK-17` | `17-system-coherence-reviewer.md` | `coherence_reviewer_agent` | `flash` | Kiểm toán đồng nhất 4 chiều (`0..100` điểm): Skills ↔ Tools ↔ Vault ↔ RAG ↔ Telemetry *(manual-only)* |
+| `SK-18` | `18-learning-governor-gatekeeper.md` | `learning_governor_agent` | `flash` | Cổng kiểm duyệt tự học: chặn Poisoning/Injection/Secret/PII, kiểm định Python Vault *(manual-only)* |
+| `SK-19` | `19-python-tool-optimizer-repair.md` | `python_tool_optimizer_agent` | `pro` | Tối ưu & tự sửa lỗi Python Tool Vault (Champion vs Challenger, `≤ 2` lượt/ngày) *(manual-only)* |
+| `SK-20` | `20-repo-health-code-advisor.md` | `code_advisor_agent` | `flash` | **CHỈ ĐỌC (`0` ghi file):** quét AST chất lượng code, điểm nóng trace, parity docs & ngân sách Vercel *(manual-only)* |
 
-### 8.3. Tóm tắt 13 Chat Tools tự chủ (`SK-11`) & 10 Python Vault Tools dựng sẵn
-- **13 Chat Tools (Gemini Native Function Calling, `ENABLE_CHAT_TOOL_CALLING=true`):** `search_knowledge_base`, `search_long_term_memory`, `save_memory_fact`, `forget_memory_fact`, `inspect_google_drive_tree`, `fetch_drive_template_preview`, `run_python_analysis`, `list_python_tools`, `run_saved_python_tool`, `register_python_tool`, `propose_iso_plan_hitl1`, `review_learning_governance`, `optimize_or_repair_python_tool`.
-- **10 Built-in Python Vault Tools (`python_tool_vault`, `status='verified'`):** `calc_defect_rate_ppm`, `calc_process_capability_cpk`, `calc_pareto_80_20`, `calc_5s_audit_score`, `calc_oee_availability_perf_qual`, `calc_hira_risk_matrix`, `calc_fmea_rpn_ap`, `calc_six_sigma_dpmo`, `calc_iso19011_audit_mandays`, `calc_aql_sampling_2859`. Tool mới AI tự tạo **chỉ tự kích hoạt `verified` khi pass 100% AST Whitelist + 100% unit tests trong Sandbox**, hỗ trợ gọi lồng nhau qua `call_tool("ten_tool", payload)` (chống cycle, độ sâu `≤ 4`), lưu lịch sử `python_tool_versions` (rollback 1 chạm), và tự cách ly `quarantined` sau `3` lỗi runtime liên tiếp.
+### 8.4. 13 Chat Tools tự chủ (`SK-11`) & 10 Python Vault Tools dựng sẵn
+
+- **13 Chat Tools (Gemini Native Function Calling, `ENABLE_CHAT_TOOL_CALLING=true`):**
+  - *Tri thức & trí nhớ (4):* `search_knowledge_base`, `search_long_term_memory`, `save_memory_fact`, `forget_memory_fact`.
+  - *Google Drive (2):* `inspect_google_drive_tree`, `fetch_drive_template_preview`.
+  - *Sandbox & Python Vault (4):* `run_python_analysis`, `list_python_tools`, `run_saved_python_tool`, `register_python_tool`.
+  - *Workflow & Quản trị tự tiến hóa (3):* `propose_iso_plan_hitl1` *(dừng tại HITL #1)*, `review_learning_governance` *(`SK-18`)*, `optimize_or_repair_python_tool` *(`SK-19` inspect/repair/challenger/rollback)*.
+- **10 Built-in Python Vault Tools (`python_tool_vault`, `status='verified'`):**
+  - `calc_defect_rate_ppm` *(tỷ lệ lỗi & PPM)*, `calc_process_capability_cpk` *(Cp/Cpk)*, `calc_pareto_80_20` *(Pareto 80/20)*, `calc_5s_audit_score` *(điểm đánh giá 5S)*, `calc_oee_availability_perf_qual` *(OEE = A × P × Q)*, `calc_hira_risk_matrix` *(ma trận rủi ro ISO 45001)*, `calc_fmea_rpn_ap` *(FMEA RPN & Action Priority)*, `calc_six_sigma_dpmo` *(DPMO / Sigma level)*, `calc_iso19011_audit_mandays` *(ngày công đánh giá ISO 19011)*, `calc_aql_sampling_2859` *(lấy mẫu AQL ISO 2859-1)*.
+  - Tool mới AI tự tạo **chỉ tự kích hoạt `verified` khi pass 100% AST Whitelist + 100% unit tests trong Sandbox**, hỗ trợ gọi lồng nhau qua `call_tool("ten_tool", payload)` (chống cycle, độ sâu `≤ 4`), lưu lịch sử `python_tool_versions` (**rollback 1 chạm**), và tự cách ly `quarantined` sau `3` lỗi runtime liên tiếp.
 
 ---
 
@@ -345,36 +417,64 @@ flowchart LR
 | **Thêm tiêu chuẩn mới vào danh sách tick ở Tab 2** | `MGMT_OPTIONS` trong [`public/app.js`](public/app.js) *(và thêm mã số vào `_KNOWN_STD_CODES` trong [`src/knowledge/rag_pipeline.py`](src/knowledge/rag_pipeline.py) + `_KNOWN_DRIVE_STD_CODES` trong [`src/tools/drive_tree_tools.py`](src/tools/drive_tree_tools.py))* | Bấm **`Ctrl + F5`** trên trình duyệt + restart backend *(hoặc gõ nhanh ngay vào ô `fMgmtCustom` không cần sửa code)* |
 | **Tinh chỉnh cách thay thế in-place `.docx` (placeholder, độ dài prompt, quy tắc viết hoa)** | [`src/formatting/docx_template_tailor.py`](src/formatting/docx_template_tailor.py) | Chạy `pytest -k test_option_a_template_clone` + restart backend |
 | **Nới/siết quy tắc QA (ký hiệu cho phép, kiểm tra ngữ nghĩa, lề A4)** | [`src/formatting/tcvn6909_validator.py`](src/formatting/tcvn6909_validator.py), [`src/agents/qa_critic_agent.py`](src/agents/qa_critic_agent.py), `configs/formatting_tcvn6909.yaml` | Chạy `pytest -k "tcvn6909 or semantic"` + restart backend |
-| **Thêm công cụ tính toán Python mới vào Vault** | Gọi `POST /api/v1/tools/python-vault` hoặc nhờ Chat AI gọi tool `register_python_tool` *(kèm ít nhất 1 unit test)* | Tự verify qua AST + Sandbox ngay lập tức, dùng lại được qua `call_tool()` |
+| **Thêm công cụ tính toán Python mới vào Vault** | Gọi `POST /api/v1/tools/python-vault/register` hoặc nhờ Chat AI gọi tool `register_python_tool` *(kèm ít nhất 1 unit test)* | Tự verify qua AST + Sandbox ngay lập tức, dùng lại được qua `call_tool()` |
+| **Rollback Skill hoặc Python Tool về bản cũ** | **Tab 3** *(nút `Lịch sử` / `Rollback`)* hoặc `POST /api/v1/learning/skills/{id}/rollback` & `/api/v1/tools/python-vault/{name}/rollback` | Skill tự backup `pre_rollback` vào `_history/`; Tool chỉ cho về bản `archived` đạt `100%` test |
+| **Quét sức khỏe mã nguồn lõi (`SK-20` chỉ đọc)** | **Tab 3** *(thẻ `SK-20`)* hoặc `POST /api/v1/learning/code-advisor/scan` | Xem đề xuất `P0/P1/P2` + diff nháp; `Accept`/`Dismiss` chỉ đổi cờ DB (`0` ghi file) |
+| **Tinh chỉnh ngưỡng dọn dẹp tự động (`Housekeeping`)** | Các biến `HOUSEKEEPING_*` & `ENABLE_CRON_CATCHUP_ON_BOOT` trong `.env` *(xem [`.env.example`](.env.example))* | Restart backend hoặc thử `POST /api/v1/scheduler/housekeeping` *(mặc định `dry_run=true`)* |
+| **Bật thu thập web/RSS/Sitemap được cấp phép** | [`configs/authorized_web_sources.yaml`](configs/authorized_web_sources.yaml) *(mặc định `enabled: false, sources: []`)* | Đọc [`services/crawler-worker/README.md`](services/crawler-worker/README.md); chỉ bật cho nguồn có quyền hợp lệ |
 | **Thêm Chat Tool mới hoặc REST API mới** | [`src/agents/chat_memory_agent.py`](src/agents/chat_memory_agent.py) + khai báo tên vào `skills/11-conversational-memory-assistant.md` / [`api/main.py`](api/main.py) | Chạy `pytest -v` & `run_coherence_review.py` để xác nhận `SK-11 live parity: OK` |
 | **Nạp thêm văn bản luật / tiêu chuẩn / phương pháp vào 7 kho RAG** | Tab 3 Web UI, Telegram `/import`, hoặc `scripts/import_curated_kb.py` | Nếu có chunk lệch model embedding, chạy `scripts/reindex_embeddings.py --provider ollama --only-mismatched --backup` |
 
 > **Quy tắc kiểm chứng trước khi commit / push:**
 > ```powershell
+> node --check public\app.js
 > uv run python -m compileall -q src api scripts evals
 > uv run --extra dev pytest -q
-> uv run python evals/rag_eval.py --compare outputs/rag_baseline.json
+> uv run python evals/rag_eval.py --use-vector
 > uv run python scripts/run_coherence_review.py --no-trace
 > ```
 > **Tuyệt đối không commit** `.env`, `secrets/*.json`, `data/*.db`, `data/*.bak_*` hay `outputs/`.
 
 ---
 
-## 10. Observability (JSONL + Langfuse OTLP), Eval Harness & CI/CD
+## 10. Observability, Eval Harness, Hiệu Năng Live & Nhật Ký Nâng Cấp
 
 ```powershell
-# 1. Đánh giá RAG trên DB thật (chỉ đọc, 30 câu Golden QA) & lưu / so sánh baseline
+# 1. Đánh giá RAG trên DB thật (chỉ đọc, 30 câu Golden QA — FTS5 & Hybrid Vector bge-m3)
 uv run python evals/rag_eval.py
+uv run python evals/rag_eval.py --use-vector
 uv run python evals/rag_eval.py --save-baseline outputs/rag_baseline.json
 uv run python evals/rag_eval.py --compare outputs/rag_baseline.json
 
 # 2. Kiểm toán đồng nhất toàn hệ thống SK-17 (read-only trên RAG & skills/*.md)
 uv run python scripts/run_coherence_review.py
 uv run python scripts/run_coherence_review.py --seed-db --skip-rag-eval --no-trace --min-score 85 --fail-on-high
+
 # 3. Kiểm duyệt tự học SK-18 (Learning Governor Gatekeeper)
 uv run python scripts/run_learning_governor.py --trigger cli --no-auto-reject
 uv run python scripts/run_learning_governor.py --trigger cli --json
+
+# 4. Quét sức khỏe mã nguồn chỉ-đọc SK-20 & xem trước Housekeeping (dry-run)
+Invoke-RestMethod -Method POST "http://127.0.0.1:8000/api/v1/learning/code-advisor/scan"
+Invoke-RestMethod -Method POST "http://127.0.0.1:8000/api/v1/scheduler/housekeeping"
 ```
+
+### 10.1. Mốc đo hiệu năng & chất lượng live *(06/12/2026 — GTX 1650 4 GB VRAM, Hybrid Chat Gemini)*
+- **RAG FTS5 (chế độ chat nhanh):** Gate `100%` · Routing `100%` · Hit@1 `92.3%` · Hit@3 `96.2%` · Hit@5 **`100%`** · MRR@5 `0.9455` · avg **`71.1 ms`** / p95 **`170.3 ms`**.
+- **RAG Hybrid Vector (`1,684/1,684` `ollama:bge-m3` `1024`-dim):** Gate `100%` · Routing `100%` · Hit@1 **`96.2%`** · Hit@3 **`100%`** · Hit@5 **`100%`** · MRR@5 **`0.9808`** · warm avg **`250.1 ms`** / p95 **`284.2–339.4 ms`** *(giảm `-80.9%` avg / `-90.0%` p95 so với trước Pha 1)*.
+- **Chất lượng xuất hồ sơ thực tế (`47` tài liệu):** First-pass QA `per-doc` **`72.3%` (`34/47`)**, đạt cuối cùng **`91.5%` (`43/47`)**.
+- **Tài nguyên khi rỗi:** Backend Python **`~61 MB` RAM**, Ollama **`~11 MB` RAM** (`keep_alive=15m` tự giải phóng VRAM), SQLite `integrity_check = ok` (`37.05 MB`, phân mảnh `0.5%`).
+
+### 10.2. Nhật ký nâng cấp lộ trình Self-Evolving v0.4
+| Giai đoạn | Nâng cấp chính |
+| :--- | :--- |
+| **Sidecar `v1.2`** | Node.js/TS Crawler Worker tách biệt (Crawlee v4 + Scrapy v2.20 + Scrapling v0.5.2 compliant upgrades, fail-closed `enabled: false`). |
+| **Pha 0** | Adaptive embedding sub-batch (`16→8→4→2→1`), non-destructive vector guard, mặc định `gemini-2.5-flash`, đồng nhất `100%` `ollama:bge-m3`. |
+| **Pha 1** | Telemetry v2 monotonic tokens + OTLP `gen_ai.usage.*`, Circuit Breaker `429/503` `180s`, RAM vector snapshot cache + LRU query-embedding, 8 regex `SK-18` + `strip_invisible_ai_chars()`, xóa toàn bộ silent `except Exception: pass` *(khóa AST guard)*. |
+| **Pha 2** | Sandbox hardening (`ast.Pow`, nhân lặp, `384 MB` RAM cap), **Python Tool Vault v2** (`10` builtin ISO tools, versioning, rollback 1 chạm), **`SK-19` Optimizer & Auto-Repair** (`≤ 2` lượt/tool/ngày). |
+| **Pha 3** | **Eval-Gated Skill Evolution:** `version: "1.0.0"`, `SK-15` v2 gom cụm `≥ 2`, **Shadow A/B Replay** (21 ca), **Compaction** (`≥ 4` patch / `> 150` dòng), **Scorecard**, rollback `_history/` 1 chạm. |
+| **Pha 4** | **`SK-20` Read-Only Code Advisor** (4 bộ phân tích stdlib, `code_improvement_proposals`), **Tab 3 Diff & Governance Studio**, đồng bộ tài liệu toàn diện. |
+| **Tinh chỉnh & Housekeeping** | Tách `first_pass_qa_rate_per_doc` + `final-pass` (emit `doc_code`), chuẩn hóa `14/14` anchor `SK-20`, trả `version` ở `GET /api/v1/skills`, **Housekeeping tự động + catch-up cron khi bật laptop trễ** (`POST /api/v1/scheduler/housekeeping`). |
 
 - **Structured JSONL Telemetry v2 (`src/core/telemetry.py`):** Ghi 18 loại sự kiện (`chat_turn`, `workflow_plan`, `workflow_execute`, `workflow_doc`, `qa_critic`, `pdf_ocr`, `python_tool_run`, `coherence_review`, `learning_governor`, `web_research`, `tool_evolution`, `python_tool_promote`, `python_tool_rollback`, `skill_shadow_eval`, `skill_scorecard`, `skill_rollback`, `code_advisor`, `housekeeping`) kèm `latency_ms` & token counters vào `outputs/traces/YYYY-MM-DD.jsonl` (tự dọn file quá `TRACE_RETENTION_DAYS=30` ngày, không ghi raw secrets/tin nhắn riêng tư). Xem qua `GET /api/v1/observability/traces`.
 - **Langfuse Cloud OTLP/HTTP (tùy chọn, 0 SDK nặng):** Đặt trong `.env`:
@@ -394,7 +494,7 @@ uv run python scripts/run_learning_governor.py --trigger cli --json
 
 ---
 
-## 11. Cấu Trúc Mã Nguồn & Cơ Sở Dữ Liệu
+## 11. Cấu Trúc Mã Nguồn & Cơ Sở Dữ Liệu (21 Bảng)
 
 - `ISO_ON.bat`, `ISO_OFF.bat`, `ISO_TOGGLE.bat`, `ISO_TUNNEL.bat` — Bộ 4 nút nhấn 1 chạm trên Windows (bật Local + mở Web, shut down sạch gồm cả Ollama, toggle, mở Cloudflare Tunnel).
 
@@ -415,5 +515,15 @@ uv run python scripts/run_learning_governor.py --trigger cli --json
 - `services/crawler-worker/` — Sidecar **Node.js / TypeScript (Crawlee)** Giai đoạn 2 tách biệt (loại khỏi Vercel/Python Docker), hỗ trợ `http_cheerio` / `sitemap` / `rss` / `json_api` / `playwright` chuẩn cho nguồn được cấp phép.
 - `docs/` — `AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`, `EXTERNAL_AI_KB_INGESTION_PROMPT.md`.
 
-**Cơ sở dữ liệu kép (`DualDatabaseAdapter` — 18 bảng chính + 2 bảng ảo SQLite FTS5 = 20 bảng):**
-`conversations`, `conversation_messages` (+ `conversation_messages_fts`), `session_summaries`, `client_long_term_memory`, `client_projects`, `generated_documents`, `rag_chunks` (+ `rag_chunks_fts`), `drive_sync_registry`, `knowledge_staging_buffer`, `python_tool_vault`, `python_tool_versions`, `tool_failure_events`, `gateway_kv_state`, `template_slot_maps`, `learning_audit_reports`, `skill_metrics_snapshots`, `skill_failure_clusters`, `web_crawl_registry`.
+**Cơ sở dữ liệu kép (`DualDatabaseAdapter` — 19 bảng chính + 2 bảng ảo SQLite FTS5 = 21 bảng):**
+`conversations`, `conversation_messages` (+ `conversation_messages_fts`), `session_summaries`, `client_long_term_memory`, `client_projects`, `generated_documents`, `rag_chunks` (+ `rag_chunks_fts`), `drive_sync_registry`, `knowledge_staging_buffer`, `python_tool_vault`, `python_tool_versions`, `tool_failure_events`, `gateway_kv_state`, `template_slot_maps`, `learning_audit_reports`, `skill_metrics_snapshots`, `skill_failure_clusters`, `code_improvement_proposals`, `web_crawl_registry`.
+
+---
+
+## 12. Nguyên Tắc An Toàn, Bảo Mật & Vận Hành Dài Hạn
+
+- **Không tự sửa mã nguồn lõi:** `SK-20` cưỡng chế `READ_ONLY_MODE = True` (`0` ghi đĩa); `SK-15`/`SK-19` chỉ đẩy đề xuất vào `knowledge_staging_buffer` qua cổng `SK-18` chờ con người duyệt tay; mọi tệp `skills/*.md` đều khóa **SHA-256 YAML Frontmatter** và sao lưu `skills/_history/`.
+- **Mật khẩu khi chia sẻ Internet:** Khi chạy `ISO_TUNNEL.bat` (Cloudflare Tunnel công khai), **bắt buộc đặt `ACCESS_PASSWORD`** trong `.env` (chạy thuần `localhost:8000` có thể để trống).
+- **Bảo vệ bí mật & PII:** Không bao giờ commit `.env`, `secrets/*.json`, `data/*.db*`, `outputs/`; `SK-20` từ chối đọc `.env*`; `docx_edit_delta.py` và `tool_failure_events` tự động ẩn PII (tên DN, MST, email, SĐT) & khóa API.
+- **Tuân thủ khi thu thập web (Sidecar `v1.2`):** Fail-closed allowlist (`enabled: false`), bắt buộc `robots.txt`, chống SSRF; **không** hỗ trợ tự động đăng nhập tài khoản bên thứ ba, vượt tường phí, né bot/stealth hay vượt CAPTCHA.
+- **Lộ trình mở rộng:** SQLite WAL + Hybrid Chat Gemini tối ưu cho **1–5 người dùng** trên máy cá nhân; khi mở rộng **10+ người dùng đồng thời**, chuyển `DATABASE_URL` sang Supabase/Neon PostgreSQL (cân nhắc bổ sung `psycopg_pool`) và nạp bổ sung tài liệu cho các kho RAG mỏng (`< 10` chunks). Giữ `[project].dependencies` lõi gọn nhẹ (`17` gói, `< 120 MB` trần Vercel Serverless).
