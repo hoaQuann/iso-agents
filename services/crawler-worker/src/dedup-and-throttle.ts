@@ -232,18 +232,46 @@ export class PerDomainThrottler {
         this.#get(host).backoffSecs = 0;
     }
 
-    recordRateLimit(host: string, retryAfterHeader?: string | null): number {
+    recordRateLimit(host: string, retryAfterHeader?: string | null, nowMs = Date.now()): number {
         const st = this.#get(host);
-        const parsedRetry = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+        const parsedRetry = parseRetryAfterSecs(retryAfterHeader, nowMs);
         const cap = Math.max(this.#maxDelaySecs, 120);
-        if (Number.isFinite(parsedRetry) && parsedRetry > 0) {
+        if (parsedRetry !== null && parsedRetry > 0) {
             st.backoffSecs = Math.min(cap, parsedRetry);
         } else {
             st.backoffSecs = Math.min(cap, st.backoffSecs > 0 ? st.backoffSecs * 2 : 5);
         }
-        st.nextAllowedAtMs = Math.max(st.nextAllowedAtMs, Date.now() + st.backoffSecs * 1000);
+        // Không bao giờ hạ adaptiveDelay khi bị rate-limit (block_backoff giống Scrapling)
+        const nextAdaptive = Math.min(
+            this.#maxDelaySecs,
+            Math.max(st.adaptiveDelaySecs * 2, st.backoffSecs > 0 ? Math.min(st.backoffSecs, this.#maxDelaySecs) : 0),
+        );
+        st.adaptiveDelaySecs = Math.max(st.adaptiveDelaySecs, nextAdaptive);
+        st.nextAllowedAtMs = Math.max(st.nextAllowedAtMs, nowMs + st.backoffSecs * 1000);
         return st.backoffSecs;
     }
+}
+
+/**
+ * Phân tích header `Retry-After` theo RFC 9110 §5.6.7 (học từ `scrapling/spiders/throttle.py`):
+ * hỗ trợ cả số giây (`"120"`) lẫn HTTP-date (`"Wed, 21 Oct 2026 07:28:00 GMT"` hoặc asctime UTC).
+ */
+export function parseRetryAfterSecs(headerValue: string | null | undefined, nowMs = Date.now()): number | null {
+    const raw = String(headerValue || '').trim();
+    if (!raw) return null;
+
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(raw)) {
+        const secs = Number(raw);
+        if (Number.isFinite(secs)) return Math.max(0, secs);
+    }
+
+    // HTTP-date (RFC 9110): nếu là asctime thiếu múi giờ thì xem là UTC
+    const hasTz = /(?:GMT|UTC|[+-]\d{2}:?\d{2}|Z)$/i.test(raw);
+    const parsedMs = Date.parse(hasTz ? raw : `${raw} GMT`);
+    if (Number.isFinite(parsedMs)) {
+        return Math.max(0, (parsedMs - nowMs) / 1000);
+    }
+    return null;
 }
 
 /** Trần tổng dung lượng response/attachment đang giữ trong RAM (kiểu `RESPONSE_MAX_ACTIVE_SIZE` của Scrapy 2.20). */
@@ -285,7 +313,8 @@ export type CloseSpiderReason =
     | 'timeout_no_item'
     | 'error_count'
     | 'item_count'
-    | 'memory_budget';
+    | 'memory_budget'
+    | 'paused';
 
 /** 4 cầu chì ngắt mạch cứng cho vận hành 24/7 (rút từ `scrapy/extensions/closespider.py`). */
 export class CloseSpiderGuard {

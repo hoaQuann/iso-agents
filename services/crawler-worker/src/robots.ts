@@ -1,6 +1,8 @@
 /**
- * Bộ đọc & kiểm tra `robots.txt` nhẹ, thuần Node Fetch (tương đương `RobotsTxtFile` trong Crawlee v4).
- * Hỗ trợ `User-agent`, `Allow`, `Disallow` (ưu tiên mẫu dài nhất), `Crawl-delay`, `Sitemap`.
+ * Bộ đọc & kiểm tra `robots.txt` nhẹ, thuần Node Fetch (Crawlee v4 + Scrapling v0.5.2):
+ * - Gỡ UTF-8 BOM (`\uFEFF`) đầu tệp để không bỏ sót dòng `User-agent: *` đầu tiên trên cổng IIS/Windows.
+ * - Hỗ trợ `User-agent`, `Allow`, `Disallow` (ưu tiên mẫu dài nhất), `Crawl-delay`, `Request-rate` (`req/period[s|m|h]`), `Sitemap`.
+ * - In-flight promise lock per-origin + `prefetch()` song song tránh fetch trùng `GET /robots.txt`.
  */
 
 import { normalizeHostname } from './policy.ts';
@@ -14,8 +16,21 @@ export interface ParsedRobotsTxt {
     origin: string;
     fetchedStatus: number;
     crawlDelaySecs: number;
+    requestRateDelaySecs: number;
     sitemaps: string[];
     isAllowed: (url: string) => boolean;
+}
+
+function parseRequestRateDelaySecs(rawVal: string): number {
+    // Ví dụ: "1/5", "6/1m", "120/1h", "1/5 0100-0800"
+    const m = /^(\d+)\s*\/\s*(\d+(?:\.\d+)?)\s*([smh])?/i.exec(rawVal.trim());
+    if (!m) return 0;
+    const reqs = Number(m[1]);
+    const period = Number(m[2]);
+    if (!Number.isFinite(reqs) || reqs <= 0 || !Number.isFinite(period) || period <= 0) return 0;
+    const unit = (m[3] || 's').toLowerCase();
+    const mult = unit === 'h' ? 3600 : unit === 'm' ? 60 : 1;
+    return Math.min(60, (period * mult) / reqs);
 }
 
 function escapeRegex(s: string): string {
@@ -41,12 +56,15 @@ export function parseRobotsTxt(
     fetchedStatus = 200,
 ): ParsedRobotsTxt {
     const uaToken = (userAgent.split(/[\/\s(]/)[0] || '*').toLowerCase();
-    const lines = String(body || '').split(/\r?\n/);
+    // Gỡ UTF-8 BOM nếu có (nhiều server IIS / .gov.vn xuất robots.txt kèm BOM làm ẩn dòng User-agent đầu tiên)
+    const cleanBody = String(body || '').replace(/^\uFEFF/, '');
+    const lines = cleanBody.split(/\r?\n/);
 
     interface Group {
         agents: string[];
         rules: Rule[];
         crawlDelay: number;
+        requestRateDelay: number;
     }
 
     const groups: Group[] = [];
@@ -68,7 +86,7 @@ export function parseRobotsTxt(
         }
         if (key === 'user-agent') {
             if (!current || seenDirectiveInGroup) {
-                current = { agents: [], rules: [], crawlDelay: 0 };
+                current = { agents: [], rules: [], crawlDelay: 0, requestRateDelay: 0 };
                 groups.push(current);
                 seenDirectiveInGroup = false;
             }
@@ -86,6 +104,11 @@ export function parseRobotsTxt(
             if (Number.isFinite(parsed) && parsed > 0) {
                 current.crawlDelay = Math.min(60, parsed);
             }
+        } else if (key === 'request-rate') {
+            const rateDelay = parseRequestRateDelaySecs(val);
+            if (rateDelay > 0) {
+                current.requestRateDelay = Math.max(current.requestRateDelay, rateDelay);
+            }
         }
     }
 
@@ -95,7 +118,9 @@ export function parseRobotsTxt(
     const activeGroups = specific.length > 0 ? specific : wildcard;
 
     const rules = activeGroups.flatMap((g) => g.rules);
-    const crawlDelaySecs = activeGroups.reduce((mx, g) => Math.max(mx, g.crawlDelay), 0);
+    const rawCrawlDelay = activeGroups.reduce((mx, g) => Math.max(mx, g.crawlDelay), 0);
+    const requestRateDelaySecs = activeGroups.reduce((mx, g) => Math.max(mx, g.requestRateDelay), 0);
+    const crawlDelaySecs = Math.max(rawCrawlDelay, requestRateDelaySecs);
 
     // Chặn an toàn nếu origin của robots.txt khác scheme http(s)
     const cleanOriginHost = normalizeHostname(new URL(origin).hostname);
@@ -104,6 +129,7 @@ export function parseRobotsTxt(
         origin,
         fetchedStatus,
         crawlDelaySecs,
+        requestRateDelaySecs,
         sitemaps: Array.from(new Set(sitemaps)).filter((sm) => {
             try {
                 const u = new URL(sm);
@@ -137,6 +163,7 @@ export function parseRobotsTxt(
 
 export class RobotsCache {
     #cache = new Map<string, ParsedRobotsTxt>();
+    #inflight = new Map<string, Promise<ParsedRobotsTxt>>();
     readonly #userAgent: string;
     readonly #timeoutMs: number;
 
@@ -145,11 +172,37 @@ export class RobotsCache {
         this.#timeoutMs = timeoutMs;
     }
 
+    async prefetch(urls: string[]): Promise<void> {
+        const distinctOrigins = new Map<string, string>();
+        for (const u of urls) {
+            try {
+                const parsed = new URL(u);
+                if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !distinctOrigins.has(parsed.origin)) {
+                    distinctOrigins.set(parsed.origin, `${parsed.origin}/`);
+                }
+            } catch {
+                // bỏ qua URL không hợp lệ
+            }
+        }
+        await Promise.allSettled(Array.from(distinctOrigins.values()).map((u) => this.getForUrl(u)));
+    }
+
     async getForUrl(rawUrl: string): Promise<ParsedRobotsTxt> {
         const origin = new URL(rawUrl).origin;
         const cached = this.#cache.get(origin);
         if (cached) return cached;
 
+        const existing = this.#inflight.get(origin);
+        if (existing) return existing;
+
+        const pending = this.#fetchOrigin(origin).finally(() => {
+            this.#inflight.delete(origin);
+        });
+        this.#inflight.set(origin, pending);
+        return pending;
+    }
+
+    async #fetchOrigin(origin: string): Promise<ParsedRobotsTxt> {
         const robotsUrl = `${origin}/robots.txt`;
         try {
             const res = await fetch(robotsUrl, {

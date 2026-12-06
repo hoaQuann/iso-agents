@@ -52,7 +52,18 @@ ALLOWED_CRAWLER_MODES: tuple[str, ...] = (
     "sitemap",
     "rss",
     "json_api",
+    "csv_feed",
 )
+
+# Lọc lớp 2 (defense-in-depth theo Scrapling `_sanitize_for_ai`): loại ký tự Unicode độ rộng 0 & control chars
+_INVISIBLE_AI_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u2060\u180e\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def strip_invisible_ai_chars(text: str) -> tuple[str, int]:
+    """Loại ký tự Unicode zero-width và ký tự điều khiển XML-incompatible (chống Indirect Prompt Injection)."""
+    raw = text or ""
+    cleaned, count = _INVISIBLE_AI_CHARS_RE.subn("", raw)
+    return cleaned, count
 
 _BLOCKED_HOST_SUFFIXES: tuple[str, ...] = (
     ".local",
@@ -204,6 +215,12 @@ def load_authorized_web_sources(config_path: Path | None = None) -> dict[str, An
             "max_error_count": 15,
             "respect_http_cache": True,
             "strip_tracking_params": True,
+            "sanitize_for_ai": True,
+            "adaptive_selectors": True,
+            "disable_resources": True,
+            "pierce_shadow_dom": True,
+            "sitemap_alternate_links": False,
+            "blocked_resource_domains": [],
             "auto_discover_sitemaps": False,
             "collect_attachments": False,
             "allowed_attachment_exts": [".pdf", ".docx", ".xlsx"],
@@ -270,6 +287,19 @@ def load_authorized_web_sources(config_path: Path | None = None) -> dict[str, An
                         float(s.get("min_crawl_delay_secs") or merged_defaults["min_crawl_delay_secs"]),
                     ),
                     "auto_discover_sitemaps": bool(s.get("auto_discover_sitemaps", merged_defaults["auto_discover_sitemaps"])),
+                    "sanitize_for_ai": bool(s.get("sanitize_for_ai", merged_defaults["sanitize_for_ai"])),
+                    "adaptive_selectors": bool(s.get("adaptive_selectors", merged_defaults["adaptive_selectors"])),
+                    "disable_resources": bool(s.get("disable_resources", merged_defaults["disable_resources"])),
+                    "pierce_shadow_dom": bool(s.get("pierce_shadow_dom", merged_defaults["pierce_shadow_dom"])),
+                    "sitemap_alternate_links": bool(
+                        s.get("sitemap_alternate_links", merged_defaults["sitemap_alternate_links"])
+                    ),
+                    "blocked_resource_domains": [
+                        normalize_hostname(str(d))
+                        for d in (s.get("blocked_resource_domains") or merged_defaults["blocked_resource_domains"] or [])
+                        if str(d).strip()
+                    ],
+                    "csv_delimiter": (str(s.get("csv_delimiter") or ",")[:1] or ","),
                     "collect_attachments": bool(s.get("collect_attachments", merged_defaults["collect_attachments"])),
                     "allowed_attachment_exts": [
                         str(e).lower().strip()
@@ -357,7 +387,7 @@ class WebIngestDocument(BaseModel):
     published_date: str = Field(default="", max_length=64)
     etag: str = Field(default="", max_length=160)
     last_modified: str = Field(default="", max_length=120)
-    crawler_mode: Literal["http_cheerio", "playwright", "sitemap", "rss", "json_api"] = "http_cheerio"
+    crawler_mode: Literal["http_cheerio", "playwright", "sitemap", "rss", "json_api", "csv_feed"] = "http_cheerio"
     confidence_score: float = Field(default=0.82, ge=0.0, le=1.0)
     robots_checked: bool = Field(default=True)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -629,8 +659,17 @@ def ingest_web_candidates_to_staging(
         canon_url = canonicalize_url(doc.url)
         host = normalize_hostname(urlparse(canon_url).hostname or "")
         url_h = compute_url_hash(canon_url)
-        clean_title = normalize_tcvn6909(doc.title).strip()[:220]
-        clean_md = normalize_tcvn6909(doc.content_markdown).strip()[:max_doc_chars]
+        raw_title, n_inv_t = strip_invisible_ai_chars(doc.title)
+        raw_md, n_inv_m = strip_invisible_ai_chars(doc.content_markdown)
+        raw_sum, n_inv_s = strip_invisible_ai_chars(doc.summary_vi)
+        clean_title = normalize_tcvn6909(raw_title).strip()[:220]
+        clean_md = normalize_tcvn6909(raw_md).strip()[:max_doc_chars]
+        if n_inv_t + n_inv_m + n_inv_s > 0:
+            doc.metadata = {
+                **(doc.metadata or {}),
+                "invisible_chars_stripped_py": n_inv_t + n_inv_m + n_inv_s,
+            }
+        doc.summary_vi = normalize_tcvn6909(raw_sum).strip()[:1500]
         content_h = compute_content_hash(clean_md)
 
         target_bucket = doc.target_bucket.strip() if doc.target_bucket.strip() in VALID_RAG_BUCKETS else src_cfg["target_bucket"]
@@ -850,7 +889,7 @@ def ingest_web_attachment_to_staging(
     last_modified: str = "",
     worker_run_id: str = "",
     robots_checked: bool = True,
-    crawler_mode: Literal["http_cheerio", "playwright", "sitemap", "rss", "json_api"] = "http_cheerio",
+    crawler_mode: Literal["http_cheerio", "playwright", "sitemap", "rss", "json_api", "csv_feed"] = "http_cheerio",
     config_path: Path | None = None,
     allowlist_cfg: dict[str, Any] | None = None,
     db: DualDatabaseAdapter | None = None,
@@ -905,7 +944,8 @@ def ingest_web_attachment_to_staging(
 
     llm_router = router or get_gemini_router()
     conv = convert_file_to_structured_markdown(file_path, router=llm_router)
-    md_body = normalize_tcvn6909(conv.markdown_body or "").strip()
+    raw_att_md, att_inv_cnt = strip_invisible_ai_chars(conv.markdown_body or "")
+    md_body = normalize_tcvn6909(raw_att_md).strip()
     if len(md_body) < 40:
         return {
             "ok": True,
@@ -949,6 +989,7 @@ def ingest_web_attachment_to_staging(
             "used_gemini_ocr": bool(conv.used_gemini_ocr),
             "ocr_is_complete": bool(conv.ocr_is_complete),
             "ocr_missing_pages": list(conv.ocr_missing_pages or []),
+            "invisible_chars_stripped_py": att_inv_cnt,
         },
     )
     batch_res = ingest_web_candidates_to_staging(

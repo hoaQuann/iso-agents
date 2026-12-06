@@ -3,20 +3,22 @@
 # Dùng chung cho cả Node.js Crawlee Worker (`services/crawler-worker/`)
 # và cổng tiếp nhận FastAPI (`POST /api/v1/learning/web-ingest` & `/web-ingest-file`).
 #
-# Kết hợp mẫu kiến trúc từ Crawlee v4.0.0 & Scrapy v2.20.0:
-# - Fail-Closed Allowlist + chống SSRF (cả sau redirect) + bắt buộc `robots.txt`.
-# - AutoThrottle bất đối xứng theo độ trễ server đích + wall-clock `_delay_deadline`.
+# Kết hợp mẫu kiến trúc tuân thủ từ Crawlee v4.0.0, Scrapy v2.20.0 & Scrapling v0.5.2:
+# - Fail-Closed Allowlist + chống SSRF (cả sau redirect) + bắt buộc `robots.txt` (bỏ BOM + `Request-rate`).
+# - AutoThrottle bất đối xứng + `Retry-After` HTTP-date (RFC 9110) + wall-clock `_delay_deadline`.
 # - Streaming abort theo header & đếm byte + trần RAM `max_active_response_mb`.
 # - 4 cầu chì CloseSpider (`max_run_secs`, `timeout_no_item_secs`, `max_error_count`, `max_pages`).
-# - Sitemap `.xml.gz` chống gzip/XML bomb + lọc `<lastmod>` + auto-discover từ `robots.txt`.
-# - Giới hạn `max_depth` (BFS/DFS) + `max_url_length` chống spider trap.
-# - Chuẩn hóa/sắp xếp query string & lọc `utm_*` + RFC 9111 `Cache-Control`/`Expires`.
+# - Sitemap `.xml.gz` (magic bytes) chống gzip/XML bomb + `<lastmod>` + `<xhtml:link rel="alternate">` + auto-discover.
+# - Lọc HTML chống Indirect Prompt Injection (phần tử CSS ẩn, `aria-hidden`, `<template>`, zero-width/control chars).
+# - Selector thích nghi tự phục hồi (`selectors.json`) + `<base href>` + lọc sẵn đuôi tệp tĩnh + `csv_feed`.
+# - Playwright chuẩn (`useFingerprints: false`): chặn tài nguyên thừa (`disable_resources`) + open Shadow DOM flatten.
+# - Pause/Resume 2 nấc `Ctrl+C` (JSON nguyên tử, không dùng `pickle`) + `--dev-cache` replay offline.
 # - Tùy chọn tải tệp đính kèm `.pdf`/`.docx`/`.xlsx` chuyển sang `SK-14`/`SK-13` -> `SK-18`.
-# - KHÔNG hỗ trợ đăng nhập tài khoản bên thứ ba, đẩy phiên, né bot hay CAPTCHA.
+# - KHÔNG hỗ trợ đăng nhập tài khoản bên thứ ba, đẩy phiên, né bot/stealth hay vượt CAPTCHA.
 #   Các mã HTTP 401/403/407/451 dừng ngay (`AccessRestrictedError`).
 # ==============================================================================
 
-version: "1.1"
+version: "1.2"
 enabled: false
 
 defaults:
@@ -43,6 +45,12 @@ defaults:
   max_error_count: 15               # CloseSpider: dừng nếu lỗi vượt ngưỡng
   respect_http_cache: true          # RFC 9111 Cache-Control max-age / Expires
   strip_tracking_params: true       # Loại utm_*, fbclid, gclid & sắp xếp query string
+  sanitize_for_ai: true             # Gỡ CSS ẩn, aria-hidden, <template>, zero-width & control chars (chống Prompt Injection)
+  adaptive_selectors: true          # Lưu chữ ký DOM & tự phục hồi selector khi web đổi layout (selectors.json)
+  disable_resources: true           # (Playwright) Chặn image/font/media/stylesheet/beacon để tiết kiệm băng thông
+  pierce_shadow_dom: true           # (Playwright) Trải phẳng open Shadow DOM & <slot> trước khi xuất Markdown
+  sitemap_alternate_links: false    # Thu thêm <xhtml:link rel="alternate"> trong Sitemap XML
+  blocked_resource_domains: []      # (Playwright) Danh sách tên miền analytics/quảng cáo cần chặn thêm (nếu muốn)
   auto_discover_sitemaps: false     # Tự lấy Sitemap từ robots.txt nếu mode=sitemap
   collect_attachments: false        # Bật true theo từng nguồn nếu muốn tải PDF/DOCX/XLSX đính kèm
   allowed_attachment_exts: [".pdf", ".docx", ".xlsx"]
@@ -59,7 +67,7 @@ sources: []
 #   - id: "official_portal_sitemap"
 #     name: "Cổng thông tin văn bản công khai (Sitemap .xml/.xml.gz + PDF đính kèm)"
 #     enabled: false
-#     mode: "sitemap"                   # http_cheerio | playwright | sitemap | rss | json_api
+#     mode: "sitemap"                   # http_cheerio | playwright | sitemap | rss | json_api | csv_feed
 #     allowed_hostnames:
 #       - "example-official-portal.gov.vn"
 #     seed_urls:
@@ -106,7 +114,7 @@ sources: []
 #   - id: "licensed_json_feed"
 #     name: "RSS / JSON API được cấp phép (có kiểm định JSON hợp lệ)"
 #     enabled: false
-#     mode: "json_api"                  # hoặc "rss"
+#     mode: "json_api"                  # hoặc "rss" / "csv_feed"
 #     allowed_hostnames:
 #       - "api.example-partner.org"
 #     seed_urls:

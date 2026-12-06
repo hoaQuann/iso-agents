@@ -14,7 +14,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-export type CrawlerMode = 'http_cheerio' | 'playwright' | 'sitemap' | 'rss' | 'json_api';
+export type CrawlerMode = 'http_cheerio' | 'playwright' | 'sitemap' | 'rss' | 'json_api' | 'csv_feed';
 export type DepthStrategy = 'bfs' | 'dfs';
 
 export interface PolicyDefaults {
@@ -41,6 +41,12 @@ export interface PolicyDefaults {
     max_error_count: number;
     respect_http_cache: boolean;
     strip_tracking_params: boolean;
+    sanitize_for_ai: boolean;
+    adaptive_selectors: boolean;
+    disable_resources: boolean;
+    pierce_shadow_dom: boolean;
+    sitemap_alternate_links: boolean;
+    blocked_resource_domains: string[];
     auto_discover_sitemaps: boolean;
     collect_attachments: boolean;
     allowed_attachment_exts: string[];
@@ -66,6 +72,13 @@ export interface AuthorizedWebSource {
     max_url_length: number;
     min_crawl_delay_secs: number;
     auto_discover_sitemaps: boolean;
+    sanitize_for_ai: boolean;
+    adaptive_selectors: boolean;
+    disable_resources: boolean;
+    pierce_shadow_dom: boolean;
+    sitemap_alternate_links: boolean;
+    blocked_resource_domains: string[];
+    csv_delimiter: string;
     collect_attachments: boolean;
     allowed_attachment_exts: string[];
     max_attachment_mb: number;
@@ -99,6 +112,7 @@ export const VALID_MODES: ReadonlySet<string> = new Set([
     'sitemap',
     'rss',
     'json_api',
+    'csv_feed',
 ]);
 
 export const SUPPORTED_ATTACHMENT_EXTS: ReadonlySet<string> = new Set([
@@ -147,6 +161,12 @@ const DEFAULT_POLICY: PolicyDefaults = {
     max_error_count: 15,
     respect_http_cache: true,
     strip_tracking_params: true,
+    sanitize_for_ai: true,
+    adaptive_selectors: true,
+    disable_resources: true,
+    pierce_shadow_dom: true,
+    sitemap_alternate_links: false,
+    blocked_resource_domains: [],
     auto_discover_sitemaps: false,
     collect_attachments: false,
     allowed_attachment_exts: ['.pdf', '.docx', '.xlsx'],
@@ -163,6 +183,21 @@ const BLOCKED_EXACT_HOSTS: ReadonlySet<string> = new Set([
 ]);
 
 const BLOCKED_HOST_SUFFIXES = ['.local', '.localhost', '.internal', '.localdomain', '.home.arpa'];
+
+/** Tra cứu hostname theo chuỗi hậu tố O(1) (học từ `scrapling/engines/toolbelt/navigation.py`). */
+export function isDomainInSuffixSet(hostname: string, domains: ReadonlySet<string>): boolean {
+    if (domains.size === 0) return false;
+    const norm = normalizeHostname(hostname);
+    if (!norm) return false;
+    if (domains.has(norm)) return true;
+    let idx = norm.indexOf('.');
+    while (idx !== -1) {
+        const suffix = norm.slice(idx + 1);
+        if (suffix.includes('.') && domains.has(suffix)) return true;
+        idx = norm.indexOf('.', idx + 1);
+    }
+    return false;
+}
 
 export function normalizeHostname(hostname: string): string {
     let raw = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
@@ -524,6 +559,16 @@ export function normalizeConfig(raw: Record<string, unknown> | null | undefined)
         max_error_count: Math.max(1, Math.min(200, Math.floor(Number(rd.max_error_count ?? 15) || 15))),
         respect_http_cache: rd.respect_http_cache !== false,
         strip_tracking_params: rd.strip_tracking_params !== false,
+        sanitize_for_ai: rd.sanitize_for_ai !== false,
+        adaptive_selectors: rd.adaptive_selectors !== false,
+        disable_resources: rd.disable_resources !== false,
+        pierce_shadow_dom: rd.pierce_shadow_dom !== false,
+        sitemap_alternate_links: Boolean(rd.sitemap_alternate_links ?? false),
+        blocked_resource_domains: Array.isArray(rd.blocked_resource_domains)
+            ? Array.from(
+                  new Set(rd.blocked_resource_domains.map((d) => normalizeHostname(String(d || ''))).filter(Boolean)),
+              )
+            : [],
         auto_discover_sitemaps: Boolean(rd.auto_discover_sitemaps ?? false),
         collect_attachments: Boolean(rd.collect_attachments ?? false),
         allowed_attachment_exts: defaultExts,
@@ -570,6 +615,22 @@ export function normalizeConfig(raw: Record<string, unknown> | null | undefined)
             max_url_length: Math.max(128, Math.min(4096, Math.floor(Number(s.max_url_length ?? defaults.max_url_length) || defaults.max_url_length))),
             min_crawl_delay_secs: Math.max(defaults.min_crawl_delay_secs, Number(s.min_crawl_delay_secs ?? defaults.min_crawl_delay_secs) || defaults.min_crawl_delay_secs),
             auto_discover_sitemaps: s.auto_discover_sitemaps !== undefined ? Boolean(s.auto_discover_sitemaps) : defaults.auto_discover_sitemaps,
+            sanitize_for_ai: s.sanitize_for_ai !== undefined ? Boolean(s.sanitize_for_ai) : defaults.sanitize_for_ai,
+            adaptive_selectors: s.adaptive_selectors !== undefined ? Boolean(s.adaptive_selectors) : defaults.adaptive_selectors,
+            disable_resources: s.disable_resources !== undefined ? Boolean(s.disable_resources) : defaults.disable_resources,
+            pierce_shadow_dom: s.pierce_shadow_dom !== undefined ? Boolean(s.pierce_shadow_dom) : defaults.pierce_shadow_dom,
+            sitemap_alternate_links:
+                s.sitemap_alternate_links !== undefined
+                    ? Boolean(s.sitemap_alternate_links)
+                    : defaults.sitemap_alternate_links,
+            blocked_resource_domains: Array.isArray(s.blocked_resource_domains)
+                ? Array.from(
+                      new Set(
+                          s.blocked_resource_domains.map((d) => normalizeHostname(String(d || ''))).filter(Boolean),
+                      ),
+                  )
+                : defaults.blocked_resource_domains,
+            csv_delimiter: String(s.csv_delimiter || ',').slice(0, 1) || ',',
             collect_attachments: s.collect_attachments !== undefined ? Boolean(s.collect_attachments) : defaults.collect_attachments,
             allowed_attachment_exts: cleanExtList(s.allowed_attachment_exts, defaults.allowed_attachment_exts),
             max_attachment_mb: Math.max(1, Math.min(50, Number(s.max_attachment_mb ?? defaults.max_attachment_mb) || defaults.max_attachment_mb)),
@@ -582,7 +643,7 @@ export function normalizeConfig(raw: Record<string, unknown> | null | undefined)
     }
 
     return {
-        version: String(obj.version || '1.1'),
+        version: String(obj.version || '1.2'),
         enabled: Boolean(obj.enabled),
         defaults,
         sources,

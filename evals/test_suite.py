@@ -3487,15 +3487,24 @@ def test_stage2_web_staging_bridge_allowlist_ssrf_sk18_and_api(
         ingest_web_candidates_to_staging,
         is_safe_public_url,
         load_authorized_web_sources,
+        strip_invisible_ai_chars,
     )
 
-    # 1) File YAML mặc định của repo (v1.1) ở trạng thái fail-closed
+    # 1) File YAML mặc định của repo (v1.2) ở trạng thái fail-closed
     default_cfg = load_authorized_web_sources()
-    assert default_cfg["version"] == "1.1"
+    assert default_cfg["version"] == "1.2"
     assert default_cfg["enabled"] is False
     assert default_cfg["defaults"]["respect_robots_txt"] is True
     assert default_cfg["defaults"]["autothrottle_enabled"] is True
+    assert default_cfg["defaults"]["sanitize_for_ai"] is True
+    assert default_cfg["defaults"]["adaptive_selectors"] is True
+    assert default_cfg["defaults"]["disable_resources"] is True
+    assert default_cfg["defaults"]["pierce_shadow_dom"] is True
     assert default_cfg["sources"] == []
+
+    # 1a) Lọc ký tự ẩn lớp 2 (zero-width Unicode + control chars chống Indirect Prompt Injection)
+    cleaned_txt, inv_cnt = strip_invisible_ai_chars("ISO\u200b 9001\ufeff:2026\u2060\x07 hợp lệ")
+    assert cleaned_txt == "ISO 9001:2026 hợp lệ" and inv_cnt == 4
 
     # 1b) Chuẩn hóa URL: loại tracking params & sort query string khớp 1:1 với Node.js
     assert (
@@ -3606,6 +3615,23 @@ def test_stage2_web_staging_bridge_allowlist_ssrf_sk18_and_api(
     )
     assert res_dup["staged_count"] == 0 and res_dup["duplicate_count"] == 1
 
+    # 3a) Xác nhận hỗ trợ crawler_mode="csv_feed" + lọc ký tự zero-width/control lớp 2 trước khi staging
+    csv_doc = WebIngestDocument(
+        source_id="demo_portal",
+        url="https://portal.example.org/van-ban/csv-qcvn-16",
+        title="Danh mục\u200b QCVN 16:2023/BXD",
+        content_markdown="Quy chuẩn kỹ thuật\ufeff quốc gia về sản phẩm hàng hóa vật liệu xây dựng\x07 áp dụng đánh giá hợp quy phương thức 5.",
+        crawler_mode="csv_feed",
+        robots_checked=True,
+    )
+    res_csv = ingest_web_candidates_to_staging(
+        [csv_doc], worker_run_id="CW-CSV-1", allowlist_cfg=allow_cfg, db=db, emit_trace=False
+    )
+    assert res_csv["staged_count"] == 1
+    assert csv_doc.metadata.get("invisible_chars_stripped_py") == 3
+    csv_staged = [x for x in staging.list_items(status="pending") if "QCVN 16" in x["title"]]
+    assert csv_staged and "\u200b" not in csv_staged[0]["title"] and "\ufeff" not in csv_staged[0]["synthesized_content"]
+
     # 3b) Tệp đính kèm (.txt & .docx cùng allowed_hostnames, khác đường dẫn include_patterns) -> SK-14/SK-13 -> SK-18
     att_txt = tmp_path / "phu_luc_pt5.txt"
     att_txt.write_text(
@@ -3673,7 +3699,7 @@ def test_stage2_web_staging_bridge_allowlist_ssrf_sk18_and_api(
     get_settings.cache_clear()
     client = TestClient(app)
     r_src = client.get("/api/v1/learning/web-sources")
-    assert r_src.status_code == 200 and r_src.json()["enabled"] is False and r_src.json()["version"] == "1.1"
+    assert r_src.status_code == 200 and r_src.json()["enabled"] is False and r_src.json()["version"] == "1.2"
     assert client.get("/api/v1/learning/web-registry?limit=5").status_code == 200
     assert client.post("/api/v1/learning/web-ingest", json={"documents": []}).status_code == 401
     r_ok = client.post(

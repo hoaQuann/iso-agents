@@ -1,14 +1,16 @@
 /**
- * Compliant Dual-Engine Runner v1.1 (kết hợp Crawlee v4.0.0 + 12 kỹ thuật lõi Scrapy v2.20.0):
+ * Compliant Dual-Engine Runner v1.2 (kết hợp Crawlee v4.0.0 + 12 kỹ thuật Scrapy v2.20.0 + 10 kỹ thuật Scrapling v0.5.2):
  * - Streaming abort theo `Content-Length` & đếm byte chunk-by-chunk (`headers_received`/`bytes_received`).
  * - Trần RAM tổng `ResponseMemoryBudget` (`RESPONSE_MAX_ACTIVE_SIZE`, CVE-2017-14158).
- * - `AutoThrottle` bất đối xứng theo độ trễ server đích + wall-clock `_delay_deadline` bền qua restart.
- * - 4 cầu chì ngắt mạch `CloseSpiderGuard` (`timeout`, `timeout_no_item`, `error_count`, `item_count`).
- * - Sitemap `.xml.gz` (chống gzip bomb) + lọc `<lastmod>` + auto-discover từ `robots.txt` + chống XML bomb.
- * - `max_depth` (BFS/DFS) + `max_url_length` chống spider trap.
- * - Chuẩn hóa/sắp xếp query string & loại `utm_*` + RFC 9111 `Cache-Control`/`Expires`.
+ * - `AutoThrottle` bất đối xứng + `Retry-After` HTTP-date (RFC 9110) + wall-clock `_delay_deadline` bền qua restart.
+ * - 4 cầu chì ngắt mạch `CloseSpiderGuard` + Graceful Pause/Resume 2 nấc `Ctrl+C` (JSON nguyên tử, KHÔNG dùng `pickle`).
+ * - Sitemap `.xml.gz` (chỉ kiểm magic bytes `0x1f 0x8b`, tránh lỗi double-gunzip) + `<lastmod>` + `<xhtml:link rel="alternate">` + auto-discover `robots.txt` (gỡ BOM + `Request-rate`).
+ * - Lọc HTML chống Indirect Prompt Injection (CSS ẩn, `aria-hidden`, `<template>`, zero-width/control chars).
+ * - `content_selector`/`title_selector`/`date_selector` + Adaptive Self-Healing Relocation (`selectors.json`).
+ * - `max_depth` (BFS/DFS) + `max_url_length` + `<base href>` + lọc sẵn đuôi tệp tĩnh + `csv_feed` (gỡ BOM).
+ * - Playwright chuẩn (`useFingerprints: false`): chặn tài nguyên thừa (`disable_resources`) + open Shadow DOM flatten + retry `page.content()` trên Windows.
+ * - Offline Response Replay Cache (`--dev-cache`) + thống kê `responseStatusCounts` / `domainResponseBytes`.
  * - Tùy chọn tải tệp đính kèm `.pdf`/`.docx`/`.xlsx` đẩy sang `POST /api/v1/learning/web-ingest-file` (`SK-14`/`SK-13`).
- * - Kiểm định JSON chặt (`JsonValidationMiddleware`) & Health Contract phát hiện web đổi layout.
  * - Tuyệt đối KHÔNG đăng nhập, KHÔNG đẩy phiên, KHÔNG stealth (`useFingerprints: false`), KHÔNG vượt CAPTCHA.
  */
 
@@ -17,6 +19,7 @@ import { performance } from 'node:perf_hooks';
 import {
     canonicalizeUrl,
     getAttachmentExtension,
+    isDomainInSuffixSet,
     isRestrictedHttpStatus,
     isSafePublicUrl,
     isUrlAllowedForSource,
@@ -44,16 +47,139 @@ import {
     gunzipWithLimit,
     isGzipBytes,
     parseAndValidateJsonResponse,
+    parseCsvFeed,
     parseRssOrAtomXml,
     parseSitemapXml,
+    stripZeroWidthAndControlChars,
 } from './extract.ts';
+import { SelectorSignatureStore } from './adaptive-selector.ts';
 import {
     RecoverableCheckpoint,
+    ResponseReplayCache,
     submitDocumentsToStaging,
     type BridgeSubmitSummary,
+    type PersistedQueueNode,
     type StagedAttachmentFile,
     type StagedWebDocument,
 } from './bridge-client.ts';
+
+/** Các loại tài nguyên phụ có thể chặn khi chạy Playwright để tiết kiệm 60–85% băng thông (không phải stealth). */
+export const EXTRA_RESOURCE_TYPES: ReadonlySet<string> = new Set([
+    'font',
+    'image',
+    'media',
+    'beacon',
+    'object',
+    'imageset',
+    'texttrack',
+    'websocket',
+    'csp_report',
+    'stylesheet',
+]);
+
+/** Trải phẳng open Shadow DOM + `<slot>` `assignedNodes()` thành thẻ `<shadow-root>` (học từ `Scrapling convertor.py`). */
+export const SHADOW_SNAPSHOT_JS = `(() => {
+    if (!Array.from(document.querySelectorAll('*')).some((n) => n.shadowRoot)) return null;
+    const docCopy = document.implementation.createHTMLDocument('');
+    let roots = 0;
+    function copy(node, pierce = true) {
+        if (node.nodeType !== Node.ELEMENT_NODE) return node.cloneNode(true);
+        const name = node.prefix ? node.prefix + ':' + node.localName : node.localName;
+        const target = docCopy.createElementNS(node.namespaceURI, name);
+        for (const attr of node.attributes) target.setAttributeNS(attr.namespaceURI, attr.name, attr.value);
+        if (pierce && node instanceof HTMLSlotElement && node.getRootNode() instanceof ShadowRoot) {
+            const assigned = node.assignedNodes();
+            for (const child of assigned.length ? assigned : node.childNodes) target.append(copy(child));
+            return target;
+        }
+        if (pierce && node.shadowRoot) {
+            roots += 1;
+            const shadow = docCopy.createElement('shadow-root');
+            for (const child of node.shadowRoot.childNodes) shadow.append(copy(child));
+            target.append(shadow);
+        } else {
+            const isTpl = node instanceof HTMLTemplateElement;
+            const src = isTpl ? node.content : node;
+            const dst = isTpl ? target.content : target;
+            for (const child of src.childNodes) dst.append(copy(child, pierce && !isTpl));
+        }
+        return target;
+    }
+    const root = copy(document.documentElement);
+    if (!roots) return null;
+    const doctype = document.doctype ? new XMLSerializer().serializeToString(document.doctype) : '';
+    return doctype + root.outerHTML;
+})()`;
+
+/** Bộ điều khiển tạm dừng 2 nấc `Ctrl+C` (lần 1 chờ in-flight & lưu `pendingQueues` JSON; lần 2 hủy ngay). */
+export class PauseController {
+    #pauseRequested = false;
+    #forceStop = false;
+    #abort = new AbortController();
+
+    requestPause(): 'graceful' | 'force' {
+        if (this.#pauseRequested) {
+            this.#forceStop = true;
+            if (!this.#abort.signal.aborted) {
+                this.#abort.abort(new Error('Force stop requested'));
+            }
+            return 'force';
+        }
+        this.#pauseRequested = true;
+        return 'graceful';
+    }
+
+    get pauseRequested(): boolean {
+        return this.#pauseRequested;
+    }
+
+    get forceStop(): boolean {
+        return this.#forceStop;
+    }
+
+    get signal(): AbortSignal {
+        return this.#abort.signal;
+    }
+}
+
+/** Lấy HTML từ Playwright page kèm tùy chọn trải phẳng open Shadow DOM & retry lỗi navigation tạm thời trên Windows. */
+export async function getPageContentWithShadow(
+    page: {
+        content: () => Promise<string>;
+        evaluate?: (script: string) => Promise<unknown>;
+        waitForTimeout?: (ms: number) => Promise<void>;
+    },
+    opts?: { pierceShadow?: boolean; maxRetries?: number; retryDelayMs?: number },
+): Promise<string> {
+    if (opts?.pierceShadow !== false && typeof page.evaluate === 'function') {
+        try {
+            const snap = await page.evaluate(SHADOW_SNAPSHOT_JS);
+            if (typeof snap === 'string' && snap.trim().length > 0) {
+                return snap;
+            }
+        } catch {
+            // fallback sang page.content()
+        }
+    }
+    const maxRetries = Math.max(1, opts?.maxRetries ?? 5);
+    const delayMs = Math.max(0, opts?.retryDelayMs ?? 300);
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+        try {
+            return (await page.content()) || '';
+        } catch (err) {
+            lastErr = err;
+            if (attempt < maxRetries) {
+                if (typeof page.waitForTimeout === 'function') {
+                    await page.waitForTimeout(delayMs);
+                } else if (delayMs > 0) {
+                    await new Promise((r) => setTimeout(r, delayMs));
+                }
+            }
+        }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || 'Failed to read page.content()'));
+}
 
 export interface SourceRunStats {
     sourceId: string;
@@ -72,6 +198,14 @@ export interface SourceRunStats {
     skippedRestrictedHttp: number;
     rateLimited: number;
     errors: number;
+    devCacheHits: number;
+    devCacheMisses: number;
+    hiddenElementsStripped: number;
+    invisibleCharsStripped: number;
+    adaptiveRelocations: number;
+    resumedFromCheckpoint: boolean;
+    responseStatusCounts: Record<string, number>;
+    domainResponseBytes: Record<string, number>;
     closeReason: CloseSpiderReason;
     finalAdaptiveDelaySecs: number;
     healthWarnings: string[];
@@ -83,6 +217,8 @@ export interface WorkerRunReport {
     startedAt: string;
     finishedAt: string;
     allowlistEnabled: boolean;
+    paused: boolean;
+    devCacheEnabled: boolean;
     sourceStats: SourceRunStats[];
     collectedCount: number;
     attachmentsCollectedCount: number;
@@ -99,6 +235,8 @@ export interface RunWorkerOptions {
     onlySourceId?: string;
     maxPagesOverride?: number;
     dryRun?: boolean;
+    devCache?: boolean;
+    pauseController?: PauseController;
     /** Chỉ dùng bên trong unit test cục bộ (`test/worker.test.ts`), KHÔNG mở qua CLI/config! */
     _allowLoopbackForTest?: boolean;
     _testMinDelaySecs?: number;
@@ -122,10 +260,32 @@ function makeStats(source: AuthorizedWebSource): SourceRunStats {
         skippedRestrictedHttp: 0,
         rateLimited: 0,
         errors: 0,
+        devCacheHits: 0,
+        devCacheMisses: 0,
+        hiddenElementsStripped: 0,
+        invisibleCharsStripped: 0,
+        adaptiveRelocations: 0,
+        resumedFromCheckpoint: false,
+        responseStatusCounts: {},
+        domainResponseBytes: {},
         closeReason: 'finished',
         finalAdaptiveDelaySecs: source.min_crawl_delay_secs,
         healthWarnings: [],
     };
+}
+
+function recordStatusAndBytes(stats: SourceRunStats, host: string, status: number, byteLen = 0): void {
+    const sk = `status_${status}`;
+    stats.responseStatusCounts[sk] = (stats.responseStatusCounts[sk] || 0) + 1;
+    if (byteLen > 0) {
+        stats.domainResponseBytes[host] = (stats.domainResponseBytes[host] || 0) + byteLen;
+    }
+}
+
+function buildFetchSignal(timeoutSecs: number, pauseController?: PauseController): AbortSignal {
+    const tSig = AbortSignal.timeout(timeoutSecs * 1000);
+    if (!pauseController) return tSig;
+    return AbortSignal.any([tSig, pauseController.signal]);
 }
 
 /**
@@ -204,14 +364,18 @@ async function fetchPolite(
         maxBytes: number;
         accept?: string;
         skipIncludePattern?: boolean;
+        replayCache?: ResponseReplayCache | null;
+        pauseController?: PauseController;
         allowLoopbackForTest?: boolean;
         testMinDelaySecs?: number;
     },
 ): Promise<{
-    response: Response;
+    headers: Headers;
+    status: number;
     finalUrl: string;
     bytes: Uint8Array;
     latencySecs: number;
+    fromDevCache?: boolean;
 } | null> {
     const allowRes = isUrlAllowedForSource(url, cfg, source, {
         allowLoopbackForTest: opts.allowLoopbackForTest,
@@ -222,13 +386,32 @@ async function fetchPolite(
         return null;
     }
 
+    const host = normalizeHostname(new URL(url).hostname);
+    // Offline replay cache (`--dev-cache`): phát lại response đã lưu, 0 request ra server nguồn
+    if (opts.replayCache) {
+        const cached = await opts.replayCache.get(url);
+        if (cached) {
+            stats.devCacheHits += 1;
+            stats.fetched += 1;
+            recordStatusAndBytes(stats, host, cached.status, cached.bytes.byteLength);
+            return {
+                headers: new Headers(cached.headers),
+                status: cached.status,
+                finalUrl: cached.finalUrl,
+                bytes: cached.bytes,
+                latencySecs: 0,
+                fromDevCache: true,
+            };
+        }
+        stats.devCacheMisses += 1;
+    }
+
     const robots = await robotsCache.getForUrl(url);
     if (!robots.isAllowed(url)) {
         stats.skippedRobots += 1;
         return null;
     }
 
-    const host = normalizeHostname(new URL(url).hostname);
     const floorDelay = Math.max(source.min_crawl_delay_secs, robots.crawlDelaySecs, cfg.defaults.min_crawl_delay_secs);
     const delayToUse = opts.testMinDelaySecs !== undefined ? opts.testMinDelaySecs : floorDelay;
     await throttler.acquire(host, delayToUse);
@@ -238,14 +421,16 @@ async function fetchPolite(
         Accept: opts.accept || 'text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.5',
         'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.6',
     };
-    if (opts.etag) headers['If-None-Match'] = opts.etag;
-    if (opts.lastModified) headers['If-Modified-Since'] = opts.lastModified;
+    if (!opts.replayCache) {
+        if (opts.etag) headers['If-None-Match'] = opts.etag;
+        if (opts.lastModified) headers['If-Modified-Since'] = opts.lastModified;
+    }
 
     const t0 = performance.now();
     const res = await fetch(url, {
         headers,
         redirect: 'follow',
-        signal: AbortSignal.timeout(cfg.defaults.request_timeout_secs * 1000),
+        signal: buildFetchSignal(cfg.defaults.request_timeout_secs, opts.pauseController),
     });
     const latencySecs = (performance.now() - t0) / 1000;
 
@@ -264,25 +449,30 @@ async function fetchPolite(
         await res.body?.cancel().catch(() => undefined);
         throttler.recordSuccess(host);
         stats.notModified304 += 1;
+        recordStatusAndBytes(stats, host, 304, 0);
         return null;
     }
 
     if (isRestrictedHttpStatus(res.status, cfg.defaults)) {
         await res.body?.cancel().catch(() => undefined);
         stats.skippedRestrictedHttp += 1;
+        recordStatusAndBytes(stats, host, res.status, 0);
         throw new AccessRestrictedError(finalUrl, res.status);
     }
 
     if (res.status === 429 || res.status === 503) {
         await res.body?.cancel().catch(() => undefined);
         stats.rateLimited += 1;
+        recordStatusAndBytes(stats, host, res.status, 0);
         throttler.recordRateLimit(host, res.headers.get('retry-after'));
+        stats.finalAdaptiveDelaySecs = throttler.getAdaptiveDelaySecs(host);
         return null;
     }
 
     if (!res.ok) {
         await res.body?.cancel().catch(() => undefined);
         stats.errors += 1;
+        recordStatusAndBytes(stats, host, res.status, 0);
         if (cfg.defaults.autothrottle_enabled && opts.testMinDelaySecs === undefined) {
             throttler.recordResponseLatency(host, latencySecs, {
                 minDelaySecs: floorDelay,
@@ -308,26 +498,33 @@ async function fetchPolite(
 
     stats.fetched += 1;
     const bytes = await readResponseBytesWithLimit(res, finalUrl, opts.maxBytes);
-    return { response: res, finalUrl, bytes, latencySecs };
+    recordStatusAndBytes(stats, host, res.status, bytes.byteLength);
+    if (opts.replayCache) {
+        const hdrObj: Record<string, string> = {};
+        res.headers.forEach((v, k) => {
+            hdrObj[k] = v;
+        });
+        await opts.replayCache.put(url, { finalUrl, status: res.status, headers: hdrObj, bytes });
+    }
+    return { headers: res.headers, status: res.status, finalUrl, bytes, latencySecs };
 }
 
-interface QueueNode {
-    url: string;
-    depth: number;
-    lastmod?: string;
-    isAttachment?: boolean;
-    parentPageUrl?: string;
-}
+type QueueNode = PersistedQueueNode;
 
 function evaluateHealthContract(source: AuthorizedWebSource, stats: SourceRunStats): void {
     const totalProduced = stats.collected + stats.attachmentsCollected;
     const allUnchanged = stats.notModified304 + stats.skippedCacheFresh + stats.skippedLastmodOld + stats.unchangedCheckpoint;
-    if (source.min_items_expected > 0 && totalProduced < source.min_items_expected && allUnchanged === 0) {
+    if (
+        stats.closeReason !== 'paused' &&
+        source.min_items_expected > 0 &&
+        totalProduced < source.min_items_expected &&
+        allUnchanged === 0
+    ) {
         stats.healthWarnings.push(
             `[CONTRACT] Nguồn '${source.id}' chỉ thu được ${totalProduced} mục (< kỳ vọng ${source.min_items_expected}, 0 bản cache/304) — kiểm tra khả năng website đã đổi cấu trúc HTML/API.`,
         );
     }
-    if (stats.closeReason !== 'finished' && stats.closeReason !== 'item_count') {
+    if (stats.closeReason !== 'finished' && stats.closeReason !== 'item_count' && stats.closeReason !== 'paused') {
         stats.healthWarnings.push(
             `[CLOSESPIDER] Nguồn '${source.id}' dừng sớm do cầu chì '${stats.closeReason}' (errors=${stats.errors}).`,
         );
@@ -338,6 +535,8 @@ async function runHttpStyleSource(
     source: AuthorizedWebSource,
     cfg: AuthorizedSourcesConfig,
     checkpoint: RecoverableCheckpoint,
+    selectorStore: SelectorSignatureStore,
+    replayCache: ResponseReplayCache | null,
     robotsCache: RobotsCache,
     throttler: PerDomainThrottler,
     dedup: TwoGenerationDedupCache,
@@ -350,6 +549,7 @@ async function runHttpStyleSource(
     const attachments: StagedAttachmentFile[] = [];
     const queue: QueueNode[] = [];
     const feedMeta = new Map<string, { title: string; summary: string; publishedDate: string }>();
+    const warnedRelocated = new Set<string>();
 
     const stripTracking = cfg.defaults.strip_tracking_params;
     const maxHtmlBytes = Math.floor(cfg.defaults.max_response_mb * 1024 * 1024);
@@ -405,7 +605,18 @@ async function runHttpStyleSource(
         }
     };
 
-    if (source.mode === 'sitemap') {
+    // Khôi phục hàng đợi chờ (Pause/Resume JSON nguyên tử — KHÔNG dùng pickle) nếu lượt trước bị tạm dừng
+    const savedPending = checkpoint.getPendingQueue(source.id);
+    if (savedPending.length > 0 && source.mode !== 'json_api' && source.mode !== 'csv_feed') {
+        for (const item of savedPending) {
+            if (!item || typeof item.url !== 'string') continue;
+            const h = sha256Short(canonicalizeUrl(item.url, { stripTracking }));
+            if (dedup.has(h)) continue;
+            dedup.add(h, source.id);
+            queue.push(item);
+        }
+        stats.resumedFromCheckpoint = true;
+    } else if (source.mode === 'sitemap') {
         const sitemapQueue = [...source.seed_urls];
         // Auto-discover Sitemap từ robots.txt nếu bật hoặc seed là `/robots.txt`
         if (source.auto_discover_sitemaps && source.allowed_hostnames.length > 0 && source.seed_urls.length > 0) {
@@ -466,12 +677,14 @@ async function runHttpStyleSource(
                     continue;
                 }
                 const rawBytes = await readResponseBytesWithLimit(r, smUrl, maxXmlBytes);
-                const plainBytes =
-                    isGzipBytes(rawBytes) || smUrl.toLowerCase().endsWith('.gz')
-                        ? await gunzipWithLimit(rawBytes, maxXmlBytes)
-                        : rawBytes;
+                recordStatusAndBytes(stats, smHost, r.status, rawBytes.byteLength);
+                // Vá lỗi double-gunzip (học từ Scrapling `_utils.py:18-21`): CHỈ tin magic bytes 0x1f 0x8b,
+                // vì `fetch()` có thể đã tự bung `Content-Encoding: gzip` cho URL đuôi `.gz`!
+                const plainBytes = isGzipBytes(rawBytes) ? await gunzipWithLimit(rawBytes, maxXmlBytes) : rawBytes;
                 const xml = decodeResponseBytes(plainBytes, r.headers.get('content-type') || 'application/xml');
-                const parsed = parseSitemapXml(xml, maxXmlBytes);
+                const parsed = parseSitemapXml(xml, maxXmlBytes, {
+                    includeAlternateLinks: source.sitemap_alternate_links,
+                });
                 for (const nested of parsed.nestedSitemaps) sitemapQueue.push(nested);
                 for (const entry of parsed.entries) {
                     if (queue.length >= maxPages * 3) break;
@@ -523,7 +736,9 @@ async function runHttpStyleSource(
                     continue;
                 }
                 const rawBytes = await readResponseBytesWithLimit(r, feedUrl, maxXmlBytes);
-                const xml = decodeResponseBytes(rawBytes, r.headers.get('content-type') || 'application/xml');
+                recordStatusAndBytes(stats, fHost, r.status, rawBytes.byteLength);
+                const plainBytes = isGzipBytes(rawBytes) ? await gunzipWithLimit(rawBytes, maxXmlBytes) : rawBytes;
+                const xml = decodeResponseBytes(plainBytes, r.headers.get('content-type') || 'application/xml');
                 for (const item of parseRssOrAtomXml(xml, maxXmlBytes)) {
                     if (queue.length >= maxPages) break;
                     const canon = canonicalizeUrl(item.url, { stripTracking });
@@ -555,11 +770,13 @@ async function runHttpStyleSource(
                 const fetched = await fetchPolite(apiUrl, cfg, source, robotsCache, throttler, stats, {
                     maxBytes: maxHtmlBytes,
                     accept: 'application/json',
+                    replayCache,
+                    pauseController: opts.pauseController,
                     allowLoopbackForTest: opts._allowLoopbackForTest,
                     testMinDelaySecs: opts._testMinDelaySecs,
                 });
                 if (!fetched) continue;
-                const ct = fetched.response.headers.get('content-type') || '';
+                const ct = fetched.headers.get('content-type') || '';
                 const text = decodeResponseBytes(fetched.bytes, ct);
                 // JsonValidationMiddleware (Scrapy 2.20)
                 const parsed = parseAndValidateJsonResponse(text, ct);
@@ -569,7 +786,7 @@ async function runHttpStyleSource(
                       ? ((parsed as Record<string, unknown>).items as unknown[])
                       : [parsed];
                 const cacheExp = cfg.defaults.respect_http_cache
-                    ? parseHttpCacheExpiryMs(fetched.response.headers.get('cache-control'), fetched.response.headers.get('expires'))
+                    ? parseHttpCacheExpiryMs(fetched.headers.get('cache-control'), fetched.headers.get('expires'))
                     : 0;
                 for (const row of rows.slice(0, maxPages - docs.length)) {
                     if (!row || typeof row !== 'object') continue;
@@ -582,10 +799,15 @@ async function runHttpStyleSource(
                         stats.skippedAllowlist += 1;
                         continue;
                     }
-                    const title = String(rec.title || rec.name || itemUrl).trim().slice(0, 220);
-                    const body = String(rec.content_markdown || rec.content || rec.body || JSON.stringify(rec, null, 2))
+                    const rawTitle = String(rec.title || rec.name || itemUrl).trim();
+                    const rawBody = String(rec.content_markdown || rec.content || rec.body || JSON.stringify(rec, null, 2))
                         .trim()
                         .slice(0, cfg.defaults.max_document_chars);
+                    const cleanTitleRes = source.sanitize_for_ai ? stripZeroWidthAndControlChars(rawTitle) : { text: rawTitle, removed: 0 };
+                    const cleanBodyRes = source.sanitize_for_ai ? stripZeroWidthAndControlChars(rawBody) : { text: rawBody, removed: 0 };
+                    stats.invisibleCharsStripped += cleanTitleRes.removed + cleanBodyRes.removed;
+                    const title = cleanTitleRes.text.slice(0, 220);
+                    const body = cleanBodyRes.text;
                     if (body.length < source.min_markdown_chars) continue;
                     const uHash = sha256Short(itemUrl);
                     const cHash = sha256Short(body.replace(/\s+/g, ' ').trim());
@@ -601,14 +823,19 @@ async function runHttpStyleSource(
                     docs.push({
                         source_id: source.id,
                         url: itemUrl,
-                        title,
+                        title: title.normalize('NFC'),
                         content_markdown: body.normalize('NFC'),
-                        summary_vi: String(rec.summary || rec.description || '').slice(0, 1200).normalize('NFC'),
+                        summary_vi: (source.sanitize_for_ai
+                            ? stripZeroWidthAndControlChars(String(rec.summary || rec.description || '')).text
+                            : String(rec.summary || rec.description || '')
+                        )
+                            .slice(0, 1200)
+                            .normalize('NFC'),
                         target_bucket: source.target_bucket,
                         knowledge_category: source.knowledge_category,
                         published_date: String(rec.published_date || rec.date || '').slice(0, 64),
-                        etag: fetched.response.headers.get('etag') || '',
-                        last_modified: fetched.response.headers.get('last-modified') || '',
+                        etag: fetched.headers.get('etag') || '',
+                        last_modified: fetched.headers.get('last-modified') || '',
                         crawler_mode: 'json_api',
                         confidence_score: 0.85,
                         robots_checked: true,
@@ -618,8 +845,8 @@ async function runHttpStyleSource(
                         url: itemUrl,
                         sourceId: source.id,
                         contentHash: cHash,
-                        etag: fetched.response.headers.get('etag') || '',
-                        lastModified: fetched.response.headers.get('last-modified') || '',
+                        etag: fetched.headers.get('etag') || '',
+                        lastModified: fetched.headers.get('last-modified') || '',
                         cacheExpiresAtMs: cacheExp || undefined,
                         updatedAt: new Date().toISOString(),
                     });
@@ -641,11 +868,122 @@ async function runHttpStyleSource(
         }
         evaluateHealthContract(source, stats);
         return { docs, attachments, stats };
+    } else if (source.mode === 'csv_feed') {
+        for (const csvUrl of source.seed_urls) {
+            if (opts.pauseController?.pauseRequested) {
+                stats.closeReason = 'paused';
+                break;
+            }
+            const reason = guard.shouldClose();
+            if (reason) {
+                stats.closeReason = reason;
+                break;
+            }
+            if (docs.length >= maxPages) break;
+            try {
+                const fetched = await fetchPolite(csvUrl, cfg, source, robotsCache, throttler, stats, {
+                    maxBytes: maxXmlBytes,
+                    accept: 'text/csv,text/plain,application/gzip,*/*;q=0.5',
+                    replayCache,
+                    pauseController: opts.pauseController,
+                    allowLoopbackForTest: opts._allowLoopbackForTest,
+                    testMinDelaySecs: opts._testMinDelaySecs,
+                });
+                if (!fetched) continue;
+                const plainBytes = isGzipBytes(fetched.bytes)
+                    ? await gunzipWithLimit(fetched.bytes, maxXmlBytes)
+                    : fetched.bytes;
+                const csvText = decodeResponseBytes(plainBytes, fetched.headers.get('content-type') || 'text/csv');
+                const rows = parseCsvFeed(csvText, { delimiter: source.csv_delimiter });
+                const cacheExp = cfg.defaults.respect_http_cache
+                    ? parseHttpCacheExpiryMs(fetched.headers.get('cache-control'), fetched.headers.get('expires'))
+                    : 0;
+                for (let idx = 0; idx < rows.length && docs.length < maxPages; idx++) {
+                    const rec = rows[idx];
+                    const rowUrlRaw = rec.url || rec.link || `${fetched.finalUrl}?row=${idx + 1}`;
+                    const itemUrl = canonicalizeUrl(rowUrlRaw, { stripTracking });
+                    const chk = isUrlAllowedForSource(itemUrl, cfg, source, {
+                        allowLoopbackForTest: opts._allowLoopbackForTest,
+                    });
+                    if (!chk.ok) {
+                        stats.skippedAllowlist += 1;
+                        continue;
+                    }
+                    const rawTitle = (rec.title || rec.name || rec.ten || rec.so_hieu || itemUrl).trim();
+                    const rawBody = (
+                        rec.content_markdown ||
+                        rec.content ||
+                        rec.body ||
+                        Object.entries(rec)
+                            .filter(([, v]) => Boolean(v))
+                            .map(([k, v]) => `- **${k}:** ${v}`)
+                            .join('\n')
+                    )
+                        .trim()
+                        .slice(0, cfg.defaults.max_document_chars);
+                    const ctRes = source.sanitize_for_ai ? stripZeroWidthAndControlChars(rawTitle) : { text: rawTitle, removed: 0 };
+                    const cbRes = source.sanitize_for_ai ? stripZeroWidthAndControlChars(rawBody) : { text: rawBody, removed: 0 };
+                    stats.invisibleCharsStripped += ctRes.removed + cbRes.removed;
+                    if (cbRes.text.length < source.min_markdown_chars) continue;
+                    const uHash = sha256Short(itemUrl);
+                    const cHash = sha256Short(cbRes.text.replace(/\s+/g, ' ').trim());
+                    if (checkpoint.get(uHash)?.contentHash === cHash) {
+                        stats.unchangedCheckpoint += 1;
+                        continue;
+                    }
+                    if (!memBudget.tryReserve(Buffer.byteLength(cbRes.text, 'utf8'))) {
+                        stats.closeReason = 'memory_budget';
+                        break;
+                    }
+                    docs.push({
+                        source_id: source.id,
+                        url: itemUrl,
+                        title: ctRes.text.slice(0, 220).normalize('NFC'),
+                        content_markdown: cbRes.text.normalize('NFC'),
+                        summary_vi: (rec.summary || rec.description || rec.trich_yeu || '').slice(0, 1200).normalize('NFC'),
+                        target_bucket: source.target_bucket,
+                        knowledge_category: source.knowledge_category,
+                        published_date: (rec.published_date || rec.date || rec.ngay_ban_hanh || '').slice(0, 64),
+                        etag: fetched.headers.get('etag') || '',
+                        last_modified: fetched.headers.get('last-modified') || '',
+                        crawler_mode: 'csv_feed',
+                        confidence_score: 0.84,
+                        robots_checked: true,
+                        metadata: { endpoint: fetched.finalUrl, row_index: idx + 1 },
+                    });
+                    checkpoint.set(uHash, {
+                        url: itemUrl,
+                        sourceId: source.id,
+                        contentHash: cHash,
+                        etag: fetched.headers.get('etag') || '',
+                        lastModified: fetched.headers.get('last-modified') || '',
+                        cacheExpiresAtMs: cacheExp || undefined,
+                        updatedAt: new Date().toISOString(),
+                    });
+                    stats.collected += 1;
+                    guard.recordItem();
+                }
+            } catch (err) {
+                if (err instanceof ResponseSizeLimitError || err instanceof DecompressionLimitError) {
+                    stats.skippedSizeLimit += 1;
+                } else if (!(err instanceof AccessRestrictedError)) {
+                    stats.errors += 1;
+                    guard.recordError();
+                }
+            }
+        }
+        evaluateHealthContract(source, stats);
+        return { docs, attachments, stats };
     } else {
         for (const seed of source.seed_urls) enqueue(seed, 0);
     }
 
     while (queue.length > 0 && stats.fetched < maxPages) {
+        if (opts.pauseController?.pauseRequested) {
+            stats.closeReason = 'paused';
+            checkpoint.setPendingQueue(source.id, queue);
+            break;
+        }
         const closeReason = guard.shouldClose();
         if (closeReason) {
             stats.closeReason = closeReason;
@@ -657,8 +995,8 @@ async function runHttpStyleSource(
         const uHash = sha256Short(targetUrl);
         const prev = checkpoint.get(uHash);
 
-        // RFC 9111 Cache-Control / Expires freshness check
-        if (cfg.defaults.respect_http_cache && prev?.cacheExpiresAtMs && prev.cacheExpiresAtMs > Date.now()) {
+        // RFC 9111 Cache-Control / Expires freshness check (bỏ qua nếu đang chạy --dev-cache để debug offline)
+        if (!replayCache && cfg.defaults.respect_http_cache && prev?.cacheExpiresAtMs && prev.cacheExpiresAtMs > Date.now()) {
             stats.skippedCacheFresh += 1;
             continue;
         }
@@ -677,17 +1015,19 @@ async function runHttpStyleSource(
                 maxBytes: attExt ? maxAttBytes : maxHtmlBytes,
                 accept: attExt ? 'application/pdf,application/vnd.openxmlformats-officedocument.*,*/*;q=0.5' : undefined,
                 skipIncludePattern: Boolean(attExt),
+                replayCache,
+                pauseController: opts.pauseController,
                 allowLoopbackForTest: opts._allowLoopbackForTest,
                 testMinDelaySecs: opts._testMinDelaySecs,
             });
             if (!fetched) continue;
 
-            const ct = (fetched.response.headers.get('content-type') || '').toLowerCase();
+            const ct = (fetched.headers.get('content-type') || '').toLowerCase();
             const cacheExp = cfg.defaults.respect_http_cache
-                ? parseHttpCacheExpiryMs(fetched.response.headers.get('cache-control'), fetched.response.headers.get('expires'))
+                ? parseHttpCacheExpiryMs(fetched.headers.get('cache-control'), fetched.headers.get('expires'))
                 : 0;
-            const etag = fetched.response.headers.get('etag') || '';
-            const lastMod = fetched.response.headers.get('last-modified') || '';
+            const etag = fetched.headers.get('etag') || '';
+            const lastMod = fetched.headers.get('last-modified') || '';
 
             // Nhánh tải tệp đính kèm (.pdf / .docx / .xlsx) kiểu Scrapy FilesPipeline -> SK-14/SK-13
             if (attExt && source.collect_attachments) {
@@ -736,7 +1076,29 @@ async function runHttpStyleSource(
             }
 
             const html = decodeResponseBytes(fetched.bytes, ct);
-            const extracted = await extractHtmlDocument(html, fetched.finalUrl);
+            const extracted = await extractHtmlDocument(html, fetched.finalUrl, {
+                sanitizeForAi: source.sanitize_for_ai,
+                contentSelector: source.content_selector,
+                titleSelector: source.title_selector,
+                dateSelector: source.date_selector,
+                adaptiveSelectors: source.adaptive_selectors,
+                selectorStore,
+                sourceId: source.id,
+                keepAttachmentExts: source.collect_attachments ? source.allowed_attachment_exts : [],
+            });
+            stats.hiddenElementsStripped += extracted.removedHiddenCount;
+            stats.invisibleCharsStripped += extracted.removedInvisibleChars;
+            if (extracted.relocatedFields.length > 0) {
+                stats.adaptiveRelocations += extracted.relocatedFields.length;
+                for (const fld of extracted.relocatedFields) {
+                    if (!warnedRelocated.has(fld)) {
+                        warnedRelocated.add(fld);
+                        stats.healthWarnings.push(
+                            `[ADAPTIVE_RELOCATED] Nguồn '${source.id}' đã tự phục hồi '${fld}' do website đổi cấu trúc DOM — nên rà soát lại selector trong authorized_web_sources.yaml.`,
+                        );
+                    }
+                }
+            }
             const fm = feedMeta.get(targetUrl);
             const md = extracted.markdown.slice(0, cfg.defaults.max_document_chars);
 
@@ -800,6 +1162,12 @@ async function runHttpStyleSource(
             stats.collected += 1;
             guard.recordItem();
         } catch (err) {
+            if (opts.pauseController?.forceStop) {
+                stats.closeReason = 'paused';
+                queue.unshift(node);
+                checkpoint.setPendingQueue(source.id, queue);
+                break;
+            }
             if (err instanceof ResponseSizeLimitError) {
                 stats.skippedSizeLimit += 1;
             } else if (!(err instanceof AccessRestrictedError)) {
@@ -807,6 +1175,12 @@ async function runHttpStyleSource(
                 guard.recordError();
             }
         }
+    }
+
+    if (stats.closeReason === 'paused') {
+        checkpoint.setPendingQueue(source.id, queue);
+    } else {
+        checkpoint.setPendingQueue(source.id, []);
     }
 
     evaluateHealthContract(source, stats);
@@ -817,6 +1191,7 @@ async function runPlaywrightCrawleeSource(
     source: AuthorizedWebSource,
     cfg: AuthorizedSourcesConfig,
     checkpoint: RecoverableCheckpoint,
+    selectorStore: SelectorSignatureStore,
     robotsCache: RobotsCache,
     throttler: PerDomainThrottler,
     memBudget: ResponseMemoryBudget,
@@ -827,6 +1202,9 @@ async function runPlaywrightCrawleeSource(
     const docs: StagedWebDocument[] = [];
     const attachments: StagedAttachmentFile[] = [];
     const stripTracking = cfg.defaults.strip_tracking_params;
+    const blockedDomainSet = new Set(source.blocked_resource_domains || []);
+    const routedPages = new WeakSet<object>();
+    const warnedRelocated = new Set<string>();
 
     const allowedSeeds: string[] = [];
     for (const seed of source.seed_urls) {
@@ -872,7 +1250,43 @@ async function runPlaywrightCrawleeSource(
         browserPoolOptions: { useFingerprints: false },
         launchContext: { launchOptions: { headless: true } },
         preNavigationHooks: [
-            async (ctx: { page: { setExtraHTTPHeaders: (h: Record<string, string>) => Promise<void> }; request: { url: string } }) => {
+            async (ctx: {
+                page: {
+                    setExtraHTTPHeaders: (h: Record<string, string>) => Promise<void>;
+                    route?: (
+                        pattern: string,
+                        handler: (route: {
+                            request: () => { resourceType: () => string; url: () => string };
+                            abort: () => Promise<void>;
+                            continue: () => Promise<void>;
+                        }) => Promise<void>,
+                    ) => Promise<void>;
+                };
+                request: { url: string };
+            }) => {
+                // Chặn tài nguyên phụ (image/font/media/stylesheet/beacon) để tiết kiệm 60–85% băng thông
+                if ((source.disable_resources || blockedDomainSet.size > 0) && typeof ctx.page.route === 'function' && !routedPages.has(ctx.page)) {
+                    routedPages.add(ctx.page);
+                    await ctx.page.route('**/*', async (route) => {
+                        const r = route.request();
+                        if (source.disable_resources && EXTRA_RESOURCE_TYPES.has(r.resourceType())) {
+                            await route.abort();
+                            return;
+                        }
+                        if (blockedDomainSet.size > 0) {
+                            try {
+                                const h = new URL(r.url()).hostname;
+                                if (isDomainInSuffixSet(h, blockedDomainSet)) {
+                                    await route.abort();
+                                    return;
+                                }
+                            } catch {
+                                // bỏ qua URL đặc biệt
+                            }
+                        }
+                        await route.continue();
+                    });
+                }
                 const u = ctx.request.url;
                 const host = normalizeHostname(new URL(u).hostname);
                 const robots = await robotsCache.getForUrl(u);
@@ -890,7 +1304,11 @@ async function runPlaywrightCrawleeSource(
         requestHandler: async (ctx: {
             request: { loadedUrl?: string; url: string; userData?: Record<string, unknown> };
             response?: { status: () => number };
-            page: { content: () => Promise<string> };
+            page: {
+                content: () => Promise<string>;
+                evaluate?: (script: string) => Promise<unknown>;
+                waitForTimeout?: (ms: number) => Promise<void>;
+            };
             enqueueLinks: (args: Record<string, unknown>) => Promise<unknown>;
         }) => {
             const loaded = ctx.request.loadedUrl || ctx.request.url;
@@ -903,13 +1321,38 @@ async function runPlaywrightCrawleeSource(
                 return;
             }
             const status = ctx.response?.status?.() ?? 200;
+            const loadedHost = normalizeHostname(new URL(loaded).hostname);
             if (isRestrictedHttpStatus(status, cfg.defaults)) {
                 stats.skippedRestrictedHttp += 1;
+                recordStatusAndBytes(stats, loadedHost, status, 0);
                 return;
             }
             stats.fetched += 1;
-            const html = await ctx.page.content();
-            const extracted = await extractHtmlDocument(html, loaded);
+            const html = await getPageContentWithShadow(ctx.page, { pierceShadow: source.pierce_shadow_dom });
+            recordStatusAndBytes(stats, loadedHost, status, Buffer.byteLength(html, 'utf8'));
+            const extracted = await extractHtmlDocument(html, loaded, {
+                sanitizeForAi: source.sanitize_for_ai,
+                contentSelector: source.content_selector,
+                titleSelector: source.title_selector,
+                dateSelector: source.date_selector,
+                adaptiveSelectors: source.adaptive_selectors,
+                selectorStore,
+                sourceId: source.id,
+                keepAttachmentExts: source.collect_attachments ? source.allowed_attachment_exts : [],
+            });
+            stats.hiddenElementsStripped += extracted.removedHiddenCount;
+            stats.invisibleCharsStripped += extracted.removedInvisibleChars;
+            if (extracted.relocatedFields.length > 0) {
+                stats.adaptiveRelocations += extracted.relocatedFields.length;
+                for (const fld of extracted.relocatedFields) {
+                    if (!warnedRelocated.has(fld)) {
+                        warnedRelocated.add(fld);
+                        stats.healthWarnings.push(
+                            `[ADAPTIVE_RELOCATED] Nguồn '${source.id}' đã tự phục hồi '${fld}' (Playwright).`,
+                        );
+                    }
+                }
+            }
             const md = extracted.markdown.slice(0, cfg.defaults.max_document_chars);
             if (md.length >= source.min_markdown_chars) {
                 const canon = canonicalizeUrl(loaded, { stripTracking });
@@ -983,6 +1426,8 @@ export async function runAuthorizedCrawlerOnce(opts: RunWorkerOptions): Promise<
             startedAt,
             finishedAt: new Date().toISOString(),
             allowlistEnabled: false,
+            paused: false,
+            devCacheEnabled: Boolean(opts.devCache),
             sourceStats: [],
             collectedCount: 0,
             attachmentsCollectedCount: 0,
@@ -996,8 +1441,19 @@ export async function runAuthorizedCrawlerOnce(opts: RunWorkerOptions): Promise<
     );
     const checkpoint = new RecoverableCheckpoint(opts.storageDir);
     await checkpoint.load();
+    const selectorStore = new SelectorSignatureStore(opts.storageDir);
+    await selectorStore.load();
+    const replayCache = opts.devCache ? new ResponseReplayCache(opts.storageDir) : null;
 
     const robotsCache = new RobotsCache(cfg.defaults.user_agent, cfg.defaults.request_timeout_secs * 1000);
+    // Pre-warm robots.txt song song cho tất cả origin hợp lệ (chỉ khi không chạy thuần từ dev-cache)
+    if (!replayCache) {
+        const safeSeeds = activeSources
+            .flatMap((s) => s.seed_urls)
+            .filter((u) => isSafePublicUrl(u, { allowLoopbackForTest: opts._allowLoopbackForTest }).ok);
+        await robotsCache.prefetch(safeSeeds);
+    }
+
     const throttler = new PerDomainThrottler(cfg.defaults.min_crawl_delay_secs, cfg.defaults.max_crawl_delay_secs);
     // Khôi phục wall-clock `_delay_deadline` giữa các lần restart
     throttler.importDeadlines(checkpoint.getDomainDeadlines());
@@ -1011,17 +1467,19 @@ export async function runAuthorizedCrawlerOnce(opts: RunWorkerOptions): Promise<
     const allWarnings: string[] = [];
 
     for (const src of activeSources) {
+        if (opts.pauseController?.pauseRequested) break;
         const maxPages = opts.maxPagesOverride ? Math.max(1, Math.min(opts.maxPagesOverride, src.max_pages)) : src.max_pages;
         const { docs, attachments, stats } =
             src.mode === 'playwright'
-                ? await runPlaywrightCrawleeSource(src, cfg, checkpoint, robotsCache, throttler, memBudget, maxPages, opts)
-                : await runHttpStyleSource(src, cfg, checkpoint, robotsCache, throttler, dedup, memBudget, maxPages, opts);
+                ? await runPlaywrightCrawleeSource(src, cfg, checkpoint, selectorStore, robotsCache, throttler, memBudget, maxPages, opts)
+                : await runHttpStyleSource(src, cfg, checkpoint, selectorStore, replayCache, robotsCache, throttler, dedup, memBudget, maxPages, opts);
         allDocs.push(...docs);
         allAttachments.push(...attachments);
         sourceStats.push(stats);
         allWarnings.push(...stats.healthWarnings);
     }
 
+    const paused = Boolean(opts.pauseController?.pauseRequested || sourceStats.some((s) => s.closeReason === 'paused'));
     let submitSummary: BridgeSubmitSummary | null = null;
     if (allDocs.length > 0 || allAttachments.length > 0 || opts.dryRun) {
         submitSummary = await submitDocumentsToStaging(
@@ -1042,6 +1500,7 @@ export async function runAuthorizedCrawlerOnce(opts: RunWorkerOptions): Promise<
     if (!opts.dryRun) {
         checkpoint.setDomainDeadlines(throttler.exportDeadlines());
         await checkpoint.save();
+        await selectorStore.save();
     }
 
     return {
@@ -1049,6 +1508,8 @@ export async function runAuthorizedCrawlerOnce(opts: RunWorkerOptions): Promise<
         startedAt,
         finishedAt: new Date().toISOString(),
         allowlistEnabled: true,
+        paused,
+        devCacheEnabled: Boolean(opts.devCache),
         sourceStats,
         collectedCount: allDocs.length,
         attachmentsCollectedCount: allAttachments.length,

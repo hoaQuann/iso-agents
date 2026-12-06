@@ -12,7 +12,8 @@ import {
     loadAllowlistFromFile,
     type AuthorizedSourcesConfig,
 } from './policy.ts';
-import { runAuthorizedCrawlerOnce } from './engine.ts';
+import { PauseController, runAuthorizedCrawlerOnce } from './engine.ts';
+import { ResponseReplayCache } from './bridge-client.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -41,6 +42,8 @@ interface CliArgs {
     fromApi: boolean;
     onlySourceId: string;
     dryRun: boolean;
+    devCache: boolean;
+    clearDevCache: boolean;
     checkConfig: boolean;
     once: boolean;
     intervalHours: number;
@@ -58,6 +61,8 @@ function parseCliArgs(argv: string[]): CliArgs {
         fromApi: (process.env.LOAD_CONFIG_FROM_API || '').toLowerCase() === 'true',
         onlySourceId: '',
         dryRun: false,
+        devCache: false,
+        clearDevCache: false,
         checkConfig: false,
         once: false,
         intervalHours: Math.max(1, Number(process.env.CRAWLER_INTERVAL_HOURS || 12) || 12),
@@ -68,6 +73,8 @@ function parseCliArgs(argv: string[]): CliArgs {
         const a = argv[i];
         if (a === '--help' || a === '-h') out.help = true;
         else if (a === '--dry-run') out.dryRun = true;
+        else if (a === '--dev-cache') out.devCache = true;
+        else if (a === '--clear-dev-cache') out.clearDevCache = true;
         else if (a === '--check-config') out.checkConfig = true;
         else if (a === '--once') out.once = true;
         else if (a === '--from-api') out.fromApi = true;
@@ -83,13 +90,14 @@ function parseCliArgs(argv: string[]): CliArgs {
 }
 
 function printHelp(): void {
-    console.log(`iso-agent-crawler-worker v0.3.0 (Sidecar Giai đoạn 2 — Fail-Closed Allowlist + robots.txt)
+    console.log(`iso-agent-crawler-worker v1.2 (Sidecar Giai đoạn 2 — Fail-Closed Allowlist + robots.txt)
 
 Cách dùng:
   node src/index.ts --check-config              Kiểm tra cấu hình allowlist (an toàn, không gọi web)
   node src/index.ts --once --dry-run            Chạy thử 1 lượt & lưu JSON tại ./storage/dry-run-batch.json
+  node src/index.ts --once --dev-cache          Phát lại response offline (./storage/dev-cache) để debug parser
   node src/index.ts --once [--source <id>]      Chạy 1 lượt & đẩy ứng viên vào Staging API (SK-18)
-  node src/index.ts --interval-hours 12         Chạy nền định kỳ mỗi 12 giờ
+  node src/index.ts --interval-hours 12         Chạy nền định kỳ mỗi 12 giờ (Ctrl+C lần 1 = pause & lưu queue)
 
 Tùy chọn:
   --config <path>    Đường dẫn authorized_web_sources.yaml (mặc định ../../configs/authorized_web_sources.yaml)
@@ -97,6 +105,8 @@ Tùy chọn:
   --source <id>      Chỉ chạy 1 nguồn theo id trong allowlist
   --max-pages <N>    Giới hạn tạm số trang/nguồn cho lượt chạy này
   --dry-run          Không đẩy lên API & không ghi đè checkpoint
+  --dev-cache        Lưu & phát lại HTTP response ra ./storage/dev-cache/ (không gọi lại server nguồn)
+  --clear-dev-cache  Xóa toàn bộ ./storage/dev-cache/*.json rồi thoát
 `);
 }
 
@@ -115,6 +125,9 @@ function printConfigAudit(cfg: AuthorizedSourcesConfig, originLabel: string): vo
     );
     console.log(
         `CloseSpider    : timeout=${cfg.defaults.max_run_secs}s | no_item=${cfg.defaults.timeout_no_item_secs}s | max_err=${cfg.defaults.max_error_count} | HTTP_cache=${cfg.defaults.respect_http_cache} | strip_utm=${cfg.defaults.strip_tracking_params}`,
+    );
+    console.log(
+        `AI & DOM v1.2  : sanitize_for_ai=${cfg.defaults.sanitize_for_ai} | adaptive_selectors=${cfg.defaults.adaptive_selectors} | disable_resources=${cfg.defaults.disable_resources} | shadow_dom=${cfg.defaults.pierce_shadow_dom} | sitemap_alt=${cfg.defaults.sitemap_alternate_links}`,
     );
     console.log(`Mã HTTP dừng   : ${cfg.defaults.reject_http_statuses.join(', ')} (AccessRestrictedError — không bypass)`);
     console.log(`Số nguồn       : ${enabledList.length} đang bật / ${cfg.sources.length} tổng cộng`);
@@ -154,6 +167,11 @@ async function main(): Promise<void> {
     const workerToken = process.env.WEB_INGEST_TOKEN || '';
     const accessPassword = process.env.ISO_ACCESS_PASSWORD || '';
     const storageDir = path.resolve(WORKER_ROOT, process.env.CRAWLER_STORAGE_DIR || './storage');
+    if (args.clearDevCache) {
+        const removed = await new ResponseReplayCache(storageDir).clear();
+        console.log(`[dev-cache] Đã xóa ${removed} tệp cache trong ${path.join(storageDir, 'dev-cache')}.`);
+        return;
+    }
 
     const loadCfg = async (): Promise<{ cfg: AuthorizedSourcesConfig; label: string }> => {
         if (args.fromApi) {
@@ -174,6 +192,18 @@ async function main(): Promise<void> {
         return;
     }
 
+    const pauseController = new PauseController();
+    const handleStopSignal = () => {
+        const mode = pauseController.requestPause();
+        if (mode === 'graceful') {
+            console.error('[crawler-worker] Đã nhận tín hiệu tạm dừng — chờ request hiện tại xong & lưu pending queue JSON (nhấn Ctrl+C lần nữa để dừng ngay)...');
+        } else {
+            console.error('[crawler-worker] Đang hủy ngay request hiện tại (force stop)...');
+        }
+    };
+    process.on('SIGINT', handleStopSignal);
+    process.on('SIGTERM', handleStopSignal);
+
     const runCycle = async (): Promise<void> => {
         const latest = await loadCfg();
         const report = await runAuthorizedCrawlerOnce({
@@ -185,12 +215,14 @@ async function main(): Promise<void> {
             onlySourceId: args.onlySourceId || undefined,
             maxPagesOverride: args.maxPages,
             dryRun: args.dryRun,
+            devCache: args.devCache,
+            pauseController,
         });
         console.log(JSON.stringify(report, null, 2));
     };
 
     await runCycle();
-    if (args.once || args.dryRun) return;
+    if (args.once || args.dryRun || pauseController.pauseRequested) return;
 
     const intervalMs = args.intervalHours * 3600 * 1000;
     console.log(`[scheduler] Chế độ định kỳ đang bật — lượt kế tiếp sau ${args.intervalHours} giờ.`);

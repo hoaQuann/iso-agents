@@ -1,12 +1,14 @@
 /**
- * Checkpoint phục hồi trạng thái nguyên tử (`RecoverableCheckpoint` — lưu kèm `domainDeadlines`
- * wall-clock kiểu Scrapy `_delay_deadline`, `cacheExpiresAtMs` RFC 9111 & `lastmod`)
+ * Checkpoint phục hồi trạng thái nguyên tử (`RecoverableCheckpoint` v1.2 — lưu kèm `domainDeadlines`
+ * wall-clock kiểu Scrapy `_delay_deadline`, `cacheExpiresAtMs` RFC 9111, `lastmod` & `pendingQueues` JSON
+ * cho Pause/Resume 2 nấc Ctrl+C — KHÔNG dùng `pickle`!),
+ * bộ nhớ đệm replay offline `ResponseReplayCache` (`--dev-cache` học từ Scrapling `ResponseCacheManager`),
  * và client đẩy batch Markdown (`/api/v1/learning/web-ingest`) + tệp đính kèm (`/api/v1/learning/web-ingest-file`).
  */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { CrawlerMode } from './policy.ts';
+import { sha256Short, type CrawlerMode } from './policy.ts';
 import {
     AfterCommitError,
     NonRetryableError,
@@ -57,17 +59,27 @@ export interface CheckpointEntry {
     updatedAt: string;
 }
 
+export interface PersistedQueueNode {
+    url: string;
+    depth: number;
+    lastmod?: string;
+    isAttachment?: boolean;
+    parentPageUrl?: string;
+}
+
 interface CheckpointFileShape {
     version: string;
     updatedAt: string;
     entries: Record<string, CheckpointEntry>;
     domainDeadlines?: Record<string, PersistedDomainDeadline>;
+    pendingQueues?: Record<string, PersistedQueueNode[]>;
 }
 
 export class RecoverableCheckpoint {
     readonly #filePath: string;
     #entries: Record<string, CheckpointEntry> = {};
     #domainDeadlines: Record<string, PersistedDomainDeadline> = {};
+    #pendingQueues: Record<string, PersistedQueueNode[]> = {};
     #dirty = false;
 
     constructor(storageDir: string) {
@@ -84,9 +96,13 @@ export class RecoverableCheckpoint {
             if (parsed && parsed.domainDeadlines && typeof parsed.domainDeadlines === 'object') {
                 this.#domainDeadlines = parsed.domainDeadlines;
             }
+            if (parsed && parsed.pendingQueues && typeof parsed.pendingQueues === 'object') {
+                this.#pendingQueues = parsed.pendingQueues;
+            }
         } catch {
             this.#entries = {};
             this.#domainDeadlines = {};
+            this.#pendingQueues = {};
         }
     }
 
@@ -110,6 +126,21 @@ export class RecoverableCheckpoint {
         }
     }
 
+    getPendingQueue(sourceId: string): PersistedQueueNode[] {
+        const list = this.#pendingQueues[sourceId];
+        return Array.isArray(list) ? list : [];
+    }
+
+    setPendingQueue(sourceId: string, queue: PersistedQueueNode[]): void {
+        if (queue.length > 0) {
+            this.#pendingQueues[sourceId] = queue.slice(0, 2000);
+            this.#dirty = true;
+        } else if (sourceId in this.#pendingQueues) {
+            delete this.#pendingQueues[sourceId];
+            this.#dirty = true;
+        }
+    }
+
     get size(): number {
         return Object.keys(this.#entries).length;
     }
@@ -119,15 +150,101 @@ export class RecoverableCheckpoint {
         const dir = path.dirname(this.#filePath);
         await fs.mkdir(dir, { recursive: true });
         const payload: CheckpointFileShape = {
-            version: '1.1',
+            version: '1.2',
             updatedAt: new Date().toISOString(),
             entries: this.#entries,
             domainDeadlines: this.#domainDeadlines,
+            pendingQueues: Object.keys(this.#pendingQueues).length > 0 ? this.#pendingQueues : undefined,
         };
         const tmpPath = `${this.#filePath}.tmp.${process.pid}`;
         await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
         await fs.rename(tmpPath, this.#filePath);
         this.#dirty = false;
+    }
+}
+
+export interface CachedHttpResponse {
+    url: string;
+    finalUrl: string;
+    status: number;
+    headers: Record<string, string>;
+    bytes: Uint8Array;
+    cachedAt: string;
+}
+
+/**
+ * Bộ nhớ đệm phát lại HTTP offline (`--dev-cache`, học từ `scrapling/spiders/cache.py`):
+ * ghi JSON + base64 nguyên tử (`tmp + rename`) giúp chỉnh sửa selector/Markdown không gọi lại server nguồn.
+ */
+export class ResponseReplayCache {
+    readonly #dir: string;
+
+    constructor(storageDir: string) {
+        this.#dir = path.join(path.resolve(storageDir), 'dev-cache');
+    }
+
+    #pathFor(url: string): string {
+        return path.join(this.#dir, `${sha256Short(url, 32)}.json`);
+    }
+
+    async get(url: string): Promise<CachedHttpResponse | null> {
+        try {
+            const raw = await fs.readFile(this.#pathFor(url), 'utf8');
+            const parsed = JSON.parse(raw) as {
+                url: string;
+                finalUrl: string;
+                status: number;
+                headers: Record<string, string>;
+                bodyBase64: string;
+                cachedAt: string;
+            };
+            return {
+                url: parsed.url || url,
+                finalUrl: parsed.finalUrl || url,
+                status: Number(parsed.status || 200),
+                headers: parsed.headers && typeof parsed.headers === 'object' ? parsed.headers : {},
+                bytes: new Uint8Array(Buffer.from(parsed.bodyBase64 || '', 'base64')),
+                cachedAt: parsed.cachedAt || '',
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    async put(url: string, rec: { finalUrl: string; status: number; headers: Record<string, string>; bytes: Uint8Array }): Promise<void> {
+        await fs.mkdir(this.#dir, { recursive: true });
+        const target = this.#pathFor(url);
+        const tmp = `${target}.tmp.${process.pid}.${Math.random().toString(16).slice(2, 8)}`;
+        const payload = {
+            url,
+            finalUrl: rec.finalUrl,
+            status: rec.status,
+            headers: rec.headers,
+            bodyBase64: Buffer.from(rec.bytes.buffer, rec.bytes.byteOffset, rec.bytes.byteLength).toString('base64'),
+            cachedAt: new Date().toISOString(),
+        };
+        try {
+            await fs.writeFile(tmp, JSON.stringify(payload), 'utf8');
+            await fs.rename(tmp, target);
+        } catch {
+            await fs.rm(tmp, { force: true }).catch(() => undefined);
+        }
+    }
+
+    async clear(): Promise<number> {
+        try {
+            const files = await fs.readdir(this.#dir);
+            let removed = 0;
+            for (const f of files) {
+                if (f.endsWith('.json')) {
+                    await fs.rm(path.join(this.#dir, f), { force: true });
+                    removed += 1;
+                }
+            }
+            return removed;
+        } catch {
+            return 0;
+        }
     }
 }
 
