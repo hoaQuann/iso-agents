@@ -128,20 +128,20 @@ _DOC_PARITY_FILES: tuple[str, ...] = (
 )
 
 _EVENT_SOURCE_ANCHORS: dict[str, tuple[str, str]] = {
-    "chat_turn": ("src/agents/chat_memory_agent.py", "def handle_chat_turn"),
+    "chat_turn": ("src/agents/chat_memory_agent.py", "def run_chat_with_memory"),
     "qa_critic": ("src/agents/qa_critic_agent.py", "def run_qa_critic_agent"),
     "pdf_ocr": ("src/core/llm_router.py", "def ocr_pdf_to_markdown"),
     "python_tool_run": ("src/tools/python_tool_vault.py", "def run_tool"),
-    "workflow_doc": ("src/agents/specialist_agents.py", "def "),
-    "workflow_plan": ("src/agents/boss_agent.py", "def "),
-    "workflow_execute": ("src/workflow/iso_graph.py", "def "),
+    "workflow_doc": ("src/agents/specialist_agents.py", "def _draft_single_document"),
+    "workflow_plan": ("src/agents/boss_agent.py", "def run_boss_agent"),
+    "workflow_execute": ("src/graphs/main_workflow.py", "def execute_single_document"),
     "coherence_review": ("src/agents/coherence_reviewer_agent.py", "def run_system_coherence_review"),
-    "learning_governor": ("src/agents/learning_governor_agent.py", "def run_learning_governor_review"),
-    "tool_evolution": ("src/agents/python_tool_optimizer_agent.py", "def "),
+    "learning_governor": ("src/agents/learning_governor_agent.py", "def run_learning_governor"),
+    "tool_evolution": ("src/agents/python_tool_optimizer_agent.py", "def repair_tool_on_failure"),
     "skill_shadow_eval": ("src/agents/skill_evolution_engine.py", "def run_shadow_ab_eval"),
     "skill_scorecard": ("src/agents/skill_evolution_engine.py", "def compute_skill_scorecards"),
     "web_research": ("src/knowledge/web_staging_bridge.py", "def ingest_web_candidates_to_staging"),
-    "rag_search": ("src/knowledge/rag_pipeline.py", "def search"),
+    "rag_search": ("src/knowledge/rag_pipeline.py", "def search_bucket"),
 }
 
 ProposalCategory = Literal["code_quality", "trace_hotspot", "config_doc_parity", "dependency_budget"]
@@ -805,18 +805,13 @@ def correlate_trace_hotspots(
         )
 
     if len(qa_events) >= 4:
-        by_task: dict[str, list[dict[str, Any]]] = {}
-        for idx, ev in enumerate(qa_events):
-            tid = str(ev.get("task_id") or "").strip() or f"__row_{idx}"
-            by_task.setdefault(tid, []).append(ev)
-        fp_tasks = 0
-        for rows in by_task.values():
-            rows.sort(key=lambda r: int(r.get("retry_count") or 0))
-            if bool(rows[0].get("qa_passed_all")) and int(rows[0].get("retry_count") or 0) == 0:
-                fp_tasks += 1
-        fp_task_rate = fp_tasks / float(len(by_task))
-        avg_retry = sum(int(r.get("retry_count") or 0) for r in qa_events) / float(len(qa_events))
-        if fp_task_rate < 0.65 or avg_retry >= 0.8:
+        from src.agents.skill_evolution_engine import summarize_qa_critic_events
+
+        qstat = summarize_qa_critic_events(qa_events)
+        fp_doc_rate = qstat["first_pass_rate_per_doc"]
+        final_doc_rate = qstat["final_pass_rate_per_doc"]
+        avg_retry = qstat["avg_retry_count"]
+        if fp_doc_rate < 0.65 or avg_retry >= 0.8:
             rel, needle = _EVENT_SOURCE_ANCHORS["qa_critic"]
             ln = _find_anchor_line(root, rel, needle)
             proposals.append(
@@ -825,20 +820,17 @@ def correlate_trace_hotspots(
                     category="trace_hotspot",
                     severity="P2",
                     title=normalize_tcvn6909(
-                        f"Tỷ lệ QA đạt ngay vòng đầu thấp ({fp_task_rate*100:.1f}% per-task, avg_retry={avg_retry:.2f})"
+                        f"Tỷ lệ QA đạt ngay vòng đầu thấp ({fp_doc_rate*100:.1f}% per-doc, final={final_doc_rate*100:.1f}%, avg_retry={avg_retry:.2f})"
                     ),
                     file_path=rel,
                     line_number=ln,
-                    metric_summary=f"first_pass_per_task={fp_tasks}/{len(by_task)} ({fp_task_rate*100:.1f}%), avg_retry={avg_retry:.2f}",
-                    evidence={
-                        "qa_events": len(qa_events),
-                        "qa_tasks": len(by_task),
-                        "first_pass_tasks": fp_tasks,
-                        "first_pass_per_task_rate": round(fp_task_rate, 4),
-                        "avg_retry": round(avg_retry, 3),
-                    },
+                    metric_summary=(
+                        f"first_pass_per_doc={qstat['qa_docs_first_pass']}/{qstat['qa_docs_count']} ({fp_doc_rate*100:.1f}%), "
+                        f"final={final_doc_rate*100:.1f}%, avg_retry={avg_retry:.2f}"
+                    ),
+                    evidence=qstat,
                     rationale_vi=normalize_tcvn6909(
-                        "Tỷ lệ đạt QA vòng 1 theo tác vụ dưới 65% hoặc số vòng sửa trung bình cao. "
+                        "Tỷ lệ đạt QA vòng 1 theo từng tài liệu dưới 65% hoặc số vòng sửa trung bình cao. "
                         "Xem Scorecard `SK-05..SK-10` và cụm lỗi `skill_failure_clusters` trong Tab 3."
                     ),
                     verify_command="curl -s http://127.0.0.1:8000/api/v1/learning/skills/scorecard",

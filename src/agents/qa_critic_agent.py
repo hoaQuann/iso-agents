@@ -376,6 +376,8 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
         payload={
             "task_id": task_id,
             "session_id": str(state.get("session_id") or ""),
+            "doc_code": next(iter(qa_reports.keys())) if len(qa_reports) == 1 else "",
+            "doc_codes": sorted(str(k) for k in qa_reports.keys())[:20],
             "doc_count": len(qa_reports),
             "qa_passed_all": all_passed,
             "hard_errors_count": len(all_error_messages),

@@ -946,6 +946,123 @@ def audit_and_propose_skill_compaction(
 # ==============================================================================
 
 
+def summarize_qa_critic_events(qa_events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Tổng hợp tỷ lệ QA đạt ngay vòng 1 theo 3 góc nhìn: per-round, per-doc `(task_id, doc_code)` & per-task.
+
+    - Với trace mới có `doc_code`: gom trực tiếp theo `(task_id, doc_code)`.
+    - Với trace cũ chưa có `doc_code`: tách từng lượt tài liệu theo thứ tự thời gian trong cùng `task_id`
+      dựa vào cờ kết thúc `will_retry=False` (hoặc khi `retry_count` quay về 0 / giảm).
+    """
+    qa_total = len(qa_events)
+    if qa_total == 0:
+        return {
+            "qa_samples": 0,
+            "qa_first_pass_rounds": 0,
+            "first_pass_rate_per_round": 1.0,
+            "qa_docs_count": 0,
+            "qa_docs_first_pass": 0,
+            "qa_docs_final_pass": 0,
+            "first_pass_rate_per_doc": 1.0,
+            "final_pass_rate_per_doc": 1.0,
+            "qa_tasks_count": 0,
+            "qa_tasks_first_pass": 0,
+            "first_pass_rate_per_task": 1.0,
+            "avg_retry_count": 0.0,
+        }
+
+    qa_first_pass = sum(
+        1 for t in qa_events if bool(t.get("qa_passed_all")) and int(t.get("retry_count") or 0) == 0
+    )
+    fp_round = round(qa_first_pass / float(qa_total), 4)
+    avg_retry = round(sum(int(t.get("retry_count") or 0) for t in qa_events) / float(qa_total), 3)
+
+    # Per-task (giữ tương thích ngược)
+    qa_by_task: dict[str, list[tuple[int, str, int, dict[str, Any]]]] = {}
+    for idx, ev in enumerate(qa_events):
+        tid = str(ev.get("task_id") or "").strip() or f"__row_{idx}"
+        rc = int(ev.get("retry_count") or 0)
+        ts_val = str(ev.get("ts") or ev.get("timestamp") or "")
+        qa_by_task.setdefault(tid, []).append((rc, ts_val, idx, ev))
+    qa_tasks_count = len(qa_by_task)
+    qa_tasks_first_pass = 0
+    for task_rows in qa_by_task.values():
+        task_rows.sort(key=lambda item: (item[0], item[1], item[2]))
+        first_ev = task_rows[0][3]
+        if bool(first_ev.get("qa_passed_all")) and int(first_ev.get("retry_count") or 0) == 0:
+            qa_tasks_first_pass += 1
+    fp_task = round(qa_tasks_first_pass / float(qa_tasks_count), 4)
+
+    # Per-document `(task_id, doc_code)` + fallback tách episode theo `will_retry=False` cho trace cũ
+    episodes: list[list[dict[str, Any]]] = []
+    explicit_doc_groups: dict[tuple[str, str], list[tuple[str, int, dict[str, Any]]]] = {}
+    legacy_by_task: dict[str, list[tuple[str, int, dict[str, Any]]]] = {}
+
+    for idx, ev in enumerate(qa_events):
+        tid = str(ev.get("task_id") or "").strip() or f"__row_{idx}"
+        dcode = str(ev.get("doc_code") or "").strip()
+        if not dcode:
+            dcodes = ev.get("doc_codes")
+            if isinstance(dcodes, list) and len(dcodes) == 1 and str(dcodes[0]).strip():
+                dcode = str(dcodes[0]).strip()
+        ts_val = str(ev.get("ts") or ev.get("timestamp") or "")
+        # `read_recent_traces()` trả mới-nhất-trước nên `-idx` khôi phục thứ tự thời gian khi cùng `ts`
+        if dcode:
+            explicit_doc_groups.setdefault((tid, dcode), []).append((ts_val, -idx, ev))
+        else:
+            legacy_by_task.setdefault(tid, []).append((ts_val, -idx, ev))
+
+    for items in explicit_doc_groups.values():
+        items.sort(key=lambda x: (x[0], x[1]))
+        episodes.append([x[2] for x in items])
+
+    for items in legacy_by_task.values():
+        items.sort(key=lambda x: (x[0], x[1]))
+        cur_ep: list[dict[str, Any]] = []
+        for _ts, _ord, ev in items:
+            rc = int(ev.get("retry_count") or 0)
+            if "will_retry" in ev:
+                cur_ep.append(ev)
+                if not bool(ev.get("will_retry")):
+                    episodes.append(cur_ep)
+                    cur_ep = []
+            else:
+                if cur_ep and (rc == 0 or rc < int(cur_ep[-1].get("retry_count") or 0)):
+                    episodes.append(cur_ep)
+                    cur_ep = []
+                cur_ep.append(ev)
+        if cur_ep:
+            episodes.append(cur_ep)
+
+    docs_count = len(episodes)
+    docs_fp = 0
+    docs_final = 0
+    for ep in episodes:
+        first_ev = ep[0]
+        last_ev = ep[-1]
+        if bool(first_ev.get("qa_passed_all")) and int(first_ev.get("retry_count") or 0) == 0:
+            docs_fp += 1
+        if bool(last_ev.get("qa_passed_all")):
+            docs_final += 1
+
+    fp_doc = round(docs_fp / float(docs_count), 4) if docs_count > 0 else 1.0
+    final_doc = round(docs_final / float(docs_count), 4) if docs_count > 0 else 1.0
+
+    return {
+        "qa_samples": qa_total,
+        "qa_first_pass_rounds": qa_first_pass,
+        "first_pass_rate_per_round": fp_round,
+        "qa_docs_count": docs_count,
+        "qa_docs_first_pass": docs_fp,
+        "qa_docs_final_pass": docs_final,
+        "first_pass_rate_per_doc": fp_doc,
+        "final_pass_rate_per_doc": final_doc,
+        "qa_tasks_count": qa_tasks_count,
+        "qa_tasks_first_pass": qa_tasks_first_pass,
+        "first_pass_rate_per_task": fp_task,
+        "avg_retry_count": avg_retry,
+    }
+
+
 def compute_skill_scorecards(
     *,
     db: DualDatabaseAdapter | None = None,
@@ -968,33 +1085,18 @@ def compute_skill_scorecards(
     # 1. Đọc JSONL traces gần nhất
     traces = read_recent_traces(limit=max(20, min(200, int(trace_limit or 200))), trace_dir=trace_dir)
     qa_events = [t for t in traces if t.get("event") == "qa_critic"]
-    qa_total = len(qa_events)
-    qa_first_pass = sum(
-        1 for t in qa_events if bool(t.get("qa_passed_all")) and int(t.get("retry_count") or 0) == 0
-    )
-    global_first_pass_rate = round(qa_first_pass / float(qa_total), 4) if qa_total > 0 else 1.0
-    # Tách thêm chỉ số per-task (gom theo `task_id` để tránh lệch khi 1 task retry nhiều vòng)
-    qa_by_task: dict[str, list[tuple[int, str, int, dict[str, Any]]]] = {}
-    for idx, ev in enumerate(qa_events):
-        tid = str(ev.get("task_id") or "").strip() or f"__row_{idx}"
-        rc = int(ev.get("retry_count") or 0)
-        ts_val = str(ev.get("timestamp") or ev.get("ts") or "")
-        qa_by_task.setdefault(tid, []).append((rc, ts_val, idx, ev))
-    qa_tasks_count = len(qa_by_task)
-    qa_tasks_first_pass = 0
-    for task_rows in qa_by_task.values():
-        task_rows.sort(key=lambda item: (item[0], item[1], item[2]))
-        first_ev = task_rows[0][3]
-        if bool(first_ev.get("qa_passed_all")) and int(first_ev.get("retry_count") or 0) == 0:
-            qa_tasks_first_pass += 1
-    global_first_pass_rate_per_task = (
-        round(qa_tasks_first_pass / float(qa_tasks_count), 4) if qa_tasks_count > 0 else 1.0
-    )
-    global_avg_retry = (
-        round(sum(int(t.get("retry_count") or 0) for t in qa_events) / float(qa_total), 3)
-        if qa_total > 0
-        else 0.0
-    )
+    qstat = summarize_qa_critic_events(qa_events)
+    qa_total = qstat["qa_samples"]
+    global_first_pass_rate = qstat["first_pass_rate_per_round"]
+    qa_docs_count = qstat["qa_docs_count"]
+    qa_docs_first_pass = qstat["qa_docs_first_pass"]
+    qa_docs_final_pass = qstat["qa_docs_final_pass"]
+    global_first_pass_rate_per_doc = qstat["first_pass_rate_per_doc"]
+    global_final_pass_rate_per_doc = qstat["final_pass_rate_per_doc"]
+    qa_tasks_count = qstat["qa_tasks_count"]
+    qa_tasks_first_pass = qstat["qa_tasks_first_pass"]
+    global_first_pass_rate_per_task = qstat["first_pass_rate_per_task"]
+    global_avg_retry = qstat["avg_retry_count"]
 
     lat_by_skill: dict[str, list[float]] = {}
     tok_by_skill: dict[str, list[int]] = {}
@@ -1078,8 +1180,11 @@ def compute_skill_scorecards(
         avg_tok = round(sum(toks) / float(len(toks)), 1) if toks else 0.0
         is_qa_skill = sid in ("SK-05", "SK-06", "SK-07", "SK-08", "SK-09", "SK-10")
         fp_rate = global_first_pass_rate if (is_qa_skill and qa_total > 0) else 1.0
+        fp_rate_doc = global_first_pass_rate_per_doc if (is_qa_skill and qa_docs_count > 0) else 1.0
+        final_rate_doc = global_final_pass_rate_per_doc if (is_qa_skill and qa_docs_count > 0) else 1.0
         fp_rate_task = global_first_pass_rate_per_task if (is_qa_skill and qa_tasks_count > 0) else 1.0
         qa_n = qa_total if is_qa_skill else 0
+        qa_d_n = qa_docs_count if is_qa_skill else 0
         qa_t_n = qa_tasks_count if is_qa_skill else 0
         avg_ret = global_avg_retry if (is_qa_skill and qa_total > 0) else 0.0
         needs_comp = bool(fstats["needs_compaction"])
@@ -1107,8 +1212,11 @@ def compute_skill_scorecards(
             "trace_events_count": ev_cnt_by_skill.get(sid, 0),
             "first_pass_qa_rate": fp_rate,
             "first_pass_qa_rate_per_round": fp_rate,
+            "first_pass_qa_rate_per_doc": fp_rate_doc,
+            "final_pass_qa_rate_per_doc": final_rate_doc,
             "first_pass_qa_rate_per_task": fp_rate_task,
             "qa_samples": qa_n,
+            "qa_docs_count": qa_d_n,
             "qa_tasks_count": qa_t_n,
             "avg_retry_count": avg_ret,
             "edit_delta_count": ed_cnt,
@@ -1144,10 +1252,15 @@ def compute_skill_scorecards(
         "total_skills": len(cards),
         "traces_analyzed": len(traces),
         "qa_samples": qa_total,
+        "qa_docs_count": qa_docs_count,
+        "qa_docs_first_pass": qa_docs_first_pass,
+        "qa_docs_final_pass": qa_docs_final_pass,
         "qa_tasks_count": qa_tasks_count,
         "qa_tasks_first_pass": qa_tasks_first_pass,
         "global_first_pass_qa_rate": global_first_pass_rate,
         "global_first_pass_qa_rate_per_round": global_first_pass_rate,
+        "global_first_pass_qa_rate_per_doc": global_first_pass_rate_per_doc,
+        "global_final_pass_qa_rate_per_doc": global_final_pass_rate_per_doc,
         "global_first_pass_qa_rate_per_task": global_first_pass_rate_per_task,
         "global_avg_retry_count": global_avg_retry,
         "compaction_due_count": len(compaction_due_ids),

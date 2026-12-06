@@ -1155,23 +1155,24 @@ async function loadSkillScorecard() {
   if (!wrap) return;
   try {
     const res = await api("/api/v1/learning/skills/scorecard?trace_limit=200");
-    const taskRate = typeof res.global_first_pass_qa_rate_per_task === "number" ? res.global_first_pass_qa_rate_per_task : res.global_first_pass_qa_rate;
+    const docRate = typeof res.global_first_pass_qa_rate_per_doc === "number" ? res.global_first_pass_qa_rate_per_doc : res.global_first_pass_qa_rate;
+    const finalDocRate = typeof res.global_final_pass_qa_rate_per_doc === "number" ? res.global_final_pass_qa_rate_per_doc : 1.0;
     const roundRate = typeof res.global_first_pass_qa_rate === "number" ? res.global_first_pass_qa_rate : 1.0;
-    const taskCnt = Number(res.qa_tasks_count || 0);
+    const docCnt = Number(res.qa_docs_count || 0);
     const roundCnt = Number(res.qa_samples || 0);
     const elT = document.getElementById("scKpiTaskFp");
     const elR = document.getElementById("scKpiRoundFp");
     const elRet = document.getElementById("scKpiRetry");
     const elC = document.getElementById("scKpiCompact");
-    if (elT) elT.textContent = taskCnt > 0 ? `${(taskRate * 100).toFixed(1)}% (${taskCnt})` : "Chưa có QA";
-    if (elR) elR.textContent = roundCnt > 0 ? `${(roundRate * 100).toFixed(1)}% (${roundCnt})` : "Chưa có QA";
+    if (elT) elT.textContent = docCnt > 0 ? `${(docRate * 100).toFixed(1)}% (${docCnt} doc · final ${(finalDocRate * 100).toFixed(0)}%)` : "Chưa có QA";
+    if (elR) elR.textContent = roundCnt > 0 ? `${(roundRate * 100).toFixed(1)}% (${roundCnt} vòng)` : "Chưa có QA";
     if (elRet) elRet.textContent = `${Number(res.global_avg_retry_count || 0).toFixed(2)} / ${res.traces_analyzed || 0}`;
     if (elC) elC.textContent = String(res.compaction_due_count || 0);
 
     const rows = (res.skills || [])
       .map((s) => {
         const qaCell = s.qa_samples > 0
-          ? `${(Number(s.first_pass_qa_rate_per_task ?? s.first_pass_qa_rate) * 100).toFixed(0)}% task · ${(Number(s.first_pass_qa_rate) * 100).toFixed(0)}% round`
+          ? `${(Number(s.first_pass_qa_rate_per_doc ?? s.first_pass_qa_rate) * 100).toFixed(0)}% doc · ${(Number(s.first_pass_qa_rate) * 100).toFixed(0)}% round`
           : "—";
         const patchCell = `${s.patch_approved_count || 0}/${s.patch_rejected_count || 0}/${s.patch_pending_count || 0}`;
         return `

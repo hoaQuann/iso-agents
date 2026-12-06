@@ -311,6 +311,8 @@ def list_skills() -> list[dict[str, Any]]:
         {
             "skill_id": s.skill_id,
             "name": s.name,
+            "version": s.version,
+            "eval_suite_ref": s.eval_suite_ref,
             "owner_agent": s.owner_agent,
             "model_tier": s.model_tier,
             "allowed_tools": s.allowed_tools,

@@ -5045,11 +5045,30 @@ def test_pha4_sk20_readonly_code_advisor_proposals_and_tab3_ui(tmp_path: Path, m
         assert rep3.persistence["reopened"] == 1
         assert lstore.get_code_proposal(first_pid)["status"] == "open"
 
-        # 4) Per-task vs per-round QA scorecard split
+        # 4) Per-doc `(task_id, doc_code)` vs per-task vs per-round QA scorecard split
         sc = compute_skill_scorecards(db=db, trace_dir=tdir, save_snapshot=False, emit_trace=False)
-        assert sc["qa_samples"] == 3 and sc["qa_tasks_count"] == 2
+        assert sc["qa_samples"] == 3 and sc["qa_tasks_count"] == 2 and sc["qa_docs_count"] == 2
         assert abs(sc["global_first_pass_qa_rate"] - round(1 / 3, 4)) < 1e-4
+        assert abs(sc["global_first_pass_qa_rate_per_doc"] - 0.5) < 1e-4
+        assert abs(sc["global_final_pass_qa_rate_per_doc"] - 1.0) < 1e-4
         assert abs(sc["global_first_pass_qa_rate_per_task"] - 0.5) < 1e-4
+
+        # Verify explicit doc_code multi-doc within same task_id + legacy will_retry segmentation
+        from src.agents.skill_evolution_engine import summarize_qa_critic_events
+        q_multi = summarize_qa_critic_events([
+            {"ts": "2026-12-06T10:00:05", "task_id": "X1", "doc_code": "QT-02", "qa_passed_all": True, "retry_count": 0},
+            {"ts": "2026-12-06T10:00:03", "task_id": "X1", "doc_code": "QT-01", "qa_passed_all": True, "retry_count": 1},
+            {"ts": "2026-12-06T10:00:01", "task_id": "X1", "doc_code": "QT-01", "qa_passed_all": False, "retry_count": 1},
+        ])
+        assert q_multi["qa_docs_count"] == 2 and q_multi["qa_docs_first_pass"] == 1
+        assert abs(q_multi["first_pass_rate_per_doc"] - 0.5) < 1e-4
+        assert abs(q_multi["final_pass_rate_per_doc"] - 1.0) < 1e-4
+
+        # Verify EVERY SK-20 source anchor exists and resolves to line > 1
+        from src.agents.code_advisor_agent import _EVENT_SOURCE_ANCHORS, _find_anchor_line
+        for ev_name, (rel_p, needle) in _EVENT_SOURCE_ANCHORS.items():
+            assert (PROJECT_ROOT / rel_p).is_file(), f"Missing anchor file for {ev_name}: {rel_p}"
+            assert _find_anchor_line(PROJECT_ROOT, rel_p, needle) > 1, f"Anchor needle not found for {ev_name}: {needle}"
 
         # 5) Live repo checks: dependency budget 0 heavy core deps & doc parity clean & SK-17 25/25
         dep_findings, dep_sum = check_dependency_budget(PROJECT_ROOT)
@@ -5066,8 +5085,10 @@ def test_pha4_sk20_readonly_code_advisor_proposals_and_tab3_ui(tmp_path: Path, m
         assert coh.sub_scores["skills_parity"] == 25
         assert coh.skills_summary["total_skills"] == 20
 
-        # 6) 3 REST endpoints + Tab 3 Diff & Governance Studio HTML markers
+        # 6) 3 REST endpoints + GET /api/v1/skills exposes version + Tab 3 Diff & Governance Studio HTML markers
         client = TestClient(app)
+        sk_list = client.get("/api/v1/skills").json()
+        assert len(sk_list) == 20 and all(item.get("version") == "1.0.0" for item in sk_list)
         s_resp = client.post(
             "/api/v1/learning/code-advisor/scan",
             json={"categories": ["dependency_budget", "config_doc_parity"], "persist_to_db": True, "emit_trace": False},
