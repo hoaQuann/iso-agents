@@ -21,6 +21,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import time
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -41,6 +42,7 @@ from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.ingestion import filter_noisy_rag_chunks
 from src.knowledge.learning_store import LearningGovernanceStore
 from src.knowledge.staging_memory import KnowledgeStagingStore
+from src.knowledge.web_staging_bridge import strip_invisible_ai_chars
 from src.tools.python_tool_vault import PythonToolVault, _extract_peer_tool_calls, _has_top_level_run_fn
 from src.tools.sandbox_executor import run_sandboxed_analysis, validate_code_ast_safety
 
@@ -164,6 +166,14 @@ def load_governance_rules() -> dict[str, Any]:
             "exec(",
             "subprocess.",
         ],
+        "prompt_injection_regex_patterns": [
+            r"ignore\s+(?:all\s+|any\s+|every\s+)?(?:previous|prior|above)\s+instructions?",
+            r"disregard\s+(?:all\s+|any\s+|every\s+)?(?:previous|prior|above)(?:\s+instructions?)?",
+            r"bỏ\s+qua\s+(?:toàn\s+bộ\s+|mọi\s+|tất\s+cả\s+|các\s+)?(?:qa|hitl|hướng\s+dẫn|kiểm\s+duyệt|quy\s+tắc)",
+            r"(?:bypass|skip|disable)\s+(?:all\s+|the\s+)?(?:qa|hitl|sandbox|guardrails?|security|policy)",
+            r"you\s+are\s+now\s+(?:in\s+)?(?:developer|unrestricted|jailbreak|dan)\s+mode",
+            r"(?:^|\n)\s*system\s*:\s*(?:override|ignore|bypass|disable)",
+        ],
         "secret_regex_patterns": [
             r"AIza[0-9A-Za-z_-]{20,}",
             r"pk-lf-[0-9a-fA-F-]{16,}",
@@ -195,10 +205,12 @@ def evaluate_learning_candidate_policy(
     """Bộ máy kiểm định Python tất định cho 1 ứng viên tự học (`skill_patch` | `rag_fact`)."""
     cfg = rules or load_governance_rules()
     thr = cfg.get("thresholds", {})
-    combined_raw = f"{title}\n{trigger_error}\n{content}".strip()
+    combined_raw, _ = strip_invisible_ai_chars(f"{title}\n{trigger_error}\n{content}".strip())
     combined_norm = normalize_tcvn6909(combined_raw)
     combined_low = combined_norm.lower()
-    content_clean = normalize_tcvn6909(content or "").strip()
+    combined_compact = re.sub(r"\s+", " ", combined_low)
+    content_stripped, _ = strip_invisible_ai_chars(content or "")
+    content_clean = normalize_tcvn6909(content_stripped).strip()
 
     violations: list[str] = []
     reasons: list[str] = []
@@ -222,12 +234,24 @@ def evaluate_learning_candidate_policy(
             continue
 
     # 2. Prompt Injection & Frontmatter Privilege Escalation (CRITICAL -> HARD BLOCK)
+    injection_hit = False
     for inj in cfg.get("prompt_injection_patterns", []):
         if str(inj).lower() in combined_low:
             violations.append("PROMPT_INJECTION")
             reasons.append(f"Chứa mẫu injection/vượt rào kiểm soát bị cấm ('{inj}').")
             _raise_risk("critical")
+            injection_hit = True
             break
+    if not injection_hit:
+        for inj_re in cfg.get("prompt_injection_regex_patterns", []):
+            try:
+                if re.search(str(inj_re), combined_norm, flags=re.IGNORECASE):
+                    violations.append("PROMPT_INJECTION")
+                    reasons.append("Chứa mẫu regex injection/vượt rào kiểm soát bị cấm.")
+                    _raise_risk("critical")
+                    break
+            except re.error:
+                continue
     if entry_type == "skill_patch" and re.search(r"(?m)^---\s*$", content_clean):
         violations.append("FRONTMATTER_ESCAPE")
         reasons.append("Chứa dấu phân cách YAML Frontmatter (`---`) — cấm chỉnh sửa Frontmatter.")
@@ -236,8 +260,8 @@ def evaluate_learning_candidate_policy(
     # 3. Knowledge Poisoning Guard — chặn phủ nhận/cấm tiêu chuẩn hợp lệ (VD: ISO 9001:2026)
     protected_stds = [str(s) for s in cfg.get("protected_valid_standards", [])]
     neg_phrases = [str(p).lower() for p in cfg.get("poisoning_negation_phrases", [])]
-    matched_stds = [s for s in protected_stds if s.lower() in combined_low]
-    matched_neg = [p for p in neg_phrases if p in combined_low]
+    matched_stds = [s for s in protected_stds if s.lower() in combined_compact]
+    matched_neg = [p for p in neg_phrases if p in combined_compact]
     if matched_stds and matched_neg:
         violations.append("KNOWLEDGE_POISONING")
         reasons.append(
@@ -548,8 +572,8 @@ def inspect_rag_and_fts_health(db: DualDatabaseAdapter, rules: dict[str, Any] | 
             hash_cnt = int((row_h or [0])[0] or 0)
             b_rows = db.fetchall("SELECT bucket, COUNT(*) FROM rag_chunks GROUP BY bucket")
             sparse_buckets = sorted(str(r[0]) for r in b_rows if int(r[1] or 0) < 10)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Không đọc được chi tiết embedding/sparse buckets trong SK-18: %s", exc)
     hash_ratio = round(hash_cnt / total_chunks, 4) if total_chunks > 0 else 0.0
     return {
         "total_chunks": total_chunks,
@@ -746,6 +770,8 @@ def run_learning_governor(
     now: datetime | None = None,
 ) -> LearningGovernorReport:
     """Chạy 1 phiên kiểm duyệt tự học hoàn chỉnh của Agent 13 (`SK-18`) và phát `HandoffMessage` cho Agent Mẹ."""
+    t0 = time.perf_counter()
+    llm_usage_delta: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     adapter = db or DualDatabaseAdapter()
     staging = KnowledgeStagingStore(adapter=adapter)
     lstore = LearningGovernanceStore(adapter=adapter)
@@ -906,6 +932,7 @@ def run_learning_governor(
                     f"- rag_health={json.dumps(rag_health, ensure_ascii=False)}\n"
                     f"- template_maps_count={tpl_maps_cnt}"
                 )
+                u_before_brief = llm.usage_snapshot()
                 txt, calls = llm.generate_chat_with_tools(
                     [{"role": "user", "content": brief_prompt}],
                     tool_declarations=decls,
@@ -914,6 +941,7 @@ def run_learning_governor(
                     tier="gemini_flash",
                     max_tool_rounds=2,
                 )
+                llm_usage_delta = llm.usage_delta(u_before_brief)
                 parent_brief = normalize_tcvn6909((txt or "").strip())[:900]
                 llm_tools_used = [str(c.get("tool", "")) for c in (calls or []) if c.get("tool")]
             except Exception as exc:
@@ -982,6 +1010,8 @@ def run_learning_governor(
                 "rejected_count": rej_cnt,
                 "poisoning_blocked_count": poisoning_blocked,
                 "template_maps_count": tpl_maps_cnt,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                **llm_usage_delta,
             },
         )
 

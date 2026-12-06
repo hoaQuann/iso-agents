@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +20,8 @@ from src.core.state import (
     SubTaskSpec,
 )
 from src.knowledge.db_adapter import DualDatabaseAdapter
+
+logger = logging.getLogger("iso_agent.persistent_store")
 
 
 class PersistentWebMemoryStore:
@@ -141,8 +144,8 @@ class PersistentWebMemoryStore:
                     cur.execute(
                         "CREATE INDEX IF NOT EXISTS idx_conv_msg_tsv ON conversation_messages USING GIN (content_tsv)"
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Bỏ qua tạo GIN index PostgreSQL content_tsv: %s", exc)
             return
 
         # Local SQLite: FTS5 Virtual Table + backfill tin nhắn cũ chưa có trong chỉ mục
@@ -183,8 +186,8 @@ class PersistentWebMemoryStore:
                     )
                     """
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Bỏ qua khởi tạo bảng ảo conversation_messages_fts: %s", exc)
 
     # ==========================================================================
     # 1. QUẢN LÝ PHIÊN TRÒ CHUYỆN (CONVERSATION SESSIONS)
@@ -276,8 +279,8 @@ class PersistentWebMemoryStore:
         if not self.db.is_postgres:
             try:
                 self.db.execute("DELETE FROM conversation_messages_fts WHERE session_id = ?", (session_id,))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Bỏ qua xóa FTS5 hội thoại phiên '%s': %s", session_id, exc)
         self.db.execute("DELETE FROM session_summaries WHERE session_id = ?", (session_id,))
         self.db.execute("DELETE FROM conversation_messages WHERE session_id = ?", (session_id,))
         self.db.execute("DELETE FROM generated_documents WHERE session_id = ?", (session_id,))
@@ -320,8 +323,8 @@ class PersistentWebMemoryStore:
                     """,
                     (mid, session_id, eff_client_key, role, content),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Bỏ qua đồng bộ FTS5 cho tin nhắn '%s': %s", mid, exc)
         self.db.execute(
             "UPDATE conversations SET updated_at = ? WHERE session_id = ?",
             (datetime.now().isoformat(timespec="seconds"), session_id),

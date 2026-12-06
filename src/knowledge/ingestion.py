@@ -169,8 +169,8 @@ def init_rag_schema(db: DualDatabaseAdapter) -> None:
                     )
                     """
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Bỏ qua khởi tạo bảng ảo SQLite rag_chunks_fts (môi trường không hỗ trợ FTS5): %s", exc)
 
 
 def _infer_legal_domain(path_hint: str, text_preview: str) -> str:
@@ -478,8 +478,8 @@ def sync_drive_folder_to_rag(
                             "DELETE FROM rag_chunks_fts WHERE bucket = ? AND source_file = ?",
                             (str(existing[0]), rel_path),
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Bỏ qua xóa FTS5 cũ cho '%s': %s", rel_path, exc)
                 adapter.execute(
                     "DELETE FROM rag_chunks WHERE bucket = ? AND source_file = ?",
                     (str(existing[0]), rel_path),
@@ -669,8 +669,8 @@ def ingest_all_knowledge_buckets(
         if not adapter.is_postgres:
             try:
                 adapter.execute("DELETE FROM rag_chunks_fts")
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Bỏ qua xóa toàn bộ rag_chunks_fts khi clear_existing: %s", exc)
 
     counts: dict[str, int] = {}
     for bucket_id, bucket_info in kb_cfg.get("buckets", {}).items():

@@ -711,6 +711,8 @@ def run_chat_with_memory(
     rag_engine = rag or get_rag_pipeline()
     staging_store = staging or get_staging_store()
     llm = router or get_chat_router()
+    usage_before = llm.usage_snapshot()
+    fallback_usage_delta: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     settings = get_settings()
     skill = get_skill_registry().get("SK-11")
 
@@ -916,6 +918,7 @@ def run_chat_with_memory(
                 logger.warning("Gemini Chat lỗi (%s) — tự động chuyển dự phòng sang Ollama Local.", exc)
                 fallback_triggered = True
                 fallback_llm = get_gemini_router()
+                fb_usage_before = fallback_llm.usage_snapshot()
                 active_provider = fallback_llm.provider
                 active_model = fallback_llm.resolve_model_name(chat_tier)
                 raw_reply = fallback_llm.generate_chat(
@@ -925,6 +928,8 @@ def run_chat_with_memory(
                     temperature=chat_temp,
                     max_tokens=1024,
                 )
+                if fallback_llm is not llm:
+                    fallback_usage_delta = fallback_llm.usage_delta(fb_usage_before)
             else:
                 raise
 
@@ -1005,6 +1010,12 @@ def run_chat_with_memory(
             router=llm,
         )
 
+    primary_usage_delta = llm.usage_delta(usage_before)
+    total_usage_delta = {
+        "prompt_tokens": primary_usage_delta["prompt_tokens"] + fallback_usage_delta["prompt_tokens"],
+        "completion_tokens": primary_usage_delta["completion_tokens"] + fallback_usage_delta["completion_tokens"],
+        "total_tokens": primary_usage_delta["total_tokens"] + fallback_usage_delta["total_tokens"],
+    }
     # Ghi Structured JSONL Telemetry siêu nhẹ (outputs/traces/YYYY-MM-DD.jsonl — không ghi raw secrets/tin nhắn đầy đủ)
     record_trace_event(
         "chat_turn",
@@ -1015,6 +1026,7 @@ def run_chat_with_memory(
             "model": active_model,
             "memory_mode": memory_mode,
             "latency_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+            **total_usage_delta,
             "query_len": len(clean_msg),
             "reply_len": len(reply_text),
             "routed_buckets": routed_buckets,

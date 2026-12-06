@@ -682,6 +682,9 @@ class PythonToolVault:
                     "dependencies": list(peer_codes.keys()),
                     "quarantined_now": False,
                     "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
                 },
             )
             return {
@@ -720,6 +723,9 @@ class PythonToolVault:
                 "quarantined_now": new_status == "quarantined",
                 "error": err_msg[:160],
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
             },
         )
         return {

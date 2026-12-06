@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
 from src.core.llm_router import GeminiRouter, get_gemini_router
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.persistent_store import PersistentWebMemoryStore
+
+logger = logging.getLogger("iso_agent.session_compressor")
 
 MAX_PROJECT_RULES_CHARS = 2000
 MAX_USER_PREFERENCES_CHARS = 1200
@@ -63,8 +66,8 @@ def consolidate_hot_memory(
                 return compact, True
             if compact:
                 return compact[: max_chars - 3].rstrip() + "...", True
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Nén bộ nhớ nóng bằng LLM thất bại, rơi về cắt gọn tất định: %s", exc)
 
     # Fallback tất định: giữ các mục mới nhất & quan trọng nhất, nén sạch đúng trong trần cứng max_chars
     kept: list[str] = []

@@ -12,6 +12,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator, TypeVar
@@ -47,6 +48,114 @@ def _is_retryable_gemini_model_error(exc: Exception) -> bool:
         "500", "internal", "deadline_exceeded",
     )
     return any(sig in msg for sig in retry_signals)
+
+
+_CIRCUIT_BREAKER_THRESHOLD = 2
+_CIRCUIT_BREAKER_COOLDOWN_SECONDS = 180.0
+_CIRCUIT_BREAKER_LOCK = threading.Lock()
+_MODEL_FAILURE_STREAKS: dict[str, int] = {}
+_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+def _is_circuit_breaker_error(exc: Exception) -> bool:
+    """Nhận diện lỗi quá tải/quota (`429`/`503`) kích hoạt cooldown circuit breaker theo từng model."""
+    msg = str(exc or "").lower()
+    if any(auth in msg for auth in ("401", "403", "api_key_invalid", "permission_denied", "invalid api key")):
+        return False
+    breaker_signals = (
+        "429", "resource_exhausted", "quota", "rate limit",
+        "503", "unavailable", "high demand", "overloaded",
+    )
+    return any(sig in msg for sig in breaker_signals)
+
+
+def _select_gemini_models_with_breaker(chain: list[str], *, now: float | None = None) -> list[str]:
+    """Lọc bỏ model đang cooldown `429/503`; nếu TẤT CẢ đều đang cooldown, thử model hết hạn sớm nhất để tránh deadlock."""
+    if not chain:
+        return []
+    cur = time.monotonic() if now is None else float(now)
+    active: list[str] = []
+    cooling: list[tuple[float, int, str]] = []
+    with _CIRCUIT_BREAKER_LOCK:
+        for idx, mname in enumerate(chain):
+            until = _MODEL_COOLDOWN_UNTIL.get(mname, 0.0)
+            if until > cur:
+                cooling.append((until, idx, mname))
+            else:
+                if mname in _MODEL_COOLDOWN_UNTIL:
+                    _MODEL_COOLDOWN_UNTIL.pop(mname, None)
+                    _MODEL_FAILURE_STREAKS.pop(mname, None)
+                active.append(mname)
+    if active:
+        return active
+    cooling.sort(key=lambda item: (item[0], item[1]))
+    return [mname for _, _, mname in cooling]
+
+
+def _record_gemini_model_success(model_name: str) -> None:
+    if not model_name:
+        return
+    with _CIRCUIT_BREAKER_LOCK:
+        _MODEL_FAILURE_STREAKS.pop(model_name, None)
+        _MODEL_COOLDOWN_UNTIL.pop(model_name, None)
+
+
+def _record_gemini_model_failure(
+    model_name: str,
+    exc: Exception,
+    *,
+    now: float | None = None,
+    threshold: int = _CIRCUIT_BREAKER_THRESHOLD,
+    cooldown_seconds: float = _CIRCUIT_BREAKER_COOLDOWN_SECONDS,
+) -> bool:
+    """Tăng chuỗi lỗi liên tiếp cho `429/503`; trả về True nếu vừa mở circuit breaker."""
+    if not model_name or not _is_circuit_breaker_error(exc):
+        return False
+    cur = time.monotonic() if now is None else float(now)
+    with _CIRCUIT_BREAKER_LOCK:
+        streak = _MODEL_FAILURE_STREAKS.get(model_name, 0) + 1
+        _MODEL_FAILURE_STREAKS[model_name] = streak
+        if streak >= max(1, int(threshold)):
+            _MODEL_COOLDOWN_UNTIL[model_name] = cur + max(1.0, float(cooldown_seconds))
+            opened = True
+        else:
+            opened = False
+    if opened:
+        logger.warning(
+            "Circuit breaker MỞ cho Gemini model '%s' (%d lỗi 429/503 liên tiếp) — tạm nghỉ %.0fs.",
+            model_name,
+            streak,
+            cooldown_seconds,
+        )
+    return opened
+
+
+def reset_model_circuit_breaker() -> None:
+    """Xóa toàn bộ trạng thái cooldown/streak của Gemini Circuit Breaker."""
+    with _CIRCUIT_BREAKER_LOCK:
+        _MODEL_FAILURE_STREAKS.clear()
+        _MODEL_COOLDOWN_UNTIL.clear()
+
+
+def get_model_circuit_breaker_status(*, now: float | None = None) -> dict[str, dict[str, Any]]:
+    """Trả về ảnh chụp trạng thái Circuit Breaker hiện hành của các model Gemini."""
+    cur = time.monotonic() if now is None else float(now)
+    snapshot: dict[str, dict[str, Any]] = {}
+    with _CIRCUIT_BREAKER_LOCK:
+        expired = [m for m, until in _MODEL_COOLDOWN_UNTIL.items() if until <= cur]
+        for m in expired:
+            _MODEL_COOLDOWN_UNTIL.pop(m, None)
+            _MODEL_FAILURE_STREAKS.pop(m, None)
+        keys = set(_MODEL_FAILURE_STREAKS.keys()) | set(_MODEL_COOLDOWN_UNTIL.keys())
+        for m in sorted(keys):
+            until = _MODEL_COOLDOWN_UNTIL.get(m, 0.0)
+            rem = max(0.0, until - cur)
+            snapshot[m] = {
+                "consecutive_failures": int(_MODEL_FAILURE_STREAKS.get(m, 0)),
+                "open": rem > 0.0,
+                "cooldown_remaining_seconds": round(rem, 1),
+            }
+    return snapshot
 
 # Ngân sách token cô lập theo từng phiên chạy workflow (per-run), không bị cộng dồn vĩnh viễn trên singleton!
 _RUN_BUDGET_CTX: ContextVar[dict[str, int] | None] = ContextVar("iso_agent_run_budget", default=None)
@@ -96,7 +205,13 @@ class GeminiRouter:
         self.model_config = load_yaml_config("models.yaml")
         self._provider_override = provider_override.strip().lower() if provider_override else None
         self._client: Any | None = None
+        self._usage_lock = threading.Lock()
+        self.prompt_tokens_used: int = 0
+        self.completion_tokens_used: int = 0
         self.total_tokens_used: int = 0
+        self._cum_prompt_tokens: int = 0
+        self._cum_completion_tokens: int = 0
+        self._cum_total_tokens: int = 0
         self.daily_tokens_used: int = 0
         self._budget_date: date = date.today()
         self.max_budget_tokens: int = int(
@@ -221,18 +336,22 @@ class GeminiRouter:
         contents: Any,
         config: Any,
     ) -> Any:
-        """Gọi `client.models.generate_content` qua chuỗi fallback tự động khi gặp `404/429/503`."""
+        """Gọi `client.models.generate_content` qua chuỗi fallback + circuit breaker `429/503`."""
         client = self._get_client()
-        chain = self.gemini_fallback_models_for_tier(tier)
+        full_chain = self.gemini_fallback_models_for_tier(tier)
+        primary = full_chain[0] if full_chain else ""
+        chain = _select_gemini_models_with_breaker(full_chain)
         last_exc: Exception | None = None
         for idx, mname in enumerate(chain):
             try:
                 resp = client.models.generate_content(model=mname, contents=contents, config=config)
+                _record_gemini_model_success(mname)
                 self.last_model_used = mname
-                self.last_model_fallback_used = idx > 0
+                self.last_model_fallback_used = bool(primary and mname != primary)
                 return resp
             except Exception as exc:
                 last_exc = exc
+                _record_gemini_model_failure(mname, exc)
                 if idx + 1 < len(chain) and _is_retryable_gemini_model_error(exc):
                     logger.warning(
                         "Gemini model '%s' gặp lỗi tạm thời (%s) — tự động fallback sang '%s'.",
@@ -252,26 +371,67 @@ class GeminiRouter:
         if cur != self._budget_date:
             self._budget_date = cur
             self.daily_tokens_used = 0
+            self.prompt_tokens_used = 0
+            self.completion_tokens_used = 0
             self.total_tokens_used = 0
 
     def reset_run_budget(self) -> None:
         """Đặt lại bộ đếm token của phiên chạy hiện tại."""
+        self.prompt_tokens_used = 0
+        self.completion_tokens_used = 0
         self.total_tokens_used = 0
         scope = _RUN_BUDGET_CTX.get()
         if scope is not None:
             scope["used"] = 0
 
-    def _add_token_usage(self, count: int) -> None:
-        amount = max(0, int(count))
-        if amount == 0:
+    def usage_snapshot(self) -> dict[str, int]:
+        """Ảnh chụp bộ đếm token cộng dồn đơn điệu (không bị reset theo ngày/run) phục vụ Telemetry v2."""
+        with self._usage_lock:
+            return {
+                "prompt_tokens": int(self._cum_prompt_tokens),
+                "completion_tokens": int(self._cum_completion_tokens),
+                "total_tokens": int(self._cum_total_tokens),
+            }
+
+    def usage_delta(self, before: dict[str, int] | None) -> dict[str, int]:
+        """Tính chênh lệch token `(prompt_tokens, completion_tokens, total_tokens)` so với `usage_snapshot()`."""
+        cur = self.usage_snapshot()
+        ref = before or {}
+        return {
+            "prompt_tokens": max(0, cur["prompt_tokens"] - int(ref.get("prompt_tokens", 0) or 0)),
+            "completion_tokens": max(0, cur["completion_tokens"] - int(ref.get("completion_tokens", 0) or 0)),
+            "total_tokens": max(0, cur["total_tokens"] - int(ref.get("total_tokens", 0) or 0)),
+        }
+
+    def _add_token_usage(
+        self,
+        count: int,
+        *,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> None:
+        p = max(0, int(prompt_tokens or 0))
+        c = max(0, int(completion_tokens or 0))
+        amount = max(0, int(count or 0))
+        if amount == 0 and (p + c) > 0:
+            amount = p + c
+        if amount == 0 and p == 0 and c == 0:
             return
-        self._maybe_roll_daily_budget()
-        self.daily_tokens_used += amount
-        scope = _RUN_BUDGET_CTX.get()
-        if scope is not None:
-            scope["used"] += amount
-        else:
-            self.total_tokens_used += amount
+        with self._usage_lock:
+            self._maybe_roll_daily_budget()
+            self._cum_prompt_tokens += p
+            self._cum_completion_tokens += c
+            self._cum_total_tokens += amount
+            self.daily_tokens_used += amount
+            scope = _RUN_BUDGET_CTX.get()
+            if scope is not None:
+                scope["used"] += amount
+                scope["prompt_tokens"] = int(scope.get("prompt_tokens", 0)) + p
+                scope["completion_tokens"] = int(scope.get("completion_tokens", 0)) + c
+            else:
+                self.prompt_tokens_used += p
+                self.completion_tokens_used += c
+                self.total_tokens_used += amount
 
     def remaining_budget_ratio(self) -> float:
         """Tỷ lệ ngân sách token còn lại (0.0..1.0): ưu tiên `token_budget_scope` per-run nếu đang chạy trong workflow."""
@@ -303,8 +463,22 @@ class GeminiRouter:
     def _record_usage(self, response: Any) -> None:
         usage = getattr(response, "usage_metadata", None)
         if usage is not None:
-            total = getattr(usage, "total_token_count", 0) or 0
-            self._add_token_usage(int(total))
+            prompt_t = (
+                getattr(usage, "prompt_token_count", None)
+                or getattr(usage, "input_token_count", None)
+                or 0
+            )
+            comp_t = (
+                getattr(usage, "candidates_token_count", None)
+                or getattr(usage, "output_token_count", None)
+                or 0
+            )
+            total = getattr(usage, "total_token_count", None) or (int(prompt_t) + int(comp_t))
+            self._add_token_usage(
+                int(total),
+                prompt_tokens=int(prompt_t),
+                completion_tokens=int(comp_t),
+            )
 
     def _llama_cpp_chat(
         self,
@@ -350,7 +524,10 @@ class GeminiRouter:
             data = resp.json()
 
         usage = data.get("usage") or {}
-        self._add_token_usage(int(usage.get("total_tokens", 0) or 0))
+        p_tok = int(usage.get("prompt_tokens", 0) or 0)
+        c_tok = int(usage.get("completion_tokens", 0) or 0)
+        t_tok = int(usage.get("total_tokens", 0) or (p_tok + c_tok))
+        self._add_token_usage(t_tok, prompt_tokens=p_tok, completion_tokens=c_tok)
         choices = data.get("choices") or []
         if not choices:
             return ""
@@ -408,7 +585,9 @@ class GeminiRouter:
             resp.raise_for_status()
             data = resp.json()
 
-        self._add_token_usage(int(data.get("prompt_eval_count", 0) or 0) + int(data.get("eval_count", 0) or 0))
+        p_tok = int(data.get("prompt_eval_count", 0) or 0)
+        c_tok = int(data.get("eval_count", 0) or 0)
+        self._add_token_usage(p_tok + c_tok, prompt_tokens=p_tok, completion_tokens=c_tok)
         return str((data.get("message") or {}).get("content", "")).strip()
 
     def generate_text(
@@ -506,7 +685,10 @@ class GeminiRouter:
                     resp.raise_for_status()
                     data = resp.json()
                 usage = data.get("usage") or {}
-                self._add_token_usage(int(usage.get("total_tokens", 0) or 0))
+                p_tok = int(usage.get("prompt_tokens", 0) or 0)
+                c_tok = int(usage.get("completion_tokens", 0) or 0)
+                t_tok = int(usage.get("total_tokens", 0) or (p_tok + c_tok))
+                self._add_token_usage(t_tok, prompt_tokens=p_tok, completion_tokens=c_tok)
                 choices = data.get("choices") or []
                 return str(((choices[0].get("message") or {}).get("content", "")) if choices else "").strip()
 
@@ -526,7 +708,9 @@ class GeminiRouter:
                 resp = client.post(f"{base_url}/api/chat", json=payload)
                 resp.raise_for_status()
                 data = resp.json()
-            self._add_token_usage(int(data.get("prompt_eval_count", 0) or 0) + int(data.get("eval_count", 0) or 0))
+            p_tok = int(data.get("prompt_eval_count", 0) or 0)
+            c_tok = int(data.get("eval_count", 0) or 0)
+            self._add_token_usage(p_tok + c_tok, prompt_tokens=p_tok, completion_tokens=c_tok)
             return str((data.get("message") or {}).get("content", "")).strip()
 
         from google.genai import types  # type: ignore
@@ -780,8 +964,6 @@ class GeminiRouter:
 
         from google.genai import types  # type: ignore
 
-        client = self._get_client()
-        model_name = self.resolve_model_name("gemini_vision")
         contents: list[Any] = [prompt]
         for img_path in image_paths:
             p = Path(img_path)
@@ -794,8 +976,8 @@ class GeminiRouter:
             system_instruction=system_instruction or None,
             temperature=0.0,
         )
-        response = client.models.generate_content(
-            model=model_name,
+        response = self._call_gemini_generate_content(
+            tier="gemini_vision",
             contents=contents,
             config=config,
         )
@@ -850,6 +1032,7 @@ class GeminiRouter:
             return "", ""
 
         t_ocr_start = time.perf_counter()
+        usage_before = self.usage_snapshot()
         path = Path(pdf_path)
         if not path.exists():
             return "", ""
@@ -923,6 +1106,7 @@ class GeminiRouter:
                         **self.last_ocr_report,
                         "engine": "ollama_vision_pdf_ocr_md",
                         "latency_ms": round((time.perf_counter() - t_ocr_start) * 1000.0, 1),
+                        **self.usage_delta(usage_before),
                     },
                 )
                 return "\n\n".join(page_mds).strip(), "ollama_vision_pdf_ocr_md"
@@ -986,9 +1170,11 @@ class GeminiRouter:
             """Trả về `(markdown_text, was_truncated_max_tokens, error_message)`."""
             batch_prompt = f"{ocr_prompt}\n\n(Phạm vi đang đọc: {page_label})"
             last_err = ""
+            primary_model = candidate_models[0] if candidate_models else ""
             for attempt in range(retries + 1):
                 saw_retryable = False
-                for idx_m, model_name in enumerate(candidate_models):
+                active_models = _select_gemini_models_with_breaker(candidate_models)
+                for model_name in active_models:
                     try:
                         self._check_budget()
                         resp = client.models.generate_content(
@@ -1003,9 +1189,10 @@ class GeminiRouter:
                                 max_output_tokens=8192,
                             ),
                         )
+                        _record_gemini_model_success(model_name)
                         self._record_usage(resp)
                         self.last_model_used = model_name
-                        self.last_model_fallback_used = idx_m > 0
+                        self.last_model_fallback_used = bool(primary_model and model_name != primary_model)
                         models_used.add(model_name)
                         txt = self._strip_outer_markdown_fence(getattr(resp, "text", None) or "")
                         truncated = _is_max_tokens_finish(resp)
@@ -1015,6 +1202,7 @@ class GeminiRouter:
                         saw_retryable = True
                     except Exception as exc:
                         last_err = f"{model_name}: {str(exc)[:160]}"
+                        _record_gemini_model_failure(model_name, exc)
                         if not _is_retryable_gemini_model_error(exc):
                             # Lỗi xác thực 401/403 hoặc vượt ngân sách token -> dừng ngay, không lặp vô ích
                             return "", False, last_err
@@ -1156,6 +1344,7 @@ class GeminiRouter:
                 "subdivided_count": subdivided_count,
                 "models_used": sorted(models_used),
                 "latency_ms": round((time.perf_counter() - t_ocr_start) * 1000.0, 1),
+                **self.usage_delta(usage_before),
             },
         )
 
@@ -1188,7 +1377,7 @@ class GeminiRouter:
 
             gemini_router = self if not self.is_ollama else GeminiRouter(provider_override="gemini")
             client = gemini_router._get_client()
-            for model_name in gemini_router.gemini_fallback_models_for_tier("gemini_flash"):
+            for model_name in _select_gemini_models_with_breaker(gemini_router.gemini_fallback_models_for_tier("gemini_flash")):
                 try:
                     resp = client.models.generate_content(
                         model=model_name,
@@ -1198,9 +1387,11 @@ class GeminiRouter:
                         ],
                         config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=1024),
                     )
+                    _record_gemini_model_success(model_name)
                     gemini_router._record_usage(resp)
                     return (resp.text or "").strip()
                 except Exception as exc:
+                    _record_gemini_model_failure(model_name, exc)
                     if not _is_retryable_gemini_model_error(exc):
                         logger.warning("Gemini Audio lỗi không thể fallback (%s): %s", model_name, exc)
                         break
@@ -1370,10 +1561,11 @@ def get_chat_router() -> GeminiRouter:
 
 
 def reset_gemini_router() -> None:
-    """Đặt lại singleton router & cache HardwareProfiler (hữu ích cho kiểm thử hoặc khi đổi provider runtime)."""
+    """Đặt lại singleton router, Circuit Breaker & cache HardwareProfiler (hữu ích cho kiểm thử hoặc khi đổi provider runtime)."""
     global _DEFAULT_ROUTER, _CHAT_ROUTER
     _DEFAULT_ROUTER = None
     _CHAT_ROUTER = None
+    reset_model_circuit_breaker()
     get_settings.cache_clear()
     from src.core.hardware_profiler import get_cached_hardware_profile
 

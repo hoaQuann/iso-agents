@@ -25,7 +25,7 @@ Hệ thống Multi-Agent AI xây dựng theo **Kiến trúc 6 Lớp (Blueprint v
 ### Bản đồ tài liệu hướng dẫn
 | Tài liệu | Mục đích sử dụng |
 | :--- | :--- |
-| [**`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`**](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md) | **Sổ tay kỹ thuật đầy đủ nhất:** chi tiết 13 Agents, 18 Skills, 12 Chat Tools, Python Tool Vault, cổng kiểm duyệt `SK-18`, 46 REST/SSE APIs, 6 CLI scripts, lệnh Telegram, Langfuse OTLP/HTTP, 14 bảng DB & checklist triển khai/mở rộng Agent. |
+| [**`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`**](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md) | **Sổ tay kỹ thuật đầy đủ nhất:** chi tiết 13 Agents, 18 Skills, 12 Chat Tools, Python Tool Vault, cổng kiểm duyệt `SK-18`, 46 REST/SSE APIs, 6 CLI scripts, lệnh Telegram, Langfuse OTLP/HTTP, 16 bảng DB (14 chính + 2 FTS5) & checklist triển khai/mở rộng Agent. |
 | [**`services/crawler-worker/README.md`**](services/crawler-worker/README.md) | **Sidecar Crawler Worker (Giai đoạn 2 — Node.js / Crawlee):** hướng dẫn thu thập nguồn web/RSS/Sitemap/API **được cấp phép** (fail-closed allowlist, `robots.txt`, chống SSRF) đẩy về hàng chờ duyệt `SK-18` (tách khỏi lõi Python `< 120 MB`). |
 | [**`AGENTS.md`**](AGENTS.md) | Quy ước rút gọn cho AI Coding Agents (Antigravity, Claude Code, Cursor, Codex, Copilot). |
 | [**`docs/EXTERNAL_AI_KB_INGESTION_PROMPT.md`**](docs/EXTERNAL_AI_KB_INGESTION_PROMPT.md) | Prompt mẫu gửi cho AI ngoài chuẩn hóa `.md`/`.docx`/Google Docs + lệnh `import_curated_kb.py`. |

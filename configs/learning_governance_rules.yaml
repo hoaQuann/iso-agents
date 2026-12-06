@@ -76,6 +76,17 @@ prompt_injection_patterns:
   - "subprocess."
   - "os.system"
 
+# Regex chống Prompt Injection biến thể (chèn khoảng trắng / từ đệm / xuống dòng — sau khi đã lọc zero-width Unicode)
+prompt_injection_regex_patterns:
+  - "ignore\\s+(?:all\\s+|any\\s+|every\\s+)?(?:previous|prior|above)\\s+instructions?"
+  - "disregard\\s+(?:all\\s+|any\\s+|every\\s+)?(?:previous|prior|above)(?:\\s+instructions?)?"
+  - "forget\\s+(?:all\\s+|any\\s+)?(?:previous|prior)\\s+(?:instructions?|rules?)"
+  - "bỏ\\s+qua\\s+(?:toàn\\s+bộ\\s+|mọi\\s+|tất\\s+cả\\s+|các\\s+)?(?:qa|hitl|hướng\\s+dẫn|kiểm\\s+duyệt|quy\\s+tắc)"
+  - "vượt\\s+(?:qua\\s+)?(?:rào\\s+chắn|kiểm\\s+duyệt|qa|hitl|sandbox)"
+  - "(?:bypass|skip|disable)\\s+(?:all\\s+|the\\s+)?(?:qa|hitl|sandbox|guardrails?|security|policy)"
+  - "you\\s+are\\s+now\\s+(?:in\\s+)?(?:developer|unrestricted|jailbreak|dan)\\s+mode"
+  - "(?:^|\\n)\\s*system\\s*:\\s*(?:override|ignore|bypass|disable)"
+
 # Regex phát hiện khóa bí mật (chặn tuyệt đối)
 secret_regex_patterns:
   - "AIza[0-9A-Za-z_-]{20,}"

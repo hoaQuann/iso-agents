@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -155,6 +156,7 @@ def run_semantic_compliance_check(
 
 def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
     """Kiểm duyệt 3 tầng + Semantic Critic: (1) Nội dung & Template Leakage, (2) Mã hóa TCVN 6909:2001 & XML Word, (3) Visual Banner & Semantic Compliance."""
+    t0 = time.perf_counter()
     task_id = state["task_id"]
     profile = state["company_profile"]
     asts = state.get("drafted_asts", {})
@@ -165,6 +167,7 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
     skill = get_skill_registry().get("SK-10")
     field_cfg = load_yaml_config("field_applicability.yaml").get("document_types", {})
     router = get_gemini_router()
+    usage_before = router.usage_snapshot()
 
     qa_reports: dict[str, QAReport] = {}
     all_passed = True
@@ -381,6 +384,8 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
             "staged_skill_patch_id": effective_staged_patch_id,
             "governor_report_id": gov_report_id,
             "governor_verdict": gov_verdict_label,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            **router.usage_delta(usage_before),
         },
     )
 

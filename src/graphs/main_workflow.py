@@ -172,6 +172,32 @@ class ISOAgentOrchestrator:
                 qa_passed=qa_ok,
             )
 
+    @staticmethod
+    def _snapshot_token_usage() -> tuple[Any, dict[str, int], Any | None, dict[str, int]]:
+        from src.core.llm_router import get_chat_router
+
+        main_r = get_gemini_router()
+        main_snap = main_r.usage_snapshot()
+        chat_r = get_chat_router()
+        if chat_r is not main_r:
+            return main_r, main_snap, chat_r, chat_r.usage_snapshot()
+        return main_r, main_snap, None, {}
+
+    @staticmethod
+    def _compute_token_delta(
+        snap: tuple[Any, dict[str, int], Any | None, dict[str, int]],
+    ) -> dict[str, int]:
+        main_r, main_before, chat_r, chat_before = snap
+        d_main = main_r.usage_delta(main_before)
+        if chat_r is None:
+            return d_main
+        d_chat = chat_r.usage_delta(chat_before)
+        return {
+            "prompt_tokens": d_main["prompt_tokens"] + d_chat["prompt_tokens"],
+            "completion_tokens": d_main["completion_tokens"] + d_chat["completion_tokens"],
+            "total_tokens": d_main["total_tokens"] + d_chat["total_tokens"],
+        }
+
     def create_plan_hitl1(
         self,
         profile: CompanyProfile,
@@ -182,6 +208,7 @@ class ISOAgentOrchestrator:
     ) -> dict[str, Any]:
         """Pha 1 (Intake -> Boss -> HITL #1) kèm lưu bền vững vào PersistentWebMemoryStore."""
         t0 = time.perf_counter()
+        u_snap = self._snapshot_token_usage()
         tid = task_id or f"ISO-{uuid4().hex[:8].upper()}"
         sid = session_id or f"SES-{tid}"
         self.store.ensure_session(sid, title=profile.company_full_name[:55])
@@ -227,6 +254,7 @@ class ISOAgentOrchestrator:
                 "sub_tasks_count": len(result.get("sub_tasks") or []),
                 "validation_errors_count": len(result.get("validation_errors") or []),
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                **self._compute_token_delta(u_snap),
             },
         )
         return result
@@ -254,6 +282,7 @@ class ISOAgentOrchestrator:
     ) -> dict[str, Any]:
         """Pha 2 (Batch): Phê duyệt HITL #1 -> Sản xuất toàn bộ hồ sơ -> Lưu file .docx bền vững vào DB."""
         t0 = time.perf_counter()
+        u_snap = self._snapshot_token_usage()
         sid, base = self._resolve_task_state(task_id, updated_state=updated_state)
         base["hitl_1_approved"] = True
         config = {"configurable": {"thread_id": f"{task_id}-exec"}}
@@ -286,6 +315,7 @@ class ISOAgentOrchestrator:
                 "retry_count": int(result.get("retry_count", 0)),
                 "staged_skill_patch_id": str(result.get("staged_skill_patch_id") or ""),
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                **self._compute_token_delta(u_snap),
             },
         )
         return result
@@ -295,6 +325,7 @@ class ISOAgentOrchestrator:
         Thiết kế chuyên biệt để Web UI gọi từng tài liệu trên Vercel Free Plan không bao giờ bị Timeout!
         """
         t0 = time.perf_counter()
+        u_snap = self._snapshot_token_usage()
         sid, base = self._resolve_task_state(task_id)
         plan: MasterDocumentPlan = base["master_plan"]
         target_doc = next((d for d in plan.documents if d.doc_code == doc_code), None)
@@ -393,6 +424,7 @@ class ISOAgentOrchestrator:
                 "completed_count": len(done_codes),
                 "total_count": len(all_codes),
                 "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                **self._compute_token_delta(u_snap),
             },
         )
         return {

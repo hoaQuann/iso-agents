@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import logging
 from pathlib import Path
 import re
 import tempfile
@@ -23,6 +24,8 @@ from src.core.llm_router import GeminiRouter, get_chat_router, get_gemini_router
 from src.core.settings import PROJECT_ROOT, load_yaml_config
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.graphs.main_workflow import ISOAgentOrchestrator, get_orchestrator
+
+logger = logging.getLogger("iso_agent.base_gateway")
 from src.knowledge.ingestion import classify_document_to_bucket, ingest_text_to_bucket
 from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
 from src.knowledge.rag_pipeline import get_rag_pipeline
@@ -335,8 +338,8 @@ class BaseMessagingGateway(ABC):
                     if isinstance(parsed, dict):
                         fm_meta = parsed
                         body = m_fm.group(2).strip()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Bỏ qua YAML frontmatter không hợp lệ khi nạp file đính kèm gateway: %s", exc)
 
             explicit_bkt = ""
             parts = cap.split()

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import platform
 import re
@@ -16,6 +17,8 @@ from functools import lru_cache
 from typing import Any, Literal
 
 from pydantic import BaseModel
+
+logger = logging.getLogger("iso_agent.hardware_profiler")
 
 HardwareFit = Literal["green", "yellow", "red", "cloud_managed"]
 
@@ -79,8 +82,8 @@ def _probe_system_ram_mb() -> tuple[int, int]:
                 total_mb = int(mem.ullTotalPhys // (1024 * 1024))
                 avail_mb = int(mem.ullAvailPhys // (1024 * 1024))
                 return total_mb, avail_mb
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Không đọc được RAM Windows qua GlobalMemoryStatusEx: %s", exc)
 
     if sys_name == "linux" and os.path.exists("/proc/meminfo"):
         try:
@@ -96,8 +99,8 @@ def _probe_system_ram_mb() -> tuple[int, int]:
             avail_mb = info.get("MemAvailable", info.get("MemFree", 0)) // 1024
             if total_mb > 0:
                 return total_mb, avail_mb
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Không đọc được RAM Linux qua /proc/meminfo: %s", exc)
 
     try:
         import psutil  # type: ignore
@@ -145,8 +148,8 @@ def _probe_nvidia_gpu_mb() -> tuple[str, int, int]:
         )
         if res.returncode == 0 and res.stdout.strip():
             return _parse_nvidia_smi_csv(res.stdout)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Bỏ qua dò GPU nvidia-smi: %s", exc)
     return "", 0, 0
 
 

@@ -19,6 +19,7 @@ import ipaddress
 import logging
 from pathlib import Path
 import re
+import time
 from typing import Any, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse
 
@@ -602,6 +603,7 @@ def ingest_web_candidates_to_staging(
     _skip_include_patterns: bool = False,
 ) -> dict[str, Any]:
     """Xác thực Allowlist (fail-closed) + lọc nhiễu + khử trùng + cổng cứng `SK-18` → đưa vào `knowledge_staging_buffer`."""
+    t0 = time.perf_counter()
     from src.agents.learning_governor_agent import (
         evaluate_learning_candidate_policy,
         load_governance_rules,
@@ -872,6 +874,10 @@ def ingest_web_candidates_to_staging(
                 "blocked_allowlist_count": blocked_allowlist_count,
                 "blocked_policy_count": blocked_policy_count,
                 "noise_skipped_count": noise_skipped_count,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
             },
         )
     return summary

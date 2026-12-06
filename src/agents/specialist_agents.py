@@ -582,8 +582,8 @@ def _draft_single_document(
                     if (not chat_r.is_dry_run) and (not chat_r.is_ollama):
                         tpl_router = chat_r
                         tpl_tier = "gemini_flash"
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Không khởi tạo được chat_router ưu tiên cho clone template (giữ router mặc định): %s", exc)
 
             edit_plan, drafted_by, detected_legacy = build_template_edit_plan(
                 template_docx_path=local_tpl,

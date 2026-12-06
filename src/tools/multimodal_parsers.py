@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,8 @@ from typing import Any
 from src.core.llm_router import GeminiRouter, get_gemini_router
 from src.core.state import OrgNode, OrgTree, ProcessStep, ProductionFlow, TraineeItem
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
+
+logger = logging.getLogger("iso_agent.multimodal_parsers")
 
 
 def parse_org_chart_pdf(pdf_path: str | Path, router: GeminiRouter | None = None) -> OrgTree:
@@ -29,8 +32,8 @@ def parse_org_chart_pdf(pdf_path: str | Path, router: GeminiRouter | None = None
             txt = normalize_tcvn6909(page.extract_text() or "")
             if txt.strip():
                 extracted_lines.extend(txt.splitlines())
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Không trích được text PDF cơ cấu tổ chức '%s' bằng pypdf: %s", path.name, exc)
 
     # Gemini hỗ trợ đọc trực tiếp file PDF gốc (application/pdf) không cần convert ảnh bằng PyMuPDF
     pdf_attachments: list[tuple[bytes, str]] = [(path.read_bytes(), "application/pdf")]
@@ -62,8 +65,8 @@ def parse_org_chart_pdf(pdf_path: str | Path, router: GeminiRouter | None = None
             if parsed is not None and parsed.nodes:
                 parsed.source_file = path.name
                 return parsed
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Phân tích sơ đồ tổ chức '%s' bằng LLM lỗi, dùng parser heuristic: %s", path.name, exc)
 
     # Bộ phân tích cây tất định (Fallback khi chạy offline / PDF dạng văn bản phân cấp)
     return _parse_org_tree_from_text_lines(extracted_lines, source_file=path.name)
@@ -186,8 +189,8 @@ def extract_production_flowchart(image_path: str | Path, router: GeminiRouter | 
             if parsed is not None and parsed.steps:
                 parsed.source_image_path = str(path)
                 return parsed
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Phân tích ảnh lưu đồ '%s' bằng LLM Vision lỗi, dùng fallback mặc định: %s", path.name, exc)
 
     # Fallback khi chạy offline (giữ tham chiếu ảnh gốc để chèn vào Sổ tay/Quy trình)
     return ProductionFlow(

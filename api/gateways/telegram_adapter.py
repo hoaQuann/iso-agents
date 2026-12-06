@@ -45,8 +45,8 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
     def _save_persisted_offset(offset: int) -> None:
         try:
             get_web_memory_store().set_kv(_OFFSET_KV_KEY, str(max(0, int(offset))))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Không lưu được Telegram offset=%s vào KV store: %s", offset, exc)
 
     def _get_chat_lock(self, chat_id: str) -> asyncio.Lock:
         lock = self._chat_locks.get(chat_id)
@@ -115,8 +115,8 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     f"{self._api_base}/sendChatAction",
                     json={"chat_id": str(chat_id), "action": action},
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Bỏ qua lỗi gửi Telegram sendChatAction(%s): %s", action, exc)
 
     async def _typing_keepalive(
         self,
@@ -141,8 +141,8 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     f"{self._api_base}/answerCallbackQuery",
                     json={"callback_query_id": callback_query_id, "text": text[:190]},
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Bỏ qua lỗi Telegram answerCallbackQuery: %s", exc)
 
     async def _download_telegram_file(self, file_id: str) -> bytes:
         async with httpx.AsyncClient(timeout=30.0) as client:

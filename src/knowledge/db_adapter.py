@@ -2,12 +2,39 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
 from src.core.settings import get_settings
+
+logger = logging.getLogger("iso_agent.db_adapter")
+_WAL_INIT_LOCK = threading.Lock()
+_WAL_INITIALIZED_PATHS: set[str] = set()
+_SQLITE_WRITE_EPOCHS: dict[str, int] = {}
+
+
+def get_sqlite_write_epoch(sqlite_path: Path | str) -> int:
+    """Bộ đếm commit có thay đổi dữ liệu trong tiến trình cho 1 file SQLite (dùng cho fast-path RAM cache)."""
+    raw = str(sqlite_path)
+    if raw == ":memory:":
+        return 0
+    try:
+        key = str(Path(sqlite_path).resolve())
+    except OSError:
+        key = raw
+    with _WAL_INIT_LOCK:
+        return int(_SQLITE_WRITE_EPOCHS.get(key, 0))
+
+
+def reset_sqlite_wal_cache() -> None:
+    """Xóa cache đường dẫn SQLite đã bật WAL (dùng trong test khi tạo/xóa file DB tại chỗ)."""
+    with _WAL_INIT_LOCK:
+        _WAL_INITIALIZED_PATHS.clear()
+        _SQLITE_WRITE_EPOCHS.clear()
 
 
 class DualDatabaseAdapter:
@@ -65,16 +92,30 @@ class DualDatabaseAdapter:
                 conn.close()
         else:
             conn = sqlite3.connect(str(self.sqlite_path), timeout=15.0)
+            raw_path = str(self.sqlite_path)
+            wal_key = raw_path
             try:
                 conn.execute("PRAGMA busy_timeout=15000")
-                if str(self.sqlite_path) != ":memory:":
-                    conn.execute("PRAGMA journal_mode=WAL")
+                if raw_path != ":memory:":
+                    try:
+                        wal_key = str(self.sqlite_path.resolve())
+                    except OSError:
+                        wal_key = raw_path
+                    if wal_key not in _WAL_INITIALIZED_PATHS:
+                        conn.execute("PRAGMA journal_mode=WAL")
+                        with _WAL_INIT_LOCK:
+                            _WAL_INITIALIZED_PATHS.add(wal_key)
+                    # `synchronous=NORMAL` là thiết lập theo từng connection trong SQLite
                     conn.execute("PRAGMA synchronous=NORMAL")
-            except sqlite3.OperationalError:
-                pass
+            except sqlite3.OperationalError as exc:
+                logger.debug("Không thể áp dụng PRAGMA SQLite cho '%s': %s", self.sqlite_path, exc)
             try:
                 yield conn
+                changes = conn.total_changes
                 conn.commit()
+                if changes > 0 and raw_path != ":memory:":
+                    with _WAL_INIT_LOCK:
+                        _SQLITE_WRITE_EPOCHS[wal_key] = _SQLITE_WRITE_EPOCHS.get(wal_key, 0) + 1
             except Exception:
                 conn.rollback()
                 raise

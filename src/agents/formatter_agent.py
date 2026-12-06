@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,8 @@ from src.core.skill_loader import get_skill_registry
 from src.core.state import DocumentBlock, HandoffMessage, ISOAgentGraphState
 from src.formatting.org_chart_renderer import render_org_tree_png
 from src.formatting.tcvn6909_docx_engine import TCVN6909DocxEngine
+
+logger = logging.getLogger("iso_agent.formatter")
 
 
 def _safe_filename(name: str) -> str:
@@ -90,8 +93,8 @@ def run_formatter_agent(state: ISOAgentGraphState) -> dict[str, Any]:
                                 total_slots=total_slots,
                                 verified_by="auto_llm",
                             )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.debug("Bỏ qua lưu template_slot_map cho '%s': %s", doc_code, exc)
                 rendered_files[doc_code] = str(out_path)
                 continue
 

@@ -175,8 +175,8 @@ def _convert_pdf_to_markdown(
                 converter_engine="docling_markdown",
                 page_or_section_count=1,
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Docling chuyển đổi không khả dụng/lỗi, fallback parser nhẹ hơn: %s", exc)
 
     # 2. Trích text bằng PyMuPDF hoặc pypdf
     page_texts: list[str] = []

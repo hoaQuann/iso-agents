@@ -132,6 +132,15 @@ def _build_langfuse_otlp_payload(event_type: str, record: dict[str, Any]) -> dic
     if model_name:
         attrs.append({"key": "gen_ai.request.model", "value": {"stringValue": model_name}})
 
+    for src_key, otlp_key in (
+        ("prompt_tokens", "gen_ai.usage.input_tokens"),
+        ("completion_tokens", "gen_ai.usage.output_tokens"),
+        ("total_tokens", "gen_ai.usage.total_tokens"),
+    ):
+        raw_tok = meta.get(src_key)
+        if isinstance(raw_tok, (int, float)) and not isinstance(raw_tok, bool) and int(raw_tok) > 0:
+            attrs.append({"key": otlp_key, "value": {"intValue": str(int(raw_tok))}})
+
     for mk, mv in meta.items():
         if mv is None:
             continue

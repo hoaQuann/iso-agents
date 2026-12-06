@@ -2,23 +2,69 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
+import hashlib
 import json
 import logging
 import math
+import operator
 from pathlib import Path
 import re
+import threading
 from typing import Any
 import unicodedata
 
 from src.core.llm_router import GeminiRouter, get_gemini_router
 from src.core.settings import load_yaml_config
-from src.knowledge.db_adapter import DualDatabaseAdapter
+from src.knowledge.db_adapter import DualDatabaseAdapter, get_sqlite_write_epoch
 from src.knowledge.ingestion import ingest_all_knowledge_buckets, init_rag_schema
 
 logger = logging.getLogger("iso_agent.rag_pipeline")
 _WARNED_DIM_MISMATCH_BUCKETS: set[tuple[str, int]] = set()
+
+_BUCKET_CACHE_MAX_ENTRIES = 16
+_QUERY_EMBED_CACHE_MAXSIZE = 128
+_RAG_CACHE_LOCK = threading.Lock()
+
+
+@dataclass
+class _BucketVectorSnapshot:
+    fast_tag: tuple[Any, ...]
+    fingerprint: tuple[Any, ...]
+    records: list[dict[str, Any]]
+    vec_norms: list[float]
+    corpus_tokens: list[list[str]]
+    bm25: Any
+
+
+_BUCKET_VECTOR_CACHE: OrderedDict[tuple[str, str, bool], _BucketVectorSnapshot] = OrderedDict()
+_QUERY_EMBED_CACHE: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
+_RAG_CACHE_STATS: dict[str, int] = {
+    "bucket_hits": 0,
+    "bucket_misses": 0,
+    "query_hits": 0,
+    "query_misses": 0,
+}
+
+
+def clear_rag_vector_cache() -> None:
+    """Xóa sạch RAM cache của bucket vector/BM25 và query-embedding LRU cache."""
+    with _RAG_CACHE_LOCK:
+        _BUCKET_VECTOR_CACHE.clear()
+        _QUERY_EMBED_CACHE.clear()
+        for k in _RAG_CACHE_STATS:
+            _RAG_CACHE_STATS[k] = 0
+
+
+def get_rag_cache_stats() -> dict[str, int]:
+    """Trả về thống kê hit/miss và kích thước hiện tại của RAG RAM cache."""
+    with _RAG_CACHE_LOCK:
+        return {
+            "bucket_entries": len(_BUCKET_VECTOR_CACHE),
+            "query_embed_entries": len(_QUERY_EMBED_CACHE),
+            **_RAG_CACHE_STATS,
+        }
 
 _VI_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -34,6 +80,11 @@ _KNOWN_STD_CODES: tuple[str, ...] = (
     "9001", "14001", "45001", "22000", "13485", "17025", "27001",
     "50001", "19011", "6909", "8000", "16949", "11892", "haccp",
 )
+_KNOWN_STD_REGEXES: dict[str, re.Pattern[str]] = {
+    code: re.compile(rf"(?<![0-9a-z]){re.escape(code)}(?![0-9a-z])")
+    for code in _KNOWN_STD_CODES
+}
+_YEAR_20XX_RE = re.compile(r"20\d{2}")
 
 
 def _strip_vi_accents(text: str) -> str:
@@ -125,37 +176,14 @@ def _extract_query_std_years(query: str) -> dict[str, str]:
     return out
 
 
-def _compute_standard_and_clause_adjustment(
-    *,
-    source_file: str,
-    content: str,
-    metadata: dict[str, Any],
-    q_stds: set[str],
-    q_laws: set[str],
-    q_clauses: set[str],
-    query_years: dict[str, str] | None = None,
-    query_wants_template: bool = False,
-) -> float:
-    """Ưu tiên chunk đúng mã tiêu chuẩn/số hiệu luật/điều khoản gốc; phạt chunk Mục lục dấu chấm,
-    rác siêu ngắn, biểu mẫu template (khi hỏi tiêu chuẩn) và chống boost nhầm mục khác trong file tóm tắt đa chuẩn."""
-    adj = 0.0
+def _build_chunk_adj_precomputed(source_file: str, content: str, metadata: dict[str, Any]) -> dict[str, Any]:
+    """Tính sẵn 1 lần các trường ASCII & tập mã tiêu chuẩn cho RAM snapshot (tránh lặp NFD/regex 1.600+ lần/truy vấn)."""
     stripped = (content or "").strip()
     is_toc = is_toc_or_dotted_noise(stripped)
     is_tpl = _is_template_source(source_file, metadata)
     is_starter = _is_starter_guide_source(source_file)
-
-    if is_toc:
-        adj -= 0.65
-    if len(stripped) < 60:
-        adj -= 0.35
-
-    if not q_stds and not q_laws and not q_clauses:
-        return adj
-
     src_ascii = _strip_vi_accents(source_file)
     meta_stds_list = list(metadata.get("standards") or metadata.get("standard_codes") or [])
-    # File đa chuẩn (VD: iso_standards_core_guide.md chứa cả 9001/14001/45001) KHÔNG được dùng danh sách metadata chung
-    # để cộng điểm mù cho mọi chunk bên trong (tránh mục `## 2. ISO 14001` cướp top-1 khi hỏi ISO 45001!).
     use_meta_stds = (not is_starter) and len(meta_stds_list) <= 1
     meta_stds_txt = _strip_vi_accents(
         " ".join(
@@ -168,33 +196,102 @@ def _compute_standard_and_clause_adjustment(
         )
     )
     header_haystack = f"{src_ascii} {meta_stds_txt}"
-    content_ascii = _strip_vi_accents(stripped[:1600])
-    # Dòng tiêu đề / phần đầu chunk để nhận diện chuẩn xác mục tiêu chuẩn trong file tóm tắt tổng hợp
+    content_ascii_1600 = _strip_vi_accents(stripped[:1600])
     first_lines = " ".join(stripped.splitlines()[:2])[:180]
     chunk_head_ascii = _strip_vi_accents(first_lines)
+    return {
+        "is_toc": is_toc,
+        "is_short": len(stripped) < 60,
+        "is_tpl": is_tpl,
+        "is_starter": is_starter,
+        "src_ascii": src_ascii,
+        "header_haystack": header_haystack,
+        "content_ascii_1600": content_ascii_1600,
+        "src_std_codes": frozenset(c for c, rx in _KNOWN_STD_REGEXES.items() if rx.search(src_ascii)),
+        "header_std_codes": frozenset(c for c, rx in _KNOWN_STD_REGEXES.items() if rx.search(header_haystack)),
+        "head_std_codes": frozenset(c for c, rx in _KNOWN_STD_REGEXES.items() if rx.search(chunk_head_ascii)),
+        "body_std_codes": frozenset(c for c, rx in _KNOWN_STD_REGEXES.items() if rx.search(content_ascii_1600)),
+        "src_has_year": bool(_YEAR_20XX_RE.search(src_ascii)),
+    }
+
+
+def _compute_standard_and_clause_adjustment(
+    *,
+    source_file: str,
+    content: str,
+    metadata: dict[str, Any],
+    q_stds: set[str],
+    q_laws: set[str],
+    q_clauses: set[str],
+    query_years: dict[str, str] | None = None,
+    query_wants_template: bool = False,
+    precomputed: dict[str, Any] | None = None,
+    compiled_clause_res: list[tuple[re.Pattern[str], re.Pattern[str]]] | None = None,
+) -> float:
+    """Ưu tiên chunk đúng mã tiêu chuẩn/số hiệu luật/điều khoản gốc; phạt chunk Mục lục dấu chấm,
+    rác siêu ngắn, biểu mẫu template (khi hỏi tiêu chuẩn) và chống boost nhầm mục khác trong file tóm tắt đa chuẩn."""
+    adj = 0.0
+    if precomputed is not None:
+        is_toc = precomputed["is_toc"]
+        is_short = precomputed["is_short"]
+        is_tpl = precomputed["is_tpl"]
+        is_starter = precomputed["is_starter"]
+    else:
+        stripped = (content or "").strip()
+        is_toc = is_toc_or_dotted_noise(stripped)
+        is_short = len(stripped) < 60
+        is_tpl = _is_template_source(source_file, metadata)
+        is_starter = _is_starter_guide_source(source_file)
+
+    if is_toc:
+        adj -= 0.65
+    if is_short:
+        adj -= 0.35
+
+    if not q_stds and not q_laws and not q_clauses:
+        return adj
+
+    if precomputed is not None:
+        src_ascii = precomputed["src_ascii"]
+        header_haystack = precomputed["header_haystack"]
+        content_ascii = precomputed["content_ascii_1600"]
+        src_std_codes = precomputed["src_std_codes"]
+        header_std_codes = precomputed["header_std_codes"]
+        head_std_codes = precomputed["head_std_codes"]
+        body_std_codes = precomputed["body_std_codes"]
+        src_has_year = precomputed["src_has_year"]
+    else:
+        src_ascii = _strip_vi_accents(source_file)
+        meta_stds_list = list(metadata.get("standards") or metadata.get("standard_codes") or [])
+        use_meta_stds = (not is_starter) and len(meta_stds_list) <= 1
+        meta_stds_txt = _strip_vi_accents(
+            " ".join(
+                [
+                    str(metadata.get("doc_code") or ""),
+                    str(metadata.get("legal_doc_no") or ""),
+                    str(metadata.get("source_title") or ""),
+                    *(str(x) for x in (meta_stds_list if use_meta_stds else [])),
+                ]
+            )
+        )
+        header_haystack = f"{src_ascii} {meta_stds_txt}"
+        content_ascii = _strip_vi_accents(stripped[:1600])
+        first_lines = " ".join(stripped.splitlines()[:2])[:180]
+        chunk_head_ascii = _strip_vi_accents(first_lines)
+        src_std_codes = frozenset(c for c, rx in _KNOWN_STD_REGEXES.items() if rx.search(src_ascii))
+        header_std_codes = frozenset(c for c, rx in _KNOWN_STD_REGEXES.items() if rx.search(header_haystack))
+        head_std_codes = frozenset(c for c, rx in _KNOWN_STD_REGEXES.items() if rx.search(chunk_head_ascii))
+        body_std_codes = frozenset(c for c, rx in _KNOWN_STD_REGEXES.items() if rx.search(content_ascii))
+        src_has_year = bool(_YEAR_20XX_RE.search(src_ascii))
 
     matched_std_in_src = False
     if q_stds:
-        matched_in_header = any(
-            re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", header_haystack) for c in q_stds
-        )
-        matched_std_in_src = any(
-            re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", src_ascii) for c in q_stds
-        )
-        other_std_in_src = any(
-            c not in q_stds and re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", src_ascii)
-            for c in _KNOWN_STD_CODES
-        )
-        matched_in_chunk_head = any(
-            re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", chunk_head_ascii) for c in q_stds
-        )
-        other_std_in_chunk_head = any(
-            c not in q_stds and re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", chunk_head_ascii)
-            for c in _KNOWN_STD_CODES
-        )
-        matched_in_body = any(
-            re.search(rf"(?<![0-9a-z]){re.escape(c)}(?![0-9a-z])", content_ascii) for c in q_stds
-        )
+        matched_in_header = bool(q_stds & header_std_codes)
+        matched_std_in_src = bool(q_stds & src_std_codes)
+        other_std_in_src = bool(src_std_codes - q_stds)
+        matched_in_chunk_head = bool(q_stds & head_std_codes)
+        other_std_in_chunk_head = bool(head_std_codes - q_stds)
+        matched_in_body = bool(q_stds & body_std_codes)
         if matched_in_header:
             adj += 0.42
         elif is_starter and matched_in_chunk_head:
@@ -209,10 +306,10 @@ def _compute_standard_and_clause_adjustment(
 
     if query_years:
         for code, yr in query_years.items():
-            if re.search(rf"(?<![0-9a-z]){re.escape(code)}(?![0-9a-z])", src_ascii):
+            if code in src_std_codes:
                 if yr in src_ascii:
                     adj += 0.14
-                elif re.search(r"20\d{2}", src_ascii):
+                elif src_has_year:
                     adj -= 0.08
 
     if q_laws:
@@ -226,14 +323,23 @@ def _compute_standard_and_clause_adjustment(
                 break
 
     if q_clauses and not is_toc:
-        for cl in q_clauses:
-            cl_pat = rf"(?<![0-9]){re.escape(cl)}(?![0-9])"
-            if re.search(rf"(?:^|\n)\s*(?:#{{1,6}}\s*|dieu\s+|khoan\s+)?{re.escape(cl)}(?![0-9])", content_ascii):
-                adj += 0.06 if is_starter else 0.26
-                break
-            if re.search(cl_pat, content_ascii):
-                adj += 0.04 if is_starter else 0.16
-                break
+        if compiled_clause_res is not None:
+            for head_rx, body_rx in compiled_clause_res:
+                if head_rx.search(content_ascii):
+                    adj += 0.06 if is_starter else 0.26
+                    break
+                if body_rx.search(content_ascii):
+                    adj += 0.04 if is_starter else 0.16
+                    break
+        else:
+            for cl in q_clauses:
+                cl_pat = rf"(?<![0-9]){re.escape(cl)}(?![0-9])"
+                if re.search(rf"(?:^|\n)\s*(?:#{{1,6}}\s*|dieu\s+|khoan\s+)?{re.escape(cl)}(?![0-9])", content_ascii):
+                    adj += 0.06 if is_starter else 0.26
+                    break
+                if re.search(cl_pat, content_ascii):
+                    adj += 0.04 if is_starter else 0.16
+                    break
         # Khi hỏi điều khoản cụ thể (VD 5.2, 6.1.2, 10.2), ưu tiên tiêu chuẩn gốc hơn file tóm tắt khởi tạo
         if matched_std_in_src and (not is_starter) and (not is_tpl):
             adj += 0.22
@@ -496,10 +602,198 @@ class PartitionedAgenticRAG:
                         },
                         abs(float(rank_score or 0.0)) * weight + 0.01,
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Bỏ qua nhánh FTS5 mở rộng '%s' trên kho '%s': %s", ex_expr[:60], bucket, exc)
 
         return list(seen.values())
+
+    def _db_cache_key(self) -> str:
+        if self.db.is_postgres:
+            digest = hashlib.sha256(self.db.database_url.encode("utf-8")).hexdigest()[:16]
+            return f"pg:{digest}"
+        raw = str(self.db.sqlite_path)
+        if raw == ":memory:":
+            return f"sqlite:mem:{id(self.db)}"
+        try:
+            return f"sqlite:{self.db.sqlite_path.resolve()}"
+        except Exception:
+            return f"sqlite:{raw}"
+
+    def _sqlite_fast_tag(self) -> tuple[Any, ...] | None:
+        """Nhãn siêu nhẹ (~0.1 ms, không mở SQLite) phát hiện mọi commit trong hoặc ngoài tiến trình."""
+        if self.db.is_postgres or str(self.db.sqlite_path) == ":memory:":
+            return None
+        try:
+            st = self.db.sqlite_path.stat()
+            change_ctr = b""
+            if st.st_size >= 28:
+                with self.db.sqlite_path.open("rb") as fh:
+                    fh.seek(24)
+                    change_ctr = fh.read(4)
+            wal = Path(f"{self.db.sqlite_path}-wal")
+            wst = wal.stat() if wal.exists() else None
+            return (
+                get_sqlite_write_epoch(self.db.sqlite_path),
+                int(st.st_mtime_ns),
+                int(st.st_size),
+                change_ctr,
+                int(wst.st_mtime_ns) if wst is not None else 0,
+                int(wst.st_size) if wst is not None else 0,
+            )
+        except OSError:
+            return None
+
+    def _bucket_fingerprint(self, bucket: str, *, include_vectors: bool) -> tuple[Any, ...]:
+        if self.db.is_postgres:
+            if include_vectors:
+                row = self.db.fetchone(
+                    """
+                    SELECT COUNT(*),
+                           COALESCE(MAX(chunk_id), ''),
+                           COALESCE(SUM(LENGTH(content)), 0),
+                           COALESCE(SUM(LENGTH(embedding_json)), 0),
+                           COALESCE(MAX(embedding_model), ''),
+                           COALESCE(MIN(SUBSTR(embedding_json, 1, 24)), ''),
+                           COALESCE(MAX(SUBSTR(embedding_json, 1, 24)), '')
+                    FROM rag_chunks WHERE bucket = ?
+                    """,
+                    (bucket,),
+                )
+            else:
+                row = self.db.fetchone(
+                    "SELECT COUNT(*), COALESCE(MAX(chunk_id), ''), COALESCE(SUM(LENGTH(content)), 0) FROM rag_chunks WHERE bucket = ?",
+                    (bucket,),
+                )
+            return tuple(row or ())
+
+        if include_vectors:
+            row = self.db.fetchone(
+                """
+                SELECT COUNT(*),
+                       COALESCE(MAX(rowid), 0),
+                       COALESCE(SUM(LENGTH(content)), 0),
+                       COALESCE(SUM(LENGTH(embedding_json)), 0),
+                       COALESCE(MAX(embedding_model), ''),
+                       COALESCE(SUM(rowid * COALESCE(UNICODE(SUBSTR(embedding_json, 2, 1)), 0)), 0),
+                       COALESCE(SUM(rowid * COALESCE(UNICODE(SUBSTR(embedding_json, 7, 1)), 0)), 0)
+                FROM rag_chunks WHERE bucket = ?
+                """,
+                (bucket,),
+            )
+        else:
+            row = self.db.fetchone(
+                "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(LENGTH(content)), 0) FROM rag_chunks WHERE bucket = ?",
+                (bucket,),
+            )
+        return tuple(row or ())
+
+    def _get_or_load_bucket_snapshot(
+        self,
+        bucket: str,
+        *,
+        include_vectors: bool,
+    ) -> _BucketVectorSnapshot | None:
+        cache_key = (self._db_cache_key(), bucket, bool(include_vectors))
+        fast_tag = self._sqlite_fast_tag()
+        if fast_tag is not None:
+            with _RAG_CACHE_LOCK:
+                cached_fast = _BUCKET_VECTOR_CACHE.get(cache_key)
+                if cached_fast is not None and cached_fast.fast_tag == fast_tag:
+                    _BUCKET_VECTOR_CACHE.move_to_end(cache_key)
+                    _RAG_CACHE_STATS["bucket_hits"] += 1
+                    return cached_fast
+
+        fp = self._bucket_fingerprint(bucket, include_vectors=include_vectors)
+        if not fp or int(fp[0] or 0) == 0:
+            with _RAG_CACHE_LOCK:
+                _BUCKET_VECTOR_CACHE.pop(cache_key, None)
+            return None
+
+        with _RAG_CACHE_LOCK:
+            cached = _BUCKET_VECTOR_CACHE.get(cache_key)
+            if cached is not None and cached.fingerprint == fp:
+                if fast_tag is not None:
+                    cached.fast_tag = fast_tag
+                _BUCKET_VECTOR_CACHE.move_to_end(cache_key)
+                _RAG_CACHE_STATS["bucket_hits"] += 1
+                return cached
+            _RAG_CACHE_STATS["bucket_misses"] += 1
+
+        if include_vectors:
+            rows = self.db.fetchall(
+                "SELECT chunk_id, bucket, source_file, content, metadata_json, embedding_json FROM rag_chunks WHERE bucket = ?",
+                (bucket,),
+            )
+        else:
+            rows = self.db.fetchall(
+                "SELECT chunk_id, bucket, source_file, content, metadata_json, '' FROM rag_chunks WHERE bucket = ?",
+                (bucket,),
+            )
+        if not rows:
+            return None
+
+        records: list[dict[str, Any]] = []
+        vec_norms: list[float] = []
+        corpus_tokens: list[list[str]] = []
+        for cid, bkt, src, content, meta_j, emb_j in rows:
+            meta = json.loads(meta_j or "{}")
+            emb = json.loads(emb_j) if (include_vectors and emb_j) else []
+            norm = math.sqrt(sum(map(operator.mul, emb, emb))) if emb else 0.0
+            content_ascii = _strip_vi_accents(content)
+            adj_pre = _build_chunk_adj_precomputed(src, content, meta)
+            records.append(
+                {
+                    "chunk_id": cid,
+                    "bucket": bkt,
+                    "source_file": src,
+                    "content": content,
+                    "content_ascii": content_ascii,
+                    "adj_pre": adj_pre,
+                    "metadata": meta,
+                    "embedding": emb,
+                }
+            )
+            vec_norms.append(norm)
+            corpus_tokens.append(re.findall(r"[0-9a-z]+", f"{content_ascii} {adj_pre['src_ascii']}"))
+
+        snap = _BucketVectorSnapshot(
+            fast_tag=fast_tag or (),
+            fingerprint=fp,
+            records=records,
+            vec_norms=vec_norms,
+            corpus_tokens=corpus_tokens,
+            bm25=_PurePythonBM25(corpus_tokens),
+        )
+        with _RAG_CACHE_LOCK:
+            _BUCKET_VECTOR_CACHE[cache_key] = snap
+            _BUCKET_VECTOR_CACHE.move_to_end(cache_key)
+            while len(_BUCKET_VECTOR_CACHE) > _BUCKET_CACHE_MAX_ENTRIES:
+                _BUCKET_VECTOR_CACHE.popitem(last=False)
+        return snap
+
+    def _embed_query_cached(self, query: str) -> list[float]:
+        """LRU cache (`maxsize=128`) cho vector truy vấn đã chuẩn hóa; bỏ qua lưu cache nếu rơi về `hash_fallback` khi chạy thật."""
+        norm_q = re.sub(r"\s+", " ", (query or "").strip().lower())
+        embed_model = self.router.resolve_model_name("gemini_embedding")
+        cache_key = (str(self.router.provider), str(embed_model), norm_q)
+        with _RAG_CACHE_LOCK:
+            hit = _QUERY_EMBED_CACHE.get(cache_key)
+            if hit is not None:
+                _QUERY_EMBED_CACHE.move_to_end(cache_key)
+                _RAG_CACHE_STATS["query_hits"] += 1
+                return hit
+            _RAG_CACHE_STATS["query_misses"] += 1
+
+        vec = self.router.embed_texts([query])[0]
+        last_used = str(getattr(self.router, "last_embedding_model_used", "") or "")
+        if (not self.router.is_dry_run) and last_used.startswith("hash_fallback_"):
+            return vec
+        with _RAG_CACHE_LOCK:
+            _QUERY_EMBED_CACHE[cache_key] = vec
+            _QUERY_EMBED_CACHE.move_to_end(cache_key)
+            while len(_QUERY_EMBED_CACHE) > _QUERY_EMBED_CACHE_MAXSIZE:
+                _QUERY_EMBED_CACHE.popitem(last=False)
+        return vec
 
     def search_bucket(
         self,
@@ -570,47 +864,32 @@ class PartitionedAgenticRAG:
                 scored_fts.sort(key=lambda x: x.score, reverse=True)
                 return scored_fts[:final_top_k]
 
-        # Nhánh Hybrid (Vector + BM25 + RRF) hoặc fallback PostgreSQL / FTS5 trống
-        if vector_enabled:
-            rows = self.db.fetchall(
-                "SELECT chunk_id, bucket, source_file, content, metadata_json, embedding_json FROM rag_chunks WHERE bucket = ?",
-                (bucket,),
-            )
+        # Nhánh Hybrid (Vector + BM25 + RRF) hoặc fallback PostgreSQL / FTS5 trống (tận dụng RAM bucket cache tự động invalidate)
+        snapshot = self._get_or_load_bucket_snapshot(bucket, include_vectors=vector_enabled)
+        if snapshot is None:
+            return []
+
+        if metadata_filter:
+            kept_idx = [
+                i for i, r in enumerate(snapshot.records)
+                if _matches_metadata_filter(r["metadata"], metadata_filter)
+            ]
+            if not kept_idx:
+                return []
+            records = [snapshot.records[i] for i in kept_idx]
+            rec_norms = [snapshot.vec_norms[i] for i in kept_idx]
+            bm25 = _PurePythonBM25([snapshot.corpus_tokens[i] for i in kept_idx])
         else:
-            rows = self.db.fetchall(
-                "SELECT chunk_id, bucket, source_file, content, metadata_json, '' FROM rag_chunks WHERE bucket = ?",
-                (bucket,),
-            )
-        if not rows:
-            return []
+            records = snapshot.records
+            rec_norms = snapshot.vec_norms
+            bm25 = snapshot.bm25
 
-        records: list[dict[str, Any]] = []
-        for cid, bkt, src, content, meta_j, emb_j in rows:
-            meta = json.loads(meta_j or "{}")
-            if not _matches_metadata_filter(meta, metadata_filter):
-                continue
-            records.append(
-                {
-                    "chunk_id": cid,
-                    "bucket": bkt,
-                    "source_file": src,
-                    "content": content,
-                    "metadata": meta,
-                    "embedding": json.loads(emb_j) if (vector_enabled and emb_j) else [],
-                }
-            )
-
-        if not records:
-            return []
-
-        corpus_tokens = [_tokenize_vi(r["content"] + " " + r["source_file"]) for r in records]
-        bm25 = _PurePythonBM25(corpus_tokens)
         raw_bm25 = bm25.get_scores(q_tokens) if q_tokens else [0.0] * len(records)
         max_bm25 = max(raw_bm25) if len(raw_bm25) > 0 and max(raw_bm25) > 0 else 1.0
 
         q_emb: list[float] | None = None
         if vector_enabled:
-            q_emb = query_embedding if query_embedding is not None else self.router.embed_texts([query])[0]
+            q_emb = query_embedding if query_embedding is not None else self._embed_query_cached(query)
 
         # Tính thứ hạng RRF (Reciprocal Rank Fusion) ổn định khi có vector tương thích chiều
         bm25_order = sorted(range(len(records)), key=lambda i: raw_bm25[i], reverse=True)
@@ -619,23 +898,39 @@ class PartitionedAgenticRAG:
         vec_scores: list[float | None] = [None] * len(records)
         mismatched_dim_count = 0
         if vector_enabled and q_emb is not None:
+            q_len = len(q_emb)
+            q_norm = math.sqrt(sum(map(operator.mul, q_emb, q_emb))) if q_emb else 0.0
             for idx, rec in enumerate(records):
                 rec_emb = rec["embedding"]
-                if rec_emb and len(rec_emb) != len(q_emb):
+                if rec_emb and len(rec_emb) != q_len:
                     mismatched_dim_count += 1
                     vec_scores[idx] = None
+                elif not rec_emb or q_norm == 0.0 or rec_norms[idx] == 0.0:
+                    vec_scores[idx] = 0.0
                 else:
-                    vec_scores[idx] = max(0.0, _cosine_similarity(q_emb, rec_emb))
+                    dot = sum(map(operator.mul, q_emb, rec_emb))
+                    vec_scores[idx] = max(0.0, dot / (q_norm * rec_norms[idx]))
 
         compat_indices = [i for i, v in enumerate(vec_scores) if v is not None]
         vec_order = sorted(compat_indices, key=lambda i: float(vec_scores[i] or 0.0), reverse=True)
         vec_rank = {idx: rank + 1 for rank, idx in enumerate(vec_order)}
         max_rrf = (1.0 / 61.0) * 2.0
 
+        compiled_clause_res: list[tuple[re.Pattern[str], re.Pattern[str]]] | None = (
+            [
+                (
+                    re.compile(rf"(?:^|\n)\s*(?:#{{1,6}}\s*|dieu\s+|khoan\s+)?{re.escape(cl)}(?![0-9])"),
+                    re.compile(rf"(?<![0-9]){re.escape(cl)}(?![0-9])"),
+                )
+                for cl in q_clauses
+            ]
+            if q_clauses
+            else None
+        )
         scored: list[RetrievedChunk] = []
         for idx, (rec, b_score) in enumerate(zip(records, raw_bm25)):
             norm_b = (float(b_score) / float(max_bm25)) if (max_bm25 > 0 and b_score > 0) else 0.0
-            content_ascii = _strip_vi_accents(rec["content"])
+            content_ascii = rec.get("content_ascii") or _strip_vi_accents(rec["content"])
             exact_boost = sum(0.03 for tok in q_tokens if len(tok) >= 4 and tok in content_ascii)
             std_adj = _compute_standard_and_clause_adjustment(
                 source_file=rec["source_file"],
@@ -646,6 +941,8 @@ class PartitionedAgenticRAG:
                 q_clauses=q_clauses,
                 query_years=q_years,
                 query_wants_template=wants_tpl,
+                precomputed=rec.get("adj_pre"),
+                compiled_clause_res=compiled_clause_res,
             )
             if vector_enabled and q_emb is not None and vec_scores[idx] is not None:
                 v_score = float(vec_scores[idx] or 0.0)
@@ -695,7 +992,7 @@ class PartitionedAgenticRAG:
     ) -> list[RetrievedChunk]:
         target_buckets = buckets or self.route_buckets_for_query(query)
         vector_enabled = not self._should_skip_local_vector_embedding()
-        shared_q_emb = self.router.embed_texts([query])[0] if vector_enabled else None
+        shared_q_emb = self._embed_query_cached(query) if vector_enabled else None
 
         merged: list[RetrievedChunk] = []
         seen_ids: set[str] = set()
@@ -715,7 +1012,7 @@ class PartitionedAgenticRAG:
         min_score = float(self.defaults.get("min_relevance_score", 0.25))
         if merged and merged[0].score < min_score and (vector_enabled or merged[0].score > 0.0):
             expanded = f"{query} huong dan ap dung yeu cau tai lieu bieu mau"
-            exp_emb = self.router.embed_texts([expanded])[0] if vector_enabled else None
+            exp_emb = self._embed_query_cached(expanded) if vector_enabled else None
             for bkt in target_buckets:
                 for h in self.search_bucket(
                     bkt,

@@ -18,6 +18,7 @@ from datetime import datetime
 import json
 import logging
 from pathlib import Path
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -247,6 +248,8 @@ def run_system_coherence_review(
     vault: PythonToolVault | None = None,
 ) -> CoherenceReport:
     """Chạy kiểm toán đồng nhất 4 chiều (100% read-only trên RAG & `skills/*.md`)."""
+    t0 = time.perf_counter()
+    llm_usage_delta: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     adapter = db or DualDatabaseAdapter()
     rag = PartitionedAgenticRAG(db=adapter)
     py_vault = vault or PythonToolVault(adapter=adapter)
@@ -732,9 +735,11 @@ def run_system_coherence_review(
                     f"Các phát hiện chính:\n{top_f}\n\n"
                     "Hãy viết đúng 3 gạch đầu dòng hành động ưu tiên cao nhất (ngắn gọn, cụ thể, chuẩn tiếng Việt TCVN 6909:2001)."
                 )
+                u_before_syn = llm.usage_snapshot()
                 synthesis_vi = normalize_tcvn6909(
                     llm.generate_text(prompt, system_instruction=sk17_prompt, tier="gemini_flash", temperature=0.2, max_tokens=450)
                 )
+                llm_usage_delta = llm.usage_delta(u_before_syn)
             except Exception as exc:
                 logger.warning("SK-17 LLM synthesis lỗi (trả về báo cáo deterministic đầy đủ): %s", exc)
 
@@ -766,6 +771,8 @@ def run_system_coherence_review(
                 "findings_count": len(findings),
                 "high_findings": sum(1 for x in findings if x.severity == "high"),
                 "staged_patches_count": len(staged_patches),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                **llm_usage_delta,
             },
             trace_dir=trace_dir,
         )
