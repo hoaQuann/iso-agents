@@ -1210,8 +1210,64 @@ class GeminiRouter:
             logger.warning("Phiên âm Gemini Audio thất bại: %s", exc)
         return ""
 
-    def embed_texts(self, texts: list[str], dimensions: int = 256) -> list[list[float]]:
-        """Tạo vector embedding bằng Ollama Local (`bge-m3`), Gemini Embedding API, hoặc fallback hash tất định."""
+    def _embed_local_batch_recursive(
+        self,
+        client: Any,
+        endpoint: str,
+        model_name: str,
+        batch: list[str],
+        *,
+        is_llama_cpp: bool,
+        keep_alive: str,
+    ) -> list[list[float]]:
+        """Gọi local embedding cho 1 sub-batch; nếu timeout/lỗi và `len(batch) > 1` tự chia đôi (`16->8->4->2->1`)."""
+        payload: dict[str, Any] = {"model": model_name, "input": batch}
+        if not is_llama_cpp:
+            payload["keep_alive"] = keep_alive
+        try:
+            resp = client.post(endpoint, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            if is_llama_cpp:
+                rows = data.get("data") or []
+                if isinstance(rows, list) and len(rows) == len(batch):
+                    return [[float(x) for x in r["embedding"]] for r in rows]
+                raise ValueError(f"llama_cpp embed trả {len(rows)}/{len(batch)} vector")
+            embeddings = data.get("embeddings")
+            if isinstance(embeddings, list) and len(embeddings) == len(batch):
+                return [[float(x) for x in vec] for vec in embeddings]
+            raise ValueError(f"Ollama embed trả {len(embeddings or [])}/{len(batch)} vector")
+        except Exception as exc:
+            if len(batch) > 1:
+                mid = max(1, len(batch) // 2)
+                logger.warning(
+                    "Local embedding sub-batch %d chunks lỗi (%s) — tự chia đôi (%d + %d).",
+                    len(batch),
+                    exc,
+                    mid,
+                    len(batch) - mid,
+                )
+                left = self._embed_local_batch_recursive(
+                    client, endpoint, model_name, batch[:mid], is_llama_cpp=is_llama_cpp, keep_alive=keep_alive
+                )
+                right = self._embed_local_batch_recursive(
+                    client, endpoint, model_name, batch[mid:], is_llama_cpp=is_llama_cpp, keep_alive=keep_alive
+                )
+                return left + right
+            raise
+
+    def embed_texts(
+        self,
+        texts: list[str],
+        dimensions: int = 256,
+        *,
+        batch_size: int | None = None,
+    ) -> list[list[float]]:
+        """Tạo vector embedding bằng Ollama Local (`bge-m3`), llama.cpp, Gemini Embedding API, hoặc fallback hash.
+
+        Tự động chia sub-batch (`16` cho local GPU/RAM kèm tự chia đôi `16->8->4->2->1` khi timeout;
+        `64` cho Gemini Cloud API) để tránh timeout trên tài liệu dài (`> 200` chunks).
+        """
         if not texts:
             return []
 
@@ -1220,50 +1276,52 @@ class GeminiRouter:
             return [self._deterministic_hash_embedding(t, dim=dimensions) for t in texts]
 
         if self.is_ollama:
+            bsize = max(1, int(batch_size or 16))
             try:
                 model_name = self.resolve_model_name("gemini_embedding")
                 if self.is_llama_cpp:
-                    base_url = self.settings.llama_cpp_base_url.rstrip("/")
-                    with httpx.Client(timeout=120.0) as client:
-                        resp = client.post(
-                            f"{base_url}/v1/embeddings",
-                            json={"model": model_name, "input": texts},
-                        )
-                        resp.raise_for_status()
-                        rows = resp.json().get("data") or []
-                        if len(rows) == len(texts):
-                            self.last_embedding_model_used = f"llama_cpp:{model_name}"
-                            return [[float(x) for x in r["embedding"]] for r in rows]
+                    endpoint = f"{self.settings.llama_cpp_base_url.rstrip('/')}/v1/embeddings"
+                    tag = f"llama_cpp:{model_name}"
                 else:
-                    base_url = self.settings.ollama_base_url.rstrip("/")
-                    with httpx.Client(timeout=120.0) as client:
-                        resp = client.post(
-                            f"{base_url}/api/embed",
-                            json={
-                                "model": model_name,
-                                "input": texts,
-                                "keep_alive": self.settings.effective_keep_alive,
-                            },
+                    endpoint = f"{self.settings.ollama_base_url.rstrip('/')}/api/embed"
+                    tag = f"ollama:{model_name}"
+                all_vecs: list[list[float]] = []
+                with httpx.Client(timeout=120.0) as client:
+                    for start in range(0, len(texts), bsize):
+                        sub = texts[start : start + bsize]
+                        all_vecs.extend(
+                            self._embed_local_batch_recursive(
+                                client,
+                                endpoint,
+                                model_name,
+                                sub,
+                                is_llama_cpp=self.is_llama_cpp,
+                                keep_alive=self.settings.effective_keep_alive,
+                            )
                         )
-                        resp.raise_for_status()
-                        data = resp.json()
-                        embeddings = data.get("embeddings")
-                        if isinstance(embeddings, list) and len(embeddings) == len(texts):
-                            self.last_embedding_model_used = f"ollama:{model_name}"
-                            return [[float(x) for x in vec] for vec in embeddings]
+                if len(all_vecs) == len(texts):
+                    self.last_embedding_model_used = tag
+                    return all_vecs
             except Exception as exc:
                 logger.warning("Local embedding thất bại (%s) — dùng hash_fallback_%d.", exc, dimensions)
             self.last_embedding_model_used = f"hash_fallback_{dimensions}"
             return [self._deterministic_hash_embedding(t, dim=dimensions) for t in texts]
 
+        gbsize = max(1, min(100, int(batch_size or 64)))
         try:
             client = self._get_client()
             model_name = self.resolve_model_name("gemini_embedding")
-            result = client.models.embed_content(model=model_name, contents=texts)
-            embeddings = getattr(result, "embeddings", None)
-            if embeddings:
+            all_vecs = []
+            for start in range(0, len(texts), gbsize):
+                sub = texts[start : start + gbsize]
+                result = client.models.embed_content(model=model_name, contents=sub)
+                embeddings = getattr(result, "embeddings", None)
+                if not embeddings or len(embeddings) != len(sub):
+                    raise ValueError(f"Gemini embed trả {len(embeddings or [])}/{len(sub)} vector")
+                all_vecs.extend(list(e.values) for e in embeddings)
+            if len(all_vecs) == len(texts):
                 self.last_embedding_model_used = f"gemini:{model_name}"
-                return [list(e.values) for e in embeddings]
+                return all_vecs
         except Exception as exc:
             logger.warning("Gemini embedding thất bại (%s) — dùng hash_fallback_%d.", exc, dimensions)
         self.last_embedding_model_used = f"hash_fallback_{dimensions}"

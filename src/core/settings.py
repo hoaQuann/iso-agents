@@ -43,9 +43,9 @@ class PlatformSettings(BaseSettings):
     # Gemini API (ID chính thức không có `.0`: `gemini-4-hydrogen`; tự chuẩn hóa nếu nhập `gemini-4.0-*`)
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_model_pro: str = Field(default="gemini-2.5-pro", alias="GEMINI_MODEL_PRO")
-    gemini_model_flash: str = Field(default="gemini-4-hydrogen", alias="GEMINI_MODEL_FLASH")
+    gemini_model_flash: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL_FLASH")
     gemini_fallback_models: str = Field(
-        default="gemini-4-hydrogen,gemini-2.5-flash",
+        default="gemini-2.5-flash,gemini-4-hydrogen",
         alias="GEMINI_FALLBACK_MODELS",
     )
     gemini_model_embedding: str = Field(default="gemini-embedding-001", alias="GEMINI_MODEL_EMBEDDING")

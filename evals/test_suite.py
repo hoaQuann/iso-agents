@@ -3741,6 +3741,140 @@ def test_stage2_web_staging_bridge_allowlist_ssrf_sk18_and_api(
     get_settings.cache_clear()
 
 
+def test_pha0_adaptive_embed_subbatch_and_non_destructive_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng Pha 0:
+    - `models.yaml` & `Settings` mặc định `gemini-2.5-flash` trước `gemini-4-hydrogen`.
+    - `embed_texts()` chia sub-batch (`batch_size`) và tự chia đôi (`4->2->1`) khi timeout để giữ vector thật.
+    - `ingest_text_to_bucket()` KHÔNG ghi đè vector ngữ nghĩa (`ollama:bge-m3`) bằng `hash_fallback_*` khi không dry-run.
+    - `sync_drive_folder_to_rag()` KHÔNG chốt `drive_sync_registry` khi embedding rơi về `hash_fallback_*`.
+    """
+    import httpx
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.core.settings import PlatformSettings, get_settings, load_yaml_config
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import ingest_text_to_bucket, init_rag_schema, sync_drive_folder_to_rag
+
+    # 1) Mặc định model ổn định `gemini-2.5-flash` trước `gemini-4-hydrogen`
+    m_cfg = load_yaml_config("models.yaml")
+    assert m_cfg["tiers"]["gemini_flash"]["default_model"] == "gemini-2.5-flash"
+    assert m_cfg["tiers"]["gemini_flash"]["fallback_models"][0] == "gemini-2.5-flash"
+    assert m_cfg["tiers"]["gemini_vision"]["default_model"] == "gemini-2.5-flash"
+    assert PlatformSettings.model_fields["gemini_model_flash"].default == "gemini-2.5-flash"
+    assert str(PlatformSettings.model_fields["gemini_fallback_models"].default).startswith("gemini-2.5-flash")
+
+    # 2) Adaptive sub-batching (`4 -> 2`) khi Ollama timeout ở batch > 2
+    seen_sizes: list[int] = []
+
+    class _FakeResp:
+        def __init__(self, n: int) -> None:
+            self._n = n
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict:
+            return {"embeddings": [[0.25, 0.5, 0.75, 1.0] for _ in range(self._n)]}
+
+    class _FakeSubdivOllamaClient:
+        def __init__(self, *a, **kw) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a) -> None:
+            return None
+
+        def post(self, url: str, json: dict):
+            batch = json["input"]
+            seen_sizes.append(len(batch))
+            if len(batch) > 2:
+                raise httpx.ReadTimeout("simulated timeout on large batch")
+            return _FakeResp(len(batch))
+
+    monkeypatch.setattr(httpx, "Client", _FakeSubdivOllamaClient)
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("LOCAL_BACKEND", "ollama")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    reset_gemini_router()
+    try:
+        r_ok = GeminiRouter()
+        vecs = r_ok.embed_texts([f"Đoạn tiêu chuẩn ISO {i}" for i in range(6)], batch_size=4)
+        assert len(vecs) == 6
+        assert r_ok.last_embedding_model_used == "ollama:bge-m3"
+        # Batch 1: 4 -> timeout -> 2 + 2; Batch 2: 2 -> OK
+        assert seen_sizes == [4, 2, 2, 2]
+
+        # 3) Non-destructive guard: nạp chunk vector thật trước, sau đó giả lập Ollama chết -> KHÔNG ghi đè!
+        db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "pha0_guard.db")
+        init_rag_schema(db)
+        good_text = (
+            "## Điều 4.1 Hiểu tổ chức và bối cảnh\n"
+            + ("Tổ chức phải xác định các vấn đề bên ngoài và nội bộ liên quan đến mục đích ISO 9001:2026. " * 4)
+        )
+        added_1 = ingest_text_to_bucket(
+            raw_text=good_text,
+            source_name="TC_ISO_DEMO.md",
+            bucket_id="kb_iso_standards",
+            db=db,
+            router=r_ok,
+        )
+        assert added_1 >= 1
+        assert db.fetchone("SELECT embedding_model FROM rag_chunks WHERE source_file = 'TC_ISO_DEMO.md'")[0] == "ollama:bge-m3"
+
+        class _DeadOllamaClient:
+            def __init__(self, *a, **kw) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a) -> None:
+                return None
+
+            def post(self, url: str, json: dict):
+                raise httpx.ConnectError("simulated ollama offline")
+
+        monkeypatch.setattr(httpx, "Client", _DeadOllamaClient)
+        added_degraded = ingest_text_to_bucket(
+            raw_text=good_text + "\nBổ sung nhỏ.",
+            source_name="TC_ISO_DEMO.md",
+            bucket_id="kb_iso_standards",
+            db=db,
+            router=r_ok,
+        )
+        assert added_degraded == 0
+        assert r_ok.last_embedding_model_used == "hash_fallback_256"
+        row_after = db.fetchone(
+            "SELECT COUNT(*), embedding_model FROM rag_chunks WHERE source_file = 'TC_ISO_DEMO.md' GROUP BY embedding_model"
+        )
+        assert row_after == (added_1, "ollama:bge-m3")
+
+        # 4) `sync_drive_folder_to_rag` KHÔNG chốt `drive_sync_registry` khi embedding bị hạ cấp hash_fallback!
+        mirror = tmp_path / "mirror_p0" / "02_TIEU_CHUAN_VA_PHUONG_PHAP_AP_DUNG"
+        mirror.mkdir(parents=True, exist_ok=True)
+        (mirror / "TC_NEW_STD.md").write_text(good_text, encoding="utf-8")
+        monkeypatch.setenv("GDRIVE_AUTH_MODE", "local")
+        monkeypatch.setenv("GDRIVE_LOCAL_MIRROR_DIR", str(tmp_path / "mirror_p0"))
+        get_settings.cache_clear()
+        db_sync = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "pha0_sync.db")
+        sres = sync_drive_folder_to_rag(db=db_sync, router=r_ok)
+        assert sres["synced_count"] == 1
+        assert sres["synced_files"][0]["embedding_degraded"] is True
+        assert "hash_fallback_256" in sres["synced_files"][0]["embedding_warning"]
+        assert int((db_sync.fetchone("SELECT COUNT(*) FROM drive_sync_registry") or (0,))[0]) == 0
+    finally:
+        monkeypatch.setenv("GDRIVE_LOCAL_MIRROR_DIR", "sample_drive_templates")
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        monkeypatch.setenv("LLM_PROVIDER", "gemini")
+        get_settings.cache_clear()
+        reset_gemini_router()
+
+
+
 
 
 

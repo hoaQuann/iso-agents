@@ -264,27 +264,52 @@ def ingest_text_to_bucket(
 
     embeddings = llm_router.embed_texts(chunks)
     emb_model = str(getattr(llm_router, "last_embedding_model_used", "") or "")
-    # Xóa chunk cũ cùng (bucket, source_file) nếu cập nhật lại tài liệu trùng tên (đồng bộ cả FTS5)
-    if not adapter.is_postgres:
-        try:
-            adapter.execute(
-                "DELETE FROM rag_chunks_fts WHERE bucket = ? AND source_file = ?",
-                (bucket_id, source_name),
+
+    # Guard chống hạ cấp im lặng: khi không dry-run mà embedding rơi về `hash_fallback_*`,
+    # KHÔNG ghi đè các chunk hiện có đang dùng vector ngữ nghĩa thật (`ollama:*` / `gemini:*` / `llama_cpp:*`).
+    if (not getattr(llm_router, "is_dry_run", False)) and emb_model.startswith("hash_fallback"):
+        prev_sem_row = adapter.fetchone(
+            """
+            SELECT COUNT(*) FROM rag_chunks
+            WHERE bucket = ? AND source_file = ?
+              AND COALESCE(embedding_model, '') <> ''
+              AND embedding_model NOT LIKE 'hash_fallback%'
+            """,
+            (bucket_id, source_name),
+        )
+        prev_sem_cnt = int((prev_sem_row or (0,))[0] or 0)
+        if prev_sem_cnt > 0:
+            logger.warning(
+                "Bỏ qua ghi đè '%s' (%s): embedding mới bị hạ cấp về '%s' — giữ nguyên %d chunks vector ngữ nghĩa cũ.",
+                source_name,
+                bucket_id,
+                emb_model,
+                prev_sem_cnt,
             )
-        except Exception:
-            pass
-    adapter.execute("DELETE FROM rag_chunks WHERE bucket = ? AND source_file = ?", (bucket_id, source_name))
+            return 0
 
     base_meta: dict[str, Any] = {
         "bucket": bucket_id,
         "source_file": source_name,
         **(extra_metadata or {}),
     }
-    for idx, (chunk_text, emb) in enumerate(zip(chunks, embeddings)):
-        cid = hashlib.sha1(f"{bucket_id}:{source_name}:{idx}:{chunk_text[:80]}".encode("utf-8")).hexdigest()[:20]
-        emb_dim = len(emb)
-        meta = {**base_meta, "chunk_index": idx, "embedding_model": emb_model, "embedding_dim": emb_dim}
-        adapter.execute(
+    # Xóa cũ & ghi mới trong CÙNG 1 transaction nguyên tử (tránh mất dữ liệu giữa chừng & giảm overhead SQLite/PG)
+    with adapter.connect() as conn:
+        cur = conn.cursor()
+        if not adapter.is_postgres:
+            try:
+                cur.execute(
+                    "DELETE FROM rag_chunks_fts WHERE bucket = ? AND source_file = ?",
+                    (bucket_id, source_name),
+                )
+            except Exception as exc:
+                logger.debug("Không xóa được rag_chunks_fts cũ cho '%s': %s", source_name, exc)
+        cur.execute(
+            adapter._adapt_sql("DELETE FROM rag_chunks WHERE bucket = ? AND source_file = ?"),
+            (bucket_id, source_name),
+        )
+
+        upsert_sql = adapter._adapt_sql(
             """
             INSERT INTO rag_chunks
             (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json, embedding_model, embedding_dim)
@@ -295,28 +320,35 @@ def ingest_text_to_bucket(
                 embedding_json = excluded.embedding_json,
                 embedding_model = excluded.embedding_model,
                 embedding_dim = excluded.embedding_dim
-            """,
-            (
-                cid,
-                bucket_id,
-                source_name,
-                idx,
-                chunk_text,
-                json.dumps(meta, ensure_ascii=False),
-                json.dumps(emb),
-                emb_model,
-                emb_dim,
-            ),
+            """
         )
-        if not adapter.is_postgres:
-            try:
-                adapter.execute("DELETE FROM rag_chunks_fts WHERE chunk_id = ?", (cid,))
-                adapter.execute(
-                    "INSERT INTO rag_chunks_fts (chunk_id, bucket, source_file, content) VALUES (?, ?, ?, ?)",
-                    (cid, bucket_id, source_name, chunk_text),
-                )
-            except Exception:
-                pass
+        for idx, (chunk_text, emb) in enumerate(zip(chunks, embeddings)):
+            cid = hashlib.sha1(f"{bucket_id}:{source_name}:{idx}:{chunk_text[:80]}".encode("utf-8")).hexdigest()[:20]
+            emb_dim = len(emb)
+            meta = {**base_meta, "chunk_index": idx, "embedding_model": emb_model, "embedding_dim": emb_dim}
+            cur.execute(
+                upsert_sql,
+                (
+                    cid,
+                    bucket_id,
+                    source_name,
+                    idx,
+                    chunk_text,
+                    json.dumps(meta, ensure_ascii=False),
+                    json.dumps(emb),
+                    emb_model,
+                    emb_dim,
+                ),
+            )
+            if not adapter.is_postgres:
+                try:
+                    cur.execute("DELETE FROM rag_chunks_fts WHERE chunk_id = ?", (cid,))
+                    cur.execute(
+                        "INSERT INTO rag_chunks_fts (chunk_id, bucket, source_file, content) VALUES (?, ?, ?, ?)",
+                        (cid, bucket_id, source_name, chunk_text),
+                    )
+                except Exception as exc:
+                    logger.debug("Không cập nhật được rag_chunks_fts cho chunk '%s': %s", cid, exc)
     return len(chunks)
 
 
@@ -512,7 +544,10 @@ def sync_drive_folder_to_rag(
                 router=llm_router,
             )
 
+            used_emb_model = str(getattr(llm_router, "last_embedding_model_used", "") or "")
+            embedding_degraded = (not getattr(llm_router, "is_dry_run", False)) and used_emb_model.startswith("hash_fallback")
             ocr_warning = ""
+            embedding_warning = ""
             if conv_res.get("used_gemini_ocr") and not ocr_is_complete:
                 # KHÔNG chốt `drive_sync_registry` khi OCR thiếu trang để lần đồng bộ kế tiếp tự động thử lại!
                 ocr_warning = (
@@ -520,6 +555,13 @@ def sync_drive_folder_to_rag(
                     "để lần đồng bộ tiếp theo tự động chạy bù."
                 )
                 logger.warning("Drive sync '%s': %s", rel_path, ocr_warning)
+            elif embedding_degraded:
+                # KHÔNG chốt `drive_sync_registry` khi embedding bị hạ cấp về `hash_fallback_*` (vd: Ollama timeout/tắt)!
+                embedding_warning = (
+                    f"Embedding rơi về `{used_emb_model}` — chưa khóa `drive_sync_registry` "
+                    "để lần đồng bộ tiếp theo tự động tạo lại vector ngữ nghĩa."
+                )
+                logger.warning("Drive sync '%s': %s", rel_path, embedding_warning)
             else:
                 now = datetime.now().isoformat(timespec="seconds")
                 adapter.execute(
@@ -544,6 +586,9 @@ def sync_drive_folder_to_rag(
                     "asset_role": asset_role,
                     "bucket": target_bucket,
                     "chunks_added": added,
+                    "embedding_model": used_emb_model,
+                    "embedding_degraded": embedding_degraded,
+                    "embedding_warning": embedding_warning,
                     "modality_tag": conv_res.get("modality_tag", ""),
                     "routed_llm_provider": conv_res.get("routed_llm_provider", ""),
                     "auto_switched_provider": bool(conv_res.get("auto_switched_provider", False)),

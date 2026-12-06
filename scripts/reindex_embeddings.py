@@ -123,7 +123,7 @@ def main() -> int:
     default_models_dir = r"D:\OllamaModels" if Path(r"D:\OllamaModels").exists() else os.environ.get("OLLAMA_MODELS", "")
     parser = argparse.ArgumentParser(description="Đồng nhất vector embedding & kiểm tra/dọn nhiễu kho `rag_chunks`.")
     parser.add_argument("--provider", choices=("ollama", "gemini"), default="ollama", help="Provider tạo vector chuẩn (mặc định: ollama / bge-m3).")
-    parser.add_argument("--batch-size", type=int, default=24, help="Số chunk mỗi batch embedding (mặc định: 24).")
+    parser.add_argument("--batch-size", type=int, default=16, help="Số chunk mỗi batch embedding (mặc định: 16, tối ưu cho GPU 4 GB).")
     parser.add_argument("--only-mismatched", action="store_true", help="Chỉ re-index những chunk chưa khớp model/số chiều đích.")
     parser.add_argument("--auto-start-ollama", action="store_true", help="Tự khởi động `ollama serve` nếu chưa chạy (tự tắt khi xong trừ khi truyền --keep-ollama-running).")
     parser.add_argument("--keep-ollama-running", action="store_true", help="Giữ tiến trình Ollama vừa tự bật chạy tiếp sau khi xong.")
@@ -196,8 +196,15 @@ def main() -> int:
 
     if args.backup and not db.is_postgres and db.sqlite_path.exists():
         bak_path = db.sqlite_path.with_suffix(f".db.bak_{time.strftime('%Y%m%d_%H%M%S')}")
-        shutil.copy2(db.sqlite_path, bak_path)
-        print(f"[BACKUP] Đã sao lưu DB tại: {bak_path}")
+        # Dùng sqlite3.backup() an toàn khi DB đang chạy WAL với FastAPI nền
+        src_conn = sqlite3.connect(str(db.sqlite_path), timeout=15.0)
+        dst_conn = sqlite3.connect(str(bak_path))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+        print(f"[BACKUP] Đã sao lưu DB (WAL-safe sqlite3.backup) tại: {bak_path}", flush=True)
 
     def _delete_chunk_ids(cids: list[str], label: str) -> int:
         if not cids:
