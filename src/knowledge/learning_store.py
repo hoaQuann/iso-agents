@@ -66,6 +66,64 @@ class LearningGovernanceStore:
                 ON learning_audit_reports(created_at)
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS skill_metrics_snapshots (
+                    snapshot_id TEXT PRIMARY KEY,
+                    skill_id TEXT NOT NULL,
+                    skill_version TEXT NOT NULL DEFAULT '1.0.0',
+                    window_label TEXT NOT NULL DEFAULT 'recent_200',
+                    first_pass_qa_rate REAL NOT NULL DEFAULT 1.0,
+                    qa_samples INTEGER NOT NULL DEFAULT 0,
+                    avg_retry_count REAL NOT NULL DEFAULT 0.0,
+                    edit_delta_count INTEGER NOT NULL DEFAULT 0,
+                    edit_delta_severity REAL NOT NULL DEFAULT 0.0,
+                    avg_latency_ms REAL NOT NULL DEFAULT 0.0,
+                    avg_total_tokens REAL NOT NULL DEFAULT 0.0,
+                    patch_approved_count INTEGER NOT NULL DEFAULT 0,
+                    patch_rejected_count INTEGER NOT NULL DEFAULT 0,
+                    patch_pending_count INTEGER NOT NULL DEFAULT 0,
+                    patch_acceptance_rate REAL NOT NULL DEFAULT 0.0,
+                    line_count INTEGER NOT NULL DEFAULT 0,
+                    patch_blocks_count INTEGER NOT NULL DEFAULT 0,
+                    needs_compaction INTEGER NOT NULL DEFAULT 0,
+                    health_grade TEXT NOT NULL DEFAULT 'insufficient_data',
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sms_skill_created
+                ON skill_metrics_snapshots(skill_id, created_at DESC)
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS skill_failure_clusters (
+                    cluster_id TEXT PRIMARY KEY,
+                    target_skill_id TEXT NOT NULL,
+                    root_cause_category TEXT NOT NULL DEFAULT 'edge_case_sop',
+                    proposed_section TEXT NOT NULL DEFAULT 'SOP',
+                    normalized_signature TEXT NOT NULL,
+                    sample_error TEXT NOT NULL DEFAULT '',
+                    occurrence_count INTEGER NOT NULL DEFAULT 1,
+                    distinct_tasks_json TEXT NOT NULL DEFAULT '[]',
+                    distinct_docs_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL DEFAULT 'collecting',
+                    staged_candidate_id TEXT NOT NULL DEFAULT '',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sfc_skill_status
+                ON skill_failure_clusters(target_skill_id, status, last_seen_at DESC)
+                """
+            )
 
     # ------------------------------------------------------------------
     # 1. Template Field-Mapping Cache (`template_slot_maps`)
@@ -276,6 +334,283 @@ class LearningGovernanceStore:
             return json.loads(row[0] or "{}")
         except Exception:
             return None
+
+    # ------------------------------------------------------------------
+    # 3. Skill Effectiveness Scorecard Snapshots (`skill_metrics_snapshots`)
+    # ------------------------------------------------------------------
+
+    def save_skill_metrics_snapshot(
+        self,
+        card: dict[str, Any],
+        *,
+        window_label: str = "recent_200",
+        created_at: str | None = None,
+    ) -> str:
+        sid = str(card.get("skill_id") or "UNKNOWN")[:16]
+        snap_id = f"SMS-{sid}-{uuid4().hex[:8].upper()}"
+        ts_iso = created_at or str(card.get("created_at") or datetime.now().isoformat(timespec="seconds"))
+        self.db.execute(
+            """
+            INSERT INTO skill_metrics_snapshots
+            (snapshot_id, skill_id, skill_version, window_label, first_pass_qa_rate, qa_samples,
+             avg_retry_count, edit_delta_count, edit_delta_severity, avg_latency_ms, avg_total_tokens,
+             patch_approved_count, patch_rejected_count, patch_pending_count, patch_acceptance_rate,
+             line_count, patch_blocks_count, needs_compaction, health_grade, details_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                snap_id,
+                sid,
+                str(card.get("skill_version") or "1.0.0")[:24],
+                str(window_label)[:32],
+                float(card.get("first_pass_qa_rate", 1.0) or 0.0),
+                int(card.get("qa_samples", 0) or 0),
+                float(card.get("avg_retry_count", 0.0) or 0.0),
+                int(card.get("edit_delta_count", 0) or 0),
+                float(card.get("edit_delta_severity", 0.0) or 0.0),
+                float(card.get("avg_latency_ms", 0.0) or 0.0),
+                float(card.get("avg_total_tokens", 0.0) or 0.0),
+                int(card.get("patch_approved_count", 0) or 0),
+                int(card.get("patch_rejected_count", 0) or 0),
+                int(card.get("patch_pending_count", 0) or 0),
+                float(card.get("patch_acceptance_rate", 0.0) or 0.0),
+                int(card.get("line_count", 0) or 0),
+                int(card.get("patch_blocks_count", 0) or 0),
+                1 if card.get("needs_compaction") else 0,
+                str(card.get("health_grade") or "insufficient_data")[:32],
+                json.dumps(card, ensure_ascii=False),
+                ts_iso,
+            ),
+        )
+        return snap_id
+
+    def list_skill_metrics_snapshots(
+        self,
+        *,
+        skill_id: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        cap = max(1, min(200, int(limit or 50)))
+        if skill_id.strip():
+            rows = self.db.fetchall(
+                """
+                SELECT snapshot_id, skill_id, skill_version, window_label, first_pass_qa_rate, qa_samples,
+                       avg_retry_count, edit_delta_count, edit_delta_severity, avg_latency_ms, avg_total_tokens,
+                       patch_approved_count, patch_rejected_count, patch_pending_count, patch_acceptance_rate,
+                       line_count, patch_blocks_count, needs_compaction, health_grade, created_at
+                FROM skill_metrics_snapshots
+                WHERE skill_id = ?
+                ORDER BY created_at DESC, snapshot_id DESC
+                LIMIT ?
+                """,
+                (skill_id.strip().upper(), cap),
+            )
+        else:
+            rows = self.db.fetchall(
+                """
+                SELECT snapshot_id, skill_id, skill_version, window_label, first_pass_qa_rate, qa_samples,
+                       avg_retry_count, edit_delta_count, edit_delta_severity, avg_latency_ms, avg_total_tokens,
+                       patch_approved_count, patch_rejected_count, patch_pending_count, patch_acceptance_rate,
+                       line_count, patch_blocks_count, needs_compaction, health_grade, created_at
+                FROM skill_metrics_snapshots
+                ORDER BY created_at DESC, snapshot_id DESC
+                LIMIT ?
+                """,
+                (cap,),
+            )
+        return [
+            {
+                "snapshot_id": r[0],
+                "skill_id": r[1],
+                "skill_version": r[2],
+                "window_label": r[3],
+                "first_pass_qa_rate": float(r[4] or 0.0),
+                "qa_samples": int(r[5] or 0),
+                "avg_retry_count": float(r[6] or 0.0),
+                "edit_delta_count": int(r[7] or 0),
+                "edit_delta_severity": float(r[8] or 0.0),
+                "avg_latency_ms": float(r[9] or 0.0),
+                "avg_total_tokens": float(r[10] or 0.0),
+                "patch_approved_count": int(r[11] or 0),
+                "patch_rejected_count": int(r[12] or 0),
+                "patch_pending_count": int(r[13] or 0),
+                "patch_acceptance_rate": float(r[14] or 0.0),
+                "line_count": int(r[15] or 0),
+                "patch_blocks_count": int(r[16] or 0),
+                "needs_compaction": bool(r[17]),
+                "health_grade": r[18],
+                "created_at": r[19],
+            }
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # 4. QA Failure Clusters (`skill_failure_clusters` — SK-15 v2)
+    # ------------------------------------------------------------------
+
+    def create_failure_cluster(
+        self,
+        *,
+        cluster_id: str,
+        target_skill_id: str,
+        root_cause_category: str,
+        proposed_section: str,
+        normalized_signature: str,
+        sample_error: str,
+        occurrence_count: int,
+        distinct_tasks: list[str],
+        distinct_docs: list[str],
+        status: str = "collecting",
+        staged_candidate_id: str = "",
+        now_iso: str | None = None,
+    ) -> str:
+        ts = now_iso or datetime.now().isoformat(timespec="seconds")
+        self.db.execute(
+            """
+            INSERT INTO skill_failure_clusters
+            (cluster_id, target_skill_id, root_cause_category, proposed_section, normalized_signature,
+             sample_error, occurrence_count, distinct_tasks_json, distinct_docs_json,
+             status, staged_candidate_id, first_seen_at, last_seen_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cluster_id,
+                target_skill_id.strip().upper(),
+                root_cause_category[:64],
+                proposed_section[:64],
+                normalized_signature[:260],
+                sample_error[:400],
+                int(occurrence_count),
+                json.dumps(list(distinct_tasks), ensure_ascii=False),
+                json.dumps(list(distinct_docs), ensure_ascii=False),
+                status[:32],
+                staged_candidate_id[:64],
+                ts,
+                ts,
+            ),
+        )
+        return cluster_id
+
+    def update_failure_cluster(
+        self,
+        *,
+        cluster_id: str,
+        occurrence_count: int,
+        distinct_tasks: list[str],
+        distinct_docs: list[str],
+        sample_error: str,
+        status: str,
+        staged_candidate_id: str | None = None,
+        last_seen_at: str | None = None,
+    ) -> None:
+        ts = last_seen_at or datetime.now().isoformat(timespec="seconds")
+        if staged_candidate_id is not None:
+            self.db.execute(
+                """
+                UPDATE skill_failure_clusters
+                SET occurrence_count = ?, distinct_tasks_json = ?, distinct_docs_json = ?,
+                    sample_error = ?, status = ?, staged_candidate_id = ?, last_seen_at = ?
+                WHERE cluster_id = ?
+                """,
+                (
+                    int(occurrence_count),
+                    json.dumps(list(distinct_tasks), ensure_ascii=False),
+                    json.dumps(list(distinct_docs), ensure_ascii=False),
+                    sample_error[:400],
+                    status[:32],
+                    staged_candidate_id[:64],
+                    ts,
+                    cluster_id,
+                ),
+            )
+        else:
+            self.db.execute(
+                """
+                UPDATE skill_failure_clusters
+                SET occurrence_count = ?, distinct_tasks_json = ?, distinct_docs_json = ?,
+                    sample_error = ?, status = ?, last_seen_at = ?
+                WHERE cluster_id = ?
+                """,
+                (
+                    int(occurrence_count),
+                    json.dumps(list(distinct_tasks), ensure_ascii=False),
+                    json.dumps(list(distinct_docs), ensure_ascii=False),
+                    sample_error[:400],
+                    status[:32],
+                    ts,
+                    cluster_id,
+                ),
+            )
+
+    def mark_cluster_staged(self, cluster_id: str, candidate_id: str) -> None:
+        self.db.execute(
+            """
+            UPDATE skill_failure_clusters
+            SET status = 'promoted_to_staging', staged_candidate_id = ?, last_seen_at = ?
+            WHERE cluster_id = ?
+            """,
+            (candidate_id[:64], datetime.now().isoformat(timespec="seconds"), cluster_id),
+        )
+
+    def list_failure_clusters(
+        self,
+        *,
+        target_skill_id: str = "",
+        status: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        cap = max(1, min(300, int(limit or 100)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if target_skill_id.strip():
+            clauses.append("target_skill_id = ?")
+            params.append(target_skill_id.strip().upper())
+        if status.strip():
+            clauses.append("status = ?")
+            params.append(status.strip())
+        where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(cap)
+        rows = self.db.fetchall(
+            f"""
+            SELECT cluster_id, target_skill_id, root_cause_category, proposed_section,
+                   normalized_signature, sample_error, occurrence_count,
+                   distinct_tasks_json, distinct_docs_json, status, staged_candidate_id,
+                   first_seen_at, last_seen_at
+            FROM skill_failure_clusters
+            {where_sql}
+            ORDER BY last_seen_at DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                tasks = json.loads(str(r[7] or "[]"))
+            except Exception:
+                tasks = []
+            try:
+                docs = json.loads(str(r[8] or "[]"))
+            except Exception:
+                docs = []
+            out.append(
+                {
+                    "cluster_id": r[0],
+                    "target_skill_id": r[1],
+                    "root_cause_category": r[2],
+                    "proposed_section": r[3],
+                    "normalized_signature": r[4],
+                    "sample_error": r[5],
+                    "occurrence_count": int(r[6] or 1),
+                    "distinct_tasks": list(tasks) if isinstance(tasks, list) else [],
+                    "distinct_docs": list(docs) if isinstance(docs, list) else [],
+                    "status": r[9],
+                    "staged_candidate_id": r[10] or "",
+                    "first_seen_at": r[11] or "",
+                    "last_seen_at": r[12] or "",
+                }
+            )
+        return out
 
 
 _DEFAULT_LEARNING_STORE: LearningGovernanceStore | None = None

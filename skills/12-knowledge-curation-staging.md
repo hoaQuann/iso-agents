@@ -1,6 +1,7 @@
 ---
 skill_id: SK-12
 name: knowledge-curation-staging
+version: "1.0.0"
 owner_agent: chat_memory_agent
 model_tier: gemini_flash
 allowed_tools:

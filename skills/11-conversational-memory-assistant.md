@@ -1,6 +1,8 @@
 ---
 skill_id: SK-11
 name: conversational-memory-assistant
+version: "1.0.0"
+eval_suite_ref: "evals/skill_shadow_cases.yaml#SK-11"
 owner_agent: chat_memory_agent
 model_tier: gemini_flash
 allowed_tools:

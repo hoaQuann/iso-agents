@@ -1,6 +1,7 @@
 ---
 skill_id: SK-18
 name: learning-governor-gatekeeper
+version: "1.0.0"
 owner_agent: learning_governor_agent
 model_tier: gemini_flash
 allowed_tools:

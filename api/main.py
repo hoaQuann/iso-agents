@@ -962,6 +962,137 @@ def list_learned_template_slot_maps(limit: int = 100) -> dict[str, Any]:
     return {"count": len(items), "template_maps": items}
 
 
+class SkillShadowEvalRequest(BaseModel):
+    markdown_addition: str
+    proposed_section: str = "SOP"
+    trigger_error_summary: str = ""
+    emit_trace: bool = False
+
+
+class SkillCompactionRequest(BaseModel):
+    force: bool = False
+    stage_to_hitl: bool = True
+
+
+class SkillRollbackRequest(BaseModel):
+    backup_filename: str = ""
+    reason: str = ""
+
+
+@app.get("/api/v1/learning/skills/scorecard")
+def get_skills_effectiveness_scorecard(
+    skill_id: str = "",
+    include_history: bool = False,
+    trace_limit: int = 200,
+    history_limit: int = 30,
+) -> dict[str, Any]:
+    """Tính & trả Scorecard hiệu quả cho `SK-01..SK-19` (first-pass QA, retry, edit-delta, tokens, patch acceptance, compaction)."""
+    from src.agents.skill_evolution_engine import compute_skill_scorecards
+    from src.knowledge.learning_store import get_learning_store
+
+    res = compute_skill_scorecards(trace_limit=trace_limit, save_snapshot=False, emit_trace=False)
+    sid = skill_id.strip().upper()
+    if sid:
+        filtered = [c for c in res["skills"] if c["skill_id"].upper() == sid]
+        if not filtered:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy Skill '{sid}'.")
+        res["skills"] = filtered
+        res["total_skills"] = len(filtered)
+    if include_history:
+        res["snapshots_history"] = get_learning_store().list_skill_metrics_snapshots(
+            skill_id=sid,
+            limit=history_limit,
+        )
+    return res
+
+
+@app.post("/api/v1/learning/skills/scorecard/snapshot")
+def save_skills_scorecard_snapshot(trace_limit: int = 200) -> dict[str, Any]:
+    """Tính & lưu bền ảnh chụp Scorecard toàn bộ 19 Skills vào bảng `skill_metrics_snapshots`."""
+    from src.agents.skill_evolution_engine import compute_skill_scorecards
+
+    return compute_skill_scorecards(trace_limit=trace_limit, save_snapshot=True, emit_trace=True)
+
+
+@app.get("/api/v1/learning/skills/{skill_id}/history")
+def get_skill_version_history(skill_id: str, limit: int = 20) -> dict[str, Any]:
+    """Xem thống kê tệp Skill (version, dòng, số khối patch, SHA-256 frontmatter), backup `skills/_history/` & cụm lỗi đang gom."""
+    from src.core.skill_loader import inspect_skill_file_stats, list_skill_history
+    from src.knowledge.learning_store import get_learning_store
+
+    try:
+        stats = inspect_skill_file_stats(skill_id.strip().upper())
+        backups = list_skill_history(skill_id.strip().upper(), limit=limit)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    clusters = get_learning_store().list_failure_clusters(target_skill_id=skill_id.strip().upper(), limit=30)
+    return {
+        "ok": True,
+        "stats": stats,
+        "backups_count": len(backups),
+        "backups": backups,
+        "failure_clusters_count": len(clusters),
+        "failure_clusters": clusters,
+    }
+
+
+@app.post("/api/v1/learning/skills/{skill_id}/shadow-eval")
+def run_skill_shadow_ab_eval_endpoint(skill_id: str, req: SkillShadowEvalRequest) -> dict[str, Any]:
+    """Chạy Shadow A/B Replay (RAM, 0 ghi đĩa) chấm điểm `(before -> after)` cho 1 bản vá `skill_patch` ứng viên."""
+    from src.agents.skill_evolution_engine import run_shadow_ab_eval
+
+    try:
+        rep = run_shadow_ab_eval(
+            skill_id=skill_id.strip().upper(),
+            markdown_addition=req.markdown_addition,
+            proposed_section=req.proposed_section,
+            trigger_error_summary=req.trigger_error_summary,
+            emit_trace=req.emit_trace,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, **rep.model_dump(mode="json")}
+
+
+@app.post("/api/v1/learning/skills/{skill_id}/compact")
+def propose_skill_compaction_endpoint(skill_id: str, req: SkillCompactionRequest | None = None) -> dict[str, Any]:
+    """Kiểm toán phình/mâu thuẫn `skills/*.md` (`>= 4` patches hoặc `> 150` dòng) & đề xuất nén vào hàng chờ duyệt tay."""
+    from src.agents.skill_evolution_engine import audit_and_propose_skill_compaction
+
+    body = req or SkillCompactionRequest()
+    try:
+        rep = audit_and_propose_skill_compaction(
+            skill_id.strip().upper(),
+            force=body.force,
+            stage_to_hitl=body.stage_to_hitl,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, **rep.model_dump(mode="json")}
+
+
+@app.post("/api/v1/learning/skills/{skill_id}/rollback")
+def rollback_skill_endpoint(skill_id: str, req: SkillRollbackRequest | None = None) -> dict[str, Any]:
+    """Rollback 1 chạm tệp `skills/*.md` từ `skills/_history/*.md` (kiểm định `validate_skill_file()` + chống path traversal)."""
+    from src.core.skill_loader import rollback_skill_from_history
+
+    body = req or SkillRollbackRequest()
+    try:
+        return rollback_skill_from_history(
+            skill_id.strip().upper(),
+            backup_filename=body.backup_filename,
+            reason=body.reason,
+            rolled_back_by="api_human_hitl",
+            emit_trace=True,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/api/v1/learning/edit-delta")
 async def upload_approved_docx_edit_delta(
     approved_file: UploadFile = File(...),

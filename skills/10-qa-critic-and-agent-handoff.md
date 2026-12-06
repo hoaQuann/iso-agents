@@ -1,6 +1,8 @@
 ---
 skill_id: SK-10
 name: qa-critic-and-agent-handoff
+version: "1.0.0"
+eval_suite_ref: "evals/skill_shadow_cases.yaml#SK-10"
 owner_agent: qa_critic_agent
 model_tier: gemini_pro
 allowed_tools:

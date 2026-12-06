@@ -1,6 +1,7 @@
 ---
 skill_id: SK-01
 name: intake-and-org-tree-scan
+version: "1.0.0"
 owner_agent: intake_agent
 model_tier: gemini_flash
 allowed_tools:

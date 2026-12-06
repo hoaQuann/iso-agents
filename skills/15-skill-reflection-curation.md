@@ -1,6 +1,8 @@
 ---
 skill_id: SK-15
 name: skill-reflection-curation
+version: "1.0.0"
+eval_suite_ref: "evals/skill_shadow_cases.yaml#SK-15"
 owner_agent: skill_reflector
 model_tier: gemini_flash
 allowed_tools:

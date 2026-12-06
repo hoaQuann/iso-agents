@@ -291,6 +291,7 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
                 retry_count=retry_count,
                 qa_passed_all=True,
                 prior_error_messages=prior_errors,
+                doc_codes=list(qa_reports.keys()),
                 router=router,
             )
         except Exception as exc:

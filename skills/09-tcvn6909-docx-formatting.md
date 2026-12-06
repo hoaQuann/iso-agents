@@ -1,6 +1,8 @@
 ---
 skill_id: SK-09
 name: tcvn6909-docx-formatting
+version: "1.0.0"
+eval_suite_ref: "evals/skill_shadow_cases.yaml#SK-09"
 owner_agent: formatter_agent
 model_tier: gemini_flash
 allowed_tools:

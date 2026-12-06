@@ -1,6 +1,7 @@
 ---
 skill_id: SK-02
 name: drive-tree-navigation
+version: "1.0.0"
 owner_agent: drive_router_agent
 model_tier: gemini_flash
 allowed_tools:

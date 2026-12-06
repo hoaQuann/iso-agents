@@ -1,6 +1,7 @@
 ---
 skill_id: SK-07
 name: conformity-tcvn-qcvn-pack
+version: "1.0.0"
 owner_agent: specialist_conformity
 model_tier: gemini_pro
 allowed_tools:

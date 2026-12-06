@@ -1,6 +1,7 @@
 ---
 skill_id: SK-14
 name: modality-detection-and-llm-routing
+version: "1.0.0"
 owner_agent: llm_modality_router_agent
 model_tier: gemini_flash
 allowed_tools:

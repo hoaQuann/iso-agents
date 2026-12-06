@@ -1,6 +1,7 @@
 ---
 skill_id: SK-17
 name: system-coherence-reviewer
+version: "1.0.0"
 owner_agent: coherence_reviewer_agent
 model_tier: gemini_flash
 allowed_tools:

@@ -1,6 +1,8 @@
 ---
 skill_id: SK-03
 name: ims-integration-planner
+version: "1.0.0"
+eval_suite_ref: "evals/skill_shadow_cases.yaml#SK-03"
 owner_agent: boss_agent
 model_tier: gemini_pro
 allowed_tools:

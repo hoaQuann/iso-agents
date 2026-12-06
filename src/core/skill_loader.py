@@ -6,14 +6,23 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 import hashlib
+import logging
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 import yaml
 
 from src.core.settings import PROJECT_ROOT
+from src.core.telemetry import record_trace_event
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
+
+logger = logging.getLogger("iso_agent.skill_loader")
+
+SKILL_COMPACTION_PATCH_THRESHOLD = 4
+SKILL_COMPACTION_LINE_THRESHOLD = 150
+_SKILL_PATCH_HEADING_RE = re.compile(r"(?m)^###\s+\[Skill Patch\b.*\]\s*$")
 
 
 @dataclass(frozen=True)
@@ -28,6 +37,8 @@ class MarkdownSkill:
     knowledge_buckets: list[str] = field(default_factory=list)
     handoff_targets: list[str] = field(default_factory=list)
     max_iterations: int = 5
+    version: str = "1.0.0"
+    eval_suite_ref: str = ""
     instructions_md: str = ""
     file_path: Path = Path()
 
@@ -39,7 +50,7 @@ class MarkdownSkill:
 
         header = (
             f"[SKILL METADATA]\n"
-            f"- Skill ID: {self.skill_id} ({self.name})\n"
+            f"- Skill ID: {self.skill_id} ({self.name}) [v{self.version}]\n"
             f"- Owner Agent: {self.owner_agent}\n"
             f"- Allowed Tools: {tools_str}\n"
             f"- Authorized Knowledge Buckets: {buckets_str}\n"
@@ -99,6 +110,8 @@ def validate_skill_file(file_path: Path) -> MarkdownSkill:
         knowledge_buckets=list(meta.get("knowledge_buckets", []) or []),
         handoff_targets=list(meta.get("handoff_targets", []) or []),
         max_iterations=int(meta.get("max_iterations", 5)),
+        version=str(meta.get("version") or "1.0.0").strip(),
+        eval_suite_ref=str(meta.get("eval_suite_ref") or "").strip(),
         instructions_md=body,
         file_path=file_path,
     )
@@ -106,8 +119,255 @@ def validate_skill_file(file_path: Path) -> MarkdownSkill:
 
 _FORBIDDEN_PATCH_PATTERNS = (
     re.compile(r"(?m)^\s*---\s*$"),
-    re.compile(r"(?im)^\s*(allowed_tools|knowledge_buckets|handoff_targets|owner_agent|skill_id|model_tier|max_iterations)\s*:"),
+    re.compile(
+        r"(?im)^\s*(allowed_tools|knowledge_buckets|handoff_targets|owner_agent|skill_id|model_tier|max_iterations|version|eval_suite_ref)\s*:"
+    ),
 )
+
+
+def _unique_backup_path(history_dir: Path, stem: str, suffix: str = "") -> Path:
+    ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+    tag = f"{ts_tag}_{suffix}" if suffix else ts_tag
+    cand = history_dir / f"{stem}_{tag}.md"
+    if not cand.exists():
+        return cand
+    for idx in range(1, 100):
+        alt = history_dir / f"{stem}_{tag}_{idx:02d}.md"
+        if not alt.exists():
+            return alt
+    return history_dir / f"{stem}_{tag}_{time.time_ns()}.md"
+
+
+def inspect_skill_file_stats(
+    skill_id: str,
+    *,
+    skills_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Đọc nhanh thống kê dòng, token ước lượng, số khối `[Skill Patch]`, SHA-256 frontmatter & cờ `needs_compaction`."""
+    base_dir = skills_dir or (PROJECT_ROOT / "skills")
+    registry = SkillRegistry(skills_dir=base_dir)
+    skill = registry.get(skill_id)
+    raw = skill.file_path.read_text(encoding="utf-8")
+    lines = raw.splitlines()
+    patch_cnt = len(_SKILL_PATCH_HEADING_RE.findall(raw))
+    history_items = list_skill_history(skill.skill_id, skills_dir=base_dir, limit=100)
+    return {
+        "skill_id": skill.skill_id,
+        "name": skill.name,
+        "owner_agent": skill.owner_agent,
+        "version": skill.version,
+        "eval_suite_ref": skill.eval_suite_ref,
+        "file_name": skill.file_path.name,
+        "line_count": len(lines),
+        "char_count": len(raw),
+        "approx_tokens": max(1, len(raw) // 4),
+        "patch_blocks_count": patch_cnt,
+        "needs_compaction": (
+            patch_cnt >= SKILL_COMPACTION_PATCH_THRESHOLD
+            or len(lines) > SKILL_COMPACTION_LINE_THRESHOLD
+        ),
+        "frontmatter_sha256": _frontmatter_sha256(raw),
+        "history_count": len(history_items),
+    }
+
+
+def list_skill_history(
+    skill_id: str,
+    *,
+    skills_dir: Path | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Liệt kê các bản sao lưu trong `skills/_history/` cho 1 skill (mới nhất đứng trước)."""
+    base_dir = skills_dir or (PROJECT_ROOT / "skills")
+    registry = SkillRegistry(skills_dir=base_dir)
+    skill = registry.get(skill_id)
+    history_dir = base_dir / "_history"
+    if not history_dir.exists():
+        return []
+    prefix = f"{skill.file_path.stem}_"
+    files = sorted(
+        (p for p in history_dir.glob(f"{prefix}*.md") if p.is_file()),
+        key=lambda p: (p.stat().st_mtime_ns, p.name),
+        reverse=True,
+    )
+    cap = max(1, min(100, int(limit or 20)))
+    out: list[dict[str, Any]] = []
+    for fp in files[:cap]:
+        try:
+            raw = fp.read_text(encoding="utf-8")
+            st = fp.stat()
+            out.append(
+                {
+                    "filename": fp.name,
+                    "size_bytes": int(st.st_size),
+                    "line_count": len(raw.splitlines()),
+                    "patch_blocks_count": len(_SKILL_PATCH_HEADING_RE.findall(raw)),
+                    "frontmatter_sha256": _frontmatter_sha256(raw),
+                    "modified_at": datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+                }
+            )
+        except Exception as exc:
+            logger.debug("Bỏ qua file backup skill lỗi '%s': %s", fp.name, exc)
+    return out
+
+
+def apply_skill_body_replacement_safely(
+    *,
+    skill_id: str,
+    new_body_md: str,
+    skills_dir: Path | None = None,
+    reason: str = "compaction",
+    candidate_id: str = "",
+) -> dict[str, Any]:
+    """Thay thế sạch phần thân Markdown (dùng cho Skill Compaction đã được con người duyệt),
+    giữ NGUYÊN VĂN 100% YAML Frontmatter (SHA-256 lock), tự backup `skills/_history/` & validate."""
+    cleaned_body = normalize_tcvn6909((new_body_md or "").strip())
+    if not cleaned_body:
+        raise ValueError("Phần thân Markdown sau khi nén không được rỗng.")
+    for pat in _FORBIDDEN_PATCH_PATTERNS:
+        if pat.search(cleaned_body):
+            raise ValueError(
+                "Từ chối ghi đè (No Privilege Escalation): Nội dung nén chứa từ khóa hoặc dấu phân cách YAML Frontmatter."
+            )
+
+    base_dir = skills_dir or (PROJECT_ROOT / "skills")
+    registry = SkillRegistry(skills_dir=base_dir)
+    skill = registry.get(skill_id)
+    target_path = skill.file_path
+    original_text = target_path.read_text(encoding="utf-8")
+    fm_raw, _ = _extract_frontmatter_block(original_text)
+    if not fm_raw:
+        raise ValueError(f"Tệp Skill '{target_path.name}' thiếu khối YAML Frontmatter hợp lệ.")
+    before_fm_hash = _frontmatter_sha256(original_text)
+
+    history_dir = base_dir / "_history"
+    history_dir.mkdir(parents=True, exist_ok=True)
+    backup_path = _unique_backup_path(history_dir, target_path.stem, suffix="pre_compact")
+    backup_path.write_text(original_text, encoding="utf-8")
+
+    rebuilt = f"---{fm_raw}---\n\n{cleaned_body}\n"
+    after_fm_hash = _frontmatter_sha256(rebuilt)
+    if before_fm_hash != after_fm_hash:
+        raise ValueError("Từ chối nén Skill: Mã băm SHA-256 YAML Frontmatter bị thay đổi trái phép.")
+
+    try:
+        target_path.write_text(rebuilt, encoding="utf-8")
+        validate_skill_file(target_path)
+    except Exception:
+        target_path.write_text(original_text, encoding="utf-8")
+        raise
+
+    if base_dir.resolve() == (PROJECT_ROOT / "skills").resolve():
+        get_skill_registry.cache_clear()
+
+    return {
+        "skill_id": skill.skill_id,
+        "skill_file": str(target_path),
+        "backup_file": str(backup_path),
+        "backup_filename": backup_path.name,
+        "frontmatter_sha256": after_fm_hash,
+        "before_lines": len(original_text.splitlines()),
+        "after_lines": len(rebuilt.splitlines()),
+        "before_patch_blocks": len(_SKILL_PATCH_HEADING_RE.findall(original_text)),
+        "after_patch_blocks": len(_SKILL_PATCH_HEADING_RE.findall(rebuilt)),
+        "reason": reason,
+        "candidate_id": candidate_id,
+    }
+
+
+def rollback_skill_from_history(
+    skill_id: str,
+    *,
+    backup_filename: str = "",
+    skills_dir: Path | None = None,
+    reason: str = "",
+    rolled_back_by: str = "human_hitl",
+    emit_trace: bool = True,
+) -> dict[str, Any]:
+    """Khôi phục 1 chạm tệp `skills/*.md` từ `skills/_history/*.md` (an toàn chống path traversal + `validate_skill_file`)."""
+    t0 = time.perf_counter()
+    base_dir = skills_dir or (PROJECT_ROOT / "skills")
+    registry = SkillRegistry(skills_dir=base_dir)
+    skill = registry.get(skill_id)
+    target_path = skill.file_path
+    history_dir = base_dir / "_history"
+    if not history_dir.exists():
+        raise FileNotFoundError(f"Chưa có thư mục lịch sử `skills/_history/` cho '{skill.skill_id}'.")
+
+    prefix = f"{target_path.stem}_"
+    current_text = target_path.read_text(encoding="utf-8")
+    chosen: Path | None = None
+
+    req_name = (backup_filename or "").strip()
+    if req_name:
+        if "/" in req_name or "\\" in req_name or ".." in req_name or not req_name.startswith(prefix) or not req_name.endswith(".md"):
+            raise ValueError(f"Tên tệp backup '{req_name}' không hợp lệ cho skill '{skill.skill_id}'.")
+        cand = (history_dir / req_name).resolve()
+        if cand.parent != history_dir.resolve() or not cand.is_file():
+            raise FileNotFoundError(f"Không tìm thấy tệp backup '{req_name}' trong `skills/_history/`.")
+        chosen = cand
+    else:
+        candidates = sorted(
+            (p for p in history_dir.glob(f"{prefix}*.md") if p.is_file()),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        )
+        if not candidates:
+            raise FileNotFoundError(f"Skill '{skill.skill_id}' chưa có bản sao lưu nào trong `skills/_history/`.")
+        # Ưu tiên bản sao lưu gần nhất khác với nội dung hiện hành
+        chosen = next((p for p in candidates if p.read_text(encoding="utf-8") != current_text), candidates[0])
+
+    # Kiểm định bản backup trước khi khôi phục
+    validated = validate_skill_file(chosen)
+    if validated.skill_id != skill.skill_id:
+        raise ValueError(
+            f"Tệp backup '{chosen.name}' thuộc skill '{validated.skill_id}', không khớp '{skill.skill_id}'."
+        )
+    restored_text = chosen.read_text(encoding="utf-8")
+
+    # Lưu snapshot hiện tại trước khi rollback để chính thao tác rollback cũng có thể đảo ngược!
+    safety_backup = _unique_backup_path(history_dir, target_path.stem, suffix="pre_rollback")
+    safety_backup.write_text(current_text, encoding="utf-8")
+
+    try:
+        target_path.write_text(restored_text, encoding="utf-8")
+        validate_skill_file(target_path)
+    except Exception:
+        target_path.write_text(current_text, encoding="utf-8")
+        raise
+
+    if base_dir.resolve() == (PROJECT_ROOT / "skills").resolve():
+        get_skill_registry.cache_clear()
+
+    if emit_trace:
+        record_trace_event(
+            "skill_rollback",
+            payload={
+                "skill_id": skill.skill_id,
+                "restored_from": chosen.name,
+                "safety_backup": safety_backup.name,
+                "rolled_back_by": rolled_back_by,
+                "reason": (reason or "")[:180],
+                "before_lines": len(current_text.splitlines()),
+                "after_lines": len(restored_text.splitlines()),
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+            },
+        )
+
+    return {
+        "ok": True,
+        "skill_id": skill.skill_id,
+        "skill_file": str(target_path),
+        "restored_from": chosen.name,
+        "safety_backup": safety_backup.name,
+        "frontmatter_sha256": _frontmatter_sha256(restored_text),
+        "before_lines": len(current_text.splitlines()),
+        "after_lines": len(restored_text.splitlines()),
+        "version": validated.version,
+    }
 
 
 def apply_skill_patch_safely(
@@ -140,11 +400,10 @@ def apply_skill_patch_safely(
     original_text = target_path.read_text(encoding="utf-8")
     before_fm_hash = _frontmatter_sha256(original_text)
 
-    # 1. Sao lưu phiên bản gốc sang skills/_history/
+    # 1. Sao lưu phiên bản gốc sang skills/_history/ (chống ghi đè trùng giây)
     history_dir = base_dir / "_history"
     history_dir.mkdir(parents=True, exist_ok=True)
-    ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_path = history_dir / f"{target_path.stem}_{ts_tag}.md"
+    backup_path = _unique_backup_path(history_dir, target_path.stem)
     backup_path.write_text(original_text, encoding="utf-8")
 
     # 2. Chèn thêm bài học vào phần thân Markdown (tuyệt đối không chạm khối Frontmatter)
@@ -216,6 +475,8 @@ class SkillRegistry:
                 knowledge_buckets=list(meta.get("knowledge_buckets", []) or []),
                 handoff_targets=list(meta.get("handoff_targets", []) or []),
                 max_iterations=int(meta.get("max_iterations", 5)),
+                version=str(meta.get("version") or "1.0.0").strip(),
+                eval_suite_ref=str(meta.get("eval_suite_ref") or "").strip(),
                 instructions_md=body,
                 file_path=md_file,
             )

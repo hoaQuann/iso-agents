@@ -2,7 +2,7 @@
 
 Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tích hợp, kiểm định và mở rộng** toàn bộ hệ thống Multi-Agent AI (`iso-agent-platform`, **Blueprint v3.0 Hybrid — Self-Evolving Agentic System**).
 
-> **Cập nhật Pha 2 (`SK-19` & Python Tool Vault v2):** hệ thống hiện có **14 module Agent**, **19 Markdown Skills (`SK-01` → `SK-19`)**, **13 Chat Tools** *(thêm `optimize_or_repair_python_tool`)*, **10 builtin ISO Python Tools** *(+OEE, HIRA, FMEA, Six Sigma DPMO, ISO 19011 Man-days, AQL ISO 2859-1)*, **51 FastAPI endpoints** *(thêm `GET/POST /api/v1/tools/python-vault/{versions,repair,challenger,rollback,sweep-repairs}`)*, **18 bảng DB** *(16 chính + 2 FTS5: thêm `python_tool_versions`, `tool_failure_events`)*, và **13 loại sự kiện JSONL Telemetry v2** *(đủ `latency_ms` + `prompt/completion/total_tokens`, OTLP `gen_ai.usage.*`)*.
+> **Cập nhật Pha 2–3 (`SK-19` & Eval-Gated Skill Evolution):** hệ thống hiện có **15 module Agent** (`src/agents/`), **19 Markdown Skills (`SK-01` → `SK-19`, `v1.0.0`)**, **13 Chat Tools** *(thêm `optimize_or_repair_python_tool`)*, **10 builtin ISO Python Tools**, **57 FastAPI endpoints** *(thêm `/api/v1/tools/python-vault/{versions,repair,challenger,rollback,sweep-repairs}` và `/api/v1/learning/skills/{scorecard,scorecard/snapshot,{id}/history,{id}/shadow-eval,{id}/compact,{id}/rollback}`)*, **20 bảng DB** *(18 chính + 2 FTS5: thêm `python_tool_versions`, `tool_failure_events`, `skill_metrics_snapshots`, `skill_failure_clusters`)*, và **16 loại sự kiện JSONL Telemetry v2** *(gồm `skill_shadow_eval`, `skill_scorecard`, `skill_rollback`, OTLP `gen_ai.usage.*`)*.
 
 ---
 

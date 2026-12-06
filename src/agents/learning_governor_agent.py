@@ -252,7 +252,7 @@ def evaluate_learning_candidate_policy(
                     break
             except re.error:
                 continue
-    if entry_type == "skill_patch" and re.search(r"(?m)^---\s*$", content_clean):
+    if entry_type in ("skill_patch", "skill_compaction") and re.search(r"(?m)^---\s*$", content_clean):
         violations.append("FRONTMATTER_ESCAPE")
         reasons.append("Chứa dấu phân cách YAML Frontmatter (`---`) — cấm chỉnh sửa Frontmatter.")
         _raise_risk("critical")
@@ -322,6 +322,18 @@ def evaluate_learning_candidate_policy(
                 violations.append("OVERSIZED_PATCH")
                 reasons.append(f"Bản vá quá dài ({len(content_clean)} > {max_chars} ký tự).")
                 _raise_risk("medium")
+            if target_skill_id:
+                try:
+                    get_skill_registry().get(target_skill_id)
+                except KeyError:
+                    violations.append("UNKNOWN_TARGET_SKILL")
+                    reasons.append(f"Skill đích '{target_skill_id}' không tồn tại trong registry.")
+                    _raise_risk("high")
+        elif entry_type == "skill_compaction":
+            if len(content_clean) > 25_000:
+                violations.append("OVERSIZED_PATCH")
+                reasons.append(f"Nội dung Skill sau khi nén quá dài ({len(content_clean)} > 25.000 ký tự).")
+                _raise_risk("high")
             if target_skill_id:
                 try:
                     get_skill_registry().get(target_skill_id)
@@ -449,6 +461,19 @@ def evaluate_learning_candidate_policy(
 
         reasons.append(
             f"Vượt toàn bộ rào chắn an toàn (conf={confidence_score:.2f}, ×{occurrence_count}, nguồn={origin}) — khuyến nghị người dùng duyệt."
+        )
+        return PolicyCheckResult(
+            passed_hard_gates=True,
+            risk_tier=risk,
+            verdict="approve_recommended",
+            violation_codes=violations,
+            reasons_vi=reasons,
+        )
+
+    if entry_type == "skill_compaction":
+        _raise_risk("medium")
+        reasons.append(
+            f"Bản nén Skill `{target_skill_id}` vượt toàn bộ cổng cứng (giữ nguyên SHA-256 Frontmatter) — khuyến nghị người dùng duyệt 1 chạm."
         )
         return PolicyCheckResult(
             passed_hard_gates=True,
@@ -828,6 +853,13 @@ def run_learning_governor(
             trigger_err = str(payload.get("trigger_error_summary") or it.get("source_excerpt") or "")
             occ = int(payload.get("occurrence_count") or 1)
             origin = str(payload.get("origin") or "qa_reflector")
+        elif etype == "skill_compaction":
+            body_text = str(payload.get("compacted_body_md") or it.get("synthesized_content") or "")
+            target_id = str(payload.get("target_skill_id") or payload.get("skill_id") or "SK-05")
+            section = "Compaction"
+            trigger_err = str(it.get("source_excerpt") or "skill_compaction")
+            occ = 2
+            origin = str(payload.get("origin") or "skill_compactor")
         elif etype == "tool_upgrade":
             t_name = str(payload.get("tool_name") or "")
             c_ver = int(payload.get("candidate_version") or 0)
@@ -852,7 +884,7 @@ def run_learning_governor(
             title=str(it.get("title") or ""),
             trigger_error=trigger_err,
             entry_type=etype,
-            target_skill_id=target_id if etype in ("skill_patch", "tool_upgrade") else "",
+            target_skill_id=target_id if etype in ("skill_patch", "skill_compaction", "tool_upgrade") else "",
             proposed_section=section,
             confidence_score=conf,
             occurrence_count=occ,

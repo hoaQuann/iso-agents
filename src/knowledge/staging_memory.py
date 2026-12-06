@@ -13,7 +13,11 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from src.core.llm_router import GeminiRouter, get_gemini_router
-from src.core.skill_loader import apply_skill_patch_safely, get_skill_registry
+from src.core.skill_loader import (
+    apply_skill_body_replacement_safely,
+    apply_skill_patch_safely,
+    get_skill_registry,
+)
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.ingestion import classify_document_to_bucket, ingest_text_to_bucket
@@ -32,6 +36,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "vietnam_law_compliance": "Văn bản Pháp luật Việt Nam (Luật / Nghị định / Thông tư)",
     "domain_best_practice": "Kinh nghiệm tư vấn & áp dụng thực tế",
     "skill_patch_proposal": "Đề xuất bản vá Kỹ năng (Skill Evolution — SK-15)",
+    "skill_compaction_proposal": "Đề xuất hợp nhất/nén Kỹ năng (Skill Compaction)",
     "tool_upgrade_proposal": "Đề xuất sửa lỗi / nâng cấp Python Tool (SK-19)",
 }
 
@@ -317,16 +322,41 @@ class KnowledgeStagingStore:
             }
 
         payload_dict["occurrence_count"] = int(payload_dict.get("occurrence_count") or 1)
-        payload_dict["source_sessions"] = [session_id]
-        payload_dict["source_tasks"] = [task_tag]
+        payload_dict["source_sessions"] = list(dict.fromkeys([*(payload_dict.get("source_sessions") or []), session_id]))[-20:]
+        payload_dict["source_tasks"] = list(dict.fromkeys([*(payload_dict.get("source_tasks") or []), task_tag]))[-20:]
         payload_dict["root_cause_hash"] = root_hash
         payload_dict["exact_hash"] = exact_hash
         payload_dict["last_seen_at"] = created_iso
 
+        # Tự gắn điểm Shadow A/B Replay (before -> after) nếu caller chưa chạy sẵn (0 tốn token LLM)
+        shadow_line = ""
+        if not isinstance(payload_dict.get("shadow_eval"), dict):
+            try:
+                from src.agents.skill_evolution_engine import run_shadow_ab_eval
+
+                sh = run_shadow_ab_eval(
+                    skill_id=target_skill_id,
+                    markdown_addition=addition,
+                    proposed_section=proposed_section,
+                    trigger_error_summary=trigger_err,
+                    emit_trace=False,
+                )
+                payload_dict["shadow_eval"] = sh.model_dump(mode="json")
+            except Exception:
+                payload_dict.setdefault("shadow_eval", {})
+        sh_dict = payload_dict.get("shadow_eval") or {}
+        if "score_before" in sh_dict and "score_after" in sh_dict:
+            s_d = float(sh_dict.get("delta", 0.0) or 0.0)
+            shadow_line = (
+                f"\nShadow A/B: {float(sh_dict['score_before']):.1f} → {float(sh_dict['score_after']):.1f}/100 "
+                f"({'+' if s_d >= 0 else ''}{s_d:.1f}) | Gate: {'ĐẠT' if sh_dict.get('passed_gate') else 'CẦN XEM XÉT'}"
+            )
+
         title = normalize_tcvn6909(f"[Skill Patch {target_skill_id} — {proposed_section}] {trigger_err[:80]}")
         cid = f"SKP-{uuid4().hex[:8].upper()}"
         synth_preview = (
-            f"Skill đích: {target_skill_id} (Mục: {proposed_section}) | Tần suất: ×{payload_dict['occurrence_count']}\n"
+            f"Skill đích: {target_skill_id} (Mục: {proposed_section}) | Tần suất: ×{payload_dict['occurrence_count']}"
+            f"{shadow_line}\n"
             f"Lỗi QA kích hoạt: {trigger_err}\n"
             f"Nội dung đề xuất bổ sung:\n{addition}"
         )
@@ -456,6 +486,111 @@ class KnowledgeStagingStore:
             "candidate_version": int(candidate_version),
             "title": title,
             "suggested_bucket": "python_tool_vault",
+            "expires_at": expires_iso,
+            "duplicate": False,
+            "payload": payload,
+        }
+
+    def stage_skill_compaction_proposal(
+        self,
+        *,
+        skill_id: str,
+        compacted_body_md: str,
+        before_lines: int,
+        after_lines: int,
+        before_patch_blocks: int,
+        after_patch_blocks: int,
+        before_tokens_est: int,
+        after_tokens_est: int,
+        duplicates_removed: int,
+        contradictions: list[str],
+        shadow_eval: dict[str, Any],
+        unified_diff: str,
+        session_id: str = "SKILL-COMPACT",
+        confidence_score: float = 0.90,
+        ttl_days: int = DEFAULT_STAGING_TTL_DAYS,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Đẩy đề xuất hợp nhất/nén `skills/*.md` (`entry_type='skill_compaction'`, giữ nguyên SHA-256 Frontmatter) chờ duyệt tay."""
+        ts_now = now or datetime.now()
+        created_iso = ts_now.isoformat(timespec="seconds")
+        expires_iso = (ts_now + timedelta(days=ttl_days)).isoformat(timespec="seconds")
+        sid = skill_id.strip().upper()
+        body_hash = hashlib.sha1(f"skill_compaction:{sid}:{compacted_body_md}".encode("utf-8")).hexdigest()[:24]
+
+        dup = self.db.fetchone(
+            "SELECT candidate_id, title, expires_at, payload_json FROM knowledge_staging_buffer WHERE dedup_hash = ? AND status = 'pending'",
+            (body_hash,),
+        )
+        if dup is not None:
+            return {
+                "candidate_id": str(dup[0]),
+                "entry_type": "skill_compaction",
+                "target_skill_id": sid,
+                "title": str(dup[1]),
+                "suggested_bucket": "skill_evolution",
+                "expires_at": str(dup[2]),
+                "duplicate": True,
+                "payload": json.loads(str(dup[3] or "{}")),
+            }
+
+        cid = f"SKC-{uuid4().hex[:8].upper()}"
+        title = normalize_tcvn6909(
+            f"[Skill Compaction {sid}] {before_patch_blocks}→{after_patch_blocks} patches · {before_lines}→{after_lines} dòng"
+        )[:180]
+        sb = float(shadow_eval.get("score_before", 0.0) or 0.0)
+        sa = float(shadow_eval.get("score_after", 0.0) or 0.0)
+        sd = float(shadow_eval.get("delta", 0.0) or 0.0)
+        synth_preview = normalize_tcvn6909(
+            f"Skill: {sid} | Khối patch: {before_patch_blocks}→{after_patch_blocks} | "
+            f"Dòng: {before_lines}→{after_lines} (~{before_tokens_est}→{after_tokens_est} tok)\n"
+            f"Khử trùng: {duplicates_removed} dòng | Mâu thuẫn cảnh báo: {len(contradictions)}\n"
+            f"Shadow A/B: {sb:.1f} → {sa:.1f}/100 ({'+' if sd >= 0 else ''}{sd:.1f})\n"
+            + (f"```diff\n{unified_diff[:1800]}\n```" if unified_diff else "")
+        )
+        payload = {
+            "target_skill_id": sid,
+            "skill_id": sid,
+            "compacted_body_md": compacted_body_md,
+            "before_lines": int(before_lines),
+            "after_lines": int(after_lines),
+            "before_patch_blocks": int(before_patch_blocks),
+            "after_patch_blocks": int(after_patch_blocks),
+            "before_tokens_est": int(before_tokens_est),
+            "after_tokens_est": int(after_tokens_est),
+            "duplicates_removed": int(duplicates_removed),
+            "contradictions": list(contradictions),
+            "shadow_eval": shadow_eval,
+            "unified_diff": unified_diff[:6000],
+            "origin": "skill_compactor",
+        }
+        self.db.execute(
+            """
+            INSERT INTO knowledge_staging_buffer
+            (candidate_id, session_id, title, synthesized_content, knowledge_category, suggested_bucket,
+             confidence_score, source_excerpt, status, created_at, expires_at, reviewed_at, final_bucket,
+             dedup_hash, entry_type, payload_json)
+            VALUES (?, ?, ?, ?, 'skill_compaction_proposal', 'skill_evolution', ?, ?, 'pending', ?, ?, '', '', ?, 'skill_compaction', ?)
+            """,
+            (
+                cid,
+                session_id,
+                title,
+                synth_preview,
+                round(float(confidence_score), 3),
+                f"Compact {sid}: {before_lines}->{after_lines} lines, {duplicates_removed} dups removed"[:320],
+                created_iso,
+                expires_iso,
+                body_hash,
+                json.dumps(payload, ensure_ascii=False),
+            ),
+        )
+        return {
+            "candidate_id": cid,
+            "entry_type": "skill_compaction",
+            "target_skill_id": sid,
+            "title": title,
+            "suggested_bucket": "skill_evolution",
             "expires_at": expires_iso,
             "duplicate": False,
             "payload": payload,
@@ -769,6 +904,7 @@ class KnowledgeStagingStore:
         approved_count = 0
         rejected_count = 0
         skill_patches_applied = 0
+        skill_compactions_applied = 0
         tool_upgrades_applied = 0
         total_chunks = 0
         details: list[dict[str, Any]] = []
@@ -819,6 +955,33 @@ class KnowledgeStagingStore:
                         "entry_type": "skill_patch",
                         "decision": "approved",
                         **patch_res,
+                    }
+                )
+            elif action == "approve" and entry_type == "skill_compaction":
+                payload = json.loads(str(payload_json or "{}"))
+                comp_res = apply_skill_body_replacement_safely(
+                    skill_id=str(payload.get("target_skill_id") or payload.get("skill_id") or ""),
+                    new_body_md=str(payload.get("compacted_body_md") or ""),
+                    skills_dir=skills_dir,
+                    reason="approved_compaction",
+                    candidate_id=cid,
+                )
+                self.db.execute(
+                    """
+                    UPDATE knowledge_staging_buffer
+                    SET status = 'approved', reviewed_at = ?, final_bucket = ?
+                    WHERE candidate_id = ?
+                    """,
+                    (ts_now, f"skill_compact:{comp_res['skill_id']}", cid),
+                )
+                approved_count += 1
+                skill_compactions_applied += 1
+                details.append(
+                    {
+                        "candidate_id": cid,
+                        "entry_type": "skill_compaction",
+                        "decision": "approved",
+                        **comp_res,
                     }
                 )
             elif action == "approve" and entry_type == "tool_upgrade":
@@ -910,6 +1073,7 @@ class KnowledgeStagingStore:
             "approved_count": approved_count,
             "rejected_count": rejected_count,
             "skill_patches_applied": skill_patches_applied,
+            "skill_compactions_applied": skill_compactions_applied,
             "tool_upgrades_applied": tool_upgrades_applied,
             "total_chunks_added": total_chunks,
             "details": details,

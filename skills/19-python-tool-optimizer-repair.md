@@ -1,6 +1,7 @@
 ---
 skill_id: SK-19
 name: python-tool-optimizer-repair
+version: "1.0.0"
 owner_agent: python_tool_optimizer_agent
 model_tier: gemini_pro
 allowed_tools:

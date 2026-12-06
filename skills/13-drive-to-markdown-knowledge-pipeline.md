@@ -1,6 +1,7 @@
 ---
 skill_id: SK-13
 name: drive-to-markdown-knowledge-pipeline
+version: "1.0.0"
 owner_agent: drive_markdown_agent
 model_tier: gemini_flash
 allowed_tools:

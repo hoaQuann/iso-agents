@@ -1,6 +1,8 @@
 ---
 skill_id: SK-04
 name: rag-multi-bucket-routing
+version: "1.0.0"
+eval_suite_ref: "evals/skill_shadow_cases.yaml#SK-04"
 owner_agent: drive_router_agent
 model_tier: gemini_flash
 allowed_tools:

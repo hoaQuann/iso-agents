@@ -33,6 +33,7 @@ async def run_daily_staging_digest_once(
     now: datetime | None = None,
     run_governor: bool | None = None,
     run_vault_audit: bool = True,
+    run_scorecard: bool = True,
     send_notifications: bool = True,
     emit_trace: bool = True,
     trigger_source: str = "cron_daily_0830",
@@ -87,6 +88,28 @@ async def run_daily_staging_digest_once(
             logger.warning("Cron SK-18 auto-governor error (tiếp tục dọn Staging): %s", exc)
             governor_summary = {"error": str(exc)[:200]}
 
+    scorecard_summary: dict[str, Any] | None = None
+    if run_scorecard:
+        try:
+            from src.agents.skill_evolution_engine import compute_skill_scorecards
+
+            sc = await asyncio.to_thread(
+                compute_skill_scorecards,
+                db=store.db,
+                save_snapshot=True,
+                emit_trace=emit_trace,
+                now=now,
+            )
+            scorecard_summary = {
+                "total_skills": sc["total_skills"],
+                "saved_snapshots_count": sc["saved_snapshots_count"],
+                "global_first_pass_qa_rate": sc["global_first_pass_qa_rate"],
+                "compaction_due_skills": sc["compaction_due_skills"],
+            }
+        except Exception as exc:
+            logger.warning("Cron Skill Scorecard snapshot lỗi (bỏ qua không chặn digest): %s", exc)
+            scorecard_summary = {"error": str(exc)[:180]}
+
     digest = store.build_weekly_digest(warn_before_hours=warn_before_hours, now=now)
     if governor_summary and "report_id" in governor_summary:
         digest["governor_summary"] = governor_summary
@@ -103,6 +126,7 @@ async def run_daily_staging_digest_once(
         "notifications_enabled": bool(send_notifications),
         "governor_enabled": effective_run_governor,
         "governor_report": governor_summary,
+        "scorecard_summary": scorecard_summary,
     }
 
 

@@ -1,6 +1,7 @@
 ---
 skill_id: SK-06
 name: productivity-tools-pack
+version: "1.0.0"
 owner_agent: specialist_productivity
 model_tier: gemini_pro
 allowed_tools:

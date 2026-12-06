@@ -1,6 +1,8 @@
 ---
 skill_id: SK-05
 name: iso-document-tailoring
+version: "1.0.0"
+eval_suite_ref: "evals/skill_shadow_cases.yaml#SK-05"
 owner_agent: specialist_iso
 model_tier: gemini_pro
 allowed_tools:

@@ -1,6 +1,7 @@
 ---
 skill_id: SK-08
 name: training-and-audit-pack
+version: "1.0.0"
 owner_agent: specialist_training
 model_tier: gemini_flash
 allowed_tools:

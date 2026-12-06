@@ -1,6 +1,7 @@
 ---
 skill_id: SK-16
 name: programmatic-data-analysis
+version: "1.0.0"
 owner_agent: specialist_productivity
 model_tier: gemini_flash
 allowed_tools:
