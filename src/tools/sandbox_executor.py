@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import shutil
 import subprocess
 import sys
@@ -24,8 +25,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+logger = logging.getLogger("iso_agent.sandbox_executor")
+
 MAX_SANDBOX_OUTPUT_CHARS = 8000
 MAX_SANDBOX_TIMEOUT_SECONDS = 10.0
+MAX_AST_POW_EXPONENT = 10_000
+MAX_AST_SEQ_REPEAT = 1_000_000
+DEFAULT_SANDBOX_MEMORY_MB = 384
 
 ALLOWED_IMPORTS: frozenset[str] = frozenset(
     {
@@ -115,8 +121,138 @@ def validate_code_ast_safety(code: str) -> list[str]:
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in FORBIDDEN_CALL_NAMES:
                 violations.append(f"Cấm gọi hàm nguy hiểm: '{node.func.id}()'")
+            elif isinstance(node.func, ast.Name) and node.func.id == "pow" and len(node.args) == 2:
+                exp_val = _extract_numeric_constant(node.args[1])
+                if exp_val is not None and abs(exp_val) > MAX_AST_POW_EXPONENT:
+                    violations.append(
+                        f"Cấm gọi pow() với số mũ lớn (|{exp_val:g}| > {MAX_AST_POW_EXPONENT:,}) để chống treo CPU/RAM."
+                    )
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            exp_val = _extract_numeric_constant(node.right)
+            if exp_val is not None and abs(exp_val) > MAX_AST_POW_EXPONENT:
+                violations.append(
+                    f"Cấm toán tử lũy thừa `**` với số mũ lớn (|{exp_val:g}| > {MAX_AST_POW_EXPONENT:,}) để chống treo CPU/RAM."
+                )
+            elif isinstance(node.right, ast.BinOp) and isinstance(node.right.op, ast.Pow):
+                violations.append("Cấm lũy thừa lồng nhau (`a ** b ** c`) trong Sandbox để chống tràn bộ nhớ.")
+        elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Pow):
+            exp_val = _extract_numeric_constant(node.value)
+            if exp_val is not None and abs(exp_val) > MAX_AST_POW_EXPONENT:
+                violations.append(
+                    f"Cấm toán tử `**=` với số mũ lớn (|{exp_val:g}| > {MAX_AST_POW_EXPONENT:,})."
+                )
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            left_num = _extract_numeric_constant(node.left)
+            right_num = _extract_numeric_constant(node.right)
+            is_left_seq = isinstance(node.left, (ast.List, ast.Tuple)) or (
+                isinstance(node.left, ast.Constant) and isinstance(node.left.value, (str, bytes))
+            )
+            is_right_seq = isinstance(node.right, (ast.List, ast.Tuple)) or (
+                isinstance(node.right, ast.Constant) and isinstance(node.right.value, (str, bytes))
+            )
+            if (is_left_seq and right_num is not None and abs(right_num) > MAX_AST_SEQ_REPEAT) or (
+                is_right_seq and left_num is not None and abs(left_num) > MAX_AST_SEQ_REPEAT
+            ):
+                violations.append(
+                    f"Cấm nhân lặp chuỗi/danh sách vượt ngưỡng an toàn ({MAX_AST_SEQ_REPEAT:,} phần tử)."
+                )
 
     return list(dict.fromkeys(violations))
+
+
+def _extract_numeric_constant(node: ast.AST) -> float | None:
+    """Trích giá trị số tĩnh (kể cả số âm `-n`) từ node AST để kiểm tra giới hạn an toàn."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _extract_numeric_constant(node.operand)
+        if inner is not None:
+            return -inner if isinstance(node.op, ast.USub) else inner
+    return None
+
+
+def _attach_windows_memory_job(pid: int, max_memory_mb: int) -> Any | None:
+    """Gắn best-effort Windows JobObject giới hạn commit memory cho tiến trình con sandbox (0 dep ngoài)."""
+    if sys.platform != "win32" or max_memory_mb <= 0:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _BASIC_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _EXTENDED_LIMIT(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BASIC_LIMIT),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.OpenProcess.restype = wintypes.HANDLE
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _EXTENDED_LIMIT()
+        # JOB_OBJECT_LIMIT_PROCESS_MEMORY (0x100) | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000)
+        info.BasicLimitInformation.LimitFlags = 0x00000100 | 0x00002000
+        info.ProcessMemoryLimit = int(max_memory_mb) * 1024 * 1024
+        # JobObjectExtendedLimitInformation = 9
+        if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            k32.CloseHandle(job)
+            return None
+        # PROCESS_SET_QUOTA (0x0100) | PROCESS_TERMINATE (0x0001)
+        proc_h = k32.OpenProcess(0x0101, False, int(pid))
+        if not proc_h:
+            k32.CloseHandle(job)
+            return None
+        try:
+            assigned = k32.AssignProcessToJobObject(job, proc_h)
+        finally:
+            k32.CloseHandle(proc_h)
+        if not assigned:
+            k32.CloseHandle(job)
+            return None
+        return job
+    except Exception as exc:
+        logger.debug("Bỏ qua gắn Windows JobObject memory cap (môi trường hạn chế): %s", exc)
+        return None
+
+
+def _close_windows_job(job_handle: Any | None) -> None:
+    if job_handle is None or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.kernel32.CloseHandle(job_handle)
+    except Exception as exc:
+        logger.debug("Không đóng được Windows JobObject handle: %s", exc)
 
 
 def is_docker_available() -> bool:
@@ -158,8 +294,8 @@ def _build_restricted_runner_script(user_code: str) -> str:
     """Đóng gói mã đã qua AST check trong môi trường builtins thu hẹp, nạp `INPUT_DATA` từ `stdin` JSON."""
     safe_builtins_list = [
         "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
-        "frozenset", "int", "isinstance", "len", "list", "map", "max", "min",
-        "pow", "print", "range", "reversed", "round", "set", "slice", "sorted",
+        "frozenset", "int", "isinstance", "iter", "len", "list", "map", "max", "min",
+        "next", "pow", "print", "range", "reversed", "round", "set", "slice", "sorted",
         "str", "sum", "tuple", "zip", "Exception", "RuntimeError", "ValueError", "KeyError",
         "IndexError", "TypeError", "ZeroDivisionError",
     ]
@@ -175,6 +311,11 @@ def _build_restricted_runner_script(user_code: str) -> str:
         "        raise ImportError(f'Module not allowed: {name}')\n"
         "    return _b.__import__(name, globals, locals, fromlist, level)\n"
         "_SAFE_BUILTINS = {k: getattr(_b, k) for k in " + repr(safe_builtins_list) + "}\n"
+        f"def _safe_pow(a, b, mod=None):\n"
+        f"    if mod is None and isinstance(b, (int, float)) and abs(b) > {MAX_AST_POW_EXPONENT}:\n"
+        f"        raise ValueError('Số mũ pow() vượt ngưỡng an toàn sandbox ({MAX_AST_POW_EXPONENT})')\n"
+        f"    return _b.pow(a, b) if mod is None else _b.pow(a, b, mod)\n"
+        "_SAFE_BUILTINS['pow'] = _safe_pow\n"
         "_SAFE_BUILTINS['__import__'] = _safe_import\n"
         "_raw_in = _sys.stdin.read()\n"
         "INPUT_DATA = _json.loads(_raw_in) if _raw_in.strip() else {}\n"
@@ -189,27 +330,42 @@ def _run_via_subprocess_ast(
     *,
     input_data: Any,
     timeout_seconds: float,
+    max_memory_mb: int = DEFAULT_SANDBOX_MEMORY_MB,
 ) -> SandboxExecutionResult:
-    """Chạy mã đã kiểm định AST trong tiến trình Python cô lập (`-I`, env tối giản, timeout cứng)."""
+    """Chạy mã đã kiểm định AST trong tiến trình Python cô lập (`-I`, env tối giản, giới hạn RAM, timeout cứng)."""
     safe_builtins_list = [
         "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
-        "frozenset", "int", "isinstance", "len", "list", "map", "max", "min",
-        "pow", "print", "range", "reversed", "round", "set", "slice", "sorted",
+        "frozenset", "int", "isinstance", "iter", "len", "list", "map", "max", "min",
+        "next", "pow", "print", "range", "reversed", "round", "set", "slice", "sorted",
         "str", "sum", "tuple", "zip", "Exception", "RuntimeError", "ValueError", "KeyError",
         "IndexError", "TypeError", "ZeroDivisionError",
     ]
+    mem_bytes = max(64, int(max_memory_mb or DEFAULT_SANDBOX_MEMORY_MB)) * 1024 * 1024
     runner = (
         "import builtins as _b, json as _json, sys as _sys\n"
         "_sys.stdin.reconfigure(encoding='utf-8')\n"
         "_sys.stdout.reconfigure(encoding='utf-8')\n"
         "_sys.stderr.reconfigure(encoding='utf-8')\n"
+        "if hasattr(_sys, 'set_int_max_str_digits'):\n"
+        "    _sys.set_int_max_str_digits(4300)\n"
+        "if _sys.platform != 'win32':\n"
+        "    try:\n"
+        "        import resource as _res\n"
+        f"        _res.setrlimit(_res.RLIMIT_AS, ({mem_bytes}, {mem_bytes}))\n"
+        "    except Exception:\n"
+        "        _res = None\n"
         "_ALLOWED_IMPORTS = " + repr(sorted(ALLOWED_IMPORTS)) + "\n"
         "def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):\n"
         "    root = str(name).split('.')[0]\n"
         "    if root not in _ALLOWED_IMPORTS:\n"
         "        raise ImportError(f'Module not allowed: {name}')\n"
         "    return _b.__import__(name, globals, locals, fromlist, level)\n"
+        f"def _safe_pow(a, b, mod=None):\n"
+        f"    if mod is None and isinstance(b, (int, float)) and abs(b) > {MAX_AST_POW_EXPONENT}:\n"
+        f"        raise ValueError('Số mũ pow() vượt ngưỡng an toàn sandbox ({MAX_AST_POW_EXPONENT})')\n"
+        f"    return _b.pow(a, b) if mod is None else _b.pow(a, b, mod)\n"
         "_SAFE_BUILTINS = {k: getattr(_b, k) for k in " + repr(safe_builtins_list) + "}\n"
+        "_SAFE_BUILTINS['pow'] = _safe_pow\n"
         "_SAFE_BUILTINS['__import__'] = _safe_import\n"
         "_payload = _json.loads(_sys.stdin.read() or '{}')\n"
         "_user_code = _payload.get('code', '')\n"
@@ -228,18 +384,26 @@ def _run_via_subprocess_ast(
             if os.environ.get(k):
                 minimal_env[k] = os.environ[k]
 
+    job_handle: Any | None = None
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-c", runner],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=minimal_env,
+    )
     try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-c", runner],
-            input=stdin_blob,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            env=minimal_env,
-        )
+        job_handle = _attach_windows_memory_job(proc.pid, max_memory_mb)
+        raw_out, raw_err = proc.communicate(input=stdin_blob, timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.communicate(timeout=2.0)
+        except Exception as exc:
+            logger.debug("Bỏ qua lỗi thu dọn stdout sau timeout sandbox: %s", exc)
         return SandboxExecutionResult(
             success=False,
             mode="subprocess_ast",
@@ -247,16 +411,18 @@ def _run_via_subprocess_ast(
             timed_out=True,
             return_code=-1,
         )
+    finally:
+        _close_windows_job(job_handle)
 
-    out, out_trunc = _truncate_output(proc.stdout or "")
-    err, err_trunc = _truncate_output(proc.stderr or "")
+    out, out_trunc = _truncate_output(raw_out or "")
+    err, err_trunc = _truncate_output(raw_err or "")
     return SandboxExecutionResult(
         success=(proc.returncode == 0),
         mode="subprocess_ast",
         stdout=out,
         stderr=err,
         parsed_json=_try_parse_json(out) if proc.returncode == 0 else None,
-        return_code=proc.returncode,
+        return_code=int(proc.returncode or 0),
         truncated=out_trunc or err_trunc,
     )
 

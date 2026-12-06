@@ -16,6 +16,7 @@ allowed_tools:
   - register_python_tool
   - propose_iso_plan_hitl1
   - review_learning_governance
+  - optimize_or_repair_python_tool
 knowledge_buckets:
   - kb_iso_standards
   - kb_productivity_tools

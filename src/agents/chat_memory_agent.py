@@ -303,6 +303,31 @@ def _build_chat_tools(
                 },
             },
         },
+        {
+            "name": "optimize_or_repair_python_tool",
+            "description": (
+                "Gọi Agent 14 (SK-19 Python Optimizer & Auto-Repair) để xem lịch sử phiên bản/lỗi (`inspect`), "
+                "chẩn đoán & đề xuất vá tool lỗi/quarantined (`repair`), so sánh Champion vs Challenger (`benchmark`), "
+                "hoặc rollback 1 chạm (`rollback`). Mọi bản nâng cấp đều qua SK-18 & chờ duyệt tay (<= 2 lượt/ngày)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tool_name": {"type": "string", "description": "Tên snake_case của tool trong Python Tool Vault."},
+                    "action": {
+                        "type": "string",
+                        "description": "Chế độ: 'inspect' (mặc định) | 'repair' | 'benchmark' | 'rollback'.",
+                    },
+                    "candidate_code": {
+                        "type": "string",
+                        "description": "Mã Python `def run(data):` ứng viên (tùy chọn với 'repair', bắt buộc với 'benchmark').",
+                    },
+                    "change_reason": {"type": "string", "description": "Lý do sửa/tối ưu hoặc rollback."},
+                    "target_version": {"type": "integer", "description": "Số version mục tiêu khi action='rollback' (bỏ trống để về bản archived gần nhất)."},
+                },
+                "required": ["tool_name"],
+            },
+        },
     ]
 
     def _tool_search_kb(query: str, bucket: str = "", top_k: int = 3) -> dict[str, Any]:
@@ -547,6 +572,72 @@ def _build_chat_tools(
             "recommendations_vi": rep.recommendations_vi,
         }
 
+    def _tool_optimize_or_repair_python_tool(
+        tool_name: str,
+        action: str = "inspect",
+        candidate_code: str = "",
+        change_reason: str = "",
+        target_version: int | None = None,
+    ) -> dict[str, Any]:
+        from src.agents.python_tool_optimizer_agent import (
+            MAX_SK19_ATTEMPTS_PER_TOOL_PER_DAY,
+            evaluate_champion_vs_challenger,
+            repair_tool_on_failure,
+        )
+
+        act = (action or "inspect").strip().lower()
+        tname = (tool_name or "").strip().lower()
+        py_vault = _get_vault()
+        if act == "inspect":
+            rec = py_vault.get_tool(tname)
+            if rec is None:
+                return {"ok": False, "error": f"Không tìm thấy tool '{tname}'."}
+            return {
+                "ok": True,
+                "tool_name": rec["tool_name"],
+                "active_version": rec["version"],
+                "status": rec["status"],
+                "failure_count": rec["failure_count"],
+                "consecutive_failures": rec["consecutive_failures"],
+                "last_error": rec["last_error"],
+                "attempts_today": py_vault.count_daily_sk19_attempts(tname),
+                "daily_limit": MAX_SK19_ATTEMPTS_PER_TOOL_PER_DAY,
+                "versions": py_vault.list_tool_versions(tname, limit=10),
+                "recent_failures": py_vault.list_failure_events(tname, limit=10),
+            }
+        if act == "rollback":
+            return py_vault.rollback_tool_version(
+                tname,
+                target_version=target_version,
+                reason=change_reason or f"chat_rollback:{client_key}",
+                rolled_back_by=f"chat:{client_key}",
+            )
+        if act == "benchmark":
+            if not (candidate_code or "").strip():
+                return {"ok": False, "error": "Cần cung cấp `candidate_code` khi action='benchmark'."}
+            rep = evaluate_champion_vs_challenger(
+                tool_name=tname,
+                candidate_code=candidate_code,
+                change_reason=change_reason,
+                stage_to_hitl=True,
+                trigger_source=f"chat:{client_key}",
+                vault=py_vault,
+                db=py_vault.db,
+            )
+            return {"ok": rep.decision == "staged_for_approval", **rep.model_dump(mode="json")}
+        if act == "repair":
+            rep = repair_tool_on_failure(
+                tool_name=tname,
+                candidate_code=candidate_code,
+                change_reason=change_reason,
+                enable_llm=False,
+                stage_to_hitl=True,
+                vault=py_vault,
+                db=py_vault.db,
+            )
+            return {"ok": rep.decision in ("staged_for_approval", "healthy_no_action"), **rep.model_dump(mode="json")}
+        return {"ok": False, "error": f"action '{act}' không hợp lệ (chọn inspect | repair | benchmark | rollback)."}
+
     handlers = {
         "search_knowledge_base": _tool_search_kb,
         "search_long_term_memory": _tool_search_mem,
@@ -560,6 +651,7 @@ def _build_chat_tools(
         "register_python_tool": _tool_register_python_tool,
         "propose_iso_plan_hitl1": _tool_propose_iso_plan_hitl1,
         "review_learning_governance": _tool_review_learning_governance,
+        "optimize_or_repair_python_tool": _tool_optimize_or_repair_python_tool,
     }
     return declarations, handlers
 

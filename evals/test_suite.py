@@ -206,8 +206,8 @@ def test_tcvn6909_docx_engine_layout_numbering_landscape_and_banners(tmp_path: P
 def test_sixteen_markdown_skills_registry() -> None:
     registry = SkillRegistry()
     all_skills = registry.list_all()
-    assert len(all_skills) == 18
-    for idx in range(1, 18):
+    assert len(all_skills) == 19
+    for idx in range(1, 20):
         sk = registry.get(f"SK-{idx:02d}")
         assert sk.instructions_md.strip()
         assert sk.owner_agent
@@ -341,9 +341,9 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
 
     card = client.get("/.well-known/agent.json").json()
     assert card["name"] == "ISO Agent Platform"
-    assert len(card["skills"]) == 18
+    assert len(card["skills"]) == 19
 
-    assert len(client.get("/api/v1/skills").json()) == 18
+    assert len(client.get("/api/v1/skills").json()) == 19
     assert client.get("/api/v1/drive/tree").json()["total_nodes"] > 0
 
     # 1. Tạo phiên trò chuyện bền vững & kiểm chứng trí nhớ hội thoại nhiều lượt
@@ -1286,14 +1286,14 @@ def test_p4a_gemini4_alias_fallback_chain_and_python_tool_vault(
         monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
         reset_gemini_router()
 
-    # 3. PythonToolVault: 4 built-in tools pass 100% (bao gồm `import statistics` trong calc_process_capability_cpk)
+    # 3. PythonToolVault v2: 10 built-in ISO tools pass 100% (bao gồm 4 gốc + 6 Pha 2)
     vdb = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "p4a_vault.db")
     vault = PythonToolVault(adapter=vdb)
     listed = vault.list_tools(status_filter="verified")
-    assert len(listed) == 4
+    assert len(listed) == 10
     ver_all = vault.verify_all_tools()
-    assert ver_all["total_tools"] == 4
-    assert ver_all["passed_tools"] == 4
+    assert ver_all["total_tools"] == 10
+    assert ver_all["passed_tools"] == 10
     assert ver_all["all_healthy"] is True
 
     # 4. Từ chối AST attack, thiếu `def run(data):`, fail test case, và self-cycle
@@ -1463,7 +1463,7 @@ def test_p4b_autonomous_chat_tools_corrective_rag_semantic_critic_and_sk17_coher
         hitl1_acc=hitl1_acc,
         vault=vault,
     )
-    expected_12 = {
+    expected_13 = {
         "search_knowledge_base",
         "search_long_term_memory",
         "save_memory_fact",
@@ -1476,9 +1476,10 @@ def test_p4b_autonomous_chat_tools_corrective_rag_semantic_critic_and_sk17_coher
         "register_python_tool",
         "propose_iso_plan_hitl1",
         "review_learning_governance",
+        "optimize_or_repair_python_tool",
     }
-    assert {d["name"] for d in decls} == expected_12
-    assert len(decls) == 12
+    assert {d["name"] for d in decls} == expected_13
+    assert len(decls) == 13
 
     # save_memory_fact -> search_long_term_memory -> forget_memory_fact
     sv = handlers["save_memory_fact"](fact="Nhà máy P4B vận hành 2 ca/ngày theo ISO 9001:2015.")
@@ -1672,7 +1673,7 @@ def test_p4b_autonomous_chat_tools_corrective_rag_semantic_critic_and_sk17_coher
     assert api_rep.status_code == 200
     body = api_rep.json()
     assert 0 <= body["coherence_score"] <= 100
-    assert body["skills_summary"]["total_skills"] == 18
+    assert body["skills_summary"]["total_skills"] == 19
     assert "markdown" in body
 
 
@@ -4180,6 +4181,370 @@ def test_pha1_telemetry_v2_circuit_breaker_rag_cache_and_sk18_regex(tmp_path: Pa
         assert silent_hits == [], f"Phát hiện nhánh except-pass im lặng: {silent_hits}"
     finally:
         clear_rag_vector_cache()
+        reset_gemini_router()
+        get_settings.cache_clear()
+
+
+def test_pha2_python_tool_vault_v2_sk19_repair_challenger_rollback_and_sandbox(tmp_path: Path, monkeypatch) -> None:
+    """Pha 2 E2E: Sandbox ast.Pow/repeat/RAM guard, 10 builtin ISO tools, versioning/backfill, failure capture ẩn PII,
+    auto-quarantine -> SK-19 repair -> daily cap 2/ngày -> SK-18 gate -> human approve -> 1-click rollback,
+    Champion vs Challenger, LLM 2-round repair & REST API + SK-17 parity."""
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+    from src.agents.coherence_reviewer_agent import run_system_coherence_review
+    from src.agents.learning_governor_agent import (
+        evaluate_learning_candidate_policy,
+        run_learning_governor,
+    )
+    from src.agents.python_tool_optimizer_agent import (
+        MAX_SK19_ATTEMPTS_PER_TOOL_PER_DAY,
+        _LLMToolRepairProposal,
+        build_optimizer_tools,
+        evaluate_champion_vs_challenger,
+        repair_tool_on_failure,
+        run_python_tool_optimizer_sweep,
+    )
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.core.settings import get_settings
+    from src.core.skill_loader import get_skill_registry
+    from src.core.telemetry import read_recent_traces
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+    from src.tools.python_tool_vault import (
+        PythonToolVault,
+        reset_python_tool_vault,
+    )
+    from src.tools.sandbox_executor import run_sandboxed_analysis, validate_code_ast_safety
+
+    tmp_out = tmp_path / "out_p2"
+    tmp_db_path = tmp_path / "p2_vault.db"
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_out))
+    monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_db_path))
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("ENABLE_TRACE_LOG", "true")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    get_settings.cache_clear()
+    reset_gemini_router()
+    reset_python_tool_vault()
+
+    try:
+        # 1) Sandbox hardening: chặn ast.Pow mũ lớn, lũy thừa lồng nhau, pow() động & nhân lặp chuỗi/list quá lớn
+        assert validate_code_ast_safety("x = 2 ** 100000")
+        assert validate_code_ast_safety("x = 2 ** 3 ** 4")
+        assert validate_code_ast_safety("x = 2\nx **= 50000")
+        assert validate_code_ast_safety("x = pow(2, 50000)")
+        assert validate_code_ast_safety("x = 'A' * 2000000")
+        assert validate_code_ast_safety("x = [0] * 1500000")
+        # Cho phép lũy thừa nhỏ, pow modular (3 đối số) và chuỗi 12.000 ký tự hợp lệ
+        assert validate_code_ast_safety("x = 2 ** 10") == []
+        assert validate_code_ast_safety("x = pow(2, 100000, 97)") == []
+        assert validate_code_ast_safety("x = 'A' * 12000") == []
+        dyn_pow = run_sandboxed_analysis("n = 20000\nprint(pow(2, n))", prefer_docker=False, timeout_seconds=3.0)
+        assert dyn_pow.success is False and "pow" in dyn_pow.stderr.lower()
+
+        # 2) Skill SK-19 nạp hợp lệ, 5 runtime tools khớp 100% YAML frontmatter & là protected manual_only
+        sk19 = get_skill_registry().get("SK-19")
+        opt_decls, opt_handlers = build_optimizer_tools(db=DualDatabaseAdapter(database_url="", sqlite_path=tmp_db_path))
+        assert set(sk19.allowed_tools) == {d["name"] for d in opt_decls} == set(opt_handlers.keys())
+        p_sk19 = evaluate_learning_candidate_policy(
+            content="Cập nhật SOP mẫu để kiểm tra bảo vệ manual_only cho SK-19.",
+            entry_type="skill_patch",
+            target_skill_id="SK-19",
+            proposed_section="SOP",
+            confidence_score=0.98,
+            occurrence_count=5,
+            allow_auto_apply_low_risk=True,
+        )
+        assert p_sk19.verdict == "approve_recommended"  # KHÔNG bao giờ auto_approved!
+
+        # 3) 10 builtin ISO tools pass 100% & mỗi tool đều có snapshot champion v1 trong python_tool_versions
+        db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_db_path)
+        vault = PythonToolVault(adapter=db)
+        staging = KnowledgeStagingStore(adapter=db)
+        ver_all = vault.verify_all_tools()
+        assert ver_all["total_tools"] == 10 and ver_all["passed_tools"] == 10 and ver_all["all_healthy"] is True
+        for new_tool in (
+            "calc_oee_availability_perf_qual",
+            "calc_hira_risk_matrix",
+            "calc_fmea_rpn_ap",
+            "calc_six_sigma_dpmo",
+            "calc_iso19011_audit_mandays",
+            "calc_aql_sampling_2859",
+        ):
+            vers = vault.list_tool_versions(new_tool)
+            assert len(vers) == 1 and vers[0]["role"] == "champion" and vers[0]["version"] == 1
+
+        # Backfill tool cũ thiếu snapshot trong python_tool_versions
+        db.execute(
+            """
+            INSERT INTO python_tool_vault
+            (tool_name, category, description, input_schema_json, code, test_cases_json,
+             version, status, created_by, code_sha256, created_at, updated_at)
+            VALUES ('legacy_add_one', 'general_math', 'Legacy tool', '{}',
+                    'def run(data):\n    return {"y": int(data["x"]) + 1}',
+                    '[{"name":"t1","input":{"x":2},"expected_contains":{"y":3}}]',
+                    1, 'verified', 'legacy', 'abc123', '2026-01-01T00:00:00', '2026-01-01T00:00:00')
+            """
+        )
+        assert vault.list_tool_versions("legacy_add_one") == []
+        vault_reinit = PythonToolVault(adapter=db)
+        bf = vault_reinit.list_tool_versions("legacy_add_one")
+        assert len(bf) == 1 and bf[0]["role"] == "champion" and bf[0]["change_reason"] == "initial_snapshot"
+
+        # 4) E2E: tool lỗi -> ghi tool_failure_events ẩn PII/secret -> auto-quarantine -> SK-19 repair -> cap 2/ngày -> SK-18 -> Approve -> Rollback
+        buggy_code = "def run(data):\n    return {'ratio': round(float(data['a']) / float(data['b']), 4)}\n"
+        reg = vault.register_and_verify_tool(
+            tool_name="calc_ratio_buggy",
+            description="Chia tỷ lệ a/b (chưa xử lý b=0)",
+            code=buggy_code,
+            test_cases=[{"name": "normal", "input": {"a": 10, "b": 2}, "expected_contains": {"ratio": 5.0}}],
+        )
+        assert reg["ok"] is True and reg["version"] == 1
+
+        for i in range(3):
+            r_fail = vault.run_tool(
+                "calc_ratio_buggy",
+                {
+                    "a": 10,
+                    "b": 0,
+                    "note": "Liên hệ khach@cty-abc.vn hoặc AIzaFakeSecretKey12345678901234",
+                    "api_key": "super-secret-value",
+                },
+            )
+            assert r_fail["ok"] is False
+            if i == 2:
+                assert r_fail["quarantined_now"] is True and r_fail["status"] == "quarantined"
+
+        fevs = vault.list_failure_events("calc_ratio_buggy")
+        assert len(fevs) == 3
+        blob_fev = str(fevs[0]["sanitized_input"])
+        assert "khach@cty-abc.vn" not in blob_fev
+        assert "AIzaFakeSecretKey" not in blob_fev
+        assert "super-secret-value" not in blob_fev
+        assert "[REDACTED]" in blob_fev
+
+        fixed_day = datetime(2026, 12, 6, 10, 0, 0)
+        # 4a. Offline chẩn đoán không có candidate_code -> needs_manual_patch + regression test tự sinh
+        diag = repair_tool_on_failure(tool_name="calc_ratio_buggy", vault=vault, staging=staging, now=fixed_day)
+        assert diag.decision == "needs_manual_patch" and len(diag.generated_regression_tests) >= 1
+
+        # 4b. Ứng viên AST nguy hiểm -> rejected_ast
+        bad_ast = repair_tool_on_failure(
+            tool_name="calc_ratio_buggy",
+            candidate_code="import os\ndef run(data):\n    return {'ratio': 0}",
+            vault=vault,
+            staging=staging,
+            now=fixed_day,
+        )
+        assert bad_ast.decision == "rejected_ast"
+
+        # 4c. Ứng viên làm hỏng test cũ -> rejected_regression (tốn 1/2 quota ngày!)
+        bad_reg = repair_tool_on_failure(
+            tool_name="calc_ratio_buggy",
+            candidate_code="def run(data):\n    return {'ratio': 999.0}\n",
+            vault=vault,
+            staging=staging,
+            now=fixed_day,
+        )
+        assert bad_reg.decision == "rejected_regression"
+        assert bad_reg.attempts_today == 1
+
+        # 4d. Ứng viên vá sạch b=0 -> pass 100% test cũ + regression -> qua SK-18 -> staging tool_upgrade (chưa ghi đè Champion!)
+        fixed_code = (
+            "def run(data):\n"
+            "    a = float(data['a'])\n"
+            "    b = float(data['b'])\n"
+            "    if b == 0:\n"
+            "        return {'ratio': 0.0, 'zero_denominator': True}\n"
+            "    return {'ratio': round(a / b, 4), 'zero_denominator': False}\n"
+        )
+        ok_rep = repair_tool_on_failure(
+            tool_name="calc_ratio_buggy",
+            candidate_code=fixed_code,
+            change_reason="Xử lý an toàn mẫu số b=0 tránh ZeroDivisionError",
+            vault=vault,
+            staging=staging,
+            now=fixed_day,
+        )
+        assert ok_rep.decision == "staged_for_approval"
+        assert ok_rep.staged_candidate_id.startswith("TUP-")
+        assert ok_rep.governor_verdict == "approve_recommended"
+        assert "@@" in ok_rep.unified_diff
+        assert ok_rep.attempts_today == MAX_SK19_ATTEMPTS_PER_TOOL_PER_DAY == 2
+        # Champion trong vault VẪN giữ nguyên v1 quarantined cho tới khi người dùng duyệt!
+        assert vault.get_tool("calc_ratio_buggy")["version"] == 1
+        assert vault.get_tool("calc_ratio_buggy")["status"] == "quarantined"
+
+        # 4e. Chạm trần cứng 2 lượt/tool/ngày -> quota_exceeded!
+        over_q = repair_tool_on_failure(
+            tool_name="calc_ratio_buggy",
+            candidate_code=fixed_code,
+            vault=vault,
+            staging=staging,
+            now=fixed_day,
+        )
+        assert over_q.decision == "quota_exceeded"
+
+        # 4f. SK-18 kiểm duyệt hàng chờ có tool_upgrade -> luôn approve_recommended (KHÔNG auto-apply!)
+        gov_rep = run_learning_governor(
+            trigger_source="unit_test_p2",
+            allow_auto_apply_low_risk=True,
+            run_vault_audit=False,
+            save_report=False,
+            emit_trace=False,
+            db=db,
+            now=fixed_day,
+        )
+        mv = next(v for v in gov_rep.candidate_verdicts if v.candidate_id == ok_rep.staged_candidate_id)
+        assert mv.verdict == "approve_recommended" and mv.executed_action == "none"
+
+        # 4g. Con người duyệt 1 chạm -> thăng cấp Champion mới (verified) & chạy b=0 thành công!
+        rev = staging.review_candidates([{"candidate_id": ok_rep.staged_candidate_id, "decision": "approve"}])
+        assert rev["approved_count"] == 1 and rev["tool_upgrades_applied"] == 1
+        promoted = vault.get_tool("calc_ratio_buggy")
+        assert promoted["version"] == ok_rep.candidate_version and promoted["status"] == "verified"
+        run_zero = vault.run_tool("calc_ratio_buggy", {"a": 10, "b": 0})
+        assert run_zero["ok"] is True and run_zero["result"]["zero_denominator"] is True
+
+        # 4h. Rollback 1 chạm -> khôi phục v1 (archived prior champion)
+        rb = vault.rollback_tool_version("calc_ratio_buggy", reason="Kiểm chứng rollback 1 chạm")
+        assert rb["ok"] is True and rb["restored_version"] == 1
+        assert vault.get_tool("calc_ratio_buggy")["version"] == 1
+        assert vault.run_tool("calc_ratio_buggy", {"a": 10, "b": 2})["result"]["ratio"] == 5.0
+
+        # 5) Champion vs Challenger: loại bỏ thầm lặng nếu không thắng; staging khi giảm AST >= 15%
+        verbose_code = (
+            "def run(data):\n"
+            "    s = float(data['score'])\n"
+            "    if s >= 90:\n"
+            "        g = 'A'\n"
+            "    elif s >= 80:\n"
+            "        g = 'B'\n"
+            "    elif s >= 70:\n"
+            "        g = 'C'\n"
+            "    elif s >= 60:\n"
+            "        g = 'D'\n"
+            "    elif s >= 50:\n"
+            "        g = 'E'\n"
+            "    else:\n"
+            "        g = 'F'\n"
+            "    out = {}\n"
+            "    out['grade'] = g\n"
+            "    out['passed'] = True if s >= 60 else False\n"
+            "    return out\n"
+        )
+        vault.register_and_verify_tool(
+            tool_name="calc_grade_verbose",
+            description="Xếp loại điểm kiểm tra",
+            code=verbose_code,
+            test_cases=[
+                {"name": "hi", "input": {"score": 92}, "expected_contains": {"grade": "A", "passed": True}},
+                {"name": "lo", "input": {"score": 45}, "expected_contains": {"grade": "F", "passed": False}},
+            ],
+        )
+        no_gain = evaluate_champion_vs_challenger(
+            tool_name="calc_grade_verbose",
+            candidate_code=verbose_code + "# comment khong cai thien\n",
+            vault=vault,
+            staging=staging,
+            now=fixed_day,
+        )
+        assert no_gain.decision == "rejected_no_gain" and no_gain.staged_candidate_id == ""
+
+        compact_code = (
+            "def run(data):\n"
+            "    s = float(data['score'])\n"
+            "    bands = ((90, 'A'), (80, 'B'), (70, 'C'), (60, 'D'), (50, 'E'))\n"
+            "    g = next((lbl for thr, lbl in bands if s >= thr), 'F')\n"
+            "    return {'grade': g, 'passed': s >= 60}\n"
+        )
+        won_ast = evaluate_champion_vs_challenger(
+            tool_name="calc_grade_verbose",
+            candidate_code=compact_code,
+            change_reason="Rút gọn nhánh if/elif sang lookup tuple",
+            vault=vault,
+            staging=staging,
+            now=fixed_day,
+        )
+        assert won_ast.decision == "staged_for_approval"
+        assert any(w.startswith(("lower_ast_complexity", "lower_ast_loc")) for w in won_ast.winning_criteria)
+
+        # 6) LLM 2-round repair (mock router ghi token delta -> Telemetry v2 tool_evolution)
+        vault.register_and_verify_tool(
+            tool_name="calc_inv_llm",
+            description="Nghịch đảo 1/x",
+            code="def run(data):\n    return {'inv': 1.0 / float(data['x'])}\n",
+            test_cases=[{"name": "ok", "input": {"x": 2}, "expected_contains": {"inv": 0.5}}],
+        )
+        vault.run_tool("calc_inv_llm", {"x": 0})
+
+        class _MockRepairRouter(GeminiRouter):
+            def __init__(self) -> None:
+                super().__init__(provider_override="gemini")
+                self.calls = 0
+
+            @property
+            def is_dry_run(self) -> bool:
+                return False
+
+            def generate_structured(self, prompt, response_schema, **kwargs):
+                self.calls += 1
+                self._add_token_usage(150, prompt_tokens=100, completion_tokens=50)
+                if self.calls == 1:
+                    # Vòng 1 cố tình sai test cũ để ép vòng 2 nhận phản hồi Sandbox
+                    return _LLMToolRepairProposal(
+                        root_cause_vi="Chia 0",
+                        change_reason_vi="Thử sai vòng 1",
+                        fixed_code="def run(data):\n    return {'inv': -1.0}\n",
+                    )
+                assert "Fail test" in prompt
+                return _LLMToolRepairProposal(
+                    root_cause_vi="Chưa chặn x == 0",
+                    change_reason_vi="Trả inv=0.0 khi x == 0",
+                    fixed_code="def run(data):\n    x = float(data['x'])\n    return {'inv': 0.0 if x == 0 else 1.0 / x}\n",
+                )
+
+        mock_r = _MockRepairRouter()
+        llm_rep = repair_tool_on_failure(
+            tool_name="calc_inv_llm",
+            enable_llm=True,
+            max_llm_rounds=2,
+            vault=vault,
+            staging=staging,
+            router=mock_r,
+            now=fixed_day,
+        )
+        assert llm_rep.decision == "staged_for_approval" and llm_rep.llm_rounds_used == 2
+        ev_traces = read_recent_traces(limit=5, event_type="tool_evolution", trace_dir=tmp_out / "traces")
+        assert ev_traces and ev_traces[0]["total_tokens"] == 300 and ev_traces[0]["latency_ms"] >= 0.0
+        rb_traces = read_recent_traces(limit=5, event_type="python_tool_rollback", trace_dir=tmp_out / "traces")
+        assert len(rb_traces) >= 1
+
+        # 7) Sweep & REST API endpoints + SK-17 parity 25/25
+        sweep = run_python_tool_optimizer_sweep(only_quarantined=True, vault=vault, staging=staging, now=fixed_day)
+        assert sweep["ok"] is True
+
+        reset_python_tool_vault()
+        client = TestClient(app)
+        v_resp = client.get("/api/v1/tools/python-vault/calc_ratio_buggy/versions")
+        assert v_resp.status_code == 200 and v_resp.json()["versions_count"] >= 2
+        c_resp = client.post(
+            "/api/v1/tools/python-vault/calc_oee_availability_perf_qual/challenger",
+            json={"candidate_code": vault.get_tool("calc_oee_availability_perf_qual")["code"]},
+        )
+        assert c_resp.status_code == 200 and c_resp.json()["decision"] == "rejected_no_gain"
+        sw_resp = client.post("/api/v1/tools/python-vault/sweep-repairs", json={"only_quarantined": True})
+        assert sw_resp.status_code == 200 and sw_resp.json()["ok"] is True
+
+        coh = run_system_coherence_review(db=db, run_rag_eval=False, llm_synthesis=False, record_trace=False)
+        assert coh.sub_scores["skills_parity"] == 25
+        assert coh.skills_summary["total_skills"] == 19
+    finally:
+        reset_python_tool_vault()
         reset_gemini_router()
         get_settings.cache_clear()
 

@@ -505,6 +505,153 @@ def verify_all_python_vault_tools() -> dict[str, Any]:
     return get_python_tool_vault().verify_all_tools()
 
 
+class PythonToolRepairRequest(BaseModel):
+    candidate_code: str = ""
+    extra_test_cases: list[dict[str, Any]] | None = None
+    expected_keys: list[str] | None = None
+    expected_contains: dict[str, Any] | None = None
+    change_reason: str = ""
+    enable_llm: bool = False
+    max_llm_rounds: int = 2
+    iterations: int = 5
+    stage_to_hitl: bool = True
+
+
+class PythonToolChallengerRequest(BaseModel):
+    candidate_code: str
+    extra_test_cases: list[dict[str, Any]] | None = None
+    change_reason: str = ""
+    iterations: int = 5
+    stage_to_hitl: bool = True
+
+
+class PythonToolRollbackRequest(BaseModel):
+    target_version: int | None = None
+    reason: str = ""
+
+
+class PythonToolSweepRequest(BaseModel):
+    only_quarantined: bool = False
+    enable_llm: bool = False
+    stage_to_hitl: bool = True
+
+
+@app.post("/api/v1/tools/python-vault/sweep-repairs")
+def sweep_python_vault_repairs(req: PythonToolSweepRequest | None = None) -> dict[str, Any]:
+    """Quét toàn bộ `python_tool_vault` tìm tool lỗi/`quarantined` và chạy `SK-19` chẩn đoán/đề xuất vá (tối đa 2 lượt/tool/ngày)."""
+    from src.agents.python_tool_optimizer_agent import run_python_tool_optimizer_sweep
+    from src.tools.python_tool_vault import get_python_tool_vault
+
+    body = req or PythonToolSweepRequest()
+    return run_python_tool_optimizer_sweep(
+        only_quarantined=body.only_quarantined,
+        enable_llm=body.enable_llm,
+        stage_to_hitl=body.stage_to_hitl,
+        vault=get_python_tool_vault(),
+    )
+
+
+@app.get("/api/v1/tools/python-vault/{tool_name}/versions")
+def list_python_vault_tool_versions(tool_name: str, limit: int = 20, failure_limit: int = 20) -> dict[str, Any]:
+    """Xem lịch sử phiên bản (`python_tool_versions`) và nhật ký lỗi đã ẩn PII (`tool_failure_events`) của 1 Python tool."""
+    from src.agents.python_tool_optimizer_agent import MAX_SK19_ATTEMPTS_PER_TOOL_PER_DAY
+    from src.tools.python_tool_vault import get_python_tool_vault
+
+    vault = get_python_tool_vault()
+    rec = vault.get_tool(tool_name)
+    if rec is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy Python tool '{tool_name}'.")
+    versions = vault.list_tool_versions(tool_name, limit=limit)
+    failures = vault.list_failure_events(tool_name, limit=failure_limit)
+    return {
+        "ok": True,
+        "tool_name": rec["tool_name"],
+        "active_version": rec["version"],
+        "status": rec["status"],
+        "attempts_today": vault.count_daily_sk19_attempts(tool_name),
+        "daily_limit": MAX_SK19_ATTEMPTS_PER_TOOL_PER_DAY,
+        "versions_count": len(versions),
+        "versions": versions,
+        "failures_count": len(failures),
+        "failures": failures,
+    }
+
+
+@app.post("/api/v1/tools/python-vault/{tool_name}/repair")
+def repair_python_vault_tool(tool_name: str, req: PythonToolRepairRequest | None = None) -> dict[str, Any]:
+    """Chạy `SK-19` Repair-on-Failure: sinh regression test từ `tool_failure_events`, kiểm chứng bản vá & đẩy `tool_upgrade` chờ duyệt tay."""
+    from src.agents.python_tool_optimizer_agent import (
+        format_tool_evolution_markdown,
+        repair_tool_on_failure,
+    )
+    from src.tools.python_tool_vault import get_python_tool_vault
+
+    body = req or PythonToolRepairRequest()
+    rep = repair_tool_on_failure(
+        tool_name=tool_name,
+        candidate_code=body.candidate_code,
+        extra_test_cases=body.extra_test_cases,
+        expected_keys=body.expected_keys,
+        expected_contains=body.expected_contains,
+        change_reason=body.change_reason,
+        enable_llm=body.enable_llm,
+        max_llm_rounds=body.max_llm_rounds,
+        iterations=body.iterations,
+        stage_to_hitl=body.stage_to_hitl,
+        vault=get_python_tool_vault(),
+    )
+    if rep.decision == "not_found":
+        raise HTTPException(status_code=404, detail=rep.summary_vi)
+    return {
+        **rep.model_dump(mode="json"),
+        "markdown": format_tool_evolution_markdown(rep),
+    }
+
+
+@app.post("/api/v1/tools/python-vault/{tool_name}/challenger")
+def evaluate_python_vault_challenger(tool_name: str, req: PythonToolChallengerRequest) -> dict[str, Any]:
+    """Chạy `SK-19` Champion vs Challenger benchmark trong Sandbox; chỉ đẩy hàng chờ duyệt tay nếu pass 100% và thắng tiêu chí."""
+    from src.agents.python_tool_optimizer_agent import (
+        evaluate_champion_vs_challenger,
+        format_tool_evolution_markdown,
+    )
+    from src.tools.python_tool_vault import get_python_tool_vault
+
+    rep = evaluate_champion_vs_challenger(
+        tool_name=tool_name,
+        candidate_code=req.candidate_code,
+        extra_test_cases=req.extra_test_cases,
+        change_reason=req.change_reason,
+        iterations=req.iterations,
+        stage_to_hitl=req.stage_to_hitl,
+        trigger_source="api_challenger",
+        vault=get_python_tool_vault(),
+    )
+    if rep.decision == "not_found":
+        raise HTTPException(status_code=404, detail=rep.summary_vi)
+    return {
+        **rep.model_dump(mode="json"),
+        "markdown": format_tool_evolution_markdown(rep),
+    }
+
+
+@app.post("/api/v1/tools/python-vault/{tool_name}/rollback")
+def rollback_python_vault_tool(tool_name: str, req: PythonToolRollbackRequest | None = None) -> dict[str, Any]:
+    """Rollback 1 chạm Python tool về phiên bản `archived` trước đó (kiểm chứng lại AST + 100% test trước khi kích hoạt)."""
+    from src.tools.python_tool_vault import get_python_tool_vault
+
+    body = req or PythonToolRollbackRequest()
+    res = get_python_tool_vault().rollback_tool_version(
+        tool_name,
+        target_version=body.target_version,
+        reason=body.reason,
+        rolled_back_by="api_human_hitl",
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res)
+    return res
+
+
 @app.post("/api/v1/scheduler/run-digest")
 async def trigger_proactive_digest_now(
     warn_before_hours: int = 48,

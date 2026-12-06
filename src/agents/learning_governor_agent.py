@@ -184,7 +184,7 @@ def load_governance_rules() -> dict[str, Any]:
             r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
             r"\b(?:mst|mã số thuế)\s*[:\-]?\s*\d{10}(?:-\d{3})?\b",
         ],
-        "protected_skills_manual_only": ["SK-10", "SK-15", "SK-17", "SK-18"],
+        "protected_skills_manual_only": ["SK-10", "SK-15", "SK-17", "SK-18", "SK-19"],
     }
 
 
@@ -329,6 +329,20 @@ def evaluate_learning_candidate_policy(
                     violations.append("UNKNOWN_TARGET_SKILL")
                     reasons.append(f"Skill đích '{target_skill_id}' không tồn tại trong registry.")
                     _raise_risk("high")
+        elif entry_type == "tool_upgrade":
+            if len(content_clean) > 25_000:
+                violations.append("OVERSIZED_TOOL_CODE")
+                reasons.append(f"Mã Python tool quá dài ({len(content_clean)} > 25.000 ký tự).")
+                _raise_risk("high")
+            ast_viols = validate_code_ast_safety(content_clean)
+            if ast_viols:
+                violations.append("AST_UNSAFE")
+                reasons.append("Mã Python tool bị chặn bởi AST Security Guard: " + "; ".join(ast_viols[:3]))
+                _raise_risk("critical")
+            elif not _has_top_level_run_fn(content_clean):
+                violations.append("MISSING_RUN_FN")
+                reasons.append("Mã Python tool thiếu hàm `def run(data):` ở cấp ngoài cùng.")
+                _raise_risk("high")
         else:
             min_chars = int(thr.get("min_rag_fact_chars", 40))
             if len(content_clean) < min_chars:
@@ -358,6 +372,9 @@ def evaluate_learning_candidate_policy(
         "EMPTY_CONTENT",
         "QUESTION_NOT_FACT",
         "NOISY_RAG_CHUNK",
+        "OVERSIZED_TOOL_CODE",
+        "AST_UNSAFE",
+        "MISSING_RUN_FN",
     }
     if any(v in hard_block_codes for v in violations):
         return PolicyCheckResult(
@@ -373,7 +390,7 @@ def evaluate_learning_candidate_policy(
         thr.get("min_skill_patch_confidence" if entry_type == "skill_patch" else "min_rag_fact_confidence", 0.78)
     )
     min_occ = int(thr.get("min_occurrence_for_recommend", 2))
-    protected_skills = {str(s).upper() for s in cfg.get("protected_skills_manual_only", ["SK-10", "SK-15", "SK-17", "SK-18"])}
+    protected_skills = {str(s).upper() for s in cfg.get("protected_skills_manual_only", ["SK-10", "SK-15", "SK-17", "SK-18", "SK-19"])}
     is_protected_skill = entry_type == "skill_patch" and target_skill_id.upper() in protected_skills
     is_user_delta = origin == "user_edit_delta"
 
@@ -432,6 +449,21 @@ def evaluate_learning_candidate_policy(
 
         reasons.append(
             f"Vượt toàn bộ rào chắn an toàn (conf={confidence_score:.2f}, ×{occurrence_count}, nguồn={origin}) — khuyến nghị người dùng duyệt."
+        )
+        return PolicyCheckResult(
+            passed_hard_gates=True,
+            risk_tier=risk,
+            verdict="approve_recommended",
+            violation_codes=violations,
+            reasons_vi=reasons,
+        )
+
+    if entry_type == "tool_upgrade":
+        # Bản nâng cấp Python tool từ SK-19 luôn yêu cầu con người duyệt 1 chạm (không tự ghi đè Champion!)
+        _raise_risk("medium")
+        reasons.append(
+            f"Mã Python tool `{target_skill_id}` vượt toàn bộ cổng cứng AST/Secret/Injection "
+            "(conf=" + f"{confidence_score:.2f}) — khuyến nghị người dùng duyệt 1 chạm để thăng cấp Champion."
         )
         return PolicyCheckResult(
             passed_hard_gates=True,
@@ -796,6 +828,16 @@ def run_learning_governor(
             trigger_err = str(payload.get("trigger_error_summary") or it.get("source_excerpt") or "")
             occ = int(payload.get("occurrence_count") or 1)
             origin = str(payload.get("origin") or "qa_reflector")
+        elif etype == "tool_upgrade":
+            t_name = str(payload.get("tool_name") or "")
+            c_ver = int(payload.get("candidate_version") or 0)
+            ver_rec = vault.get_tool_version(t_name, c_ver) if (t_name and c_ver > 0) else None
+            body_text = str((ver_rec or {}).get("code") or payload.get("code") or it.get("synthesized_content") or "")
+            target_id = t_name or "python_tool_vault"
+            section = "python_tool_vault"
+            trigger_err = str(payload.get("change_reason") or it.get("source_excerpt") or "")
+            occ = 2
+            origin = str(payload.get("origin") or "sk19_optimizer")
         else:
             body_text = str(it.get("synthesized_content") or "")
             target_id = str(it.get("suggested_bucket") or "kb_iso_standards")
@@ -810,7 +852,7 @@ def run_learning_governor(
             title=str(it.get("title") or ""),
             trigger_error=trigger_err,
             entry_type=etype,
-            target_skill_id=target_id if etype == "skill_patch" else "",
+            target_skill_id=target_id if etype in ("skill_patch", "tool_upgrade") else "",
             proposed_section=section,
             confidence_score=conf,
             occurrence_count=occ,

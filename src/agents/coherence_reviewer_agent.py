@@ -52,6 +52,7 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "register_python_tool",
         "propose_iso_plan_hitl1",
         "review_learning_governance",
+        "optimize_or_repair_python_tool",
         # Intake & Multimodal (SK-01)
         "parse_org_chart_pdf",
         "extract_production_flowchart",
@@ -109,6 +110,12 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "gov_validate_python_candidate",
         "gov_check_rag_and_fts_health",
         "gov_diff_approved_docx",
+        # Python Tool Optimizer & Auto-Repair Agent (SK-19)
+        "opt_inspect_tool_health",
+        "opt_generate_regression_tests",
+        "opt_benchmark_champion_challenger",
+        "opt_stage_tool_upgrade",
+        "opt_rollback_tool_version",
     }
 )
 

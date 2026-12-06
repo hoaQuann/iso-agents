@@ -32,6 +32,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "vietnam_law_compliance": "Văn bản Pháp luật Việt Nam (Luật / Nghị định / Thông tư)",
     "domain_best_practice": "Kinh nghiệm tư vấn & áp dụng thực tế",
     "skill_patch_proposal": "Đề xuất bản vá Kỹ năng (Skill Evolution — SK-15)",
+    "tool_upgrade_proposal": "Đề xuất sửa lỗi / nâng cấp Python Tool (SK-19)",
 }
 
 BUCKET_TO_CATEGORY: dict[str, str] = {
@@ -53,6 +54,7 @@ BUCKET_LABELS: dict[str, str] = {
     "kb_formatting_tcvn6909": "Kho 6: Quy chuẩn Trình bày & TCVN 6909:2001",
     "kb_vietnam_laws": "Kho 7: Văn bản Pháp luật Việt Nam (Luật, Nghị định, Thông tư)",
     "skill_evolution": "Thư viện Kỹ năng Markdown (skills/*.md)",
+    "python_tool_vault": "Kho Công Cụ Python (python_tool_vault)",
 }
 
 
@@ -359,6 +361,104 @@ class KnowledgeStagingStore:
             "occurrence_count": payload_dict["occurrence_count"],
             "merged": False,
             "payload": payload_dict,
+        }
+
+    def stage_tool_upgrade_proposal(
+        self,
+        *,
+        tool_name: str,
+        from_version: int,
+        candidate_version: int,
+        version_id: str,
+        role: str,
+        change_reason: str,
+        winning_criteria: list[str],
+        eval_summary: dict[str, Any],
+        unified_diff: str,
+        code_sha256: str,
+        session_id: str = "SK19-AUTO",
+        confidence_score: float = 0.92,
+        ttl_days: int = DEFAULT_STAGING_TTL_DAYS,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Đẩy đề xuất nâng cấp/sửa lỗi Python tool (`entry_type='tool_upgrade'`) vào hàng chờ duyệt tay 1 chạm."""
+        ts_now = now or datetime.now()
+        created_iso = ts_now.isoformat(timespec="seconds")
+        expires_iso = (ts_now + timedelta(days=ttl_days)).isoformat(timespec="seconds")
+        name = (tool_name or "").strip().lower()
+        dedup_hash = hashlib.sha1(f"tool_upgrade:{name}:{code_sha256}".encode("utf-8")).hexdigest()[:24]
+
+        dup = self.db.fetchone(
+            "SELECT candidate_id, title, expires_at, payload_json FROM knowledge_staging_buffer WHERE dedup_hash = ? AND status = 'pending'",
+            (dedup_hash,),
+        )
+        if dup is not None:
+            return {
+                "candidate_id": str(dup[0]),
+                "entry_type": "tool_upgrade",
+                "tool_name": name,
+                "candidate_version": int(candidate_version),
+                "title": str(dup[1]),
+                "suggested_bucket": "python_tool_vault",
+                "expires_at": str(dup[2]),
+                "duplicate": True,
+                "payload": json.loads(str(dup[3] or "{}")),
+            }
+
+        cid = f"TUP-{uuid4().hex[:8].upper()}"
+        wins_txt = ", ".join(winning_criteria) if winning_criteria else role
+        title = normalize_tcvn6909(f"[Tool Upgrade `{name}`] v{from_version} → v{candidate_version} ({wins_txt})")[:180]
+        synth_preview = normalize_tcvn6909(
+            f"Python Tool: {name} | Phiên bản: v{from_version} → v{candidate_version} ({role})\n"
+            f"Tiêu chí thắng: {wins_txt}\n"
+            f"Lý do thay đổi: {change_reason}\n"
+            f"Tóm tắt benchmark: {json.dumps(eval_summary, ensure_ascii=False)[:600]}\n"
+            + (f"```diff\n{unified_diff[:1800]}\n```" if unified_diff else "")
+        )
+        payload = {
+            "tool_name": name,
+            "from_version": int(from_version),
+            "candidate_version": int(candidate_version),
+            "version_id": version_id,
+            "role": role,
+            "change_reason": change_reason,
+            "winning_criteria": list(winning_criteria),
+            "eval_summary": eval_summary,
+            "unified_diff": unified_diff[:6000],
+            "code_sha256": code_sha256,
+            "origin": "sk19_optimizer",
+        }
+        self.db.execute(
+            """
+            INSERT INTO knowledge_staging_buffer
+            (candidate_id, session_id, title, synthesized_content, knowledge_category, suggested_bucket,
+             confidence_score, source_excerpt, status, created_at, expires_at, reviewed_at, final_bucket,
+             dedup_hash, entry_type, payload_json)
+            VALUES (?, ?, ?, ?, 'tool_upgrade_proposal', 'python_tool_vault', ?, ?, 'pending', ?, ?, '', '', ?, 'tool_upgrade', ?)
+            """,
+            (
+                cid,
+                session_id,
+                title,
+                synth_preview,
+                round(float(confidence_score), 3),
+                f"{name} v{from_version}->v{candidate_version} | {change_reason}"[:320],
+                created_iso,
+                expires_iso,
+                dedup_hash,
+                json.dumps(payload, ensure_ascii=False),
+            ),
+        )
+        return {
+            "candidate_id": cid,
+            "entry_type": "tool_upgrade",
+            "tool_name": name,
+            "candidate_version": int(candidate_version),
+            "title": title,
+            "suggested_bucket": "python_tool_vault",
+            "expires_at": expires_iso,
+            "duplicate": False,
+            "payload": payload,
         }
 
     @staticmethod
@@ -669,6 +769,7 @@ class KnowledgeStagingStore:
         approved_count = 0
         rejected_count = 0
         skill_patches_applied = 0
+        tool_upgrades_applied = 0
         total_chunks = 0
         details: list[dict[str, Any]] = []
 
@@ -718,6 +819,39 @@ class KnowledgeStagingStore:
                         "entry_type": "skill_patch",
                         "decision": "approved",
                         **patch_res,
+                    }
+                )
+            elif action == "approve" and entry_type == "tool_upgrade":
+                from src.tools.python_tool_vault import PythonToolVault
+
+                payload = json.loads(str(payload_json or "{}"))
+                t_name = str(payload.get("tool_name") or "").strip().lower()
+                t_ver = int(payload.get("candidate_version") or 0)
+                vault = PythonToolVault(adapter=self.db, seed_builtins=False)
+                promo = vault.promote_tool_version(
+                    t_name,
+                    t_ver,
+                    reason=str(payload.get("change_reason") or f"approved:{cid}"),
+                    promoted_by="human_hitl",
+                )
+                if not promo.get("ok"):
+                    raise ValueError(str(promo.get("error") or f"Không thể thăng cấp tool '{t_name}' v{t_ver}."))
+                self.db.execute(
+                    """
+                    UPDATE knowledge_staging_buffer
+                    SET status = 'approved', reviewed_at = ?, final_bucket = ?
+                    WHERE candidate_id = ?
+                    """,
+                    (ts_now, f"tool:{t_name}:v{t_ver}", cid),
+                )
+                approved_count += 1
+                tool_upgrades_applied += 1
+                details.append(
+                    {
+                        "candidate_id": cid,
+                        "entry_type": "tool_upgrade",
+                        "decision": "approved",
+                        **promo,
                     }
                 )
             elif action == "approve":
@@ -776,6 +910,7 @@ class KnowledgeStagingStore:
             "approved_count": approved_count,
             "rejected_count": rejected_count,
             "skill_patches_applied": skill_patches_applied,
+            "tool_upgrades_applied": tool_upgrades_applied,
             "total_chunks_added": total_chunks,
             "details": details,
         }
