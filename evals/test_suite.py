@@ -2636,6 +2636,22 @@ def test_v3_gateway_fail_closed_allowlist_hmac_and_cron_digest(tmp_path: Path) -
     assert voice_res["allowed"] is True
     assert "Nội dung ghi âm" in voice_res["reply"]
 
+    # Telegram polling retry error formatting (không bao giờ in rỗng khi str(exc) == "") & exponential backoff
+    import httpx
+    from api.gateways.telegram_adapter import _format_polling_error, _polling_backoff_seconds
+
+    ts_ref = datetime(2026, 12, 7, 1, 12, 43)
+    blank_timeout = httpx.ReadTimeout("")
+    formatted_blank = _format_polling_error(blank_timeout, now=ts_ref)
+    assert formatted_blank == "[2026-12-07 01:12:43] ReadTimeout"
+
+    outer_err = httpx.ConnectError("")
+    outer_err.__cause__ = OSError("network unreachable")
+    formatted_cause = _format_polling_error(outer_err, now=ts_ref)
+    assert "[2026-12-07 01:12:43] ConnectError: OSError: network unreachable" == formatted_cause
+
+    assert [_polling_backoff_seconds(i) for i in (1, 2, 3, 4, 5, 6, 10)] == [3.0, 6.0, 12.0, 24.0, 48.0, 60.0, 60.0]
+
 
 def test_persistent_memory_across_serverless_cold_start(tmp_path: Path) -> None:
     """Mô phỏng 2 Serverless Instance khác nhau trên Vercel dùng chung 1 Database (không chia sẻ RAM)."""

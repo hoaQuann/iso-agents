@@ -24,7 +24,9 @@ param(
     [string]$TunnelToken = $env:CLOUDFLARE_TUNNEL_TOKEN,
     [switch]$LocalOnly,
     [switch]$Background,
-    [string]$LogDir = ""
+    [string]$LogDir = "",
+    [int]$WatchdogIntervalSeconds = 10,
+    [int]$MaxBackendRestarts = 5
 )
 
 $ErrorActionPreference = "Stop"
@@ -177,91 +179,159 @@ if (Test-Path $VenvPython) {
     $backendArgs = @("--directory", $ProjectRoot, "run", "uvicorn", "api.main:app", "--host", "0.0.0.0", "--port", "$Port")
 }
 
-if ($Background) {
-    $stamp = (Get-Date).ToString("yyyy-MM-dd")
-    $outLog = Join-Path $LogDir "backend_$stamp.log"
-    $errLog = Join-Path $LogDir "backend_$stamp.err.log"
-    $backendProc = Start-Process -FilePath $backendExe `
-        -ArgumentList $backendArgs `
-        -WorkingDirectory $ProjectRoot `
-        -WindowStyle Hidden `
-        -RedirectStandardOutput $outLog `
-        -RedirectStandardError $errLog `
-        -PassThru
-} else {
-    $backendProc = Start-Process -FilePath $backendExe `
+$pidFile = Join-Path $LogDir "backend.pid"
+
+function Start-BackendProcess {
+    if ($Background) {
+        New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+        $stamp = (Get-Date).ToString("yyyy-MM-dd")
+        $outLog = Join-Path $LogDir "backend_$stamp.log"
+        $errLog = Join-Path $LogDir "backend_$stamp.err.log"
+        $proc = Start-Process -FilePath $backendExe `
+            -ArgumentList $backendArgs `
+            -WorkingDirectory $ProjectRoot `
+            -WindowStyle Hidden `
+            -RedirectStandardOutput $outLog `
+            -RedirectStandardError $errLog `
+            -PassThru
+        try {
+            $meta = [ordered]@{
+                wrapper_pid = $PID
+                backend_pid = $proc.Id
+                port        = $Port
+                mode        = if ($LocalOnly) { "local" } else { "tunnel" }
+                started_at  = (Get-Date).ToString("yyyy-MM-ddTHH:mm:ss")
+            } | ConvertTo-Json -Compress
+            Set-Content -Path $pidFile -Value $meta -Encoding UTF8
+        } catch {}
+        return $proc
+    }
+    return Start-Process -FilePath $backendExe `
         -ArgumentList $backendArgs `
         -WorkingDirectory $ProjectRoot `
         -NoNewWindow -PassThru
 }
 
-$backendReady = $false
-for ($i = 0; $i -lt 60; $i++) {
-    Start-Sleep -Milliseconds 500
-    if ($backendProc.HasExited) { break }
-    try {
-        $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2
-        if ($health.status -eq "ok") {
-            $backendReady = $true
-            Write-BootLog "[2/3] Backend sẵn sàng (PID=$($backendProc.Id)): http://localhost:$Port | v$($health.version) | Core: $($health.llm_provider)/$($health.active_model_pro) | Chat: $($health.chat_llm_provider)/$($health.active_model_chat) | Gateway: $($health.gateway_enabled) | Drive: $($health.gdrive_mode) | DB: $($health.storage_mode)" "Green"
-            break
-        }
-    } catch {}
+function Wait-BackendHealthy {
+    param($Proc, [int]$MaxAttempts = 60)
+    for ($i = 0; $i -lt $MaxAttempts; $i++) {
+        Start-Sleep -Milliseconds 500
+        if ($Proc.HasExited) { return $null }
+        try {
+            $h = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2
+            if ($h.status -eq "ok") { return $h }
+        } catch {}
+    }
+    return $null
 }
 
-if (-not $backendReady) {
+function Start-BackgroundTunnel {
+    $cfLog = Join-Path $LogDir "tunnel_$((Get-Date).ToString('yyyy-MM-dd')).log"
+    if ($TunnelToken) {
+        $tp = Start-Process -FilePath $CloudflaredExe -ArgumentList @("tunnel", "run", "--token", $TunnelToken) -WindowStyle Hidden -RedirectStandardError $cfLog -PassThru
+        Write-BootLog "[3/3] Đã bật Named Cloudflare Tunnel (PID=$($tp.Id))." "Green"
+        return $tp
+    }
+    $urlFile = Join-Path $LogDir "tunnel_url.txt"
+    if (Test-Path $urlFile) { Remove-Item -Path $urlFile -Force -ErrorAction SilentlyContinue }
+    $tp = Start-Process -FilePath $CloudflaredExe -ArgumentList @("tunnel", "--url", "http://127.0.0.1:$Port") -WindowStyle Hidden -RedirectStandardError $cfLog -PassThru
+    for ($j = 0; $j -lt 30; $j++) {
+        Start-Sleep -Milliseconds 500
+        if ($tp.HasExited) { break }
+        if (Test-Path $cfLog) {
+            $m = Select-String -Path $cfLog -Pattern "https://[a-z0-9-]+\.trycloudflare\.com" -ErrorAction SilentlyContinue | Select-Object -Last 1
+            if ($m) {
+                $pubUrl = $m.Matches[0].Value
+                Set-Content -Path $urlFile -Value $pubUrl -Encoding UTF8
+                Write-BootLog "[3/3] Quick Tunnel URL: $pubUrl (đã lưu vào $urlFile)" "Green"
+                break
+            }
+        }
+    }
+    return $tp
+}
+
+$backendProc = Start-BackendProcess
+$health = Wait-BackendHealthy -Proc $backendProc -MaxAttempts 60
+if (-not $health) {
     if ($backendProc -and -not $backendProc.HasExited) {
         & taskkill /PID $backendProc.Id /T /F 2>$null | Out-Null
     }
     Write-BootLog "ERROR: Backend FastAPI không khởi động được trên cổng $Port. Kiểm tra log tại $LogDir." "Red"
     Write-Error "Backend FastAPI không khởi động được trên cổng $Port."
 }
+Write-BootLog "[2/3] Backend sẵn sàng (PID=$($backendProc.Id), WatchdogPID=$PID): http://localhost:$Port | v$($health.version) | Core: $($health.llm_provider)/$($health.active_model_pro) | Chat: $($health.chat_llm_provider)/$($health.active_model_chat) | Gateway: $($health.gateway_enabled) | Drive: $($health.gdrive_mode) | DB: $($health.storage_mode)" "Green"
 
 $tunnelProc = $null
+$restartFatal = $false
 try {
-    if ($LocalOnly) {
-        Write-BootLog "Đang chạy chế độ chỉ Local tại: http://localhost:$Port (Gateway=$($health.gateway_enabled))." "Cyan"
-        if (-not $Background) {
-            Write-Host "Nhấn Ctrl+C để dừng hệ thống." -ForegroundColor DarkGray
+    if ($Background) {
+        $pollSec = [Math]::Max(3, $WatchdogIntervalSeconds)
+        $maxRestarts = [Math]::Max(1, $MaxBackendRestarts)
+        $crashTimestamps = New-Object System.Collections.Generic.List[datetime]
+        $tunnelCrashCount = 0
+
+        if ($LocalOnly) {
+            Write-BootLog "Đang chạy chế độ chỉ Local + Watchdog (${pollSec}s) tại: http://localhost:$Port (Gateway=$($health.gateway_enabled))." "Cyan"
+        } else {
+            Write-BootLog "[3/3] Đang mở Cloudflare Tunnel trỏ tới http://127.0.0.1:$Port ..." "Yellow"
+            $tunnelProc = Start-BackgroundTunnel
         }
+
+        while ($true) {
+            Start-Sleep -Seconds $pollSec
+
+            # 1. Canh tiến trình FastAPI Backend (cả chế độ Local lẫn Tunnel)
+            if ($backendProc.HasExited) {
+                $exitCode = $backendProc.ExitCode
+                $nowDt = Get-Date
+                $crashTimestamps.Add($nowDt)
+                # Chỉ giữ các lần crash trong cửa sổ trượt 10 phút
+                for ($k = $crashTimestamps.Count - 1; $k -ge 0; $k--) {
+                    if (($nowDt - $crashTimestamps[$k]).TotalMinutes -gt 10) {
+                        $crashTimestamps.RemoveAt($k)
+                    }
+                }
+                if ($crashTimestamps.Count -gt $maxRestarts) {
+                    Write-BootLog "ERROR: Watchdog phát hiện Backend sập $($crashTimestamps.Count) lần trong 10 phút (ExitCode=$exitCode). Thoát với mã 1 để Task Scheduler xử lý." "Red"
+                    $restartFatal = $true
+                    break
+                }
+                $backoff = [Math]::Min(30, 3 * [Math]::Pow(2, $crashTimestamps.Count - 1))
+                Write-BootLog "WARNING: Watchdog phát hiện Backend thoát bất ngờ (ExitCode=$exitCode). Tự khởi động lại lần $($crashTimestamps.Count)/$maxRestarts sau ${backoff}s..." "Yellow"
+                Start-Sleep -Seconds $backoff
+                $backendProc = Start-BackendProcess
+                $reHealth = Wait-BackendHealthy -Proc $backendProc -MaxAttempts 60
+                if ($reHealth) {
+                    Write-BootLog "Watchdog đã khôi phục Backend thành công (PID=$($backendProc.Id))." "Green"
+                } else {
+                    Write-BootLog "WARNING: Backend khởi động lại chưa phản hồi /health, sẽ kiểm tra lại ở chu kỳ sau." "Yellow"
+                }
+            }
+
+            # 2. Canh tiến trình Cloudflare Tunnel nếu đang ở chế độ Tunnel
+            if (-not $LocalOnly -and $tunnelProc -and $tunnelProc.HasExited) {
+                $tunnelCrashCount++
+                $tBackoff = [Math]::Min(30, 3 * [Math]::Min($tunnelCrashCount, 10))
+                Write-BootLog "WARNING: Watchdog phát hiện Cloudflare Tunnel thoát (ExitCode=$($tunnelProc.ExitCode)). Khởi động lại sau ${tBackoff}s..." "Yellow"
+                Start-Sleep -Seconds $tBackoff
+                $tunnelProc = Start-BackgroundTunnel
+            }
+        }
+    } elseif ($LocalOnly) {
+        Write-BootLog "Đang chạy chế độ chỉ Local tại: http://localhost:$Port (Gateway=$($health.gateway_enabled))." "Cyan"
+        Write-Host "Nhấn Ctrl+C để dừng hệ thống." -ForegroundColor DarkGray
         Wait-Process -Id $backendProc.Id
     } else {
         Write-BootLog "[3/3] Đang mở Cloudflare Tunnel trỏ tới http://127.0.0.1:$Port ..." "Yellow"
         if ($TunnelToken) {
-            if ($Background) {
-                $cfLog = Join-Path $LogDir "tunnel_$((Get-Date).ToString('yyyy-MM-dd')).log"
-                $tunnelProc = Start-Process -FilePath $CloudflaredExe -ArgumentList @("tunnel", "run", "--token", $TunnelToken) -WindowStyle Hidden -RedirectStandardError $cfLog -PassThru
-                Write-BootLog "[3/3] Đã bật Named Cloudflare Tunnel (PID=$($tunnelProc.Id))." "Green"
-                Wait-Process -Id $tunnelProc.Id
-            } else {
-                & $CloudflaredExe tunnel run --token $TunnelToken
-            }
+            & $CloudflaredExe tunnel run --token $TunnelToken
         } else {
-            if ($Background) {
-                $cfLog = Join-Path $LogDir "tunnel_$((Get-Date).ToString('yyyy-MM-dd')).log"
-                $urlFile = Join-Path $LogDir "tunnel_url.txt"
-                if (Test-Path $urlFile) { Remove-Item $urlFile -Force -ErrorAction SilentlyContinue }
-                $tunnelProc = Start-Process -FilePath $CloudflaredExe -ArgumentList @("tunnel", "--url", "http://127.0.0.1:$Port") -WindowStyle Hidden -RedirectStandardError $cfLog -PassThru
-                for ($j = 0; $j -lt 30; $j++) {
-                    Start-Sleep -Milliseconds 500
-                    if (Test-Path $cfLog) {
-                        $m = Select-String -Path $cfLog -Pattern "https://[a-z0-9-]+\.trycloudflare\.com" -ErrorAction SilentlyContinue | Select-Object -Last 1
-                        if ($m) {
-                            $pubUrl = $m.Matches[0].Value
-                            Set-Content -Path $urlFile -Value $pubUrl -Encoding UTF8
-                            Write-BootLog "[3/3] Quick Tunnel URL: $pubUrl (đã lưu vào $urlFile)" "Green"
-                            break
-                        }
-                    }
-                }
-                Wait-Process -Id $tunnelProc.Id
-            } else {
-                Write-Host "      -> Chờ vài giây, sao chép link https://*.trycloudflare.com (hoặc domain riêng) gửi cho bạn bè!" -ForegroundColor Cyan
-                Write-Host "      -> Mẹo: Bạn cũng có thể mở https://iso-agents.vercel.app?backend=<LINK_TUNNEL>" -ForegroundColor DarkGray
-                Write-Host "      -> Nhấn Ctrl+C để dừng toàn bộ (Tunnel + Backend)." -ForegroundColor DarkGray
-                Write-Host ""
-                & $CloudflaredExe tunnel --url "http://127.0.0.1:$Port"
-            }
+            Write-Host "      -> Chờ vài giây, sao chép link https://*.trycloudflare.com (hoặc domain riêng) gửi cho bạn bè!" -ForegroundColor Cyan
+            Write-Host "      -> Mẹo: Bạn cũng có thể mở https://iso-agents.vercel.app?backend=<LINK_TUNNEL>" -ForegroundColor DarkGray
+            Write-Host "      -> Nhấn Ctrl+C để dừng toàn bộ (Tunnel + Backend)." -ForegroundColor DarkGray
+            Write-Host ""
+            & $CloudflaredExe tunnel --url "http://127.0.0.1:$Port"
         }
     }
 } finally {
@@ -272,8 +342,13 @@ try {
     if ($backendProc -and -not $backendProc.HasExited) {
         & taskkill /PID $backendProc.Id /T /F 2>$null | Out-Null
     }
+    if (Test-Path $pidFile) {
+        Remove-Item -Path $pidFile -Force -ErrorAction SilentlyContinue
+    }
     if ($startedOllamaProc -and -not $startedOllamaProc.HasExited) {
         Write-BootLog "Đang tắt tiến trình Ollama khởi chạy kèm..." "Yellow"
         Stop-Process -Id $startedOllamaProc.Id -Force -ErrorAction SilentlyContinue
     }
+    $global:LASTEXITCODE = 0
 }
+if ($restartFatal) { exit 1 }

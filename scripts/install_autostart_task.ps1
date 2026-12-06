@@ -74,10 +74,12 @@ function Stop-IsoAgentProcesses {
         }
     }
 
-    # Xóa link Quick Tunnel cũ đã hết hiệu lực
-    $urlFile = Join-Path $LogDir "tunnel_url.txt"
-    if (Test-Path $urlFile) {
-        Remove-Item -Path $urlFile -Force -ErrorAction SilentlyContinue
+    # Xóa link Quick Tunnel & PID file cũ
+    foreach ($staleFile in @("tunnel_url.txt", "backend.pid")) {
+        $sf = Join-Path $LogDir $staleFile
+        if (Test-Path $sf) {
+            Remove-Item -Path $sf -Force -ErrorAction SilentlyContinue
+        }
     }
 
     # Dừng Ollama để giải phóng toàn bộ RAM / VRAM GPU trên laptop
@@ -91,6 +93,8 @@ function Stop-IsoAgentProcesses {
             } catch {}
         }
     }
+    # Tránh rò rỉ mã lỗi native (128) từ taskkill khi tiến trình con đã thoát sẵn
+    $global:LASTEXITCODE = 0
 }
 
 function Show-Status {
@@ -104,11 +108,28 @@ function Show-Status {
         Write-Host "Task '$TaskName': $($task.State) | Chế độ: $modeLabel | Lần chạy gần nhất: $($info.LastRunTime) | LastResult: $($info.LastTaskResult)" -ForegroundColor Cyan
     }
 
+    $healthOk = $false
     try {
         $h = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2
+        $healthOk = ($h.status -eq "ok")
         Write-Host "Health (:$Port): OK | v$($h.version) | Core=$($h.llm_provider)/$($h.active_model_pro) | Chat=$($h.chat_llm_provider)/$($h.active_model_chat) | Gateway=$($h.gateway_enabled) | DB=$($h.storage_mode)" -ForegroundColor Green
     } catch {
         Write-Host "Health (:$Port): KHÔNG PHẢN HỒI (chưa chạy)" -ForegroundColor DarkYellow
+    }
+
+    $pidFile = Join-Path $LogDir "backend.pid"
+    $watchdogAlive = $false
+    if (Test-Path $pidFile) {
+        try {
+            $pm = Get-Content $pidFile -Raw | ConvertFrom-Json
+            if ($pm.wrapper_pid -and (Get-Process -Id $pm.wrapper_pid -ErrorAction SilentlyContinue)) {
+                $watchdogAlive = $true
+                Write-Host "Watchdog: ACTIVE (WrapperPID=$($pm.wrapper_pid), BackendPID=$($pm.backend_pid), Since=$($pm.started_at))" -ForegroundColor Green
+            }
+        } catch {}
+    }
+    if ($healthOk -and $task -and $task.State -ne "Running" -and -not $watchdogAlive) {
+        Write-Host "Cảnh báo: Backend đang chạy tách rời khỏi Task Scheduler/Watchdog — chạy '.\scripts\install_autostart_task.ps1 -Action restart' để gắn lại auto-restart." -ForegroundColor Yellow
     }
 
     try {

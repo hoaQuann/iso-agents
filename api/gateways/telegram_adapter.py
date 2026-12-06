@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 import logging
 from typing import Any
 
@@ -21,6 +22,26 @@ logger = logging.getLogger("iso_agent.telegram_gateway")
 
 TELEGRAM_API_ROOT = "https://api.telegram.org"
 _OFFSET_KV_KEY = "telegram_polling_offset"
+
+
+def _format_polling_error(exc: BaseException, *, now: datetime | None = None) -> str:
+    """Định dạng lỗi Telegram Long Polling kèm timestamp và tên class (tránh dòng rỗng khi `str(exc) == ''`)."""
+    ts = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    etype = type(exc).__name__
+    detail = str(exc).strip()
+    if not detail:
+        cause = exc.__cause__ or exc.__context__
+        if cause is not None:
+            c_detail = str(cause).strip()
+            detail = f"{type(cause).__name__}: {c_detail}" if c_detail else type(cause).__name__
+    body = f"{etype}: {detail}" if detail else etype
+    return f"[{ts}] {body}"
+
+
+def _polling_backoff_seconds(consecutive_errors: int, *, base: float = 3.0, cap: float = 60.0) -> float:
+    """Backoff lũy thừa có trần (3s -> 6s -> 12s -> 24s -> 48s -> 60s) để không spam log khi máy Sleep/mất mạng."""
+    n = max(1, int(consecutive_errors))
+    return float(min(cap, base * (2 ** min(n - 1, 5))))
 
 
 class TelegramGatewayAdapter(BaseMessagingGateway):
@@ -303,8 +324,15 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 await self.send_text(chat_id, str(res["reply"]), buttons=t_buttons)
             return res
 
+    async def _sleep_or_stop(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=max(0.1, float(seconds)))
+        except asyncio.TimeoutError:
+            logger.debug("Telegram polling backoff %.1fs elapsed, retrying getUpdates.", seconds)
+
     async def _polling_loop(self) -> None:
         logger.info("Telegram Gateway polling started (allowed users: %d)", len(self.config.allowed_user_ids))
+        consecutive_errors = 0
         while not self._stop_event.is_set():
             try:
                 async with httpx.AsyncClient(timeout=35.0) as client:
@@ -313,6 +341,14 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                         params={"offset": self._offset, "timeout": 25},
                     )
                     if resp.status_code == 200:
+                        if consecutive_errors >= 3:
+                            ts_ok = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            logger.info(
+                                "[%s] Telegram polling recovered after %d consecutive error(s).",
+                                ts_ok,
+                                consecutive_errors,
+                            )
+                        consecutive_errors = 0
                         for upd in resp.json().get("result") or []:
                             upd_id = int(upd.get("update_id", 0))
                             new_off = max(self._offset, upd_id + 1)
@@ -322,13 +358,30 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                             logger.info("Telegram update #%s received — processing...", upd_id)
                             await self.process_update(upd)
                     else:
-                        logger.warning("Telegram getUpdates HTTP %s: %s", resp.status_code, resp.text[:200])
-                        await asyncio.sleep(3.0)
+                        consecutive_errors += 1
+                        delay = _polling_backoff_seconds(consecutive_errors)
+                        ts_err = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        logger.warning(
+                            "[%s] Telegram getUpdates HTTP %s (retry #%d in %.0fs): %s",
+                            ts_err,
+                            resp.status_code,
+                            consecutive_errors,
+                            delay,
+                            resp.text[:200],
+                        )
+                        await self._sleep_or_stop(delay)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                logger.warning("Telegram polling retry after error: %s", exc)
-                await asyncio.sleep(3.0)
+                consecutive_errors += 1
+                delay = _polling_backoff_seconds(consecutive_errors)
+                logger.warning(
+                    "Telegram polling retry #%d in %.0fs after error: %s",
+                    consecutive_errors,
+                    delay,
+                    _format_polling_error(exc),
+                )
+                await self._sleep_or_stop(delay)
 
     def start_background_polling(self) -> None:
         if self._poll_task is None or self._poll_task.done():
