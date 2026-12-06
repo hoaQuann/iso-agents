@@ -2,7 +2,7 @@
 
 Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tích hợp, kiểm định và mở rộng** toàn bộ hệ thống Multi-Agent AI (`iso-agent-platform`, **Blueprint v3.0 Hybrid — Self-Evolving Agentic System**).
 
-> **Cập nhật Self-Evolving v0.4 (hoàn tất đủ 5 pha):** hệ thống hiện có **16 module Agent** (`src/agents/`), **20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`)**, **13 Chat Tools**, **10 builtin ISO Python Tools**, **60 FastAPI endpoints**, **21 bảng DB** *(19 chính + 2 FTS5: `python_tool_versions`, `tool_failure_events`, `skill_metrics_snapshots`, `skill_failure_clusters`, `code_improvement_proposals`)*, **17 loại sự kiện JSONL Telemetry v2** *(kèm `code_advisor` & OTLP `gen_ai.usage.*`)*, và **Tab 3 Diff & Governance Studio**.
+> **Cập nhật Self-Evolving v0.4 (hoàn tất đủ 5 pha):** hệ thống hiện có **16 module Agent** (`src/agents/`), **20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`)**, **13 Chat Tools**, **10 builtin ISO Python Tools**, **61 FastAPI endpoints**, **21 bảng DB** *(19 chính + 2 FTS5: `python_tool_versions`, `tool_failure_events`, `skill_metrics_snapshots`, `skill_failure_clusters`, `code_improvement_proposals`)*, **18 loại sự kiện JSONL Telemetry v2** *(kèm `code_advisor`, `housekeeping` & OTLP `gen_ai.usage.*`)*, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio**.
 
 ---
 
@@ -13,7 +13,7 @@ Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tí
 3. [13 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)](#3-13-công-cụ-tự-chủ-cho-gemini-chat-sk-11-native-function-calling)
 4. [Self-Growing Python Tool Vault v2 & Sandbox (`SK-16`, `SK-19`)](#4-self-growing-python-tool-vault-v2--sandbox-sk-16-sk-19)
 5. [Công Cụ Nội Bộ Luồng Workflow, RAG, OCR & Xuất Word](#5-công-cụ-nội-bộ-luồng-workflow-rag-ocr--xuất-word)
-6. [Bảng Đầy Đủ 60 API Endpoints (`api/main.py` & A2A)](#6-bảng-đầy-đủ-60-api-endpoints-apimainpy--a2a)
+6. [Bảng Đầy Đủ 61 API Endpoints (`api/main.py` & A2A)](#6-bảng-đầy-đủ-61-api-endpoints-apimainpy--a2a)
 7. [Bảng Đầy Đủ 6 CLI Scripts & RAG Eval Harness](#7-bảng-đầy-đủ-6-cli-scripts--rag-eval-harness)
 8. [Vận Hành Telegram Gateway & Xác Thực HMAC](#8-vận-hành-telegram-gateway--xác-thực-hmac)
 9. [Giám Sát (JSONL Telemetry + Langfuse OTLP/HTTP) & CI/CD](#9-giám-sát-jsonl-telemetry--langfuse-otlphttp--cicd)
@@ -236,7 +236,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 
 ---
 
-## 6. Bảng Đầy Đủ 60 API Endpoints (`api/main.py` & A2A)
+## 6. Bảng Đầy Đủ 61 API Endpoints (`api/main.py` & A2A)
 
 > Nếu bật `ACCESS_PASSWORD` trong `.env`, gửi header `X-Access-Password: <mat_khau>` cho các API `/api/v1/*`.
 
@@ -262,7 +262,8 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | **Hàng chờ vá Skill** | `GET /api/v1/staging/digest` | Bản tóm tắt các mục đang chờ duyệt (`skill_patch` / `staging_7d`) |
 | | `GET /api/v1/staging/items` | Liệt kê chi tiết các mục trong `knowledge_staging_buffer` |
 | | `POST /api/v1/staging/review` | Phê duyệt (`approve` → vá an toàn + backup `_history/`) hoặc từ chối (`reject`) |
-| | `POST /api/v1/scheduler/run-digest` | Chạy thủ công 1 chu kỳ kiểm duyệt `SK-18` → dọn & nhắc duyệt 48h (`?run_governor=&run_vault_audit=true&send_notifications=true`) |
+| | `POST /api/v1/scheduler/run-digest` | Chạy thủ công 1 chu kỳ `SK-18` → Scorecard → Housekeeping tự động → dọn & nhắc duyệt 48h (`?run_governor=&run_vault_audit=true&run_housekeeping=&send_notifications=true`) |
+| | `POST /api/v1/scheduler/housekeeping` | Chạy gói bảo trì tự động (mặc định `dry_run=true` xem trước; dọn `_template_cache`, output `ISO-*` cũ, giữ 2 bộ `.bak_*`, log, `_history/`, snapshot/audit DB & `wal_checkpoint(PASSIVE)`) |
 | **Sandbox & Python Vault** | `POST /api/v1/tools/sandbox-analyze` | Chạy mã Python dùng 1 lần trong Sandbox AST/Docker |
 | | `GET /api/v1/tools/python-vault` | Liệt kê các tool trong `python_tool_vault` (`?status=verified\|quarantined`) |
 | | `POST /api/v1/tools/python-vault/register` | Đăng ký & kiểm định (AST + 100% unit tests) tool Python mới |
@@ -345,7 +346,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 
 ## 9. Giám Sát (JSONL Telemetry + Langfuse OTLP/HTTP) & CI/CD
 
-### 9.1. 17 loại sự kiện JSONL Telemetry v2 (`outputs/traces/YYYY-MM-DD.jsonl`)
+### 9.1. 18 loại sự kiện JSONL Telemetry v2 (`outputs/traces/YYYY-MM-DD.jsonl`)
 | Sự kiện (`event`) | Nguồn phát | Trường chính được ghi (không chứa secret / tin nhắn đầy đủ) |
 | :--- | :--- | :--- |
 | `chat_turn` | `chat_memory_agent.py` | `channel`, `session_id`, `provider`, `model`, `latency_ms`, `routed_buckets`, `rag_hits_count`, `top_rag_score`, `tool_calls_used`, `fallback_triggered` |
@@ -365,6 +366,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | `skill_scorecard` | `skill_evolution_engine.py` | `total_skills`, `traces_analyzed`, `qa_samples`, `global_first_pass_qa_rate`, `compaction_due_count`, `saved_snapshots_count`, `latency_ms` |
 | `skill_rollback` | `skill_loader.py` | `skill_id`, `restored_from`, `pre_rollback_backup`, `rolled_back_by`, `latency_ms` |
 | `code_advisor` | `code_advisor_agent.py` | `scan_id`, `read_only_enforced`, `files_written`, `advisor_score`, `status`, `total_findings`, `p0_count`, `p1_count`, `p2_count`, `budget_ok`, `latency_ms` |
+| `housekeeping` | `housekeeping.py` | `trigger_source`, `dry_run`, `files_removed`, `dirs_removed`, `mb_freed`, `db_rows_pruned`, `wal_checkpointed`, `latency_ms` |
 
 - Tự động dọn file `YYYY-MM-DD.jsonl` cũ hơn `TRACE_RETENTION_DAYS` (mặc định **`30` ngày**, chạy tối đa 1 lần/ngày).
 

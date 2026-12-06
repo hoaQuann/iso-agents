@@ -34,14 +34,19 @@ async def run_daily_staging_digest_once(
     run_governor: bool | None = None,
     run_vault_audit: bool = True,
     run_scorecard: bool = True,
+    run_housekeeping: bool | None = None,
     send_notifications: bool = True,
     emit_trace: bool = True,
     trigger_source: str = "cron_daily_0830",
 ) -> dict[str, Any]:
-    """Chạy 1 chu kỳ kiểm duyệt SK-18 -> dọn Staging 7 ngày -> quét 48h -> gửi thông báo Gateway (tùy chọn)."""
+    """Chạy 1 chu kỳ SK-18 -> Scorecard snapshot -> Housekeeping tự động -> dọn Staging 7 ngày -> nhắc 48h."""
     store = staging_store or get_staging_store()
+    settings = get_settings()
     effective_run_governor = (
-        get_settings().enable_auto_learning_governor if run_governor is None else bool(run_governor)
+        settings.enable_auto_learning_governor if run_governor is None else bool(run_governor)
+    )
+    effective_run_housekeeping = (
+        settings.enable_auto_housekeeping if run_housekeeping is None else bool(run_housekeeping)
     )
 
     governor_summary: dict[str, Any] | None = None
@@ -114,19 +119,55 @@ async def run_daily_staging_digest_once(
     if governor_summary and "report_id" in governor_summary:
         digest["governor_summary"] = governor_summary
 
+    housekeeping_summary: dict[str, Any] | None = None
+    if effective_run_housekeeping:
+        try:
+            from src.core.housekeeping import run_housekeeping as _run_hk
+
+            hk = await asyncio.to_thread(
+                _run_hk,
+                db=store.db,
+                dry_run=False,
+                emit_trace=emit_trace,
+                trigger_source=trigger_source,
+                now=now,
+            )
+            housekeeping_summary = {
+                "files_removed": hk["total_files_removed"],
+                "dirs_removed": hk["total_dirs_removed"],
+                "mb_freed": hk["total_mb_freed"],
+                "db_rows_pruned": hk["total_db_rows_pruned"],
+                "wal_checkpointed": bool((hk.get("wal_checkpoint") or {}).get("executed")),
+                "latency_ms": hk["latency_ms"],
+            }
+            logger.info(
+                "Cron Housekeeping [%s]: files=%s dirs=%s freed=%.2fMB db_rows=%s",
+                trigger_source,
+                hk["total_files_removed"],
+                hk["total_dirs_removed"],
+                hk["total_mb_freed"],
+                hk["total_db_rows_pruned"],
+            )
+        except Exception as exc:
+            logger.warning("Cron Housekeeping lỗi (bỏ qua không chặn digest): %s", exc)
+            housekeeping_summary = {"error": str(exc)[:180]}
+
     notified = 0
     if send_notifications and gateway is not None and digest["expiring_soon_count"] > 0:
         notified = await gateway.notify_staging_digest(digest)
     return {
         "ran_at": (now or datetime.now()).isoformat(timespec="seconds"),
+        "trigger_source": trigger_source,
         "total_pending": digest["total_pending"],
         "expiring_soon_count": digest["expiring_soon_count"],
         "newly_expired_count": digest["newly_expired_count"],
         "notifications_sent": notified,
         "notifications_enabled": bool(send_notifications),
         "governor_enabled": effective_run_governor,
+        "housekeeping_enabled": effective_run_housekeeping,
         "governor_report": governor_summary,
         "scorecard_summary": scorecard_summary,
+        "housekeeping_summary": housekeeping_summary,
     }
 
 
@@ -142,6 +183,9 @@ class ProactiveCronEngine:
         warn_before_hours: int = 48,
         run_governor: bool = True,
         run_vault_audit: bool = True,
+        run_housekeeping: bool = True,
+        catchup_on_boot: bool = True,
+        catchup_delay_seconds: float = 15.0,
         send_gateway_notifications: bool = True,
     ) -> None:
         self.gateway = gateway
@@ -150,8 +194,12 @@ class ProactiveCronEngine:
         self.warn_before_hours = warn_before_hours
         self.run_governor = bool(run_governor)
         self.run_vault_audit = bool(run_vault_audit)
+        self.run_housekeeping = bool(run_housekeeping)
+        self.catchup_on_boot = bool(catchup_on_boot)
+        self.catchup_delay_seconds = max(0.0, float(catchup_delay_seconds))
         self.send_gateway_notifications = bool(send_gateway_notifications)
         self.last_run_report: dict[str, Any] | None = None
+        self.last_catchup_check: dict[str, Any] | None = None
         self._task: asyncio.Task[Any] | None = None
         self._stop_event = asyncio.Event()
 
@@ -162,14 +210,59 @@ class ProactiveCronEngine:
             target = target + timedelta(days=1)
         return max(1.0, (target - cur).total_seconds())
 
+    async def _maybe_run_startup_catchup(self) -> None:
+        if not self.catchup_on_boot:
+            return
+        if self.catchup_delay_seconds > 0:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.catchup_delay_seconds)
+                return
+            except asyncio.TimeoutError:
+                logger.debug("Hết độ trễ khởi động %.1fs, bắt đầu kiểm tra catch-up cron.", self.catchup_delay_seconds)
+        if self._stop_event.is_set():
+            return
+        try:
+            from src.core.housekeeping import should_run_startup_catchup
+
+            store = get_staging_store()
+            check = await asyncio.to_thread(
+                should_run_startup_catchup,
+                store.db,
+                digest_hour=self.digest_hour,
+                digest_minute=self.digest_minute,
+            )
+            self.last_catchup_check = check
+            if check.get("due"):
+                logger.info(
+                    "ProactiveCronEngine chạy bù sau khi bật máy (reason=%s, slot=%s, last=%s)",
+                    check.get("reason"),
+                    check.get("expected_slot"),
+                    check.get("last_cron_run_at") or "none",
+                )
+                self.last_run_report = await run_daily_staging_digest_once(
+                    gateway=self.gateway,
+                    staging_store=store,
+                    warn_before_hours=self.warn_before_hours,
+                    run_governor=self.run_governor,
+                    run_vault_audit=self.run_vault_audit,
+                    run_housekeeping=self.run_housekeeping,
+                    send_notifications=self.send_gateway_notifications,
+                    trigger_source="cron_catchup_boot",
+                )
+        except Exception as exc:
+            logger.warning("ProactiveCronEngine startup catch-up error: %s", exc)
+
     async def _loop(self) -> None:
         logger.info(
-            "ProactiveCronEngine started (daily at %02d:%02d | sk18=%s | telegram_reminders=%s)",
+            "ProactiveCronEngine started (daily at %02d:%02d | sk18=%s | hk=%s | catchup=%s | telegram_reminders=%s)",
             self.digest_hour,
             self.digest_minute,
             self.run_governor,
+            self.run_housekeeping,
+            self.catchup_on_boot,
             self.send_gateway_notifications,
         )
+        await self._maybe_run_startup_catchup()
         while not self._stop_event.is_set():
             wait_sec = self._seconds_until_next_run()
             try:
@@ -182,6 +275,7 @@ class ProactiveCronEngine:
                         warn_before_hours=self.warn_before_hours,
                         run_governor=self.run_governor,
                         run_vault_audit=self.run_vault_audit,
+                        run_housekeeping=self.run_housekeeping,
                         send_notifications=self.send_gateway_notifications,
                         trigger_source="cron_daily_0830",
                     )

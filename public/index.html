@@ -352,6 +352,15 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
                 <div id="govSlotMapsWrap" style="margin-top: 8px;"></div>
               </details>
             </div>
+            <details class="gov-details" id="housekeepingDetails" style="margin-top: 10px;">
+              <summary>Bảo trì tự động dài hạn (Housekeeping — tự chạy 08:30 &amp; tự chạy bù khi mở máy trễ)</summary>
+              <div class="inline-checks" style="margin-top: 8px;">
+                <span class="hint-text" style="flex:1;">Giữ 2 bản <code>.bak_*</code>, cache template &le;30 ngày / 150 MB, output tạm &le;30 ngày, log &le;14 ngày, snapshot &le;90 ngày, audit &le;180 ngày &amp; SQLite <code>wal_checkpoint(PASSIVE)</code>. Không chạm DB đang chạy hay <code>skills/*.md</code>.</span>
+                <button type="button" id="btnHousekeepingDryRun" class="btn btn-secondary btn-sm">Xem trước (Dry-Run)</button>
+                <button type="button" id="btnHousekeepingRun" class="btn btn-primary btn-sm">Dọn dẹp ngay</button>
+              </div>
+              <div id="housekeepingStatus" class="hint-text" style="margin-top: 6px;"></div>
+            </details>
           </div>
 
           <!-- CARD A2b: SKILL EFFECTIVENESS SCORECARD & 1-CLICK COMPACT / ROLLBACK (SK-01..SK-20) -->

@@ -1522,6 +1522,43 @@ async function runCodeAdvisorScanNow() {
   }
 }
 
+async function runHousekeepingAction(dryRun) {
+  const statusEl = document.getElementById("housekeepingStatus");
+  const btnDry = document.getElementById("btnHousekeepingDryRun");
+  const btnRun = document.getElementById("btnHousekeepingRun");
+  if (!dryRun && !confirm("Chạy Housekeeping dọn cache/backup/log/snapshot quá hạn ngay bây giờ? (Không chạm data/iso_agent.db đang chạy, skills/*.md hay mục đang chờ duyệt.)")) {
+    return;
+  }
+  if (btnDry) btnDry.disabled = true;
+  if (btnRun) btnRun.disabled = true;
+  if (statusEl) statusEl.textContent = dryRun ? "Đang mô phỏng Housekeeping (dry_run=true, 0 xóa file)..." : "Đang chạy Housekeeping & WAL checkpoint...";
+  try {
+    const res = await api("/api/v1/scheduler/housekeeping", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dry_run: Boolean(dryRun), emit_trace: !dryRun }),
+    });
+    const modeTag = res.dry_run ? "[DRY-RUN — chưa xóa]" : "[ĐÃ DỌN]";
+    const bak = res.db_backups || {};
+    const tpl = res.template_cache || {};
+    const iso = res.workflow_output_dirs || {};
+    const dbr = res.db_retention || {};
+    if (statusEl) {
+      statusEl.textContent =
+        `${modeTag} Giải phóng ${Number(res.total_mb_freed || 0).toFixed(2)} MB ` +
+        `(${res.total_files_removed || 0} file, ${res.total_dirs_removed || 0} thư mục ISO, ${res.total_db_rows_pruned || 0} dòng DB) trong ${res.latency_ms || 0} ms — ` +
+        `Backup: xóa ${bak.sets_removed || 0} bộ (giữ ${bak.sets_kept || 0}) · Template cache: ${tpl.files_removed || 0} file · ` +
+        `Output tạm: ${iso.dirs_removed || 0} · DB prune: ${dbr.skill_metrics_snapshots_pruned || 0} snap / ${dbr.learning_audit_reports_pruned || 0} audit / ${dbr.staging_archive_pruned || 0} staging · ` +
+        `WAL checkpoint: ${res.wal_checkpoint?.executed ? "OK" : (res.wal_checkpoint?.reason || "skip")}.`;
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Lỗi Housekeeping: ${err.message}`;
+  } finally {
+    if (btnDry) btnDry.disabled = false;
+    if (btnRun) btnRun.disabled = false;
+  }
+}
+
 async function updateCodeProposalStatus(proposalId, status) {
   const statusEl = document.getElementById("codeAdvisorStatus");
   try {
@@ -1703,6 +1740,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnRefreshStaging").onclick = loadStagingDigest;
   document.getElementById("btnRefreshGovernor").onclick = loadLearningGovernorHub;
   document.getElementById("btnRunLearningGovernor").onclick = runLearningGovernorNow;
+  document.getElementById("btnHousekeepingDryRun")?.addEventListener("click", () => runHousekeepingAction(true));
+  document.getElementById("btnHousekeepingRun")?.addEventListener("click", () => runHousekeepingAction(false));
   document.getElementById("btnRefreshScorecard")?.addEventListener("click", loadSkillScorecard);
   document.getElementById("btnSnapshotScorecard")?.addEventListener("click", saveSkillScorecardSnapshot);
   document.getElementById("btnRefreshPyVault")?.addEventListener("click", loadPythonToolVault);

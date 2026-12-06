@@ -5075,7 +5075,7 @@ def test_pha4_sk20_readonly_code_advisor_proposals_and_tab3_ui(tmp_path: Path, m
         assert dep_sum["budget_ok"] is True and dep_sum["heavy_hits"] == [] and dep_findings == []
         doc_findings, live_metrics = check_config_doc_parity(PROJECT_ROOT, db=db)
         assert live_metrics["skills_count"] == 20
-        assert live_metrics["fastapi_routes"] == 60
+        assert live_metrics["fastapi_routes"] == 61
         assert live_metrics["agent_modules_count"] == 16
         assert live_metrics["chat_tools_count"] == 13
         assert live_metrics["builtin_python_tools_count"] == 10
@@ -5122,6 +5122,258 @@ def test_pha4_sk20_readonly_code_advisor_proposals_and_tab3_ui(tmp_path: Path, m
         assert "CHỈ ĐỌC — KHÔNG TỰ SỬA CODE LÕI" in html
     finally:
         lstore_mod._DEFAULT_LEARNING_STORE = None
+        reset_gemini_router()
+        get_settings.cache_clear()
+
+
+def test_automatic_housekeeping_and_startup_catchup_cron(tmp_path: Path, monkeypatch) -> None:
+    """Verify automatic housekeeping safety invariants (dry_run, template cache, ISO output dirs,
+    DB backup sets with -wal/-shm, logs/autostart truncation, skill _history, DB table pruning,
+    SQLite WAL checkpoint), idempotent startup catch-up cron, REST endpoint & Tab 3 buttons."""
+    import asyncio
+    from datetime import datetime, timedelta
+    import os
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+    from api.scheduler import ProactiveCronEngine, run_daily_staging_digest_once
+    from src.core.housekeeping import run_housekeeping, should_run_startup_catchup
+    from src.core.llm_router import reset_gemini_router
+    from src.core.settings import get_settings
+    from src.core.telemetry import read_recent_traces
+    from src.knowledge import learning_store as lstore_mod
+    from src.knowledge import staging_memory as stg_mod
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.learning_store import LearningGovernanceStore
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+
+    data_dir = tmp_path / "data"
+    out_dir = tmp_path / "outputs"
+    sk_dir = tmp_path / "skills"
+    (out_dir / "_template_cache").mkdir(parents=True)
+    (out_dir / "logs").mkdir(parents=True)
+    (out_dir / "traces").mkdir(parents=True)
+    (sk_dir / "_history").mkdir(parents=True)
+    data_dir.mkdir(parents=True)
+    tmp_db = data_dir / "iso_agent.db"
+
+    monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_db))
+    monkeypatch.setenv("OUTPUT_DIR", str(out_dir))
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    monkeypatch.setenv("LANGFUSE_ENABLED", "false")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    get_settings.cache_clear()
+    reset_gemini_router()
+    lstore_mod._DEFAULT_LEARNING_STORE = None
+    stg_mod._DEFAULT_STAGING_STORE = None
+
+    now = datetime(2026, 12, 6, 20, 10, 0)
+    old_45_ts = (now - timedelta(days=45)).timestamp()
+    old_20_ts = (now - timedelta(days=20)).timestamp()
+    fresh_ts = (now - timedelta(hours=2)).timestamp()
+
+    def _touch(p: Path, data: bytes, mtime: float) -> Path:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+        os.utime(p, (mtime, mtime))
+        return p
+
+    try:
+        db = DualDatabaseAdapter(sqlite_path=tmp_db)
+        lstore = LearningGovernanceStore(adapter=db)
+        sstore = KnowledgeStagingStore(adapter=db)
+
+        # 1) Template cache: 1 old (>30d) + 2 fresh (~6MB each vs 10MB cap -> drop older fresh one)
+        tpl_old = _touch(out_dir / "_template_cache" / "old.docx", b"a" * 1024, old_45_ts)
+        tpl_mid = _touch(out_dir / "_template_cache" / "mid.docx", b"b" * (6 * 1024 * 1024), fresh_ts - 3600)
+        tpl_new = _touch(out_dir / "_template_cache" / "new.docx", b"c" * (6 * 1024 * 1024), fresh_ts)
+
+        # 2) Workflow ISO output dirs: old deleted, fresh & manual dir preserved
+        iso_old = out_dir / "ISO-DEAD1234_NMP"
+        _touch(iso_old / "doc.docx", b"x" * 2048, old_45_ts)
+        iso_new = out_dir / "ISO-LIVE5678_NMP"
+        _touch(iso_new / "doc.docx", b"y" * 2048, fresh_ts)
+        keep_dir = out_dir / "custom_user_folder"
+        _touch(keep_dir / "keep.txt", b"ok", old_45_ts)
+
+        # 3) DB backup sets (with companion -wal / -shm): keep 2 newest, drop 2 oldest, protect live DB
+        b1 = _touch(data_dir / "iso_agent.db.bak_20261201_010000", b"1" * 4096, old_45_ts)
+        b2 = _touch(data_dir / "iso_agent.db.bak_20261202_010000", b"2" * 4096, old_20_ts)
+        b2_wal = _touch(data_dir / "iso_agent.db.bak_20261202_010000-wal", b"w" * 512, old_20_ts)
+        b3 = _touch(data_dir / "iso_agent.db.bak_20261205_010000", b"3" * 4096, fresh_ts - 7200)
+        b3_shm = _touch(data_dir / "iso_agent.db.bak_20261205_010000-shm", b"s" * 256, fresh_ts - 7200)
+        b4 = _touch(data_dir / "iso_agent.db.bak_20261206_010000", b"4" * 4096, fresh_ts)
+
+        # 4) Logs + oversized autostart.log (> 2 MB -> truncated to <= 256 KB tail)
+        log_old = _touch(out_dir / "logs" / "backend_2026-11-01.log", b"old log\n" * 100, old_20_ts)
+        log_new = _touch(out_dir / "logs" / "backend_2026-12-06.log", b"new log\n" * 10, fresh_ts)
+        auto_log = _touch(
+            out_dir / "logs" / "autostart.log",
+            (b"2026-12-06 boot line\n") * 120_000,  # ~2.5 MB
+            fresh_ts,
+        )
+
+        # 5) Skill history backups: 5 backups -> keep 3 newest, live skill file untouched
+        live_sk = _touch(sk_dir / "05-iso-document-tailoring.md", b"# live skill\n", old_45_ts)
+        hist_files = [
+            _touch(sk_dir / "_history" / f"05-iso-document-tailoring.2026120{i}_100000.md", b"bak", fresh_ts - (6 - i) * 3600)
+            for i in range(1, 6)
+        ]
+
+        # 6) Old JSONL trace (>30d) + fresh trace
+        tr_old = _touch(out_dir / "traces" / "2026-10-01.jsonl", b'{"event":"chat_turn"}\n', old_45_ts)
+        tr_new = _touch(out_dir / "traces" / "2026-12-06.jsonl", b'{"event":"chat_turn"}\n', fresh_ts)
+
+        # 7) DB rows: snapshots, audit reports, staging archive, dismissed SK-20 proposal
+        old_snap_iso = (now - timedelta(days=120)).isoformat(timespec="seconds")
+        new_snap_iso = (now - timedelta(days=2)).isoformat(timespec="seconds")
+        lstore.save_skill_metrics_snapshot({"skill_id": "SK-05"}, created_at=old_snap_iso)
+        lstore.save_skill_metrics_snapshot({"skill_id": "SK-05"}, created_at=new_snap_iso)
+        # SK-06 has ONLY an old snapshot -> MUST be preserved as latest for SK-06!
+        lstore.save_skill_metrics_snapshot({"skill_id": "SK-06"}, created_at=old_snap_iso)
+
+        old_aud_iso = (now - timedelta(days=200)).isoformat(timespec="seconds")
+        for i in range(12):
+            lstore.save_audit_report(
+                {
+                    "report_id": f"GOV-OLD-{i:02d}",
+                    "trigger_source": "manual",
+                    "created_at": (now - timedelta(days=200 + i)).isoformat(timespec="seconds"),
+                }
+            )
+        # Keep >= 10 newest reports -> only 2 oldest pruned!
+        _ = old_aud_iso
+
+        old_exp_iso = (now - timedelta(days=90)).isoformat(timespec="seconds")
+        for cid, st in (("STG-EXP", "expired"), ("STG-REJ", "rejected"), ("STG-PEND", "pending"), ("STG-APP", "approved")):
+            db.execute(
+                """
+                INSERT INTO knowledge_staging_buffer
+                (candidate_id, session_id, title, synthesized_content, knowledge_category, suggested_bucket,
+                 confidence_score, source_excerpt, status, created_at, expires_at, reviewed_at, final_bucket,
+                 dedup_hash, entry_type, payload_json)
+                VALUES (?, 'S1', 'T', 'C', 'cat', 'kb_iso_standards', 0.9, 'ex', ?, ?, ?, '', '', ?, 'rag_fact', '{}')
+                """,
+                (cid, st, old_exp_iso, old_exp_iso, f"hash_{cid}"),
+            )
+
+        up = lstore.upsert_code_proposal(
+            fingerprint="keep_dismissed_fp",
+            category="code_quality",
+            severity="P2",
+            title="Dismissed proposal must stay",
+        )
+        lstore.update_code_proposal_status(up["proposal_id"], "dismissed")
+
+        # DRY-RUN: reports removals without deleting anything!
+        dry = run_housekeeping(
+            db=db,
+            output_dir=out_dir,
+            skills_dir=sk_dir,
+            dry_run=True,
+            template_cache_max_mb=10,
+            keep_db_backups=2,
+            keep_skill_backups=3,
+            emit_trace=False,
+            now=now,
+        )
+        assert dry["dry_run"] is True
+        assert dry["template_cache"]["files_removed"] == 2
+        assert dry["workflow_output_dirs"]["dirs_removed"] == 1
+        assert dry["db_backups"]["sets_removed"] == 2 and dry["db_backups"]["files_removed"] == 3
+        assert dry["runtime_logs"]["files_removed"] == 1 and dry["runtime_logs"]["autostart_truncated"] is True
+        assert dry["skill_history"]["files_removed"] == 2
+        assert dry["traces_removed"] == 1
+        assert dry["db_retention"]["skill_metrics_snapshots_pruned"] == 1
+        assert dry["db_retention"]["learning_audit_reports_pruned"] == 2
+        assert dry["db_retention"]["staging_archive_pruned"] == 2
+        assert dry["wal_checkpoint"]["executed"] is False
+        # Nothing actually removed on dry_run
+        assert tpl_old.exists() and tpl_mid.exists() and iso_old.exists() and b1.exists() and b2_wal.exists() and log_old.exists() and tr_old.exists()
+
+        # REAL RUN: applies exact safe cleanup!
+        real = run_housekeeping(
+            db=db,
+            output_dir=out_dir,
+            skills_dir=sk_dir,
+            dry_run=False,
+            template_cache_max_mb=10,
+            keep_db_backups=2,
+            keep_skill_backups=3,
+            emit_trace=True,
+            trigger_source="test_hk",
+            now=now,
+        )
+        assert real["dry_run"] is False and real["total_mb_freed"] > 5.0
+        assert not tpl_old.exists() and not tpl_mid.exists() and tpl_new.exists()
+        assert not iso_old.exists() and iso_new.exists() and keep_dir.exists()
+        assert tmp_db.exists() and not b1.exists() and not b2.exists() and not b2_wal.exists()
+        assert b3.exists() and b3_shm.exists() and b4.exists()
+        assert not log_old.exists() and log_new.exists() and auto_log.stat().st_size <= 256 * 1024
+        assert live_sk.exists() and not hist_files[0].exists() and not hist_files[1].exists() and all(f.exists() for f in hist_files[2:])
+        assert not tr_old.exists() and tr_new.exists()
+        assert real["wal_checkpoint"]["executed"] is True
+        # DB invariants: SK-06 sole snapshot, 10 newest audits, pending/approved staging, dismissed SK-20 preserved
+        assert len(lstore.list_skill_metrics_snapshots(skill_id="SK-05")) == 1
+        assert len(lstore.list_skill_metrics_snapshots(skill_id="SK-06")) == 1
+        assert len(lstore.list_audit_reports(limit=50)) == 10
+        rem_stg = {r[0] for r in db.fetchall("SELECT candidate_id FROM knowledge_staging_buffer")}
+        assert rem_stg == {"STG-PEND", "STG-APP"}
+        assert lstore.get_code_proposal(up["proposal_id"])["status"] == "dismissed"
+        assert len(read_recent_traces(limit=5, event_type="housekeeping", trace_dir=out_dir / "traces")) >= 1
+
+        # 8) Startup catch-up cron decision + idempotency
+        early = datetime(2026, 12, 6, 7, 15, 0)
+        assert should_run_startup_catchup(db, digest_hour=8, digest_minute=30, now=early)["due"] is False
+        assert should_run_startup_catchup(db, digest_hour=8, digest_minute=30, now=now)["due"] is True
+
+        # Execute one catch-up cycle -> marks cron_catchup_boot at `now`
+        res_cycle = asyncio.run(
+            run_daily_staging_digest_once(
+                staging_store=sstore,
+                run_governor=True,
+                run_vault_audit=False,
+                run_scorecard=False,
+                run_housekeeping=True,
+                send_notifications=False,
+                emit_trace=False,
+                trigger_source="cron_catchup_boot",
+                now=now,
+            )
+        )
+        assert res_cycle["housekeeping_enabled"] is True and res_cycle["housekeeping_summary"] is not None
+        assert should_run_startup_catchup(db, digest_hour=8, digest_minute=30, now=now + timedelta(minutes=5))["due"] is False
+        assert should_run_startup_catchup(db, digest_hour=8, digest_minute=30, now=datetime(2026, 12, 7, 9, 0, 0))["due"] is True
+
+        # Quick engine start/stop lifecycle sanity check
+        async def _check_engine() -> None:
+            eng = ProactiveCronEngine(
+                digest_hour=8,
+                digest_minute=30,
+                run_governor=False,
+                run_vault_audit=False,
+                run_housekeeping=False,
+                catchup_on_boot=True,
+                catchup_delay_seconds=0.01,
+                send_gateway_notifications=False,
+            )
+            eng.start()
+            await asyncio.sleep(0.08)
+            await eng.stop()
+
+        asyncio.run(_check_engine())
+
+        # 9) REST endpoint defaults to dry_run=True + Tab 3 UI markers
+        client = TestClient(app)
+        api_dry = client.post("/api/v1/scheduler/housekeeping")
+        assert api_dry.status_code == 200 and api_dry.json()["dry_run"] is True
+        api_real = client.post("/api/v1/scheduler/housekeeping", json={"dry_run": False, "emit_trace": False})
+        assert api_real.status_code == 200 and api_real.json()["dry_run"] is False
+        html = client.get("/").text
+        assert "btnHousekeepingDryRun" in html and "btnHousekeepingRun" in html
+    finally:
+        lstore_mod._DEFAULT_LEARNING_STORE = None
+        stg_mod._DEFAULT_STAGING_STORE = None
         reset_gemini_router()
         get_settings.cache_clear()
 

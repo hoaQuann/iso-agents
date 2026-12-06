@@ -60,9 +60,11 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
             gw.start_background_polling()
             _ACTIVE_GATEWAY = gw
 
-        # Bật Cron 08:30 khi bật kiểm duyệt tự động SK-18 (chạy thầm lặng) hoặc nhắc duyệt Telegram chủ động
-        if settings.enable_auto_learning_governor or (
-            settings.enable_proactive_staging_reminders and _ACTIVE_GATEWAY is not None
+        # Bật Cron 08:30 (kèm catch-up khi bật máy trễ) khi bật SK-18, Housekeeping, hoặc nhắc duyệt Telegram
+        if (
+            settings.enable_auto_learning_governor
+            or settings.enable_auto_housekeeping
+            or (settings.enable_proactive_staging_reminders and _ACTIVE_GATEWAY is not None)
         ):
             from api.scheduler import ProactiveCronEngine
 
@@ -72,6 +74,9 @@ async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
                 digest_minute=settings.cron_digest_minute,
                 run_governor=settings.enable_auto_learning_governor,
                 run_vault_audit=True,
+                run_housekeeping=settings.enable_auto_housekeeping,
+                catchup_on_boot=settings.enable_cron_catchup_on_boot,
+                catchup_delay_seconds=15.0,
                 send_gateway_notifications=bool(
                     settings.enable_proactive_staging_reminders and _ACTIVE_GATEWAY is not None
                 ),
@@ -659,9 +664,10 @@ async def trigger_proactive_digest_now(
     warn_before_hours: int = 48,
     run_governor: bool | None = None,
     run_vault_audit: bool = True,
+    run_housekeeping: bool | None = None,
     send_notifications: bool = True,
 ) -> dict[str, Any]:
-    """Chạy ngay 1 chu kỳ kiểm duyệt SK-18 -> dọn Staging 7 ngày & gửi cảnh báo 48h qua Gateway (tùy chọn)."""
+    """Chạy ngay 1 chu kỳ kiểm duyệt SK-18 -> Scorecard -> Housekeeping tự động -> dọn Staging 7 ngày."""
     from api.scheduler import run_daily_staging_digest_once
 
     return await run_daily_staging_digest_once(
@@ -669,8 +675,51 @@ async def trigger_proactive_digest_now(
         warn_before_hours=warn_before_hours,
         run_governor=run_governor,
         run_vault_audit=run_vault_audit,
+        run_housekeeping=run_housekeeping,
         send_notifications=send_notifications,
         trigger_source="api_scheduler_run_digest",
+    )
+
+
+class HousekeepingRequest(BaseModel):
+    dry_run: bool = True
+    template_cache_days: int | None = None
+    template_cache_max_mb: int | None = None
+    output_dir_days: int | None = None
+    keep_db_backups: int | None = None
+    log_retention_days: int | None = None
+    snapshot_retention_days: int | None = None
+    audit_retention_days: int | None = None
+    staging_archive_days: int | None = None
+    keep_skill_backups: int | None = None
+    run_wal_checkpoint: bool = True
+    emit_trace: bool = True
+
+
+@app.post("/api/v1/scheduler/housekeeping")
+def run_housekeeping_endpoint(
+    dry_run: bool | None = None,
+    req: HousekeepingRequest | None = None,
+) -> dict[str, Any]:
+    """Chạy gói Housekeeping tự động (mặc định `dry_run=true` để xem trước an toàn; không bao giờ chạm DB đang chạy / `skills/*.md` / `.env`)."""
+    from src.core.housekeeping import run_housekeeping
+
+    body = req or HousekeepingRequest()
+    eff_dry = body.dry_run if dry_run is None else bool(dry_run)
+    return run_housekeeping(
+        dry_run=eff_dry,
+        template_cache_days=body.template_cache_days,
+        template_cache_max_mb=body.template_cache_max_mb,
+        output_dir_days=body.output_dir_days,
+        keep_db_backups=body.keep_db_backups,
+        log_retention_days=body.log_retention_days,
+        snapshot_retention_days=body.snapshot_retention_days,
+        audit_retention_days=body.audit_retention_days,
+        staging_archive_days=body.staging_archive_days,
+        keep_skill_backups=body.keep_skill_backups,
+        run_wal_checkpoint=body.run_wal_checkpoint,
+        emit_trace=body.emit_trace,
+        trigger_source="api_manual_housekeeping",
     )
 
 

@@ -14,7 +14,7 @@ Các bảng nhẹ trên `DualDatabaseAdapter` (tương thích cả SQLite WAL c�
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from typing import Any
 from uuid import uuid4
@@ -892,6 +892,123 @@ class LearningGovernanceStore:
                 counts[k] = n
             counts["total"] += n
         return counts
+
+    # ------------------------------------------------------------------
+    # 6. Automatic Long-Term Housekeeping & Cron Catch-Up Helpers
+    # ------------------------------------------------------------------
+
+    def get_last_cron_run_at(self) -> str:
+        """Trả về mốc ISO gần nhất mà chu kỳ cron nền (`cron_*`) đã chạy (phục vụ catch-up khi mở laptop)."""
+        row = self.db.fetchone(
+            """
+            SELECT MAX(created_at)
+            FROM learning_audit_reports
+            WHERE trigger_source LIKE 'cron_%'
+            """
+        )
+        if row and row[0]:
+            return str(row[0])
+        return ""
+
+    def prune_old_records(
+        self,
+        *,
+        snapshot_retention_days: int = 90,
+        audit_retention_days: int = 180,
+        staging_archive_days: int = 60,
+        dry_run: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Tỉa bản ghi lịch sử quá hạn trong DB mà vẫn bảo toàn dữ liệu hiện hành & quyết định người dùng.
+
+        - `skill_metrics_snapshots`: xóa bản ghi cũ hơn `snapshot_retention_days`, luôn giữ bản mới nhất mỗi `skill_id`.
+        - `learning_audit_reports`: xóa bản ghi cũ hơn `audit_retention_days`, luôn giữ 10 báo cáo gần nhất.
+        - `knowledge_staging_buffer`: chỉ xóa bản ghi `status IN ('expired', 'rejected')` cũ hơn `staging_archive_days`
+          (KHÔNG bao giờ chạm `pending` hoặc `approved`).
+        - KHÔNG xóa `code_improvement_proposals` (giữ cờ `dismissed` để `SK-20` không nhắc lại).
+        """
+        ref = now or datetime.now()
+        snap_cut = (ref - timedelta(days=max(7, int(snapshot_retention_days)))).isoformat(timespec="seconds")
+        audit_cut = (ref - timedelta(days=max(14, int(audit_retention_days)))).isoformat(timespec="seconds")
+        stg_cut = (ref - timedelta(days=max(7, int(staging_archive_days)))).isoformat(timespec="seconds")
+
+        # 1. skill_metrics_snapshots (bảo vệ snapshot mới nhất của từng skill_id)
+        snap_rows = self.db.fetchall(
+            """
+            SELECT snapshot_id
+            FROM skill_metrics_snapshots
+            WHERE created_at < ?
+              AND snapshot_id NOT IN (
+                  SELECT s1.snapshot_id
+                  FROM skill_metrics_snapshots s1
+                  WHERE s1.created_at = (
+                      SELECT MAX(s2.created_at)
+                      FROM skill_metrics_snapshots s2
+                      WHERE s2.skill_id = s1.skill_id
+                  )
+              )
+            """,
+            (snap_cut,),
+        )
+        snap_cnt = len(snap_rows)
+        if snap_cnt > 0 and not dry_run:
+            for (sid_row,) in snap_rows:
+                self.db.execute("DELETE FROM skill_metrics_snapshots WHERE snapshot_id = ?", (str(sid_row),))
+
+        # 2. learning_audit_reports (luôn giữ tối thiểu 10 báo cáo gần nhất)
+        audit_rows = self.db.fetchall(
+            """
+            SELECT report_id
+            FROM learning_audit_reports
+            WHERE created_at < ?
+              AND report_id NOT IN (
+                  SELECT report_id
+                  FROM learning_audit_reports
+                  ORDER BY created_at DESC
+                  LIMIT 10
+              )
+            """,
+            (audit_cut,),
+        )
+        audit_cnt = len(audit_rows)
+        if audit_cnt > 0 and not dry_run:
+            for (rid_row,) in audit_rows:
+                self.db.execute("DELETE FROM learning_audit_reports WHERE report_id = ?", (str(rid_row),))
+
+        # 3. knowledge_staging_buffer (chỉ expired/rejected cũ — nếu bảng đã được khởi tạo)
+        stg_cnt = 0
+        try:
+            stg_rows = self.db.fetchall(
+                """
+                SELECT candidate_id
+                FROM knowledge_staging_buffer
+                WHERE status IN ('expired', 'rejected')
+                  AND expires_at < ?
+                """,
+                (stg_cut,),
+            )
+            stg_cnt = len(stg_rows)
+            if stg_cnt > 0 and not dry_run:
+                self.db.execute(
+                    """
+                    DELETE FROM knowledge_staging_buffer
+                    WHERE status IN ('expired', 'rejected')
+                      AND expires_at < ?
+                    """,
+                    (stg_cut,),
+                )
+        except Exception as exc:
+            # Bảng staging chưa tạo trên DB trống mới tinh
+            stg_cnt = 0
+            _ = exc
+
+        return {
+            "dry_run": bool(dry_run),
+            "skill_metrics_snapshots_pruned": snap_cnt,
+            "learning_audit_reports_pruned": audit_cnt,
+            "staging_archive_pruned": stg_cnt,
+            "total_rows_pruned": snap_cnt + audit_cnt + stg_cnt,
+        }
 
 
 _DEFAULT_LEARNING_STORE: LearningGovernanceStore | None = None
