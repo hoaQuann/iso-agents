@@ -982,6 +982,70 @@ def ingest_authorized_web_batch(req: dict[str, Any], request: Request) -> dict[s
     )
 
 
+@app.post("/api/v1/learning/web-ingest-file")
+async def ingest_authorized_web_attachment(
+    request: Request,
+    file: UploadFile = File(...),
+    source_id: str = Form(...),
+    url: str = Form(...),
+    title: str = Form(""),
+    parent_page_url: str = Form(""),
+    published_date: str = Form(""),
+    etag: str = Form(""),
+    last_modified: str = Form(""),
+    worker_run_id: str = Form(""),
+    robots_checked: bool = Form(True),
+    crawler_mode: str = Form("http_cheerio"),
+) -> dict[str, Any]:
+    """Tiếp nhận tệp đính kèm (`.pdf`/`.docx`/`.xlsx`/`.md`/`.txt`) từ sidecar worker -> SK-14/SK-13 Markdown -> SK-18 -> Staging duyệt tay."""
+    import hmac
+    import tempfile
+
+    from src.knowledge.web_staging_bridge import (
+        ALLOWED_ATTACHMENT_EXTS,
+        ALLOWED_CRAWLER_MODES,
+        ingest_web_attachment_to_staging,
+    )
+
+    expected_tok = (get_settings().web_ingest_token or "").strip()
+    if expected_tok:
+        supplied = (request.headers.get("X-Worker-Token") or "").strip()
+        if not hmac.compare_digest(supplied, expected_tok):
+            raise HTTPException(status_code=401, detail="Thiếu hoặc sai header X-Worker-Token cho crawler worker.")
+
+    fname = file.filename or "attachment.pdf"
+    ext = Path(fname).suffix.lower()
+    if ext not in ALLOWED_ATTACHMENT_EXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Chỉ hỗ trợ tệp đính kèm: {', '.join(ALLOWED_ATTACHMENT_EXTS)}.",
+        )
+
+    raw_bytes = await _read_upload_bytes_limited(file)
+    mode_val = crawler_mode if crawler_mode in ALLOWED_CRAWLER_MODES else "http_cheerio"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        target = _safe_upload_target(Path(tmp), fname, default_name=f"attachment{ext}")
+        target.write_bytes(raw_bytes)
+        res = ingest_web_attachment_to_staging(
+            target,
+            source_id=source_id.strip(),
+            url=url.strip(),
+            title=title.strip(),
+            parent_page_url=parent_page_url.strip(),
+            published_date=published_date.strip(),
+            etag=etag.strip(),
+            last_modified=last_modified.strip(),
+            worker_run_id=worker_run_id.strip(),
+            robots_checked=bool(robots_checked),
+            crawler_mode=mode_val,  # type: ignore[arg-type]
+            emit_trace=True,
+        )
+        if not res.get("ok") and res.get("status") in ("rejected_allowlist", "rejected_extension"):
+            raise HTTPException(status_code=403, detail=res.get("reason") or "Bị từ chối bởi allowlist.")
+        return res
+
+
 @app.get("/api/v1/projects")
 def list_recent_projects() -> list[dict[str, Any]]:
     return ClientMemoryStore().list_recent_projects(limit=20)

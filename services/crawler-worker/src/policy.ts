@@ -1,6 +1,6 @@
 /**
  * Fail-Closed Allowlist Policy, SSRF Guard & URL Canonicalization
- * (Áp dụng mẫu `normalizeHostname` của Crawlee v4 + kiểm soát phạm vi nghiêm ngặt).
+ * (Kết hợp `normalizeHostname` của Crawlee v4 + `w3lib.url.canonicalize_url` của Scrapy v2.20).
  *
  * Bảo đảm an toàn cứng:
  * - Mặc định từ chối mọi URL khi `enabled !== true` hoặc hostname không có trong `allowed_hostnames`.
@@ -15,16 +15,35 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 
 export type CrawlerMode = 'http_cheerio' | 'playwright' | 'sitemap' | 'rss' | 'json_api';
+export type DepthStrategy = 'bfs' | 'dfs';
 
 export interface PolicyDefaults {
     user_agent: string;
     respect_robots_txt: boolean;
     min_crawl_delay_secs: number;
+    max_crawl_delay_secs: number;
+    autothrottle_enabled: boolean;
+    autothrottle_target_concurrency: number;
     max_requests_per_minute: number;
     max_concurrency: number;
     max_pages_per_source_per_run: number;
+    max_depth: number;
+    depth_strategy: DepthStrategy;
+    max_url_length: number;
+    max_response_mb: number;
+    max_active_response_mb: number;
+    max_decompressed_xml_mb: number;
+    max_attachment_mb: number;
     max_document_chars: number;
     request_timeout_secs: number;
+    max_run_secs: number;
+    timeout_no_item_secs: number;
+    max_error_count: number;
+    respect_http_cache: boolean;
+    strip_tracking_params: boolean;
+    auto_discover_sitemaps: boolean;
+    collect_attachments: boolean;
+    allowed_attachment_exts: string[];
     reject_http_statuses: number[];
     staging_ttl_days: number;
 }
@@ -42,7 +61,16 @@ export interface AuthorizedWebSource {
     knowledge_category: string;
     license_note: string;
     max_pages: number;
+    max_depth: number;
+    depth_strategy: DepthStrategy;
+    max_url_length: number;
     min_crawl_delay_secs: number;
+    auto_discover_sitemaps: boolean;
+    collect_attachments: boolean;
+    allowed_attachment_exts: string[];
+    max_attachment_mb: number;
+    min_items_expected: number;
+    min_markdown_chars: number;
     content_selector: string;
     title_selector: string;
     date_selector: string;
@@ -73,15 +101,55 @@ export const VALID_MODES: ReadonlySet<string> = new Set([
     'json_api',
 ]);
 
+export const SUPPORTED_ATTACHMENT_EXTS: ReadonlySet<string> = new Set([
+    '.pdf',
+    '.docx',
+    '.xlsx',
+    '.md',
+    '.txt',
+]);
+
+const TRACKING_QUERY_PARAMS: ReadonlySet<string> = new Set([
+    'fbclid',
+    'gclid',
+    'dclid',
+    'msclkid',
+    'mc_cid',
+    'mc_eid',
+    'igshid',
+    'ref_src',
+    '_hsenc',
+    '_hsmi',
+    'yclid',
+]);
+
 const DEFAULT_POLICY: PolicyDefaults = {
     user_agent: 'ISOAgentPlatform-ResearchBot/0.3 (+authorized-allowlist)',
     respect_robots_txt: true,
     min_crawl_delay_secs: 2.0,
+    max_crawl_delay_secs: 60.0,
+    autothrottle_enabled: true,
+    autothrottle_target_concurrency: 1.0,
     max_requests_per_minute: 15,
     max_concurrency: 2,
     max_pages_per_source_per_run: 30,
+    max_depth: 3,
+    depth_strategy: 'bfs',
+    max_url_length: 2048,
+    max_response_mb: 5,
+    max_active_response_mb: 32,
+    max_decompressed_xml_mb: 10,
+    max_attachment_mb: 25,
     max_document_chars: 120_000,
     request_timeout_secs: 25,
+    max_run_secs: 900,
+    timeout_no_item_secs: 180,
+    max_error_count: 15,
+    respect_http_cache: true,
+    strip_tracking_params: true,
+    auto_discover_sitemaps: false,
+    collect_attachments: false,
+    allowed_attachment_exts: ['.pdf', '.docx', '.xlsx'],
     reject_http_statuses: [401, 403, 407, 451],
     staging_ttl_days: 7,
 };
@@ -103,7 +171,6 @@ export function normalizeHostname(hostname: string): string {
     }
     if (!raw) return '';
     try {
-        // Node URL tự chuyển IDNA punycode (ví dụ: miền có dấu -> xn--...)
         const u = new URL(`http://${raw.includes(':') ? `[${raw}]` : raw}/`);
         return u.hostname.toLowerCase().replace(/\.$/, '').replace(/^\[|\]$/g, '');
     } catch {
@@ -111,7 +178,12 @@ export function normalizeHostname(hostname: string): string {
     }
 }
 
-export function canonicalizeUrl(rawUrl: string): string {
+/**
+ * Chuẩn hóa URL đồng bộ 1:1 với `canonicalize_url()` bên Python:
+ * bỏ `#fragment`, bỏ default port (`:80`/`:443`), bỏ trailing `/`, loại `utm_*`/tracking và **sắp xếp query params**.
+ */
+export function canonicalizeUrl(rawUrl: string, options?: { stripTracking?: boolean }): string {
+    const stripTracking = options?.stripTracking ?? true;
     const u = new URL(String(rawUrl || '').trim());
     u.hash = '';
     const scheme = u.protocol.toLowerCase();
@@ -123,11 +195,47 @@ export function canonicalizeUrl(rawUrl: string): string {
     if (pathname.length > 1 && pathname.endsWith('/')) {
         pathname = pathname.replace(/\/+$/, '');
     }
-    return `${scheme}//${netloc}${pathname}${u.search}`;
+
+    let search = '';
+    if (u.search && u.search.length > 1) {
+        const pairs: [string, string][] = [];
+        for (const [k, v] of u.searchParams.entries()) {
+            const lk = k.toLowerCase();
+            if (stripTracking && (lk.startsWith('utm_') || TRACKING_QUERY_PARAMS.has(lk))) {
+                continue;
+            }
+            pairs.push([k, v]);
+        }
+        pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+        if (pairs.length > 0) {
+            const sp = new URLSearchParams();
+            for (const [k, v] of pairs) sp.append(k, v);
+            search = `?${sp.toString()}`;
+        }
+    }
+    return `${scheme}//${netloc}${pathname}${search}`;
 }
 
-export function sha256Short(text: string, len = 32): string {
-    return createHash('sha256').update(text, 'utf8').digest('hex').slice(0, len);
+export function getAttachmentExtension(rawUrl: string, allowedExts: string[]): string | null {
+    try {
+        const pathname = new URL(rawUrl).pathname.toLowerCase();
+        for (const ext of allowedExts) {
+            const norm = ext.toLowerCase().trim();
+            if (norm && SUPPORTED_ATTACHMENT_EXTS.has(norm) && pathname.endsWith(norm)) {
+                return norm;
+            }
+        }
+        return null;
+    } catch {
+        return null;
+    }
+}
+
+export function sha256Short(text: string | Uint8Array, len = 32): string {
+    const h = createHash('sha256');
+    if (typeof text === 'string') h.update(text, 'utf8');
+    else h.update(text);
+    return h.digest('hex').slice(0, len);
 }
 
 function isNonPublicIpv4(ip: string): boolean {
@@ -136,21 +244,21 @@ function isNonPublicIpv4(ip: string): boolean {
         return true;
     }
     const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true; // unspecified, RFC1918, loopback
-    if (a === 169 && b === 254) return true; // link-local / cloud metadata 169.254.169.254
-    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
-    if (a === 192 && b === 168) return true; // RFC1918
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // multicast / reserved
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
     return false;
 }
 
 function isNonPublicIpv6(ip: string): boolean {
     const low = ip.toLowerCase();
     if (low === '::' || low === '::1') return true;
-    if (low.startsWith('fc') || low.startsWith('fd')) return true; // ULA fc00::/7
-    if (low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true; // link-local
-    if (low.startsWith('ff')) return true; // multicast
+    if (low.startsWith('fc') || low.startsWith('fd')) return true;
+    if (low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true;
+    if (low.startsWith('ff')) return true;
     if (low.startsWith('::ffff:')) {
         const mapped = low.slice(7);
         if (net.isIPv4(mapped)) return isNonPublicIpv4(mapped);
@@ -165,11 +273,12 @@ export interface SafetyCheckResult {
 
 export function isSafePublicUrl(
     rawUrl: string,
-    options?: { allowLoopbackForTest?: boolean },
+    options?: { allowLoopbackForTest?: boolean; maxUrlLength?: number },
 ): SafetyCheckResult {
     const trimmed = String(rawUrl || '').trim();
-    if (!trimmed || trimmed.length > 2048) {
-        return { ok: false, reason: 'URL rỗng hoặc vượt quá 2,048 ký tự.' };
+    const maxLen = Math.max(128, Math.min(4096, options?.maxUrlLength ?? 2048));
+    if (!trimmed || trimmed.length > maxLen) {
+        return { ok: false, reason: `URL rỗng hoặc vượt quá trần ${maxLen} ký tự (UrlLengthMiddleware).` };
     }
     let parsed: URL;
     try {
@@ -223,9 +332,12 @@ export function isUrlAllowedForSource(
     rawUrl: string,
     cfg: AuthorizedSourcesConfig,
     source: AuthorizedWebSource,
-    options?: { allowLoopbackForTest?: boolean },
+    options?: { allowLoopbackForTest?: boolean; skipIncludePatternForAttachment?: boolean },
 ): SafetyCheckResult {
-    const pub = isSafePublicUrl(rawUrl, options);
+    const pub = isSafePublicUrl(rawUrl, {
+        allowLoopbackForTest: options?.allowLoopbackForTest,
+        maxUrlLength: source.max_url_length || cfg.defaults.max_url_length,
+    });
     if (!pub.ok) return pub;
     if (!cfg.enabled) {
         return { ok: false, reason: 'Allowlist toàn cục đang tắt (`enabled: false`).' };
@@ -240,7 +352,11 @@ export function isUrlAllowedForSource(
     if (source.exclude_patterns.some((p) => matchesPattern(rawUrl, p))) {
         return { ok: false, reason: `URL khớp exclude_patterns của '${source.id}'.` };
     }
-    if (source.include_patterns.length > 0 && !source.include_patterns.some((p) => matchesPattern(rawUrl, p))) {
+    if (
+        !options?.skipIncludePatternForAttachment &&
+        source.include_patterns.length > 0 &&
+        !source.include_patterns.some((p) => matchesPattern(rawUrl, p))
+    ) {
         return { ok: false, reason: `URL không khớp include_patterns của '${source.id}'.` };
     }
     return { ok: true, reason: '' };
@@ -363,25 +479,54 @@ export function parseSimpleYaml(text: string): Record<string, unknown> {
     return root;
 }
 
+function cleanExtList(raw: unknown, fallback: string[]): string[] {
+    if (!Array.isArray(raw)) return fallback;
+    const out = raw
+        .map((e) => String(e || '').toLowerCase().trim())
+        .filter((e) => SUPPORTED_ATTACHMENT_EXTS.has(e));
+    return out.length > 0 ? Array.from(new Set(out)) : fallback;
+}
+
 export function normalizeConfig(raw: Record<string, unknown> | null | undefined): AuthorizedSourcesConfig {
     const obj = raw && typeof raw === 'object' ? raw : {};
     const rd = (obj.defaults && typeof obj.defaults === 'object' ? obj.defaults : {}) as Record<string, unknown>;
     const minDelay = Math.max(1.0, Number(rd.min_crawl_delay_secs ?? DEFAULT_POLICY.min_crawl_delay_secs) || 2.0);
+    const maxDelay = Math.max(minDelay, Math.min(300, Number(rd.max_crawl_delay_secs ?? DEFAULT_POLICY.max_crawl_delay_secs) || 60.0));
     const maxRpm = Math.max(1, Math.min(60, Math.floor(Number(rd.max_requests_per_minute ?? DEFAULT_POLICY.max_requests_per_minute) || 15)));
     const maxConc = Math.max(1, Math.min(4, Math.floor(Number(rd.max_concurrency ?? DEFAULT_POLICY.max_concurrency) || 2)));
     const rejectStatuses = Array.isArray(rd.reject_http_statuses)
         ? rd.reject_http_statuses.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n >= 400 && n < 600)
         : DEFAULT_POLICY.reject_http_statuses;
+    const defaultExts = cleanExtList(rd.allowed_attachment_exts, DEFAULT_POLICY.allowed_attachment_exts);
+    const defaultDepthStrat: DepthStrategy = String(rd.depth_strategy || 'bfs').toLowerCase() === 'dfs' ? 'dfs' : 'bfs';
 
     const defaults: PolicyDefaults = {
         user_agent: String(rd.user_agent || DEFAULT_POLICY.user_agent),
         respect_robots_txt: true, // Cưỡng chế cứng — không cho phép tắt robots.txt
         min_crawl_delay_secs: minDelay,
+        max_crawl_delay_secs: maxDelay,
+        autothrottle_enabled: rd.autothrottle_enabled !== false,
+        autothrottle_target_concurrency: Math.max(0.25, Math.min(4.0, Number(rd.autothrottle_target_concurrency ?? 1.0) || 1.0)),
         max_requests_per_minute: maxRpm,
         max_concurrency: maxConc,
         max_pages_per_source_per_run: Math.max(1, Math.min(200, Math.floor(Number(rd.max_pages_per_source_per_run ?? 30) || 30))),
+        max_depth: Math.max(0, Math.min(10, Math.floor(Number(rd.max_depth ?? DEFAULT_POLICY.max_depth)))),
+        depth_strategy: defaultDepthStrat,
+        max_url_length: Math.max(128, Math.min(4096, Math.floor(Number(rd.max_url_length ?? 2048) || 2048))),
+        max_response_mb: Math.max(1, Math.min(20, Number(rd.max_response_mb ?? 5) || 5)),
+        max_active_response_mb: Math.max(4, Math.min(128, Number(rd.max_active_response_mb ?? 32) || 32)),
+        max_decompressed_xml_mb: Math.max(1, Math.min(30, Number(rd.max_decompressed_xml_mb ?? 10) || 10)),
+        max_attachment_mb: Math.max(1, Math.min(50, Number(rd.max_attachment_mb ?? 25) || 25)),
         max_document_chars: Math.max(2000, Math.min(200_000, Math.floor(Number(rd.max_document_chars ?? 120_000) || 120_000))),
         request_timeout_secs: Math.max(5, Math.min(60, Math.floor(Number(rd.request_timeout_secs ?? 25) || 25))),
+        max_run_secs: Math.max(10, Math.min(7200, Math.floor(Number(rd.max_run_secs ?? 900) || 900))),
+        timeout_no_item_secs: Math.max(5, Math.min(3600, Math.floor(Number(rd.timeout_no_item_secs ?? 180) || 180))),
+        max_error_count: Math.max(1, Math.min(200, Math.floor(Number(rd.max_error_count ?? 15) || 15))),
+        respect_http_cache: rd.respect_http_cache !== false,
+        strip_tracking_params: rd.strip_tracking_params !== false,
+        auto_discover_sitemaps: Boolean(rd.auto_discover_sitemaps ?? false),
+        collect_attachments: Boolean(rd.collect_attachments ?? false),
+        allowed_attachment_exts: defaultExts,
         reject_http_statuses: Array.from(new Set([401, 403, 407, 451, ...rejectStatuses])),
         staging_ttl_days: Math.max(1, Math.min(30, Math.floor(Number(rd.staging_ttl_days ?? 7) || 7))),
     };
@@ -404,6 +549,9 @@ export function normalizeConfig(raw: Record<string, unknown> | null | undefined)
         const mode: CrawlerMode = VALID_MODES.has(modeRaw) ? (modeRaw as CrawlerMode) : 'http_cheerio';
         const tbRaw = String(s.target_bucket || 'kb_vietnam_laws').trim();
         const targetBucket = VALID_RAG_BUCKETS.has(tbRaw) ? tbRaw : 'kb_vietnam_laws';
+        const depthVal = s.max_depth !== undefined && s.max_depth !== null ? Number(s.max_depth) : defaults.max_depth;
+        const dStrat: DepthStrategy = String(s.depth_strategy || defaults.depth_strategy).toLowerCase() === 'dfs' ? 'dfs' : 'bfs';
+
         sources.push({
             id,
             name: String(s.name || id).slice(0, 160),
@@ -417,7 +565,16 @@ export function normalizeConfig(raw: Record<string, unknown> | null | undefined)
             knowledge_category: String(s.knowledge_category || 'domain_best_practice').trim(),
             license_note: String(s.license_note || '').slice(0, 300),
             max_pages: Math.max(1, Math.min(200, Math.floor(Number(s.max_pages ?? defaults.max_pages_per_source_per_run) || defaults.max_pages_per_source_per_run))),
+            max_depth: Math.max(0, Math.min(10, Math.floor(Number.isFinite(depthVal) ? depthVal : defaults.max_depth))),
+            depth_strategy: dStrat,
+            max_url_length: Math.max(128, Math.min(4096, Math.floor(Number(s.max_url_length ?? defaults.max_url_length) || defaults.max_url_length))),
             min_crawl_delay_secs: Math.max(defaults.min_crawl_delay_secs, Number(s.min_crawl_delay_secs ?? defaults.min_crawl_delay_secs) || defaults.min_crawl_delay_secs),
+            auto_discover_sitemaps: s.auto_discover_sitemaps !== undefined ? Boolean(s.auto_discover_sitemaps) : defaults.auto_discover_sitemaps,
+            collect_attachments: s.collect_attachments !== undefined ? Boolean(s.collect_attachments) : defaults.collect_attachments,
+            allowed_attachment_exts: cleanExtList(s.allowed_attachment_exts, defaults.allowed_attachment_exts),
+            max_attachment_mb: Math.max(1, Math.min(50, Number(s.max_attachment_mb ?? defaults.max_attachment_mb) || defaults.max_attachment_mb)),
+            min_items_expected: Math.max(0, Math.floor(Number(s.min_items_expected ?? 0) || 0)),
+            min_markdown_chars: Math.max(40, Math.floor(Number(s.min_markdown_chars ?? 40) || 40)),
             content_selector: String(s.content_selector || 'main, article').slice(0, 200),
             title_selector: String(s.title_selector || 'h1, title').slice(0, 200),
             date_selector: String(s.date_selector || 'time').slice(0, 200),
@@ -425,7 +582,7 @@ export function normalizeConfig(raw: Record<string, unknown> | null | undefined)
     }
 
     return {
-        version: String(obj.version || '1.0'),
+        version: String(obj.version || '1.1'),
         enabled: Boolean(obj.enabled),
         defaults,
         sources,

@@ -1,8 +1,12 @@
 /**
- * Tiện ích giải mã charset (tránh vỡ dấu tiếng Việt), trích xuất Open Graph / `<meta>`,
- * chuyển đổi HTML -> Markdown (tự ưu tiên `turndown` nếu đã cài, có fallback thuần Node),
- * parse Sitemap XML, RSS 2.0 / Atom và chuẩn hóa JSON API.
+ * Giải mã charset (tránh vỡ dấu tiếng Việt), trích xuất Open Graph / `<meta>`,
+ * chuyển đổi HTML -> Markdown (`turndown` hoặc fallback thuần Node),
+ * giải nén `.xml.gz` chống gzip bomb, chống XML entity bomb (`<!DOCTYPE`/`<!ENTITY`),
+ * parse Sitemap XML (kèm `<lastmod>`), RSS 2.0 / Atom & kiểm định JSON (`JsonValidationMiddleware`).
  */
+
+import { createGunzip } from 'node:zlib';
+import { DecompressionLimitError, JsonValidationError } from './dedup-and-throttle.ts';
 
 export interface ExtractedHtmlDocument {
     title: string;
@@ -11,6 +15,11 @@ export interface ExtractedHtmlDocument {
     canonicalUrl: string;
     markdown: string;
     links: string[];
+}
+
+export interface SitemapEntry {
+    url: string;
+    lastmod: string;
 }
 
 export interface FeedItem {
@@ -48,6 +57,78 @@ export function decodeHtmlEntities(input: string): string {
         }
         return HTML_ENTITIES[low] ?? m;
     });
+}
+
+/** Nhận diện gzip magic bytes `0x1f 0x8b` (giống `gzip_magic_number` của Scrapy). */
+export function isGzipBytes(bytes: Uint8Array): boolean {
+    return bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+}
+
+/** Giải nén `.gz` theo luồng có trần byte cứng — chặn **gzip bomb** (`_DecompressionMaxSizeExceeded`). */
+export async function gunzipWithLimit(bytes: Uint8Array, maxDecompressedBytes = 10 * 1024 * 1024): Promise<Uint8Array> {
+    const cap = Math.max(1024, Math.floor(maxDecompressedBytes));
+    return new Promise<Uint8Array>((resolve, reject) => {
+        const gunzip = createGunzip();
+        const chunks: Buffer[] = [];
+        let total = 0;
+        let settled = false;
+
+        const fail = (err: Error) => {
+            if (settled) return;
+            settled = true;
+            gunzip.destroy();
+            reject(err);
+        };
+
+        gunzip.on('data', (chunk: Buffer) => {
+            total += chunk.length;
+            if (total > cap) {
+                fail(new DecompressionLimitError(`Dữ liệu gzip sau giải nén vượt trần ${cap} bytes (chặn gzip bomb).`));
+                return;
+            }
+            chunks.push(chunk);
+        });
+        gunzip.on('end', () => {
+            if (settled) return;
+            settled = true;
+            resolve(new Uint8Array(Buffer.concat(chunks, total)));
+        });
+        gunzip.on('error', (err) => fail(new DecompressionLimitError(`Lỗi giải nén gzip: ${err.message}`)));
+
+        gunzip.end(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+    });
+}
+
+/** Chặn XXE / XML entity bomb (`<!DOCTYPE` / `<!ENTITY`, tinh thần `defusedxml` của Scrapy). */
+export function assertSafeXml(xml: string, maxBytes = 10 * 1024 * 1024): void {
+    if (Buffer.byteLength(xml, 'utf8') > maxBytes) {
+        throw new DecompressionLimitError(`Tệp XML vượt trần ${maxBytes} bytes.`);
+    }
+    if (/<!(?:DOCTYPE|ENTITY)\b/i.test(xml)) {
+        throw new DecompressionLimitError('Từ chối XML chứa khai báo DOCTYPE/ENTITY (chống XML bomb / XXE).');
+    }
+}
+
+/** `JsonValidationMiddleware` (Scrapy 2.20): từ chối trang HTML lỗi ngụy trang HTTP 200 hoặc JSON hỏng. */
+export function parseAndValidateJsonResponse(text: string, contentTypeHeader = ''): unknown {
+    const trimmed = String(text || '').trim();
+    const ct = String(contentTypeHeader || '').toLowerCase();
+    if (!trimmed) {
+        throw new JsonValidationError('Phản hồi JSON API rỗng.');
+    }
+    if (ct.includes('text/html') || /^<(?:!doctype|html)\b/i.test(trimmed)) {
+        throw new JsonValidationError('Phản hồi API là HTML (có thể trang lỗi 200 OK), không phải JSON.');
+    }
+    try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        if (parsed === null || typeof parsed !== 'object') {
+            throw new JsonValidationError('Phản hồi JSON API phải là object hoặc array.');
+        }
+        return parsed;
+    } catch (err) {
+        if (err instanceof JsonValidationError) throw err;
+        throw new JsonValidationError(`JSON không hợp lệ: ${err instanceof Error ? err.message : String(err)}`);
+    }
 }
 
 export function decodeResponseBytes(bytes: Uint8Array, contentTypeHeader = ''): string {
@@ -233,29 +314,6 @@ export async function extractHtmlDocument(html: string, pageUrl: string): Promis
     };
 }
 
-export function parseSitemapXml(xml: string): { urls: string[]; nestedSitemaps: string[] } {
-    const urls: string[] = [];
-    const nestedSitemaps: string[] = [];
-
-    const smRe = /<sitemap\b[^>]*>[\s\S]*?<loc>\s*([\s\S]*?)\s*<\/loc>[\s\S]*?<\/sitemap>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = smRe.exec(xml)) !== null) {
-        const loc = decodeHtmlEntities(m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim());
-        if (/^https?:\/\//i.test(loc)) nestedSitemaps.push(loc);
-    }
-
-    const urlRe = /<url\b[^>]*>[\s\S]*?<loc>\s*([\s\S]*?)\s*<\/loc>[\s\S]*?<\/url>/gi;
-    while ((m = urlRe.exec(xml)) !== null) {
-        const loc = decodeHtmlEntities(m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim());
-        if (/^https?:\/\//i.test(loc)) urls.push(loc);
-    }
-
-    return {
-        urls: Array.from(new Set(urls)),
-        nestedSitemaps: Array.from(new Set(nestedSitemaps)),
-    };
-}
-
 function readXmlTag(block: string, tag: string): string {
     const re = new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i');
     const m = re.exec(block);
@@ -264,9 +322,41 @@ function readXmlTag(block: string, tag: string): string {
     return decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim().normalize('NFC');
 }
 
-export function parseRssOrAtomXml(xml: string): FeedItem[] {
+export function parseSitemapXml(
+    xml: string,
+    maxXmlBytes = 10 * 1024 * 1024,
+): { urls: string[]; entries: SitemapEntry[]; nestedSitemaps: string[] } {
+    assertSafeXml(xml, maxXmlBytes);
+    const seen = new Set<string>();
+    const entries: SitemapEntry[] = [];
+    const nestedSitemaps: string[] = [];
+
+    const smRe = /<sitemap\b[^>]*>([\s\S]*?)<\/sitemap>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = smRe.exec(xml)) !== null) {
+        const loc = readXmlTag(m[1], 'loc');
+        if (/^https?:\/\//i.test(loc)) nestedSitemaps.push(loc);
+    }
+
+    const urlRe = /<url\b[^>]*>([\s\S]*?)<\/url>/gi;
+    while ((m = urlRe.exec(xml)) !== null) {
+        const loc = readXmlTag(m[1], 'loc');
+        if (!/^https?:\/\//i.test(loc) || seen.has(loc)) continue;
+        seen.add(loc);
+        const lastmod = readXmlTag(m[1], 'lastmod').slice(0, 64);
+        entries.push({ url: loc, lastmod });
+    }
+
+    return {
+        urls: entries.map((e) => e.url),
+        entries,
+        nestedSitemaps: Array.from(new Set(nestedSitemaps)),
+    };
+}
+
+export function parseRssOrAtomXml(xml: string, maxXmlBytes = 10 * 1024 * 1024): FeedItem[] {
+    assertSafeXml(xml, maxXmlBytes);
     const items: FeedItem[] = [];
-    // RSS 2.0 <item>
     const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
     let m: RegExpExecArray | null;
     while ((m = itemRe.exec(xml)) !== null) {
@@ -282,7 +372,6 @@ export function parseRssOrAtomXml(xml: string): FeedItem[] {
     }
     if (items.length > 0) return items;
 
-    // Atom <entry>
     const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
     while ((m = entryRe.exec(xml)) !== null) {
         const blk = m[1];

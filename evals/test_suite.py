@@ -3464,14 +3464,16 @@ def test_stage2_web_staging_bridge_allowlist_ssrf_sk18_and_api(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Kiểm chứng cầu nối Giai đoạn 2 (`src/knowledge/web_staging_bridge.py` + 3 route `/api/v1/learning/web-*`):
-    - Allowlist mặc định `configs/authorized_web_sources.yaml` fail-closed (`enabled=False`, `sources=[]`).
+    """Kiểm chứng cầu nối Giai đoạn 2 (`src/knowledge/web_staging_bridge.py` + 4 route `/api/v1/learning/web-*`):
+    - Allowlist mặc định `configs/authorized_web_sources.yaml` (v1.1) fail-closed (`enabled=False`, `sources=[]`).
+    - Chuẩn hóa URL đồng bộ Python ↔ Node.js (loại `utm_*`/`fbclid`/`gclid` & sắp xếp query string).
     - Chặn SSRF (`localhost`, `127.0.0.1`, `10.x`, `169.254.169.254`, `file://`, nhúng `user:pass@`).
     - Từ chối domain ngoài allowlist & tài liệu thiếu `robots_checked=True`.
     - Tài liệu hợp lệ qua lọc nhiễu + SK-18 vào `knowledge_staging_buffer` (`WEB-*`, KHÔNG ghi thẳng `rag_chunks`!).
+    - Tệp đính kèm (`.txt`/`.docx`) đi qua `ingest_web_attachment_to_staging` (`SK-14`/`SK-13` → `SK-18`), khử trùng SHA-256 & chặn đuôi lạ.
     - Chống trùng lặp qua `web_crawl_registry` (`url_hash` + `content_hash`).
     - Chặn `KNOWLEDGE_POISONING` & `SECRET_LEAK` ngay tại cổng SK-18.
-    - Bảo vệ `POST /api/v1/learning/web-ingest` bằng header `X-Worker-Token` khi bật `WEB_INGEST_TOKEN`.
+    - Bảo vệ `POST /api/v1/learning/web-ingest` & `web-ingest-file` bằng `X-Worker-Token` khi bật `WEB_INGEST_TOKEN`.
     """
     from src.core.settings import get_settings
     from src.knowledge.db_adapter import DualDatabaseAdapter
@@ -3480,16 +3482,26 @@ def test_stage2_web_staging_bridge_allowlist_ssrf_sk18_and_api(
     from src.knowledge.web_staging_bridge import (
         WebCrawlRegistryStore,
         WebIngestDocument,
+        canonicalize_url,
+        ingest_web_attachment_to_staging,
         ingest_web_candidates_to_staging,
         is_safe_public_url,
         load_authorized_web_sources,
     )
 
-    # 1) File YAML mặc định của repo ở trạng thái fail-closed
+    # 1) File YAML mặc định của repo (v1.1) ở trạng thái fail-closed
     default_cfg = load_authorized_web_sources()
+    assert default_cfg["version"] == "1.1"
     assert default_cfg["enabled"] is False
     assert default_cfg["defaults"]["respect_robots_txt"] is True
+    assert default_cfg["defaults"]["autothrottle_enabled"] is True
     assert default_cfg["sources"] == []
+
+    # 1b) Chuẩn hóa URL: loại tracking params & sort query string khớp 1:1 với Node.js
+    assert (
+        canonicalize_url("HTTPS://Portal.Example.ORG:443/van-ban/a/?z=9&utm_source=fb&a=1&fbclid=xyz&gclid=123#sec")
+        == "https://portal.example.org/van-ban/a?a=1&z=9"
+    )
 
     # 2) SSRF guard
     for bad_url in (
@@ -3594,12 +3606,74 @@ def test_stage2_web_staging_bridge_allowlist_ssrf_sk18_and_api(
     )
     assert res_dup["staged_count"] == 0 and res_dup["duplicate_count"] == 1
 
-    # 4) REST API endpoints + bảo vệ X-Worker-Token
+    # 3b) Tệp đính kèm (.txt & .docx cùng allowed_hostnames, khác đường dẫn include_patterns) -> SK-14/SK-13 -> SK-18
+    att_txt = tmp_path / "phu_luc_pt5.txt"
+    att_txt.write_text(
+        "Phụ lục hướng dẫn đánh giá quá trình sản xuất và lấy mẫu thử nghiệm hợp quy theo phương thức 5 (PT5) chuẩn TCVN 6909:2001.",
+        encoding="utf-8",
+    )
+    res_att = ingest_web_attachment_to_staging(
+        att_txt,
+        source_id="demo_portal",
+        url="https://portal.example.org/files/phu_luc_pt5.txt?utm_medium=web",
+        parent_page_url="https://portal.example.org/van-ban/huong-dan-75",
+        worker_run_id="CW-ATT-1",
+        allowlist_cfg=allow_cfg,
+        db=db,
+        emit_trace=False,
+    )
+    assert res_att["ok"] is True and res_att["status"] == "staged"
+    assert res_att["candidate_id"].startswith("WEB-")
+
+    # Gửi lại cùng tệp -> duplicate_skipped theo SHA-256
+    res_att_dup = ingest_web_attachment_to_staging(
+        att_txt,
+        source_id="demo_portal",
+        url="https://portal.example.org/files/phu_luc_pt5.txt",
+        worker_run_id="CW-ATT-2",
+        allowlist_cfg=allow_cfg,
+        db=db,
+        emit_trace=False,
+    )
+    assert res_att_dup["ok"] is True and res_att_dup["status"] == "duplicate_skipped"
+
+    # File .docx thật qua python-docx
+    att_docx = tmp_path / "huong_dan_iso.docx"
+    ddoc = Document()
+    ddoc.add_heading("Hướng dẫn ISO 14001:2026", level=1)
+    ddoc.add_paragraph("Tổ chức phải xác định bối cảnh, biến đổi khí hậu và nghĩa vụ tuân thủ pháp luật môi trường định kỳ.")
+    ddoc.save(str(att_docx))
+    res_docx = ingest_web_attachment_to_staging(
+        att_docx,
+        source_id="demo_portal",
+        url="https://portal.example.org/uploads/huong_dan_iso.docx",
+        allowlist_cfg=allow_cfg,
+        db=db,
+        emit_trace=False,
+    )
+    assert res_docx["ok"] is True and res_docx["status"] == "staged"
+
+    # Đuôi tệp cấm (.exe) -> rejected_extension
+    bad_exe = tmp_path / "bad.exe"
+    bad_exe.write_bytes(b"MZ-fake")
+    res_exe = ingest_web_attachment_to_staging(
+        bad_exe,
+        source_id="demo_portal",
+        url="https://portal.example.org/files/bad.exe",
+        allowlist_cfg=allow_cfg,
+        db=db,
+        emit_trace=False,
+    )
+    assert res_exe["ok"] is False and res_exe["status"] == "rejected_extension"
+    # Vẫn tuyệt đối KHÔNG ghi thẳng vào rag_chunks!
+    assert int((db.fetchone("SELECT COUNT(*) FROM rag_chunks") or (0,))[0]) == 0
+
+    # 4) REST API endpoints + bảo vệ X-Worker-Token (bao gồm web-ingest-file)
     monkeypatch.setenv("WEB_INGEST_TOKEN", "worker-secret-token-2026")
     get_settings.cache_clear()
     client = TestClient(app)
     r_src = client.get("/api/v1/learning/web-sources")
-    assert r_src.status_code == 200 and r_src.json()["enabled"] is False
+    assert r_src.status_code == 200 and r_src.json()["enabled"] is False and r_src.json()["version"] == "1.1"
     assert client.get("/api/v1/learning/web-registry?limit=5").status_code == 200
     assert client.post("/api/v1/learning/web-ingest", json={"documents": []}).status_code == 401
     r_ok = client.post(
@@ -3608,6 +3682,35 @@ def test_stage2_web_staging_bridge_allowlist_ssrf_sk18_and_api(
         headers={"X-Worker-Token": "worker-secret-token-2026"},
     )
     assert r_ok.status_code == 200 and r_ok.json()["allowlist_enabled"] is False
+
+    # POST /api/v1/learning/web-ingest-file: 401 thiếu token, 400 đuôi cấm, 403 allowlist đang tắt (fail-closed)
+    f_payload = {"source_id": "demo_portal", "url": "https://portal.example.org/files/a.txt"}
+    assert (
+        client.post(
+            "/api/v1/learning/web-ingest-file",
+            data=f_payload,
+            files={"file": ("a.txt", b"noi dung thu nghiem du dai hon 40 ky tu chuan ISO.", "text/plain")},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/api/v1/learning/web-ingest-file",
+            data=f_payload,
+            files={"file": ("bad.exe", b"MZ", "application/octet-stream")},
+            headers={"X-Worker-Token": "worker-secret-token-2026"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/v1/learning/web-ingest-file",
+            data=f_payload,
+            files={"file": ("a.txt", b"noi dung thu nghiem du dai hon 40 ky tu chuan ISO.", "text/plain")},
+            headers={"X-Worker-Token": "worker-secret-token-2026"},
+        ).status_code
+        == 403
+    )
     monkeypatch.delenv("WEB_INGEST_TOKEN", raising=False)
     get_settings.cache_clear()
 

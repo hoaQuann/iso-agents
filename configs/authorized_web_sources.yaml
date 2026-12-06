@@ -1,50 +1,70 @@
 # ==============================================================================
 # CẤU HÌNH NGUỒN WEB / API ĐƯỢC CẤP PHÉP (FAIL-CLOSED ALLOWLIST — GIAI ĐOẠN 2)
 # Dùng chung cho cả Node.js Crawlee Worker (`services/crawler-worker/`)
-# và cổng tiếp nhận FastAPI (`POST /api/v1/learning/web-ingest`).
+# và cổng tiếp nhận FastAPI (`POST /api/v1/learning/web-ingest` & `/web-ingest-file`).
 #
-# NGUYÊN TẮC AN TOÀN BẮT BUỘC:
-# 1. Fail-Closed: `enabled: false` mặc định. Mọi domain KHÔNG có trong danh sách
-#    `allowed_hostnames` của 1 nguồn đang `enabled: true` đều BỊ TỪ CHỐI.
-# 2. Luôn tuân thủ `robots.txt` (`isAllowed` + `Crawl-delay`), tốc độ truy vấn
-#    lịch sự (`min_crawl_delay_secs >= 2.0`), và chặn SSRF (localhost/IP nội bộ).
-# 3. CHỈ thu thập nguồn công khai / RSS / Sitemap / API có giấy phép rõ ràng.
-#    KHÔNG hỗ trợ đăng nhập tài khoản bên thứ ba, đẩy phiên, né bot hay CAPTCHA.
-#    Các mã HTTP 401/403/407/451 được bỏ qua ngay (NonRetryableError).
-# 4. Mọi tài liệu thu về ĐỀU qua cổng SK-18 và vào `knowledge_staging_buffer`
-#    (KHÔNG ghi thẳng 7 kho RAG) để bạn phê duyệt mỗi sáng 08:30 (Tab 3 / Telegram).
+# Kết hợp mẫu kiến trúc từ Crawlee v4.0.0 & Scrapy v2.20.0:
+# - Fail-Closed Allowlist + chống SSRF (cả sau redirect) + bắt buộc `robots.txt`.
+# - AutoThrottle bất đối xứng theo độ trễ server đích + wall-clock `_delay_deadline`.
+# - Streaming abort theo header & đếm byte + trần RAM `max_active_response_mb`.
+# - 4 cầu chì CloseSpider (`max_run_secs`, `timeout_no_item_secs`, `max_error_count`, `max_pages`).
+# - Sitemap `.xml.gz` chống gzip/XML bomb + lọc `<lastmod>` + auto-discover từ `robots.txt`.
+# - Giới hạn `max_depth` (BFS/DFS) + `max_url_length` chống spider trap.
+# - Chuẩn hóa/sắp xếp query string & lọc `utm_*` + RFC 9111 `Cache-Control`/`Expires`.
+# - Tùy chọn tải tệp đính kèm `.pdf`/`.docx`/`.xlsx` chuyển sang `SK-14`/`SK-13` -> `SK-18`.
+# - KHÔNG hỗ trợ đăng nhập tài khoản bên thứ ba, đẩy phiên, né bot hay CAPTCHA.
+#   Các mã HTTP 401/403/407/451 dừng ngay (`AccessRestrictedError`).
 # ==============================================================================
 
-version: "1.0"
+version: "1.1"
 enabled: false
 
 defaults:
   user_agent: "ISOAgentPlatform-ResearchBot/0.3 (+authorized-allowlist)"
   respect_robots_txt: true
   min_crawl_delay_secs: 2.0
+  max_crawl_delay_secs: 60.0
+  autothrottle_enabled: true
+  autothrottle_target_concurrency: 1.0
   max_requests_per_minute: 15
   max_concurrency: 2
   max_pages_per_source_per_run: 30
+  max_depth: 3
+  depth_strategy: "bfs"             # bfs | dfs
+  max_url_length: 2048
+  max_response_mb: 5
+  max_active_response_mb: 32        # Trần RAM tổng kiểu RESPONSE_MAX_ACTIVE_SIZE (Scrapy 2.20)
+  max_decompressed_xml_mb: 10       # Chống gzip/XML bomb
+  max_attachment_mb: 25
   max_document_chars: 120000
   request_timeout_secs: 25
+  max_run_secs: 900                 # CloseSpider: trần thời gian 1 lượt chạy (15 phút)
+  timeout_no_item_secs: 180         # CloseSpider: dừng nếu 3 phút không thu được tài liệu mới
+  max_error_count: 15               # CloseSpider: dừng nếu lỗi vượt ngưỡng
+  respect_http_cache: true          # RFC 9111 Cache-Control max-age / Expires
+  strip_tracking_params: true       # Loại utm_*, fbclid, gclid & sắp xếp query string
+  auto_discover_sitemaps: false     # Tự lấy Sitemap từ robots.txt nếu mode=sitemap
+  collect_attachments: false        # Bật true theo từng nguồn nếu muốn tải PDF/DOCX/XLSX đính kèm
+  allowed_attachment_exts: [".pdf", ".docx", ".xlsx"]
   reject_http_statuses: [401, 403, 407, 451]
   staging_ttl_days: 7
 
 # Danh sách nguồn hợp lệ — ban đầu để rỗng (an toàn).
 # Khi có danh sách website/API được cấp phép, bật `enabled: true` ở trên và
-# bỏ comment / điền từng mục theo mẫu bên dưới:
+# điền từng mục theo mẫu bên dưới:
 sources: []
 
 # --- MẪU THAM KHẢO (copy vào `sources:` khi bạn có nguồn được cấp phép) ---
 # sources:
 #   - id: "official_portal_sitemap"
-#     name: "Cổng thông tin văn bản công khai (HTML tĩnh / Sitemap)"
+#     name: "Cổng thông tin văn bản công khai (Sitemap .xml/.xml.gz + PDF đính kèm)"
 #     enabled: false
 #     mode: "sitemap"                   # http_cheerio | playwright | sitemap | rss | json_api
 #     allowed_hostnames:
 #       - "example-official-portal.gov.vn"
 #     seed_urls:
-#       - "https://example-official-portal.gov.vn/sitemap.xml"
+#       - "https://example-official-portal.gov.vn/sitemap.xml.gz"
+#     auto_discover_sitemaps: true
 #     include_patterns:
 #       - "/van-ban/"
 #     exclude_patterns:
@@ -53,14 +73,20 @@ sources: []
 #     target_bucket: "kb_vietnam_laws"  # 1 trong 7 bucket_id hợp lệ
 #     knowledge_category: "vietnam_law_compliance"
 #     license_note: "Nguồn công khai chính thức — tuân thủ robots.txt & điều khoản sử dụng"
-#     max_pages: 20
+#     max_pages: 25
+#     max_depth: 3
+#     depth_strategy: "bfs"
 #     min_crawl_delay_secs: 3.0
+#     collect_attachments: true
+#     allowed_attachment_exts: [".pdf", ".docx"]
+#     min_items_expected: 1             # Health contract: cảnh báo nếu đổi layout trả < 1 bài
+#     min_markdown_chars: 120
 #     content_selector: "main, article, .document-content"
 #     title_selector: "h1, title"
 #     date_selector: "time, .publish-date"
 #
 #   - id: "licensed_spa_docs"
-#     name: "Trang tài liệu render JavaScript (Playwright chuẩn, không stealth)"
+#     name: "Trang tài liệu render JavaScript (Playwright chuẩn, useFingerprints=false)"
 #     enabled: false
 #     mode: "playwright"
 #     allowed_hostnames:
@@ -74,19 +100,17 @@ sources: []
 #     knowledge_category: "iso_requirement"
 #     license_note: "Được đối tác cấp phép truy cập & lập chỉ mục nội bộ"
 #     max_pages: 15
+#     max_depth: 2
 #     min_crawl_delay_secs: 3.0
-#     content_selector: "main, article"
-#     title_selector: "h1"
-#     date_selector: "time"
 #
 #   - id: "licensed_json_feed"
-#     name: "RSS / JSON API được cấp phép"
+#     name: "RSS / JSON API được cấp phép (có kiểm định JSON hợp lệ)"
 #     enabled: false
-#     mode: "rss"                       # hoặc "json_api"
+#     mode: "json_api"                  # hoặc "rss"
 #     allowed_hostnames:
 #       - "api.example-partner.org"
 #     seed_urls:
-#       - "https://api.example-partner.org/feed.xml"
+#       - "https://api.example-partner.org/v1/standards.json"
 #     target_bucket: "kb_conformity_regulations"
 #     knowledge_category: "conformity_regulation"
 #     license_note: "API / RSS công khai được cấp phép"

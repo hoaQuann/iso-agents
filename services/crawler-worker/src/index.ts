@@ -108,7 +108,13 @@ function printConfigAudit(cfg: AuthorizedSourcesConfig, originLabel: string): vo
     console.log(`User-Agent     : ${cfg.defaults.user_agent}`);
     console.log(`robots.txt     : BẮT BUỘC (respect_robots_txt=${cfg.defaults.respect_robots_txt})`);
     console.log(
-        `Giới hạn tốc độ: delay >= ${cfg.defaults.min_crawl_delay_secs}s | <= ${cfg.defaults.max_requests_per_minute} req/phút | concurrency <= ${cfg.defaults.max_concurrency}`,
+        `Giới hạn tốc độ: delay ${cfg.defaults.min_crawl_delay_secs}s..${cfg.defaults.max_crawl_delay_secs}s | AutoThrottle=${cfg.defaults.autothrottle_enabled} (target=${cfg.defaults.autothrottle_target_concurrency}) | <= ${cfg.defaults.max_requests_per_minute} req/phút | concurrency <= ${cfg.defaults.max_concurrency}`,
+    );
+    console.log(
+        `Chống bẫy & RAM: max_depth=${cfg.defaults.max_depth} (${cfg.defaults.depth_strategy.toUpperCase()}) | max_url_len=${cfg.defaults.max_url_length} | max_resp=${cfg.defaults.max_response_mb}MB | max_active_RAM=${cfg.defaults.max_active_response_mb}MB | max_xml_gunzip=${cfg.defaults.max_decompressed_xml_mb}MB`,
+    );
+    console.log(
+        `CloseSpider    : timeout=${cfg.defaults.max_run_secs}s | no_item=${cfg.defaults.timeout_no_item_secs}s | max_err=${cfg.defaults.max_error_count} | HTTP_cache=${cfg.defaults.respect_http_cache} | strip_utm=${cfg.defaults.strip_tracking_params}`,
     );
     console.log(`Mã HTTP dừng   : ${cfg.defaults.reject_http_statuses.join(', ')} (AccessRestrictedError — không bypass)`);
     console.log(`Số nguồn       : ${enabledList.length} đang bật / ${cfg.sources.length} tổng cộng`);

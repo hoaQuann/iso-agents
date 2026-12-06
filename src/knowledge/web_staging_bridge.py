@@ -20,7 +20,7 @@ import logging
 from pathlib import Path
 import re
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 from pydantic import BaseModel, Field
 import yaml
@@ -86,8 +86,28 @@ def normalize_hostname(hostname: str) -> str:
         return raw
 
 
-def canonicalize_url(url: str) -> str:
-    """Chuẩn hóa URL cơ bản (bỏ fragment `#...`, chuẩn hóa scheme/hostname) để tạo `url_hash` ổn định."""
+ALLOWED_ATTACHMENT_EXTS: tuple[str, ...] = (".pdf", ".docx", ".xlsx", ".md", ".txt")
+
+_TRACKING_QUERY_PARAMS: frozenset[str] = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "dclid",
+        "msclkid",
+        "mc_cid",
+        "mc_eid",
+        "igshid",
+        "ref_src",
+        "_hsenc",
+        "_hsmi",
+        "yclid",
+    }
+)
+
+
+def canonicalize_url(url: str, *, strip_tracking: bool = True) -> str:
+    """Chuẩn hóa URL (học từ `w3lib.url.canonicalize_url` của Scrapy + `normalizeHostname` của Crawlee):
+    bỏ `#fragment`, chuẩn hóa scheme/hostname/default port, bỏ trailing slash, loại `utm_*`/tracking & **sắp xếp query params**."""
     parsed = urlparse((url or "").strip())
     scheme = (parsed.scheme or "").lower()
     host = normalize_hostname(parsed.hostname or "")
@@ -97,7 +117,18 @@ def canonicalize_url(url: str) -> str:
     path = parsed.path or "/"
     if len(path) > 1 and path.endswith("/"):
         path = path.rstrip("/")
-    query = f"?{parsed.query}" if parsed.query else ""
+    query = ""
+    if parsed.query:
+        pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        if strip_tracking:
+            pairs = [
+                (k, v)
+                for k, v in pairs
+                if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_QUERY_PARAMS
+            ]
+        pairs.sort(key=lambda kv: (kv[0], kv[1]))
+        if pairs:
+            query = f"?{urlencode(pairs, doseq=True)}"
     return f"{scheme}://{netloc}{path}{query}"
 
 
@@ -153,11 +184,29 @@ def load_authorized_web_sources(config_path: Path | None = None) -> dict[str, An
             "user_agent": "ISOAgentPlatform-ResearchBot/0.3 (+authorized-allowlist)",
             "respect_robots_txt": True,
             "min_crawl_delay_secs": 2.0,
+            "max_crawl_delay_secs": 60.0,
+            "autothrottle_enabled": True,
+            "autothrottle_target_concurrency": 1.0,
             "max_requests_per_minute": 15,
             "max_concurrency": 2,
             "max_pages_per_source_per_run": 30,
+            "max_depth": 3,
+            "depth_strategy": "bfs",
+            "max_url_length": 2048,
+            "max_response_mb": 5,
+            "max_active_response_mb": 32,
+            "max_decompressed_xml_mb": 10,
+            "max_attachment_mb": 25,
             "max_document_chars": 120000,
             "request_timeout_secs": 25,
+            "max_run_secs": 900,
+            "timeout_no_item_secs": 180,
+            "max_error_count": 15,
+            "respect_http_cache": True,
+            "strip_tracking_params": True,
+            "auto_discover_sitemaps": False,
+            "collect_attachments": False,
+            "allowed_attachment_exts": [".pdf", ".docx", ".xlsx"],
             "reject_http_statuses": [401, 403, 407, 451],
             "staging_ttl_days": 7,
         },
@@ -213,10 +262,24 @@ def load_authorized_web_sources(config_path: Path | None = None) -> dict[str, An
                     "knowledge_category": cat,
                     "license_note": str(s.get("license_note") or "")[:300],
                     "max_pages": max(1, min(200, int(s.get("max_pages") or merged_defaults["max_pages_per_source_per_run"]))),
+                    "max_depth": max(0, min(10, int(s.get("max_depth") if s.get("max_depth") is not None else merged_defaults["max_depth"]))),
+                    "depth_strategy": "dfs" if str(s.get("depth_strategy") or merged_defaults["depth_strategy"]).lower() == "dfs" else "bfs",
+                    "max_url_length": max(128, min(4096, int(s.get("max_url_length") or merged_defaults["max_url_length"]))),
                     "min_crawl_delay_secs": max(
                         merged_defaults["min_crawl_delay_secs"],
                         float(s.get("min_crawl_delay_secs") or merged_defaults["min_crawl_delay_secs"]),
                     ),
+                    "auto_discover_sitemaps": bool(s.get("auto_discover_sitemaps", merged_defaults["auto_discover_sitemaps"])),
+                    "collect_attachments": bool(s.get("collect_attachments", merged_defaults["collect_attachments"])),
+                    "allowed_attachment_exts": [
+                        str(e).lower().strip()
+                        for e in (s.get("allowed_attachment_exts") or merged_defaults["allowed_attachment_exts"])
+                        if str(e).lower().strip() in ALLOWED_ATTACHMENT_EXTS
+                    ]
+                    or [".pdf", ".docx", ".xlsx"],
+                    "max_attachment_mb": max(1, min(50, int(s.get("max_attachment_mb") or merged_defaults["max_attachment_mb"]))),
+                    "min_items_expected": max(0, int(s.get("min_items_expected") or 0)),
+                    "min_markdown_chars": max(40, int(s.get("min_markdown_chars") or 40)),
                     "content_selector": str(s.get("content_selector") or "main, article")[:200],
                     "title_selector": str(s.get("title_selector") or "h1, title")[:200],
                     "date_selector": str(s.get("date_selector") or "time")[:200],
@@ -246,6 +309,8 @@ def validate_url_against_allowlist(
     url: str,
     cfg: dict[str, Any],
     source_id: str = "",
+    *,
+    skip_include_patterns: bool = False,
 ) -> tuple[bool, dict[str, Any] | None, str]:
     """Kiểm định **Fail-Closed**: URL bắt buộc công khai + allowlist đang bật + thuộc `allowed_hostnames` của nguồn đang bật."""
     ok_pub, pub_err = is_safe_public_url(url)
@@ -272,7 +337,7 @@ def validate_url_against_allowlist(
         exc = src.get("exclude_patterns") or []
         if exc and any(_matches_pattern(url, p) for p in exc):
             return False, src, f"URL khớp mẫu loại trừ (`exclude_patterns`) của nguồn '{src['id']}'."
-        if inc and not any(_matches_pattern(url, p) for p in inc):
+        if not skip_include_patterns and inc and not any(_matches_pattern(url, p) for p in inc):
             return False, src, f"URL không khớp `include_patterns` của nguồn '{src['id']}'."
         return True, src, ""
 
@@ -504,6 +569,7 @@ def ingest_web_candidates_to_staging(
     allowlist_cfg: dict[str, Any] | None = None,
     db: DualDatabaseAdapter | None = None,
     emit_trace: bool = True,
+    _skip_include_patterns: bool = False,
 ) -> dict[str, Any]:
     """Xác thực Allowlist (fail-closed) + lọc nhiễu + khử trùng + cổng cứng `SK-18` → đưa vào `knowledge_staging_buffer`."""
     from src.agents.learning_governor_agent import (
@@ -542,7 +608,12 @@ def ingest_web_candidates_to_staging(
             )
             continue
 
-        ok_allow, src_cfg, allow_err = validate_url_against_allowlist(doc.url, cfg, source_id=doc.source_id)
+        ok_allow, src_cfg, allow_err = validate_url_against_allowlist(
+            doc.url,
+            cfg,
+            source_id=doc.source_id,
+            skip_include_patterns=_skip_include_patterns,
+        )
         if not ok_allow or src_cfg is None:
             blocked_allowlist_count += 1
             results.append(
@@ -765,6 +836,142 @@ def ingest_web_candidates_to_staging(
             },
         )
     return summary
+
+
+def ingest_web_attachment_to_staging(
+    file_path: Path,
+    *,
+    source_id: str,
+    url: str,
+    title: str = "",
+    parent_page_url: str = "",
+    published_date: str = "",
+    etag: str = "",
+    last_modified: str = "",
+    worker_run_id: str = "",
+    robots_checked: bool = True,
+    crawler_mode: Literal["http_cheerio", "playwright", "sitemap", "rss", "json_api"] = "http_cheerio",
+    config_path: Path | None = None,
+    allowlist_cfg: dict[str, Any] | None = None,
+    db: DualDatabaseAdapter | None = None,
+    router: Any = None,
+    emit_trace: bool = True,
+) -> dict[str, Any]:
+    """Chuyển tệp đính kèm `.pdf`/`.docx`/`.xlsx`/`.md`/`.txt` từ nguồn web được cấp phép sang Markdown (SK-14/SK-13)
+    và đẩy qua cổng kiểm duyệt `SK-18` vào `knowledge_staging_buffer` (KHÔNG ghi thẳng `rag_chunks`)."""
+    from src.core.llm_router import get_gemini_router
+    from src.tools.markdown_converter import convert_file_to_structured_markdown
+
+    cfg = allowlist_cfg if allowlist_cfg is not None else load_authorized_web_sources(config_path=config_path)
+    if not robots_checked:
+        return {
+            "ok": False,
+            "status": "rejected_allowlist",
+            "reason": "Bắt buộc xác nhận đã kiểm tra `robots.txt` (`robots_checked=true`).",
+        }
+    ok_allow, src_cfg, allow_err = validate_url_against_allowlist(
+        url,
+        cfg,
+        source_id=source_id,
+        skip_include_patterns=True,
+    )
+    if not ok_allow or src_cfg is None:
+        return {"ok": False, "status": "rejected_allowlist", "reason": allow_err}
+
+    ext = file_path.suffix.lower()
+    allowed_exts = tuple(src_cfg.get("allowed_attachment_exts") or ALLOWED_ATTACHMENT_EXTS)
+    if ext not in ALLOWED_ATTACHMENT_EXTS or ext not in allowed_exts:
+        return {
+            "ok": False,
+            "status": "rejected_extension",
+            "reason": f"Đuôi tệp '{ext}' không nằm trong danh sách cho phép ({', '.join(allowed_exts)}).",
+        }
+
+    raw_bytes = file_path.read_bytes()
+    file_sha256 = hashlib.sha256(raw_bytes).hexdigest()[:32]
+    adapter = db or DualDatabaseAdapter()
+    registry = WebCrawlRegistryStore(adapter=adapter)
+    canon_url = canonicalize_url(url)
+    url_h = compute_url_hash(canon_url)
+    prev = registry.get_by_url_hash(url_h)
+    if prev is not None and prev["etag"] == f"sha256:{file_sha256}" and prev["status"] == "staged":
+        return {
+            "ok": True,
+            "status": "duplicate_skipped",
+            "candidate_id": prev["candidate_id"],
+            "file_sha256": file_sha256,
+            "reason": "Tệp đính kèm không đổi (trùng SHA-256) so với lần thu thập trước.",
+        }
+
+    llm_router = router or get_gemini_router()
+    conv = convert_file_to_structured_markdown(file_path, router=llm_router)
+    md_body = normalize_tcvn6909(conv.markdown_body or "").strip()
+    if len(md_body) < 40:
+        return {
+            "ok": True,
+            "status": "noise_skipped",
+            "file_sha256": file_sha256,
+            "converter_engine": conv.converter_engine,
+            "reason": "Không trích xuất đủ văn bản hợp lệ (>= 40 ký tự) từ tệp đính kèm.",
+        }
+
+    ocr_note = ""
+    if conv.used_gemini_ocr and not conv.ocr_is_complete:
+        miss = ", ".join(conv.ocr_missing_pages or [])
+        ocr_note = f" | CẢNH BÁO OCR thiếu trang: {miss}"
+
+    effective_title = normalize_tcvn6909(title.strip() or file_path.name).strip()[:220]
+    summary_vi = (
+        f"Tệp đính kèm `{file_path.name}` ({ext}, {round(len(raw_bytes)/1024, 1)} KB, engine=`{conv.converter_engine}`)"
+        + (f" từ trang {parent_page_url}" if parent_page_url.strip() else "")
+        + ocr_note
+    )[:1400]
+
+    doc = WebIngestDocument(
+        source_id=source_id,
+        url=canon_url,
+        title=effective_title,
+        content_markdown=md_body[:120_000],
+        summary_vi=summary_vi,
+        published_date=published_date,
+        etag=etag.strip() or f"sha256:{file_sha256}",
+        last_modified=last_modified,
+        crawler_mode=crawler_mode,
+        confidence_score=0.86 if conv.ocr_is_complete else 0.72,
+        robots_checked=True,
+        metadata={
+            "attachment_filename": file_path.name,
+            "attachment_ext": ext,
+            "attachment_bytes": len(raw_bytes),
+            "file_sha256": file_sha256,
+            "parent_page_url": parent_page_url.strip(),
+            "converter_engine": conv.converter_engine,
+            "used_gemini_ocr": bool(conv.used_gemini_ocr),
+            "ocr_is_complete": bool(conv.ocr_is_complete),
+            "ocr_missing_pages": list(conv.ocr_missing_pages or []),
+        },
+    )
+    batch_res = ingest_web_candidates_to_staging(
+        [doc],
+        worker_run_id=worker_run_id,
+        allowlist_cfg=cfg,
+        db=adapter,
+        emit_trace=emit_trace,
+        _skip_include_patterns=True,
+    )
+    first = (batch_res.get("results") or [{}])[0]
+    return {
+        "ok": True,
+        **first,
+        "file_sha256": file_sha256,
+        "converter_engine": conv.converter_engine,
+        "used_gemini_ocr": bool(conv.used_gemini_ocr),
+        "ocr_is_complete": bool(conv.ocr_is_complete),
+        "ocr_missing_pages": list(conv.ocr_missing_pages or []),
+        "staged_count": batch_res["staged_count"],
+        "duplicate_count": batch_res["duplicate_count"],
+        "blocked_policy_count": batch_res["blocked_policy_count"],
+    }
 
 
 _DEFAULT_WEB_REGISTRY: WebCrawlRegistryStore | None = None
