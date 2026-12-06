@@ -14,3 +14,7 @@ build/
 *.egg-info/
 knowledge_base/_converted_markdown/
 skills/_history/
+node_modules/
+services/crawler-worker/storage/
+services/crawler-worker/dist/
+services/crawler-worker/.env

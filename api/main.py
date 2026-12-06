@@ -930,6 +930,58 @@ async def upload_approved_docx_edit_delta(
         )
 
 
+@app.get("/api/v1/learning/web-sources")
+def list_authorized_web_sources() -> dict[str, Any]:
+    """Đọc cấu hình allowlist nguồn web/API được cấp phép (`configs/authorized_web_sources.yaml`, fail-closed)."""
+    from src.knowledge.web_staging_bridge import load_authorized_web_sources
+
+    cfg = load_authorized_web_sources()
+    enabled_sources = [s for s in cfg.get("sources", []) if s.get("enabled")]
+    return {
+        **cfg,
+        "total_sources": len(cfg.get("sources", [])),
+        "enabled_sources_count": len(enabled_sources),
+    }
+
+
+@app.get("/api/v1/learning/web-registry")
+def list_web_crawl_registry(limit: int = 50, source_id: str = "", status: str = "") -> dict[str, Any]:
+    """Xem lịch sử URL đã xử lý từ sidecar crawler worker (`web_crawl_registry`)."""
+    from src.knowledge.web_staging_bridge import get_web_crawl_registry
+
+    items = get_web_crawl_registry().list_records(limit=limit, source_id=source_id, status=status)
+    return {"count": len(items), "records": items}
+
+
+@app.post("/api/v1/learning/web-ingest")
+def ingest_authorized_web_batch(req: dict[str, Any], request: Request) -> dict[str, Any]:
+    """Cổng tiếp nhận tài liệu từ `services/crawler-worker/` (fail-closed allowlist + SSRF guard + SK-18 → Staging duyệt tay)."""
+    import hmac
+
+    from pydantic import ValidationError as PydanticValidationError
+    from src.knowledge.web_staging_bridge import (
+        WebIngestBatchRequest,
+        ingest_web_candidates_to_staging,
+    )
+
+    expected_tok = (get_settings().web_ingest_token or "").strip()
+    if expected_tok:
+        supplied = (request.headers.get("X-Worker-Token") or "").strip()
+        if not hmac.compare_digest(supplied, expected_tok):
+            raise HTTPException(status_code=401, detail="Thiếu hoặc sai header X-Worker-Token cho crawler worker.")
+
+    try:
+        parsed = WebIngestBatchRequest.model_validate(req)
+    except PydanticValidationError as exc:
+        raise HTTPException(status_code=422, detail=exc.errors()) from exc
+
+    return ingest_web_candidates_to_staging(
+        parsed.documents,
+        worker_run_id=parsed.worker_run_id,
+        emit_trace=True,
+    )
+
+
 @app.get("/api/v1/projects")
 def list_recent_projects() -> list[dict[str, Any]]:
     return ClientMemoryStore().list_recent_projects(limit=20)

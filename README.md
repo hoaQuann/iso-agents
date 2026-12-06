@@ -20,12 +20,13 @@ Hệ thống Multi-Agent AI xây dựng theo **Kiến trúc 6 Lớp (Blueprint v
 - **OCR PDF scan chống rớt batch:** Tự fallback model + retry exponential backoff, tự chia đôi lô trang (`8 → 4 → 2 → 1`) khi lỗi/rỗng/`MAX_TOKENS`, gỡ fence ```` ```markdown ````, báo cáo `last_ocr_report`, và **không khóa `drive_sync_registry`** nếu thiếu trang.
 - **Trí nhớ dài hạn trực tiếp (`direct_long_term`):** Lưu vĩnh viễn sự kiện/quy ước quan trọng vào `client_long_term_memory` + nén nền khử mâu thuẫn + tra cứu FTS5 xuyên phiên cô lập theo `client_key` (giữ 7 kho RAG sạch). Hàng chờ `knowledge_staging_buffer` giữ duyệt tay thầm lặng cho `skill_patch`.
 - **Telegram Gateway di động & Web SPA:** Long polling pure-`httpx`, Fail-Closed Allowlist, **nút inline duyệt HITL #1 ký HMAC-SHA256 (`≤ 64 bytes`)**, Voice-to-Action, `/stats`, `/memory`, `/import` file đính kèm, `/digest`.
-- **Observability, Eval Harness & CI/CD:** 9 loại sự kiện JSONL tại `outputs/traces/YYYY-MM-DD.jsonl` (tự dọn quá `30` ngày, gồm `learning_governor`), tùy chọn đẩy **Langfuse Cloud chuẩn OTLP/HTTP (`POST /api/public/otel/v1/traces`, 0 SDK nặng)**, Golden QA 30 câu đo `Gate`/`Routing`/`Hit@K`/`MRR@5`, và GitHub Actions CI (`secret regex guard` + `compileall` + `pytest` + `rag_eval` + `SK-17`).
+- **Observability, Eval Harness & CI/CD:** 10 loại sự kiện JSONL tại `outputs/traces/YYYY-MM-DD.jsonl` (tự dọn quá `30` ngày, gồm `learning_governor` & `web_research`), tùy chọn đẩy **Langfuse Cloud chuẩn OTLP/HTTP (`POST /api/public/otel/v1/traces`, 0 SDK nặng)**, Golden QA 30 câu đo `Gate`/`Routing`/`Hit@K`/`MRR@5`, và GitHub Actions CI (`secret regex guard` + `compileall` + `pytest` + `rag_eval` + `SK-17`).
 
 ### Bản đồ tài liệu hướng dẫn
 | Tài liệu | Mục đích sử dụng |
 | :--- | :--- |
-| [**`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`**](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md) | **Sổ tay kỹ thuật đầy đủ nhất:** chi tiết 13 Agents, 18 Skills, 12 Chat Tools, Python Tool Vault, cổng kiểm duyệt `SK-18`, 42 REST/SSE APIs, 5 CLI scripts, lệnh Telegram, Langfuse OTLP/HTTP, 13 bảng DB & checklist triển khai/mở rộng Agent. |
+| [**`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`**](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md) | **Sổ tay kỹ thuật đầy đủ nhất:** chi tiết 13 Agents, 18 Skills, 12 Chat Tools, Python Tool Vault, cổng kiểm duyệt `SK-18`, 45 REST/SSE APIs, 6 CLI scripts, lệnh Telegram, Langfuse OTLP/HTTP, 14 bảng DB & checklist triển khai/mở rộng Agent. |
+| [**`services/crawler-worker/README.md`**](services/crawler-worker/README.md) | **Sidecar Crawler Worker (Giai đoạn 2 — Node.js / Crawlee):** hướng dẫn thu thập nguồn web/RSS/Sitemap/API **được cấp phép** (fail-closed allowlist, `robots.txt`, chống SSRF) đẩy về hàng chờ duyệt `SK-18` (tách khỏi lõi Python `< 120 MB`). |
 | [**`AGENTS.md`**](AGENTS.md) | Quy ước rút gọn cho AI Coding Agents (Antigravity, Claude Code, Cursor, Codex, Copilot). |
 | [**`docs/EXTERNAL_AI_KB_INGESTION_PROMPT.md`**](docs/EXTERNAL_AI_KB_INGESTION_PROMPT.md) | Prompt mẫu gửi cho AI ngoài chuẩn hóa `.md`/`.docx`/Google Docs + lệnh `import_curated_kb.py`. |
 | [**`DEPLOY_LOCAL_OLLAMA_CLOUDFLARE.md`**](DEPLOY_LOCAL_OLLAMA_CLOUDFLARE.md) | Triển khai máy cá nhân 1 chạm (Ollama GTX 1650 + Hybrid Chat Gemini + Telegram + Cloudflare Tunnel). |
@@ -288,7 +289,7 @@ flowchart LR
 
 ## 8. Bản Đồ 7 Kho RAG, 18 Skills, 12 Chat Tools & Python Tool Vault
 
-> Xem tham số chi tiết, payload mẫu JSON và toàn bộ 42 REST endpoints trong [**`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`**](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md).
+> Xem tham số chi tiết, payload mẫu JSON và toàn bộ 45 REST endpoints trong [**`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`**](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md).
 
 ### 8.1. 7 Kho Tri Thức Phân Luồng (`configs/knowledge_buckets.yaml`)
 
@@ -373,7 +374,7 @@ uv run python scripts/run_learning_governor.py --trigger cli --no-auto-reject
 uv run python scripts/run_learning_governor.py --trigger cli --json
 ```
 
-- **Structured JSONL Telemetry (`src/core/telemetry.py`):** Ghi 9 loại sự kiện (`chat_turn`, `workflow_plan`, `workflow_execute`, `workflow_doc`, `qa_critic`, `pdf_ocr`, `python_tool_run`, `coherence_review`, `learning_governor`) vào `outputs/traces/YYYY-MM-DD.jsonl` (tự dọn file quá `TRACE_RETENTION_DAYS=30` ngày, không ghi raw secrets/tin nhắn riêng tư). Xem qua `GET /api/v1/observability/traces`.
+- **Structured JSONL Telemetry (`src/core/telemetry.py`):** Ghi 10 loại sự kiện (`chat_turn`, `workflow_plan`, `workflow_execute`, `workflow_doc`, `qa_critic`, `pdf_ocr`, `python_tool_run`, `coherence_review`, `learning_governor`, `web_research`) vào `outputs/traces/YYYY-MM-DD.jsonl` (tự dọn file quá `TRACE_RETENTION_DAYS=30` ngày, không ghi raw secrets/tin nhắn riêng tư). Xem qua `GET /api/v1/observability/traces`.
 - **Langfuse Cloud OTLP/HTTP (tùy chọn, 0 SDK nặng):** Đặt trong `.env`:
   ```env
   LANGFUSE_ENABLED=true
@@ -385,7 +386,7 @@ uv run python scripts/run_learning_governor.py --trigger cli --json
 - **GitHub Actions CI (`.github/workflows/ci.yml`):** Tự chạy trên `push` / `pull_request` vào `main`:
   1. **Secret Guard:** Chặn `.env`, `secrets/*.json`, `*.db`/`*.bak_*` và quét regex API key/token trên mọi file tracked.
   2. `compileall` kiểm tra cú pháp toàn bộ `src/`, `api/`, `scripts/`, `evals/`.
-  3. `pytest -v` (33 passed, 1 skipped — cô lập DB tạm).
+  3. `pytest -v` (34 passed, 1 skipped — cô lập DB tạm).
   4. `rag_eval.py --seed-db --min-gate-acc 0.90 --min-routing-acc 0.85 --min-hit5 0.85`.
   5. `run_coherence_review.py --seed-db --skip-rag-eval --no-trace --min-score 85 --fail-on-high`.
 
@@ -395,13 +396,13 @@ uv run python scripts/run_learning_governor.py --trigger cli --json
 
 - `ISO_ON.bat`, `ISO_OFF.bat`, `ISO_TOGGLE.bat`, `ISO_TUNNEL.bat` — Bộ 4 nút nhấn 1 chạm trên Windows (bật Local + mở Web, shut down sạch gồm cả Ollama, toggle, mở Cloudflare Tunnel).
 
-- `api/` — `main.py` (42 FastAPI endpoints, gồm 4 route `/api/v1/learning/*`), `index.py` (entry Vercel), `scheduler.py`, `gateways/` (`base_gateway.py`, `telegram_adapter.py`).
-- `configs/` — `models.yaml`, `knowledge_buckets.yaml`, `formatting_tcvn6909.yaml`, `field_applicability.yaml`, `mcp_servers.yaml`, `learning_governance_rules.yaml`.
+- `api/` — `main.py` (45 FastAPI endpoints, gồm 7 route `/api/v1/learning/*`), `index.py` (entry Vercel), `scheduler.py`, `gateways/` (`base_gateway.py`, `telegram_adapter.py`).
+- `configs/` — `models.yaml`, `knowledge_buckets.yaml`, `formatting_tcvn6909.yaml`, `field_applicability.yaml`, `mcp_servers.yaml`, `learning_governance_rules.yaml`, `authorized_web_sources.yaml` *(allowlist fail-closed Giai đoạn 2)*.
 - `skills/` — 18 tệp Markdown Skills (`SK-01` → `SK-18`); bản sao lưu vá skill nằm tại `skills/_history/` (gitignored).
 - `src/agents/` — 13 module agent: `intake_agent`, `drive_router_agent`, `boss_agent`, `sub_agent_runner`, `specialist_agents`, `formatter_agent`, `qa_critic_agent`, `chat_memory_agent`, `drive_markdown_agent`, `llm_modality_router_agent`, `skill_reflector`, `coherence_reviewer_agent`, `learning_governor_agent`.
 - `src/core/` — `settings.py`, `state.py`, `llm_router.py`, `hardware_profiler.py`, `skill_loader.py`, `guardrails.py`, `telemetry.py`.
 - `src/graphs/` — `main_workflow.py` (LangGraph `StateGraph`, HITL #1/#2, per-doc execution).
-- `src/knowledge/` — `db_adapter.py` (SQLite WAL / PostgreSQL Pooler), `ingestion.py`, `rag_pipeline.py`, `persistent_store.py`, `session_compressor.py`, `staging_memory.py`, `learning_store.py` (`template_slot_maps`, `learning_audit_reports`), `memory.py`.
+- `src/knowledge/` — `db_adapter.py` (SQLite WAL / PostgreSQL Pooler), `ingestion.py`, `rag_pipeline.py`, `persistent_store.py`, `session_compressor.py`, `staging_memory.py`, `learning_store.py` (`template_slot_maps`, `learning_audit_reports`), `web_staging_bridge.py` (`web_crawl_registry` + SSRF/allowlist/SK-18 gate), `memory.py`.
 - `src/tools/` — `drive_tree_tools.py`, `markdown_converter.py`, `multimodal_parsers.py`, `office_tools.py`, `sandbox_executor.py`, `python_tool_vault.py`.
 - `src/formatting/` — `docx_template_tailor.py` *(clone & sửa `.docx` in-place giữ layout XML + TextBox + slot cache)*, `docx_edit_delta.py` *(học chênh lệch `.docx` đã duyệt, ẩn PII)*, `tcvn6909_validator.py`, `tcvn6909_docx_engine.py`, `org_chart_renderer.py`, `visual_preview.py`.
 - `src/protocols/` — `a2a_server.py` (`/.well-known/agent.json`), `mcp_client.py`, `gdrive_mcp_server.py`.
@@ -409,7 +410,8 @@ uv run python scripts/run_learning_governor.py --trigger cli --json
 - `evals/` — `test_suite.py`, `golden_qa.yaml`, `rag_eval.py`.
 - `public/` — Web SPA tĩnh 4 tab (`index.html`, `styles.css`, `app.js`, `config.js`).
 - `ui/` — Giao diện Streamlit cục bộ tùy chọn (`uv sync --extra local-ui && uv run streamlit run ui/app.py`).
+- `services/crawler-worker/` — Sidecar **Node.js / TypeScript (Crawlee)** Giai đoạn 2 tách biệt (loại khỏi Vercel/Python Docker), hỗ trợ `http_cheerio` / `sitemap` / `rss` / `json_api` / `playwright` chuẩn cho nguồn được cấp phép.
 - `docs/` — `AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`, `EXTERNAL_AI_KB_INGESTION_PROMPT.md`.
 
-**Cơ sở dữ liệu kép (`DualDatabaseAdapter` — 13 bảng chính + 2 bảng ảo SQLite FTS5):**
-`conversations`, `conversation_messages` (+ `conversation_messages_fts`), `session_summaries`, `client_long_term_memory`, `client_projects`, `generated_documents`, `rag_chunks` (+ `rag_chunks_fts`), `drive_sync_registry`, `knowledge_staging_buffer`, `python_tool_vault`, `gateway_kv_state`, `template_slot_maps`, `learning_audit_reports`.
+**Cơ sở dữ liệu kép (`DualDatabaseAdapter` — 14 bảng chính + 2 bảng ảo SQLite FTS5):**
+`conversations`, `conversation_messages` (+ `conversation_messages_fts`), `session_summaries`, `client_long_term_memory`, `client_projects`, `generated_documents`, `rag_chunks` (+ `rag_chunks_fts`), `drive_sync_registry`, `knowledge_staging_buffer`, `python_tool_vault`, `gateway_kv_state`, `template_slot_maps`, `learning_audit_reports`, `web_crawl_registry`.

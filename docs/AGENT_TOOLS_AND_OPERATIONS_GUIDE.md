@@ -11,7 +11,7 @@ Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tí
 3. [12 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)](#3-12-công-cụ-tự-chủ-cho-gemini-chat-sk-11-native-function-calling)
 4. [Self-Growing Python Tool Vault & Sandbox (`SK-16`)](#4-self-growing-python-tool-vault--sandbox-sk-16)
 5. [Công Cụ Nội Bộ Luồng Workflow, RAG, OCR & Xuất Word](#5-công-cụ-nội-bộ-luồng-workflow-rag-ocr--xuất-word)
-6. [Bảng Đầy Đủ 42 API Endpoints (`api/main.py` & A2A)](#6-bảng-đầy-đủ-42-api-endpoints-apimainpy--a2a)
+6. [Bảng Đầy Đủ 45 API Endpoints (`api/main.py` & A2A)](#6-bảng-đầy-đủ-45-api-endpoints-apimainpy--a2a)
 7. [Bảng Đầy Đủ 6 CLI Scripts & RAG Eval Harness](#7-bảng-đầy-đủ-6-cli-scripts--rag-eval-harness)
 8. [Vận Hành Telegram Gateway & Xác Thực HMAC](#8-vận-hành-telegram-gateway--xác-thực-hmac)
 9. [Giám Sát (JSONL Telemetry + Langfuse OTLP/HTTP) & CI/CD](#9-giám-sát-jsonl-telemetry--langfuse-otlphttp--cicd)
@@ -220,7 +220,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 
 ---
 
-## 6. Bảng Đầy Đủ 42 API Endpoints (`api/main.py` & A2A)
+## 6. Bảng Đầy Đủ 45 API Endpoints (`api/main.py` & A2A)
 
 > Nếu bật `ACCESS_PASSWORD` trong `.env`, gửi header `X-Access-Password: <mat_khau>` cho các API `/api/v1/*`.
 
@@ -267,6 +267,9 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | | `GET /api/v1/learning/governor/reports` | Xem lịch sử báo cáo kiểm toán từ `learning_audit_reports` (`?limit=20`) |
 | | `GET /api/v1/learning/template-maps` | Liệt kê bản đồ slot `.docx` đã học trong `template_slot_maps` (`?limit=50`) |
 | | `POST /api/v1/learning/edit-delta` | Nạp file `.docx` bạn đã duyệt (kèm `ai_file` `.docx` trực tiếp **hoặc** `task_id`+`doc_code` từ DB, tùy chọn `source_template_file`, `company_full_name`, `tax_code`) để học diff ẩn PII & gửi qua cổng `SK-18` *(có giao diện sẵn trên Web UI Tab 3)* |
+| **Sidecar Web Allowlist** | `GET /api/v1/learning/web-sources` | Đọc allowlist fail-closed từ `configs/authorized_web_sources.yaml` |
+| | `GET /api/v1/learning/web-registry` | Xem lịch sử URL đã xử lý từ `web_crawl_registry` (`?limit=50&source_id=&status=`) |
+| | `POST /api/v1/learning/web-ingest` | Tiếp nhận lô tài liệu (`≤ 50`) từ `services/crawler-worker/` (kiểm `X-Worker-Token` nếu bật + allowlist + SSRF + `SK-18` → `knowledge_staging_buffer`) |
 | **Web SPA tĩnh** | `GET /`, `/styles.css`, `/app.js`, `/config.js` | Phục vụ giao diện Web App từ `public/` khi chạy local/Docker |
 
 ---
@@ -311,7 +314,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 
 ## 9. Giám Sát (JSONL Telemetry + Langfuse OTLP/HTTP) & CI/CD
 
-### 9.1. 9 loại sự kiện JSONL (`outputs/traces/YYYY-MM-DD.jsonl`)
+### 9.1. 10 loại sự kiện JSONL (`outputs/traces/YYYY-MM-DD.jsonl`)
 | Sự kiện (`event`) | Nguồn phát | Trường chính được ghi (không chứa secret / tin nhắn đầy đủ) |
 | :--- | :--- | :--- |
 | `chat_turn` | `chat_memory_agent.py` | `channel`, `session_id`, `provider`, `model`, `latency_ms`, `routed_buckets`, `rag_hits_count`, `top_rag_score`, `tool_calls_used`, `fallback_triggered` |
@@ -323,6 +326,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | `python_tool_run` | `python_tool_vault.py` | `tool_name`, `version`, `ok`, `mode`, `dependencies`, `quarantined_now`, `latency_ms`, `error` |
 | `coherence_review` | `coherence_reviewer_agent.py` | `coherence_score`, `status`, `sub_scores`, `findings_count`, `high_findings`, `staged_patches_count` |
 | `learning_governor` | `learning_governor_agent.py` | `report_id`, `trigger_source`, `governance_score`, `status`, `reviewed_count`, `auto_approved_count`, `recommended_count`, `rejected_count`, `poisoning_blocked_count`, `template_maps_count` |
+| `web_research` | `web_staging_bridge.py` | `worker_run_id`, `received_count`, `staged_count`, `duplicate_count`, `blocked_allowlist_count`, `blocked_policy_count`, `noise_skipped_count` |
 
 - Tự động dọn file `YYYY-MM-DD.jsonl` cũ hơn `TRACE_RETENTION_DAYS` (mặc định **`30` ngày**, chạy tối đa 1 lần/ngày).
 
@@ -360,6 +364,7 @@ Chạy tự động trên `push` / `pull_request` nhánh `main` (Python 3.12 + `
 | | `ENABLE_CHAT_TOOL_CALLING` | `true` | Bật 12 công cụ tự chủ khi chat bằng Gemini |
 | | `ENABLE_SEMANTIC_QA_CRITIC` | `true` | Bật Semantic Critic nhẹ (`gemini_flash`); tự skip ở dry-run/Ollama |
 | | `ENABLE_AUTO_LEARNING_GOVERNOR` | `true` | Tự chạy `SK-18` ngay sau `SK-15` & cron thầm lặng `08:30` trước Telegram digest (không tự sửa `skills/*.md`) |
+| | `WEB_INGEST_TOKEN` | *(trống)* | Token riêng bảo vệ `POST /api/v1/learning/web-ingest` (header `X-Worker-Token`) cho `services/crawler-worker/` |
 | | `ISO_AGENT_DRY_RUN` | `false` | `true` để chạy offline tất định không gọi LLM |
 | **Gemini Cloud** | `GEMINI_API_KEY` | *(trống)* | Tự nhận cả AI Studio (`AIza...`) & Vertex Express (`AQ....`) |
 | | `GEMINI_MODEL_PRO` | `gemini-2.5-pro` | Dùng cho `boss_agent`, `specialists`, `qa_critic` |

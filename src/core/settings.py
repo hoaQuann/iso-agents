@@ -90,6 +90,8 @@ class PlatformSettings(BaseSettings):
     enable_proactive_staging_reminders: bool = Field(default=False, alias="ENABLE_PROACTIVE_STAGING_REMINDERS")
     # Tự động chạy cổng kiểm duyệt học liên tục SK-18 (ngay sau SK-15 và cron 08:30 hằng ngày; KHÔNG tự sửa skills/*.md)
     enable_auto_learning_governor: bool = Field(default=True, alias="ENABLE_AUTO_LEARNING_GOVERNOR")
+    # Token xác thực riêng (tùy chọn) cho Node.js Crawler Worker gọi POST /api/v1/learning/web-ingest (header X-Worker-Token)
+    web_ingest_token: str = Field(default="", alias="WEB_INGEST_TOKEN")
 
     # Đề xuất 5 (v3.0 Hybrid): Sandboxed Programmatic Tool Calling (execute_code)
     sandbox_prefer_docker: bool = Field(default=False, alias="SANDBOX_PREFER_DOCKER")

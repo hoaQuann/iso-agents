@@ -31,6 +31,23 @@ services:
     ports:
       - "6379:6379"
 
+  crawler-worker:
+    profiles: ["crawler"]
+    build:
+      context: .
+      dockerfile: services/crawler-worker/Dockerfile
+    container_name: iso-agent-crawler-worker
+    environment:
+      ISO_API_BASE_URL: ${ISO_API_BASE_URL:-http://host.docker.internal:8000}
+      WEB_INGEST_TOKEN: ${WEB_INGEST_TOKEN:-}
+      ISO_ACCESS_PASSWORD: ${ACCESS_PASSWORD:-}
+      CRAWLER_INTERVAL_HOURS: ${CRAWLER_INTERVAL_HOURS:-12}
+    volumes:
+      - ./configs/authorized_web_sources.yaml:/app/configs/authorized_web_sources.yaml:ro
+      - crawler_storage:/app/services/crawler-worker/storage
+    restart: unless-stopped
+
 volumes:
   pgdata:
   qdrant_data:
+  crawler_storage:

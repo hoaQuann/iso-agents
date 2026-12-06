@@ -1,0 +1,33 @@
+{
+  "name": "iso-agent-crawler-worker",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Compliant, fail-closed Crawlee sidecar worker for authorized public/API web sources feeding iso-agent-platform Staging (SK-18).",
+  "engines": {
+    "node": ">=22.15.0"
+  },
+  "scripts": {
+    "check:config": "node src/index.ts --check-config",
+    "crawl:dry": "node src/index.ts --once --dry-run",
+    "crawl:once": "node src/index.ts --once",
+    "start": "node src/index.ts --interval-hours 12",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/worker.test.ts"
+  },
+  "dependencies": {
+    "crawlee": "^3.13.0",
+    "js-yaml": "^4.1.0",
+    "turndown": "^7.2.0"
+  },
+  "optionalDependencies": {
+    "playwright": "^1.51.0"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^22.15.0",
+    "@types/turndown": "^5.0.5",
+    "typescript": "^5.8.2"
+  }
+}

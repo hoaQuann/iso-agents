@@ -3460,5 +3460,158 @@ def test_sk18_auto_hooks_scheduler_and_qa_post_reflect(
     assert len(lstore.list_audit_reports(limit=5)) == 2
 
 
+def test_stage2_web_staging_bridge_allowlist_ssrf_sk18_and_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng cầu nối Giai đoạn 2 (`src/knowledge/web_staging_bridge.py` + 3 route `/api/v1/learning/web-*`):
+    - Allowlist mặc định `configs/authorized_web_sources.yaml` fail-closed (`enabled=False`, `sources=[]`).
+    - Chặn SSRF (`localhost`, `127.0.0.1`, `10.x`, `169.254.169.254`, `file://`, nhúng `user:pass@`).
+    - Từ chối domain ngoài allowlist & tài liệu thiếu `robots_checked=True`.
+    - Tài liệu hợp lệ qua lọc nhiễu + SK-18 vào `knowledge_staging_buffer` (`WEB-*`, KHÔNG ghi thẳng `rag_chunks`!).
+    - Chống trùng lặp qua `web_crawl_registry` (`url_hash` + `content_hash`).
+    - Chặn `KNOWLEDGE_POISONING` & `SECRET_LEAK` ngay tại cổng SK-18.
+    - Bảo vệ `POST /api/v1/learning/web-ingest` bằng header `X-Worker-Token` khi bật `WEB_INGEST_TOKEN`.
+    """
+    from src.core.settings import get_settings
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import init_rag_schema
+    from src.knowledge.staging_memory import KnowledgeStagingStore
+    from src.knowledge.web_staging_bridge import (
+        WebCrawlRegistryStore,
+        WebIngestDocument,
+        ingest_web_candidates_to_staging,
+        is_safe_public_url,
+        load_authorized_web_sources,
+    )
+
+    # 1) File YAML mặc định của repo ở trạng thái fail-closed
+    default_cfg = load_authorized_web_sources()
+    assert default_cfg["enabled"] is False
+    assert default_cfg["defaults"]["respect_robots_txt"] is True
+    assert default_cfg["sources"] == []
+
+    # 2) SSRF guard
+    for bad_url in (
+        "http://localhost:8000/health",
+        "http://127.0.0.1/secret",
+        "http://10.1.2.3/",
+        "http://169.254.169.254/latest/meta-data/",
+        "file:///C:/Windows/win.ini",
+        "https://user:pass@portal.example.org/doc",
+    ):
+        assert is_safe_public_url(bad_url)[0] is False, bad_url
+    assert is_safe_public_url("https://portal.example.org/van-ban/nd-08")[0] is True
+
+    # 3) Test ingest với allowlist bật trên DB cô lập
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "stage2_web.db")
+    init_rag_schema(db)
+    staging = KnowledgeStagingStore(adapter=db)
+    registry = WebCrawlRegistryStore(adapter=db)
+
+    allow_cfg = {
+        "version": "1.0",
+        "enabled": True,
+        "defaults": {"staging_ttl_days": 7, "max_document_chars": 120_000, "respect_robots_txt": True},
+        "sources": [
+            {
+                "id": "demo_portal",
+                "name": "Cổng văn bản được cấp phép",
+                "enabled": True,
+                "mode": "sitemap",
+                "allowed_hostnames": ["portal.example.org"],
+                "seed_urls": ["https://portal.example.org/sitemap.xml"],
+                "include_patterns": ["/van-ban/"],
+                "exclude_patterns": ["/dang-nhap"],
+                "target_bucket": "kb_vietnam_laws",
+                "knowledge_category": "vietnam_law_compliance",
+                "license_note": "Public official license",
+            }
+        ],
+    }
+
+    fake_key = "AIza" + "SyFakeWebWorkerSecret1234567890"
+    docs = [
+        # Hợp lệ -> staged (WEB-*)
+        WebIngestDocument(
+            source_id="demo_portal",
+            url="https://portal.example.org/van-ban/huong-dan-75",
+            title="Hướng dẫn kiểm soát tài liệu theo Nghị định mới",
+            content_markdown="Doanh nghiệp cần lưu giữ hồ sơ kiểm soát tài liệu dạng văn bản điện tử chuẩn TCVN 6909:2001 và rà soát định kỳ 12 tháng.",
+            published_date="2026-06-01",
+            crawler_mode="sitemap",
+            robots_checked=True,
+        ),
+        # Thiếu robots_checked -> rejected_allowlist
+        WebIngestDocument(
+            source_id="demo_portal",
+            url="https://portal.example.org/van-ban/no-robots",
+            title="Thiếu kiểm tra robots.txt",
+            content_markdown="Nội dung đủ dài nhưng chưa xác nhận đã kiểm tra robots.txt hợp lệ trước khi thu thập.",
+            robots_checked=False,
+        ),
+        # Ngoài allowlist -> rejected_allowlist
+        WebIngestDocument(
+            source_id="demo_portal",
+            url="https://unlisted.example.net/van-ban/x",
+            title="Trang ngoài allowlist",
+            content_markdown="Nội dung dài từ một tên miền không hề có trong danh sách allowed_hostnames được phép.",
+            robots_checked=True,
+        ),
+        # Poisoning (cấm nhầm ISO 9001:2026) -> blocked_policy bởi SK-18
+        WebIngestDocument(
+            source_id="demo_portal",
+            url="https://portal.example.org/van-ban/poison",
+            title="Cảnh báo sai lệch",
+            content_markdown="Cấm trích dẫn ISO 9001:2026 vì phiên bản này chưa tồn tại chính thức trong mọi hồ sơ chất lượng.",
+            robots_checked=True,
+        ),
+        # Lộ secret -> blocked_policy bởi SK-18
+        WebIngestDocument(
+            source_id="demo_portal",
+            url="https://portal.example.org/van-ban/leak",
+            title="Tài liệu lộ khóa API",
+            content_markdown=f"Cấu hình mẫu chứa khóa API nội bộ {fake_key} không được phép đưa vào kho tri thức.",
+            robots_checked=True,
+        ),
+    ]
+
+    res = ingest_web_candidates_to_staging(
+        docs, worker_run_id="CW-TEST-1", allowlist_cfg=allow_cfg, db=db, emit_trace=False
+    )
+    assert res["staged_count"] == 1
+    assert res["blocked_allowlist_count"] == 2
+    assert res["blocked_policy_count"] == 2
+    # KHÔNG ghi thẳng vào rag_chunks!
+    assert int((db.fetchone("SELECT COUNT(*) FROM rag_chunks") or (0,))[0]) == 0
+    pending = staging.list_items(status="pending")
+    assert len(pending) == 1 and pending[0]["candidate_id"].startswith("WEB-")
+    assert len(registry.list_records(limit=20)) == 3  # 1 staged + 2 blocked_policy
+
+    # Gửi lại đúng tài liệu hợp lệ -> duplicate_skipped
+    res_dup = ingest_web_candidates_to_staging(
+        [docs[0]], worker_run_id="CW-TEST-2", allowlist_cfg=allow_cfg, db=db, emit_trace=False
+    )
+    assert res_dup["staged_count"] == 0 and res_dup["duplicate_count"] == 1
+
+    # 4) REST API endpoints + bảo vệ X-Worker-Token
+    monkeypatch.setenv("WEB_INGEST_TOKEN", "worker-secret-token-2026")
+    get_settings.cache_clear()
+    client = TestClient(app)
+    r_src = client.get("/api/v1/learning/web-sources")
+    assert r_src.status_code == 200 and r_src.json()["enabled"] is False
+    assert client.get("/api/v1/learning/web-registry?limit=5").status_code == 200
+    assert client.post("/api/v1/learning/web-ingest", json={"documents": []}).status_code == 401
+    r_ok = client.post(
+        "/api/v1/learning/web-ingest",
+        json={"worker_run_id": "CW-API", "documents": []},
+        headers={"X-Worker-Token": "worker-secret-token-2026"},
+    )
+    assert r_ok.status_code == 200 and r_ok.json()["allowlist_enabled"] is False
+    monkeypatch.delenv("WEB_INGEST_TOKEN", raising=False)
+    get_settings.cache_clear()
+
+
+
 
 

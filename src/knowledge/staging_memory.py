@@ -156,6 +156,72 @@ class KnowledgeStagingStore:
         raw_key = f"sp_root:{target_skill_id.upper()}:{root_cause_category.lower()}:{proposed_section.lower()}:{core}"
         return hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:24]
 
+    def stage_web_candidate(
+        self,
+        *,
+        session_id: str,
+        title: str,
+        synthesized_content: str,
+        knowledge_category: str,
+        suggested_bucket: str,
+        confidence_score: float = 0.82,
+        source_excerpt: str = "",
+        dedup_hash: str = "",
+        payload: dict[str, Any] | None = None,
+        now: datetime | None = None,
+        ttl_days: int = DEFAULT_STAGING_TTL_DAYS,
+    ) -> dict[str, Any] | None:
+        """Đưa 1 tài liệu từ nguồn web/API được cấp phép vào `knowledge_staging_buffer` (`entry_type='rag_fact'`).
+        KHÔNG tự ghi vào 7 kho RAG — bắt buộc chờ người dùng duyệt tại Tab 3 hoặc Telegram `/digest`."""
+        ts_now = now or datetime.now()
+        clean_title = normalize_tcvn6909(title).strip()[:220]
+        clean_content = normalize_tcvn6909(synthesized_content).strip()
+        if len(clean_title) < 3 or len(clean_content) < 40:
+            return None
+        d_hash = (dedup_hash or hashlib.sha1(f"web:{clean_title}:{clean_content[:400]}".encode("utf-8")).hexdigest()[:24])[:64]
+        dup = self.db.fetchone(
+            "SELECT candidate_id FROM knowledge_staging_buffer WHERE dedup_hash = ? AND status IN ('pending', 'approved')",
+            (d_hash,),
+        )
+        if dup is not None:
+            return None
+        cid = f"WEB-{uuid4().hex[:8].upper()}"
+        created_iso = ts_now.isoformat(timespec="seconds")
+        expires_iso = (ts_now + timedelta(days=max(1, int(ttl_days)))).isoformat(timespec="seconds")
+        bucket = suggested_bucket if suggested_bucket in BUCKET_LABELS else "kb_vietnam_laws"
+        cat = knowledge_category if knowledge_category in CATEGORY_LABELS else "domain_best_practice"
+        self.db.execute(
+            """
+            INSERT INTO knowledge_staging_buffer
+            (candidate_id, session_id, title, synthesized_content, knowledge_category, suggested_bucket,
+             confidence_score, source_excerpt, status, created_at, expires_at, reviewed_at, final_bucket,
+             dedup_hash, entry_type, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, '', '', ?, 'rag_fact', ?)
+            """,
+            (
+                cid,
+                session_id[:80],
+                clean_title,
+                clean_content,
+                cat,
+                bucket,
+                round(max(0.0, min(1.0, float(confidence_score))), 3),
+                normalize_tcvn6909(source_excerpt)[:400],
+                created_iso,
+                expires_iso,
+                d_hash,
+                json.dumps(payload or {}, ensure_ascii=False),
+            ),
+        )
+        return {
+            "candidate_id": cid,
+            "entry_type": "rag_fact",
+            "title": clean_title,
+            "suggested_bucket": bucket,
+            "knowledge_category": cat,
+            "expires_at": expires_iso,
+        }
+
     def stage_skill_patch(
         self,
         *,

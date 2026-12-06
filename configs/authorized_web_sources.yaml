@@ -1,0 +1,94 @@
+# ==============================================================================
+# CẤU HÌNH NGUỒN WEB / API ĐƯỢC CẤP PHÉP (FAIL-CLOSED ALLOWLIST — GIAI ĐOẠN 2)
+# Dùng chung cho cả Node.js Crawlee Worker (`services/crawler-worker/`)
+# và cổng tiếp nhận FastAPI (`POST /api/v1/learning/web-ingest`).
+#
+# NGUYÊN TẮC AN TOÀN BẮT BUỘC:
+# 1. Fail-Closed: `enabled: false` mặc định. Mọi domain KHÔNG có trong danh sách
+#    `allowed_hostnames` của 1 nguồn đang `enabled: true` đều BỊ TỪ CHỐI.
+# 2. Luôn tuân thủ `robots.txt` (`isAllowed` + `Crawl-delay`), tốc độ truy vấn
+#    lịch sự (`min_crawl_delay_secs >= 2.0`), và chặn SSRF (localhost/IP nội bộ).
+# 3. CHỈ thu thập nguồn công khai / RSS / Sitemap / API có giấy phép rõ ràng.
+#    KHÔNG hỗ trợ đăng nhập tài khoản bên thứ ba, đẩy phiên, né bot hay CAPTCHA.
+#    Các mã HTTP 401/403/407/451 được bỏ qua ngay (NonRetryableError).
+# 4. Mọi tài liệu thu về ĐỀU qua cổng SK-18 và vào `knowledge_staging_buffer`
+#    (KHÔNG ghi thẳng 7 kho RAG) để bạn phê duyệt mỗi sáng 08:30 (Tab 3 / Telegram).
+# ==============================================================================
+
+version: "1.0"
+enabled: false
+
+defaults:
+  user_agent: "ISOAgentPlatform-ResearchBot/0.3 (+authorized-allowlist)"
+  respect_robots_txt: true
+  min_crawl_delay_secs: 2.0
+  max_requests_per_minute: 15
+  max_concurrency: 2
+  max_pages_per_source_per_run: 30
+  max_document_chars: 120000
+  request_timeout_secs: 25
+  reject_http_statuses: [401, 403, 407, 451]
+  staging_ttl_days: 7
+
+# Danh sách nguồn hợp lệ — ban đầu để rỗng (an toàn).
+# Khi có danh sách website/API được cấp phép, bật `enabled: true` ở trên và
+# bỏ comment / điền từng mục theo mẫu bên dưới:
+sources: []
+
+# --- MẪU THAM KHẢO (copy vào `sources:` khi bạn có nguồn được cấp phép) ---
+# sources:
+#   - id: "official_portal_sitemap"
+#     name: "Cổng thông tin văn bản công khai (HTML tĩnh / Sitemap)"
+#     enabled: false
+#     mode: "sitemap"                   # http_cheerio | playwright | sitemap | rss | json_api
+#     allowed_hostnames:
+#       - "example-official-portal.gov.vn"
+#     seed_urls:
+#       - "https://example-official-portal.gov.vn/sitemap.xml"
+#     include_patterns:
+#       - "/van-ban/"
+#     exclude_patterns:
+#       - "/tim-kiem"
+#       - "/dang-nhap"
+#     target_bucket: "kb_vietnam_laws"  # 1 trong 7 bucket_id hợp lệ
+#     knowledge_category: "vietnam_law_compliance"
+#     license_note: "Nguồn công khai chính thức — tuân thủ robots.txt & điều khoản sử dụng"
+#     max_pages: 20
+#     min_crawl_delay_secs: 3.0
+#     content_selector: "main, article, .document-content"
+#     title_selector: "h1, title"
+#     date_selector: "time, .publish-date"
+#
+#   - id: "licensed_spa_docs"
+#     name: "Trang tài liệu render JavaScript (Playwright chuẩn, không stealth)"
+#     enabled: false
+#     mode: "playwright"
+#     allowed_hostnames:
+#       - "docs.example-partner.org"
+#     seed_urls:
+#       - "https://docs.example-partner.org/iso-guides"
+#     include_patterns:
+#       - "/iso-guides/"
+#     exclude_patterns: []
+#     target_bucket: "kb_iso_standards"
+#     knowledge_category: "iso_requirement"
+#     license_note: "Được đối tác cấp phép truy cập & lập chỉ mục nội bộ"
+#     max_pages: 15
+#     min_crawl_delay_secs: 3.0
+#     content_selector: "main, article"
+#     title_selector: "h1"
+#     date_selector: "time"
+#
+#   - id: "licensed_json_feed"
+#     name: "RSS / JSON API được cấp phép"
+#     enabled: false
+#     mode: "rss"                       # hoặc "json_api"
+#     allowed_hostnames:
+#       - "api.example-partner.org"
+#     seed_urls:
+#       - "https://api.example-partner.org/feed.xml"
+#     target_bucket: "kb_conformity_regulations"
+#     knowledge_category: "conformity_regulation"
+#     license_note: "API / RSS công khai được cấp phép"
+#     max_pages: 25
+#     min_crawl_delay_secs: 2.0
