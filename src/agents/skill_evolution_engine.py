@@ -101,6 +101,7 @@ _EVENT_TO_SKILLS: dict[str, tuple[str, ...]] = {
     "python_tool_rollback": ("SK-19",),
     "skill_shadow_eval": ("SK-15",),
     "skill_rollback": ("SK-15",),
+    "code_advisor": ("SK-20",),
 }
 
 
@@ -955,7 +956,7 @@ def compute_skill_scorecards(
     emit_trace: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Tính Scorecard hiệu quả cho toàn bộ 19 Skills (`SK-01..SK-19`) từ Telemetry v2 + Staging + Edit-Delta + File stats."""
+    """Tính Scorecard hiệu quả cho toàn bộ Skills (`SK-01..SK-20`) từ Telemetry v2 + Staging + Edit-Delta + File stats."""
     t0 = time.perf_counter()
     adapter = db or DualDatabaseAdapter()
     lstore = LearningGovernanceStore(adapter=adapter)
@@ -972,6 +973,23 @@ def compute_skill_scorecards(
         1 for t in qa_events if bool(t.get("qa_passed_all")) and int(t.get("retry_count") or 0) == 0
     )
     global_first_pass_rate = round(qa_first_pass / float(qa_total), 4) if qa_total > 0 else 1.0
+    # Tách thêm chỉ số per-task (gom theo `task_id` để tránh lệch khi 1 task retry nhiều vòng)
+    qa_by_task: dict[str, list[tuple[int, str, int, dict[str, Any]]]] = {}
+    for idx, ev in enumerate(qa_events):
+        tid = str(ev.get("task_id") or "").strip() or f"__row_{idx}"
+        rc = int(ev.get("retry_count") or 0)
+        ts_val = str(ev.get("timestamp") or ev.get("ts") or "")
+        qa_by_task.setdefault(tid, []).append((rc, ts_val, idx, ev))
+    qa_tasks_count = len(qa_by_task)
+    qa_tasks_first_pass = 0
+    for task_rows in qa_by_task.values():
+        task_rows.sort(key=lambda item: (item[0], item[1], item[2]))
+        first_ev = task_rows[0][3]
+        if bool(first_ev.get("qa_passed_all")) and int(first_ev.get("retry_count") or 0) == 0:
+            qa_tasks_first_pass += 1
+    global_first_pass_rate_per_task = (
+        round(qa_tasks_first_pass / float(qa_tasks_count), 4) if qa_tasks_count > 0 else 1.0
+    )
     global_avg_retry = (
         round(sum(int(t.get("retry_count") or 0) for t in qa_events) / float(qa_total), 3)
         if qa_total > 0
@@ -1060,7 +1078,9 @@ def compute_skill_scorecards(
         avg_tok = round(sum(toks) / float(len(toks)), 1) if toks else 0.0
         is_qa_skill = sid in ("SK-05", "SK-06", "SK-07", "SK-08", "SK-09", "SK-10")
         fp_rate = global_first_pass_rate if (is_qa_skill and qa_total > 0) else 1.0
+        fp_rate_task = global_first_pass_rate_per_task if (is_qa_skill and qa_tasks_count > 0) else 1.0
         qa_n = qa_total if is_qa_skill else 0
+        qa_t_n = qa_tasks_count if is_qa_skill else 0
         avg_ret = global_avg_retry if (is_qa_skill and qa_total > 0) else 0.0
         needs_comp = bool(fstats["needs_compaction"])
         if needs_comp:
@@ -1086,7 +1106,10 @@ def compute_skill_scorecards(
             "eval_suite_ref": sk.eval_suite_ref,
             "trace_events_count": ev_cnt_by_skill.get(sid, 0),
             "first_pass_qa_rate": fp_rate,
+            "first_pass_qa_rate_per_round": fp_rate,
+            "first_pass_qa_rate_per_task": fp_rate_task,
             "qa_samples": qa_n,
+            "qa_tasks_count": qa_t_n,
             "avg_retry_count": avg_ret,
             "edit_delta_count": ed_cnt,
             "edit_delta_severity": ed_sev,
@@ -1121,7 +1144,11 @@ def compute_skill_scorecards(
         "total_skills": len(cards),
         "traces_analyzed": len(traces),
         "qa_samples": qa_total,
+        "qa_tasks_count": qa_tasks_count,
+        "qa_tasks_first_pass": qa_tasks_first_pass,
         "global_first_pass_qa_rate": global_first_pass_rate,
+        "global_first_pass_qa_rate_per_round": global_first_pass_rate,
+        "global_first_pass_qa_rate_per_task": global_first_pass_rate_per_task,
         "global_avg_retry_count": global_avg_retry,
         "compaction_due_count": len(compaction_due_ids),
         "compaction_due_skills": compaction_due_ids,

@@ -206,8 +206,8 @@ def test_tcvn6909_docx_engine_layout_numbering_landscape_and_banners(tmp_path: P
 def test_sixteen_markdown_skills_registry() -> None:
     registry = SkillRegistry()
     all_skills = registry.list_all()
-    assert len(all_skills) == 19
-    for idx in range(1, 20):
+    assert len(all_skills) == 20
+    for idx in range(1, 21):
         sk = registry.get(f"SK-{idx:02d}")
         assert sk.instructions_md.strip()
         assert sk.owner_agent
@@ -341,9 +341,9 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
 
     card = client.get("/.well-known/agent.json").json()
     assert card["name"] == "ISO Agent Platform"
-    assert len(card["skills"]) == 19
+    assert len(card["skills"]) == 20
 
-    assert len(client.get("/api/v1/skills").json()) == 19
+    assert len(client.get("/api/v1/skills").json()) == 20
     assert client.get("/api/v1/drive/tree").json()["total_nodes"] > 0
 
     # 1. Tạo phiên trò chuyện bền vững & kiểm chứng trí nhớ hội thoại nhiều lượt
@@ -1673,7 +1673,7 @@ def test_p4b_autonomous_chat_tools_corrective_rag_semantic_critic_and_sk17_coher
     assert api_rep.status_code == 200
     body = api_rep.json()
     assert 0 <= body["coherence_score"] <= 100
-    assert body["skills_summary"]["total_skills"] == 19
+    assert body["skills_summary"]["total_skills"] == 20
     assert "markdown" in body
 
 
@@ -4584,7 +4584,7 @@ def test_pha2_python_tool_vault_v2_sk19_repair_challenger_rollback_and_sandbox(t
 
         coh = run_system_coherence_review(db=db, run_rag_eval=False, llm_synthesis=False, record_trace=False)
         assert coh.sub_scores["skills_parity"] == 25
-        assert coh.skills_summary["total_skills"] == 19
+        assert coh.skills_summary["total_skills"] == 20
     finally:
         reset_python_tool_vault()
         reset_gemini_router()
@@ -4643,7 +4643,7 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
         # 1) 19/19 Skills đều có version == "1.0.0", 7 skill trọng yếu có eval_suite_ref, cấm AI sửa version/eval_suite_ref
         reg = SkillRegistry()
         all_sk = reg.list_all()
-        assert len(all_sk) == 19
+        assert len(all_sk) == 20
         assert all(s.version == "1.0.0" for s in all_sk)
         for core_sid in ("SK-03", "SK-04", "SK-05", "SK-09", "SK-10", "SK-11", "SK-15"):
             assert reg.get(core_sid).eval_suite_ref.startswith("evals/skill_shadow_cases.yaml#")
@@ -4859,8 +4859,8 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
             emit_trace=True,
             now=day0,
         )
-        assert sc["total_skills"] == 19 and sc["saved_snapshots_count"] == 19
-        assert len(lstore.list_skill_metrics_snapshots(limit=50)) == 19
+        assert sc["total_skills"] == 20 and sc["saved_snapshots_count"] == 20
+        assert len(lstore.list_skill_metrics_snapshots(limit=50)) == 20
         assert len(read_recent_traces(limit=5, event_type="skill_scorecard", trace_dir=tmp_out / "traces")) >= 1
 
         client = TestClient(app)
@@ -4887,6 +4887,220 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
         )
         assert rb_bad.status_code in (400, 404)
     finally:
+        reset_gemini_router()
+        get_settings.cache_clear()
+
+
+def test_pha4_sk20_readonly_code_advisor_proposals_and_tab3_ui(tmp_path: Path, monkeypatch) -> None:
+    """Pha 4 E2E: SK-20 Read-Only Core Code Advisor, 4 analyzers, dedup/dismissed persistence,
+    per-task vs per-round QA scorecard, 3 REST endpoints, SK-17 25/25 parity, and Tab 3 Diff Studio UI."""
+    import hashlib
+    import json
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+    from src.agents.code_advisor_agent import (
+        READ_ONLY_MODE,
+        build_code_advisor_tools,
+        check_config_doc_parity,
+        check_dependency_budget,
+        run_code_advisor_scan,
+    )
+    from src.agents.coherence_reviewer_agent import run_system_coherence_review
+    from src.agents.learning_governor_agent import load_governance_rules
+    from src.agents.skill_evolution_engine import compute_skill_scorecards
+    from src.core.llm_router import reset_gemini_router
+    from src.core.settings import PROJECT_ROOT, get_settings
+    from src.core.skill_loader import SkillRegistry
+    from src.core.telemetry import read_recent_traces, record_trace_event
+    from src.knowledge import learning_store as lstore_mod
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.learning_store import LearningGovernanceStore
+
+    tmp_db = tmp_path / "pha4.db"
+    tmp_out = tmp_path / "outputs"
+    tmp_out.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_db))
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_out))
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    monkeypatch.setenv("LANGFUSE_ENABLED", "false")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    get_settings.cache_clear()
+    reset_gemini_router()
+    lstore_mod._DEFAULT_LEARNING_STORE = None
+
+    try:
+        # 1) SK-20 skill frontmatter, 5 internal tools parity & manual_only guard
+        assert READ_ONLY_MODE is True
+        reg = SkillRegistry()
+        sk20 = reg.get("SK-20")
+        assert sk20.version == "1.0.0"
+        assert sk20.owner_agent == "code_advisor_agent"
+        tools = build_code_advisor_tools(db=DualDatabaseAdapter(sqlite_path=tmp_db), trace_dir=tmp_out / "traces")
+        assert set(sk20.allowed_tools) == set(tools.keys())
+        assert len(tools) == 5
+        gov_rules = load_governance_rules()
+        assert "SK-20" in {s.upper() for s in gov_rules.get("protected_skills_manual_only", [])}
+
+        # 2) Synthetic isolated repo: verify detections + STRICT 0 file mutations + .env ignored
+        fake_repo = tmp_path / "fake_repo"
+        (fake_repo / "src" / "agents").mkdir(parents=True)
+        (fake_repo / "src" / "core").mkdir(parents=True)
+        (fake_repo / "api").mkdir(parents=True)
+        (fake_repo / "configs").mkdir(parents=True)
+        (fake_repo / "skills").mkdir(parents=True)
+        (fake_repo / "docs").mkdir(parents=True)
+        (fake_repo / ".env").write_text("GEMINI_API_KEY=SHOULD_NEVER_BE_READ_12345\n", encoding="utf-8")
+
+        long_body = "\n".join(f"    if x == {i}:\n        acc += {i}" for i in range(40))
+        bad_py = (
+            "def giant_complex_fn(x, db, user_name):\n"
+            "    acc = 0\n"
+            + long_body
+            + "\n"
+            + "\n".join(f"    acc += 1  # pad {k}" for k in range(130))
+            + "\n    try:\n        db.execute(f\"SELECT * FROM users WHERE name = '{user_name}'\")\n"
+            "    except Exception:\n        pass\n"
+            "    return acc\n"
+        )
+        (fake_repo / "src" / "agents" / "bad_mod.py").write_text(bad_py, encoding="utf-8")
+        (fake_repo / "api" / "main.py").write_text("@app.get('/health')\ndef h(): return {}\n", encoding="utf-8")
+        (fake_repo / "pyproject.toml").write_text(
+            '[project]\nname = "fake"\nversion = "0.1.0"\ndependencies = ["fastapi>=0.115", "torch>=2.3.0"]\n'
+            '[project.optional-dependencies]\nml = ["transformers>=4.40"]\n',
+            encoding="utf-8",
+        )
+        (fake_repo / "README.md").write_text(
+            "# Demo\nXem [file bi gay](docs/missing_file.md).\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "configs" / "models.yaml").write_text(
+            "tiers:\n  gemini_pro:\n    default_model: gemini-9-mismatch\n",
+            encoding="utf-8",
+        )
+        (fake_repo / "src" / "core" / "settings.py").write_text(
+            'class PlatformSettings:\n    gemini_model_pro: str = Field(default="gemini-2.5-pro")\n',
+            encoding="utf-8",
+        )
+
+        # Synthetic traces with 429, fallback & per-task vs per-round QA split
+        tdir = tmp_out / "traces"
+        for i in range(5):
+            record_trace_event(
+                "chat_turn",
+                payload={"ok": False, "fallback_used": True, "error": "429 RESOURCE_EXHAUSTED", "latency_ms": 22000 + i * 100},
+                trace_dir=tdir,
+            )
+        # Task T1: retry_count=0 fail + retry_count=1 pass; Task T2: retry_count=0 pass
+        # => per-round = 1/3 (0.3333), per-task = 1/2 (0.5000)
+        record_trace_event("qa_critic", payload={"task_id": "T1", "qa_passed_all": False, "retry_count": 0}, trace_dir=tdir)
+        record_trace_event("qa_critic", payload={"task_id": "T1", "qa_passed_all": True, "retry_count": 1}, trace_dir=tdir)
+        record_trace_event("qa_critic", payload={"task_id": "T2", "qa_passed_all": True, "retry_count": 0}, trace_dir=tdir)
+
+        def _snapshot_hashes(base: Path) -> dict[str, tuple[int, str]]:
+            snap: dict[str, tuple[int, str]] = {}
+            for p in sorted(base.rglob("*")):
+                if p.is_file():
+                    snap[p.relative_to(base).as_posix()] = (
+                        p.stat().st_mtime_ns,
+                        hashlib.sha256(p.read_bytes()).hexdigest(),
+                    )
+            return snap
+
+        before_snap = _snapshot_hashes(fake_repo)
+        db = DualDatabaseAdapter(sqlite_path=tmp_db)
+        rep1 = run_code_advisor_scan(repo_root=fake_repo, db=db, trace_dir=tdir, emit_trace=True)
+        after_snap = _snapshot_hashes(fake_repo)
+
+        assert before_snap == after_snap, "SK-20 MUST NEVER modify any file in scanned repository!"
+        assert rep1.read_only_enforced is True and rep1.files_written == 0
+        assert rep1.status == "critical" and rep1.severity_counts["P0"] >= 1
+        assert "SHOULD_NEVER_BE_READ_12345" not in json.dumps(rep1.model_dump(mode="json"))
+
+        titles_blob = "\n".join(p["title"] for p in rep1.proposals)
+        assert "giant_complex_fn" in titles_blob
+        assert "except_exception_pass" in titles_blob
+        assert "fstring_sql_interpolation" in titles_blob
+        assert "torch" in titles_blob
+        assert "transformers" not in titles_blob  # optional extra không bị phạt P0
+        assert "missing_file.md" in titles_blob
+        assert "gemini_model_pro" in titles_blob
+        assert rep1.handoff_message["from_agent"] == "code_advisor_agent"
+        assert rep1.handoff_message["to_agent"] == "boss_agent"
+        assert rep1.handoff_message["skill_used"] == "SK-20"
+        assert len(read_recent_traces(limit=5, event_type="code_advisor", trace_dir=tdir)) >= 1
+
+        # 3) Dedup open + respect dismissed unless reopen_dismissed=True
+        lstore = LearningGovernanceStore(adapter=db)
+        first_pid = rep1.proposals[0]["proposal_id"]
+        lstore.update_code_proposal_status(first_pid, "dismissed")
+        rep2 = run_code_advisor_scan(repo_root=fake_repo, db=db, trace_dir=tdir, emit_trace=False)
+        assert rep2.persistence["created"] == 0
+        assert rep2.persistence["kept_dismissed"] == 1
+        assert lstore.get_code_proposal(first_pid)["status"] == "dismissed"
+
+        rep3 = run_code_advisor_scan(
+            repo_root=fake_repo, db=db, trace_dir=tdir, reopen_dismissed=True, emit_trace=False
+        )
+        assert rep3.persistence["reopened"] == 1
+        assert lstore.get_code_proposal(first_pid)["status"] == "open"
+
+        # 4) Per-task vs per-round QA scorecard split
+        sc = compute_skill_scorecards(db=db, trace_dir=tdir, save_snapshot=False, emit_trace=False)
+        assert sc["qa_samples"] == 3 and sc["qa_tasks_count"] == 2
+        assert abs(sc["global_first_pass_qa_rate"] - round(1 / 3, 4)) < 1e-4
+        assert abs(sc["global_first_pass_qa_rate_per_task"] - 0.5) < 1e-4
+
+        # 5) Live repo checks: dependency budget 0 heavy core deps & doc parity clean & SK-17 25/25
+        dep_findings, dep_sum = check_dependency_budget(PROJECT_ROOT)
+        assert dep_sum["budget_ok"] is True and dep_sum["heavy_hits"] == [] and dep_findings == []
+        doc_findings, live_metrics = check_config_doc_parity(PROJECT_ROOT, db=db)
+        assert live_metrics["skills_count"] == 20
+        assert live_metrics["fastapi_routes"] == 60
+        assert live_metrics["agent_modules_count"] == 16
+        assert live_metrics["chat_tools_count"] == 13
+        assert live_metrics["builtin_python_tools_count"] == 10
+        assert doc_findings == [], f"Unexpected doc/config parity drift: {[f.title for f in doc_findings]}"
+
+        coh = run_system_coherence_review(db=db, run_rag_eval=False, llm_synthesis=False, record_trace=False)
+        assert coh.sub_scores["skills_parity"] == 25
+        assert coh.skills_summary["total_skills"] == 20
+
+        # 6) 3 REST endpoints + Tab 3 Diff & Governance Studio HTML markers
+        client = TestClient(app)
+        s_resp = client.post(
+            "/api/v1/learning/code-advisor/scan",
+            json={"categories": ["dependency_budget", "config_doc_parity"], "persist_to_db": True, "emit_trace": False},
+        )
+        assert s_resp.status_code == 200
+        s_body = s_resp.json()
+        assert s_body["read_only_enforced"] is True and s_body["files_written"] == 0
+        assert s_body["dependency_summary"]["budget_ok"] is True
+
+        p_resp = client.get("/api/v1/learning/code-advisor/proposals?status=open&limit=20")
+        assert p_resp.status_code == 200 and p_resp.json()["read_only_enforced"] is True
+
+        st_resp = client.post(
+            f"/api/v1/learning/code-advisor/proposals/{first_pid}/status",
+            json={"status": "accepted"},
+        )
+        assert st_resp.status_code == 200 and st_resp.json()["files_written"] == 0
+        assert st_resp.json()["proposal"]["status"] == "accepted"
+
+        bad_st = client.post(
+            f"/api/v1/learning/code-advisor/proposals/{first_pid}/status",
+            json={"status": "apply_to_disk"},
+        )
+        assert bad_st.status_code == 400
+
+        html = client.get("/").text
+        assert "4. 20 Skills" in html
+        assert "codeAdvisorCard" in html
+        assert "skillScorecardCard" in html
+        assert "pythonVaultCard" in html
+        assert "CHỈ ĐỌC — KHÔNG TỰ SỬA CODE LÕI" in html
+    finally:
+        lstore_mod._DEFAULT_LEARNING_STORE = None
         reset_gemini_router()
         get_settings.cache_clear()
 

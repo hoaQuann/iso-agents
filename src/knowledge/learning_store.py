@@ -1,11 +1,15 @@
-"""Kho lưu trữ hạ tầng cho Vòng Lặp Tự Học Có Kiểm Duyệt (SK-18 Learning Governor).
+"""Kho lưu trữ hạ tầng cho Vòng Lặp Tự Học Có Kiểm Duyệt (SK-18, SK-15 v2, SK-20).
 
-Hai bảng nhẹ trên `DualDatabaseAdapter` (tương thích cả SQLite WAL cục bộ & PostgreSQL Cloud):
+Các bảng nhẹ trên `DualDatabaseAdapter` (tương thích cả SQLite WAL cục bộ & PostgreSQL Cloud):
 1. `template_slot_maps`: Bộ nhớ ánh xạ slot `.docx` mẫu theo `template_sha256`
    (tự học từ lượt `template_clone_llm` thành công hoặc từ `edit_delta` của người dùng,
    giúp lượt khách hàng kế tiếp và chế độ fallback `429` vẫn điền đúng 100% ô trống/tiêu đề).
 2. `learning_audit_reports`: Sổ cái kiểm toán minh bạch mọi phiên kiểm duyệt của `SK-18`
    gửi báo cáo lên Agent Mẹ (`boss_agent` / `HandoffMessage`).
+3. `skill_metrics_snapshots`: Ảnh chụp Scorecard hiệu quả từng `SK-01..SK-20`.
+4. `skill_failure_clusters`: Gom cụm lỗi QA theo chữ ký ngữ nghĩa cho `SK-15 v2`.
+5. `code_improvement_proposals`: Đề xuất cải tiến mã nguồn/cấu hình **CHỈ ĐỌC** từ `SK-20`
+   (chống trùng theo `fingerprint`, tôn trọng trạng thái `dismissed`, không bao giờ tự sửa code lõi).
 """
 
 from __future__ import annotations
@@ -122,6 +126,36 @@ class LearningGovernanceStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_sfc_skill_status
                 ON skill_failure_clusters(target_skill_id, status, last_seen_at DESC)
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS code_improvement_proposals (
+                    proposal_id TEXT PRIMARY KEY,
+                    fingerprint TEXT NOT NULL UNIQUE,
+                    category TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'P2',
+                    title TEXT NOT NULL,
+                    file_path TEXT NOT NULL DEFAULT '',
+                    line_number INTEGER NOT NULL DEFAULT 0,
+                    metric_summary TEXT NOT NULL DEFAULT '',
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
+                    rationale_vi TEXT NOT NULL DEFAULT '',
+                    unified_diff_draft TEXT NOT NULL DEFAULT '',
+                    verify_command TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    occurrences INTEGER NOT NULL DEFAULT 1,
+                    scan_id TEXT NOT NULL DEFAULT '',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_cip_status_sev
+                ON code_improvement_proposals(status, severity, last_seen_at DESC)
                 """
             )
 
@@ -611,6 +645,253 @@ class LearningGovernanceStore:
                 }
             )
         return out
+
+    # ------------------------------------------------------------------
+    # 5. SK-20 Read-Only Core Code Advisor (`code_improvement_proposals`)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_code_proposal(r: Any) -> dict[str, Any]:
+        try:
+            evidence = json.loads(str(r[8] or "{}"))
+        except Exception:
+            evidence = {}
+        return {
+            "proposal_id": str(r[0]),
+            "fingerprint": str(r[1]),
+            "category": str(r[2]),
+            "severity": str(r[3]),
+            "title": str(r[4]),
+            "file_path": str(r[5] or ""),
+            "line_number": int(r[6] or 0),
+            "metric_summary": str(r[7] or ""),
+            "evidence": evidence if isinstance(evidence, dict) else {},
+            "rationale_vi": str(r[9] or ""),
+            "unified_diff_draft": str(r[10] or ""),
+            "verify_command": str(r[11] or ""),
+            "status": str(r[12] or "open"),
+            "occurrences": int(r[13] or 1),
+            "scan_id": str(r[14] or ""),
+            "first_seen_at": str(r[15] or ""),
+            "last_seen_at": str(r[16] or ""),
+            "updated_at": str(r[17] or ""),
+        }
+
+    def upsert_code_proposal(
+        self,
+        *,
+        fingerprint: str,
+        category: str,
+        severity: str,
+        title: str,
+        file_path: str = "",
+        line_number: int = 0,
+        metric_summary: str = "",
+        evidence: dict[str, Any] | None = None,
+        rationale_vi: str = "",
+        unified_diff_draft: str = "",
+        verify_command: str = "",
+        scan_id: str = "",
+        reopen_dismissed: bool = False,
+        now_iso: str | None = None,
+    ) -> dict[str, Any]:
+        """Lưu/chống trùng đề xuất `SK-20` theo `fingerprint`.
+
+        - Nếu đã có bản `open`: gộp (`occurrences += 1`), cập nhật metric/diff mới nhất.
+        - Nếu đã `dismissed`: tôn trọng quyết định người dùng (giữ `dismissed`) trừ khi `reopen_dismissed=True`.
+        - Nếu đã `accepted`: giữ `accepted` và chỉ cập nhật `last_seen_at`/`occurrences`.
+        - Tuyệt đối CHỈ ghi DB — không bao giờ ghi/sửa tệp mã nguồn.
+        """
+        fp = (fingerprint or "").strip().lower()[:96]
+        if not fp:
+            raise ValueError("fingerprint không được rỗng.")
+        sev = str(severity or "P2").strip().upper()
+        if sev not in ("P0", "P1", "P2"):
+            sev = "P2"
+        cat = str(category or "code_quality").strip().lower()[:48]
+        ts = now_iso or datetime.now().isoformat(timespec="seconds")
+        ev_json = json.dumps(evidence or {}, ensure_ascii=False)[:8000]
+        diff_txt = str(unified_diff_draft or "")[:8000]
+        cmd_txt = str(verify_command or "")[:600]
+
+        existing = self.db.fetchone(
+            "SELECT proposal_id, status, occurrences FROM code_improvement_proposals WHERE fingerprint = ?",
+            (fp,),
+        )
+        if existing is not None:
+            pid = str(existing[0])
+            old_status = str(existing[1] or "open").lower()
+            new_occ = int(existing[2] or 1) + 1
+            if old_status == "dismissed" and not reopen_dismissed:
+                self.db.execute(
+                    """
+                    UPDATE code_improvement_proposals
+                    SET occurrences = ?, scan_id = ?, last_seen_at = ?
+                    WHERE proposal_id = ?
+                    """,
+                    (new_occ, scan_id[:64], ts, pid),
+                )
+                return {"proposal_id": pid, "fingerprint": fp, "status": "dismissed", "action": "kept_dismissed", "occurrences": new_occ}
+            if old_status == "accepted" and not reopen_dismissed:
+                self.db.execute(
+                    """
+                    UPDATE code_improvement_proposals
+                    SET occurrences = ?, scan_id = ?, last_seen_at = ?
+                    WHERE proposal_id = ?
+                    """,
+                    (new_occ, scan_id[:64], ts, pid),
+                )
+                return {"proposal_id": pid, "fingerprint": fp, "status": "accepted", "action": "kept_accepted", "occurrences": new_occ}
+
+            action = "reopened" if old_status in ("dismissed", "accepted") else "dedup_updated"
+            self.db.execute(
+                """
+                UPDATE code_improvement_proposals
+                SET category = ?, severity = ?, title = ?, file_path = ?, line_number = ?,
+                    metric_summary = ?, evidence_json = ?, rationale_vi = ?,
+                    unified_diff_draft = ?, verify_command = ?, status = 'open',
+                    occurrences = ?, scan_id = ?, last_seen_at = ?, updated_at = ?
+                WHERE proposal_id = ?
+                """,
+                (
+                    cat,
+                    sev,
+                    str(title)[:240],
+                    str(file_path)[:320],
+                    max(0, int(line_number or 0)),
+                    str(metric_summary)[:320],
+                    ev_json,
+                    str(rationale_vi)[:2000],
+                    diff_txt,
+                    cmd_txt,
+                    new_occ,
+                    scan_id[:64],
+                    ts,
+                    ts,
+                    pid,
+                ),
+            )
+            return {"proposal_id": pid, "fingerprint": fp, "status": "open", "action": action, "occurrences": new_occ}
+
+        pid = f"CIP-{uuid4().hex[:8].upper()}"
+        self.db.execute(
+            """
+            INSERT INTO code_improvement_proposals
+            (proposal_id, fingerprint, category, severity, title, file_path, line_number,
+             metric_summary, evidence_json, rationale_vi, unified_diff_draft, verify_command,
+             status, occurrences, scan_id, first_seen_at, last_seen_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 1, ?, ?, ?, ?)
+            """,
+            (
+                pid,
+                fp,
+                cat,
+                sev,
+                str(title)[:240],
+                str(file_path)[:320],
+                max(0, int(line_number or 0)),
+                str(metric_summary)[:320],
+                ev_json,
+                str(rationale_vi)[:2000],
+                diff_txt,
+                cmd_txt,
+                scan_id[:64],
+                ts,
+                ts,
+                ts,
+            ),
+        )
+        return {"proposal_id": pid, "fingerprint": fp, "status": "open", "action": "created", "occurrences": 1}
+
+    def list_code_proposals(
+        self,
+        *,
+        status: str = "",
+        severity: str = "",
+        category: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Liệt kê đề xuất cải tiến mã nguồn `SK-20` theo bộ lọc trạng thái/mức độ/nhóm."""
+        cap = max(1, min(300, int(limit or 100)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        st = (status or "").strip().lower()
+        if st and st != "all":
+            clauses.append("status = ?")
+            params.append(st)
+        sev = (severity or "").strip().upper()
+        if sev and sev != "ALL":
+            clauses.append("severity = ?")
+            params.append(sev)
+        cat = (category or "").strip().lower()
+        if cat and cat != "all":
+            clauses.append("category = ?")
+            params.append(cat)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(cap)
+        rows = self.db.fetchall(
+            f"""
+            SELECT proposal_id, fingerprint, category, severity, title, file_path, line_number,
+                   metric_summary, evidence_json, rationale_vi, unified_diff_draft, verify_command,
+                   status, occurrences, scan_id, first_seen_at, last_seen_at, updated_at
+            FROM code_improvement_proposals
+            {where_sql}
+            ORDER BY
+                CASE severity WHEN 'P0' THEN 0 WHEN 'P1' THEN 1 ELSE 2 END ASC,
+                last_seen_at DESC,
+                proposal_id ASC
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+        return [self._row_to_code_proposal(r) for r in rows]
+
+    def get_code_proposal(self, proposal_id: str) -> dict[str, Any] | None:
+        pid = (proposal_id or "").strip().upper()
+        if not pid:
+            return None
+        row = self.db.fetchone(
+            """
+            SELECT proposal_id, fingerprint, category, severity, title, file_path, line_number,
+                   metric_summary, evidence_json, rationale_vi, unified_diff_draft, verify_command,
+                   status, occurrences, scan_id, first_seen_at, last_seen_at, updated_at
+            FROM code_improvement_proposals
+            WHERE proposal_id = ?
+            """,
+            (pid,),
+        )
+        return self._row_to_code_proposal(row) if row is not None else None
+
+    def update_code_proposal_status(self, proposal_id: str, status: str) -> dict[str, Any] | None:
+        """Cập nhật cờ trạng thái (`open | accepted | dismissed`) trong DB — 0 ghi tệp mã nguồn."""
+        st = (status or "").strip().lower()
+        if st not in ("open", "accepted", "dismissed"):
+            raise ValueError(f"Trạng thái không hợp lệ '{status}'. Chỉ chấp nhận: open, accepted, dismissed.")
+        pid = (proposal_id or "").strip().upper()
+        existing = self.get_code_proposal(pid)
+        if existing is None:
+            return None
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        self.db.execute(
+            "UPDATE code_improvement_proposals SET status = ?, updated_at = ? WHERE proposal_id = ?",
+            (st, now_iso, pid),
+        )
+        existing["status"] = st
+        existing["updated_at"] = now_iso
+        return existing
+
+    def count_code_proposals_by_status(self) -> dict[str, int]:
+        rows = self.db.fetchall(
+            "SELECT status, COUNT(*) FROM code_improvement_proposals GROUP BY status"
+        )
+        counts = {"open": 0, "accepted": 0, "dismissed": 0, "total": 0}
+        for st, cnt in rows:
+            k = str(st or "").lower()
+            n = int(cnt or 0)
+            if k in counts:
+                counts[k] = n
+            counts["total"] += n
+        return counts
 
 
 _DEFAULT_LEARNING_STORE: LearningGovernanceStore | None = None

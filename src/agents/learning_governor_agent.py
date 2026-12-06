@@ -184,7 +184,7 @@ def load_governance_rules() -> dict[str, Any]:
             r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
             r"\b(?:mst|mã số thuế)\s*[:\-]?\s*\d{10}(?:-\d{3})?\b",
         ],
-        "protected_skills_manual_only": ["SK-10", "SK-15", "SK-17", "SK-18", "SK-19"],
+        "protected_skills_manual_only": ["SK-10", "SK-15", "SK-17", "SK-18", "SK-19", "SK-20"],
     }
 
 
@@ -402,7 +402,7 @@ def evaluate_learning_candidate_policy(
         thr.get("min_skill_patch_confidence" if entry_type == "skill_patch" else "min_rag_fact_confidence", 0.78)
     )
     min_occ = int(thr.get("min_occurrence_for_recommend", 2))
-    protected_skills = {str(s).upper() for s in cfg.get("protected_skills_manual_only", ["SK-10", "SK-15", "SK-17", "SK-18", "SK-19"])}
+    protected_skills = {str(s).upper() for s in cfg.get("protected_skills_manual_only", ["SK-10", "SK-15", "SK-17", "SK-18", "SK-19", "SK-20"])}
     is_protected_skill = entry_type == "skill_patch" and target_skill_id.upper() in protected_skills
     is_user_delta = origin == "user_edit_delta"
 

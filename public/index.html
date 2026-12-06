@@ -50,7 +50,7 @@
           <button class="tab-btn active" data-tab="chat">1. Trò chuyện (Có trí nhớ)</button>
           <button class="tab-btn" data-tab="builder">2. Biểu mẫu 3 Khối & HITL</button>
           <button class="tab-btn" data-tab="knowledge" id="tabBtnKnowledge">3. Drive, RAG & Vá Skill</button>
-          <button class="tab-btn" data-tab="skills">4. 18 Skills & Trí nhớ dài hạn</button>
+          <button class="tab-btn" data-tab="skills">4. 20 Skills &amp; Trí nhớ dài hạn</button>
         </nav>
       </header>
 
@@ -304,7 +304,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
           <!-- CARD A: DUYỆT TAY THẦM LẶNG ĐỀ XUẤT VÁ SKILL (TRÍ NHỚ CHAT TỰ LƯU DÀI HẠN) -->
           <div class="card" id="stagingReviewCard">
             <div class="sub-box-header">
-              <h3>Duyệt Thủ Công Đề Xuất Vá Skill (skills/*.md) — Chế Độ Thầm Lặng</h3>
+              <h3>Diff Studio — Duyệt Thủ Công Vá Skill, Nén Skill &amp; Nâng Cấp Python Tool</h3>
               <div class="inline-checks">
                 <button type="button" id="btnRefreshStaging" class="btn btn-secondary btn-sm">Làm mới danh sách</button>
                 <button type="button" id="btnApproveAllStaging" class="btn btn-secondary btn-sm">Chọn Duyệt tất cả</button>
@@ -352,6 +352,111 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
                 <div id="govSlotMapsWrap" style="margin-top: 8px;"></div>
               </details>
             </div>
+          </div>
+
+          <!-- CARD A2b: SKILL EFFECTIVENESS SCORECARD & 1-CLICK COMPACT / ROLLBACK (SK-01..SK-20) -->
+          <div class="card" id="skillScorecardCard">
+            <div class="sub-box-header">
+              <div>
+                <h3>Skill Effectiveness Scorecard &amp; Rollback 1 Chạm (<code>SK-01..SK-20</code>)</h3>
+                <p class="hint-text" style="margin: 2px 0 0;">Theo dõi song song <strong>First-pass QA per-task</strong> (gom theo <code>task_id</code>) và <strong>per-round</strong>, số dòng/khối <code>[Skill Patch]</code>, nén Skill (&ge;4 patch hoặc &gt;150 dòng) và khôi phục tức thì từ <code>skills/_history/</code>.</p>
+              </div>
+              <div class="inline-checks">
+                <button type="button" id="btnRefreshScorecard" class="btn btn-secondary btn-sm">Làm mới Scorecard</button>
+                <button type="button" id="btnSnapshotScorecard" class="btn btn-primary btn-sm">Lưu Snapshot DB</button>
+              </div>
+            </div>
+            <div class="gov-kpi-grid">
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="scKpiTaskFp">—</div><div class="gov-kpi-lbl">First-pass QA (per-task)</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="scKpiRoundFp">—</div><div class="gov-kpi-lbl">First-pass QA (per-round)</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="scKpiRetry">—</div><div class="gov-kpi-lbl">Avg Retry / Mẫu QA</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="scKpiCompact">0</div><div class="gov-kpi-lbl">Skill cần nén (Compact)</div></div>
+            </div>
+            <div id="scorecardStatus" class="hint-text" style="margin-top: 6px;"></div>
+            <details class="gov-details" style="margin-top: 8px;">
+              <summary>Bảng hiệu quả chi tiết 20 Markdown Skills (<code>GET /api/v1/learning/skills/scorecard</code>)</summary>
+              <div id="skillScorecardTableWrap" style="margin-top: 8px; overflow-x: auto;"></div>
+            </details>
+            <div id="skillHistoryDrawer" class="studio-drawer hidden"></div>
+          </div>
+
+          <!-- CARD A2c: PYTHON TOOL VAULT v2 & 1-CLICK ROLLBACK (SK-19) -->
+          <div class="card" id="pythonVaultCard">
+            <div class="sub-box-header">
+              <div>
+                <h3>Python Tool Vault v2 &amp; Rollback 1 Chạm (<code>SK-19</code>)</h3>
+                <p class="hint-text" style="margin: 2px 0 0;">Kiểm tra phiên bản <code>champion</code> / <code>archived</code>, nhật ký lỗi đã ẩn PII, quét tự sửa có trần <strong>&le;2 lượt/tool/ngày</strong> (chỉ đẩy Staging duyệt tay) và rollback 1 chạm.</p>
+              </div>
+              <div class="inline-checks">
+                <button type="button" id="btnRefreshPyVault" class="btn btn-secondary btn-sm">Làm mới Vault</button>
+                <button type="button" id="btnVerifyAllPyVault" class="btn btn-secondary btn-sm">Verify All</button>
+                <button type="button" id="btnSweepPyRepairs" class="btn btn-primary btn-sm">Quét tự sửa SK-19</button>
+              </div>
+            </div>
+            <div class="gov-kpi-grid">
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="pvKpiTotal">—</div><div class="gov-kpi-lbl">Tổng số Python Tool</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="pvKpiVerified">—</div><div class="gov-kpi-lbl">Verified (Sẵn sàng)</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="pvKpiQuarantined">0</div><div class="gov-kpi-lbl">Quarantined / Cần vá</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="pvKpiRuns">0</div><div class="gov-kpi-lbl">Tổng lượt chạy / Lỗi</div></div>
+            </div>
+            <div id="pyVaultStatus" class="hint-text" style="margin-top: 6px;"></div>
+            <details class="gov-details" style="margin-top: 8px;">
+              <summary>Danh sách công cụ trong <code>python_tool_vault</code></summary>
+              <div id="pyVaultTableWrap" style="margin-top: 8px; overflow-x: auto;"></div>
+            </details>
+            <div id="pyVaultDetailDrawer" class="studio-drawer hidden"></div>
+          </div>
+
+          <!-- CARD A2d: CỐ VẤN MÃ NGUỒN CHỈ-ĐỌC SK-20 (READ-ONLY CORE CODE ADVISOR) -->
+          <div class="card" id="codeAdvisorCard">
+            <div class="sub-box-header">
+              <div>
+                <div class="advisor-title-row">
+                  <h3 style="margin: 0;">Cố Vấn Sức Khỏe Mã Nguồn (<code>SK-20</code>)</h3>
+                  <span class="badge-readonly">CHỈ ĐỌC — KHÔNG TỰ SỬA CODE LÕI</span>
+                </div>
+                <p class="hint-text" style="margin: 4px 0 0;">Quét AST chất lượng code, điểm nóng Telemetry v2, đồng nhất cấu hình/tài liệu &amp; ngân sách Vercel (&lt;120 MB). Nút <strong>Accept / Dismiss</strong> chỉ đổi cờ trong DB <code>code_improvement_proposals</code> — <strong>tuyệt đối 0 ghi tệp mã nguồn</strong>.</p>
+              </div>
+              <div class="inline-checks">
+                <button type="button" id="btnRefreshCodeAdvisor" class="btn btn-secondary btn-sm">Tải đề xuất</button>
+                <button type="button" id="btnRunCodeAdvisor" class="btn btn-primary btn-sm">Quét SK-20 ngay (Chỉ đọc)</button>
+              </div>
+            </div>
+            <div class="gov-kpi-grid">
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="advKpiScore">—</div><div class="gov-kpi-lbl">Điểm sức khỏe SK-20</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="advKpiStatusCounts">0 / 0 / 0</div><div class="gov-kpi-lbl">Open / Accepted / Dismissed</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="advKpiSevCounts">0 / 0 / 0</div><div class="gov-kpi-lbl">P0 / P1 / P2 (hiện tại)</div></div>
+              <div class="gov-kpi-card"><div class="gov-kpi-val" id="advKpiBudget">—</div><div class="gov-kpi-lbl">Ngân sách Vercel (&lt;120 MB)</div></div>
+            </div>
+            <div class="inline-checks" style="margin-top: 10px;">
+              <label class="label-small">Trạng thái:
+                <select id="advFilterStatus" class="studio-select">
+                  <option value="open" selected>open (Đang mở)</option>
+                  <option value="all">Tất cả</option>
+                  <option value="accepted">accepted (Đã ghi nhận)</option>
+                  <option value="dismissed">dismissed (Đã bỏ qua)</option>
+                </select>
+              </label>
+              <label class="label-small">Mức độ:
+                <select id="advFilterSeverity" class="studio-select">
+                  <option value="" selected>Tất cả (P0/P1/P2)</option>
+                  <option value="P0">P0 — Nghiêm trọng</option>
+                  <option value="P1">P1 — Cao</option>
+                  <option value="P2">P2 — Cải thiện</option>
+                </select>
+              </label>
+              <label class="label-small">Nhóm:
+                <select id="advFilterCategory" class="studio-select">
+                  <option value="" selected>Tất cả 4 bộ quét</option>
+                  <option value="code_quality">code_quality</option>
+                  <option value="trace_hotspot">trace_hotspot</option>
+                  <option value="config_doc_parity">config_doc_parity</option>
+                  <option value="dependency_budget">dependency_budget</option>
+                </select>
+              </label>
+            </div>
+            <div id="codeAdvisorStatus" class="hint-text" style="margin-top: 6px;"></div>
+            <div id="codeAdvisorList" style="margin-top: 8px;"></div>
           </div>
 
           <!-- CARD A3: HỌC TỪ FILE .DOCX NGƯỜI DÙNG ĐÃ CHỈNH TAY (EDIT-DELTA LEARNER — ẨN PII) -->
@@ -484,7 +589,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
         </div>
       </section>
 
-      <!-- TAB 4: 18 SKILLS MARKDOWN & TRÍ NHỚ DÀI HẠN -->
+      <!-- TAB 4: 20 SKILLS MARKDOWN & TRÍ NHỚ DÀI HẠN -->
       <section id="tab-skills" class="tab-panel">
         <div class="builder-scroll">
           <div class="card">

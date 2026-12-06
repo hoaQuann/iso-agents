@@ -666,7 +666,13 @@ async function loadKnowledgeTab() {
     chips.appendChild(btn);
   }
 
-  await Promise.all([loadStagingDigest(), loadLearningGovernorHub()]);
+  await Promise.allSettled([
+    loadStagingDigest(),
+    loadLearningGovernorHub(),
+    loadSkillScorecard(),
+    loadPythonToolVault(),
+    loadCodeAdvisorProposals(),
+  ]);
 }
 
 function _govStatusBadge(status) {
@@ -933,11 +939,105 @@ async function submitEditDeltaForm(e) {
   }
 }
 
+function renderUnifiedDiffHtml(diffText) {
+  const raw = String(diffText || "").trim();
+  if (!raw) return "";
+  const lines = raw.split(/\r?\n/).slice(0, 220);
+  const body = lines
+    .map((line) => {
+      let cls = "diff-ctx";
+      if (line.startsWith("+++") || line.startsWith("---")) cls = "diff-meta";
+      else if (line.startsWith("@@")) cls = "diff-hunk";
+      else if (line.startsWith("+")) cls = "diff-add";
+      else if (line.startsWith("-")) cls = "diff-del";
+      return `<span class="diff-line ${cls}">${escapeHtml(line || " ")}</span>`;
+    })
+    .join("");
+  return `<div class="diff-viewer">${body}</div>`;
+}
+
+function _renderShadowBadge(sh) {
+  if (!sh || typeof sh.score_before !== "number" || typeof sh.score_after !== "number") return "";
+  const delta = typeof sh.delta === "number" ? sh.delta : sh.score_after - sh.score_before;
+  const sign = delta >= 0 ? "+" : "";
+  const ok = Boolean(sh.passed_gate);
+  const cls = ok ? "pill-ok" : "pill-warn";
+  const gTxt =
+    typeof sh.golden_cases_checked === "number" && sh.golden_cases_checked > 0
+      ? ` &bull; Golden ${sh.golden_before_passed ?? "?"}&rarr;${sh.golden_after_passed ?? "?"}/${sh.golden_cases_checked}`
+      : "";
+  return `<span class="pill ${cls} shadow-ab-badge">Shadow A/B: ${sh.score_before.toFixed(1)} &rarr; ${sh.score_after.toFixed(1)}/100 (${sign}${delta.toFixed(1)})${gTxt}</span>`;
+}
+
+function _renderStagingStructuredPreview(it) {
+  const et = String(it.entry_type || "rag_fact");
+  const p = it.payload && typeof it.payload === "object" ? it.payload : {};
+
+  if (et === "skill_patch") {
+    const shBadge = _renderShadowBadge(p.shadow_eval);
+    const addition = String(p.markdown_addition || p.proposed_rule || "").trim();
+    const fakeDiff = addition
+      ? `--- a/skills/${p.target_skill_id || "SK"}.md\n+++ b/skills/${p.target_skill_id || "SK"}.md\n@@ +${p.proposed_section || "SOP"} @@\n` +
+        addition
+          .split(/\r?\n/)
+          .map((l) => `+${l}`)
+          .join("\n")
+      : "";
+    const meta = `Skill đích: <code>${escapeHtml(p.target_skill_id || "—")}</code> &bull; Mục: <strong>${escapeHtml(p.proposed_section || "SOP")}</strong> &bull; Tần suất: <strong>&times;${escapeHtml(String(p.occurrence_count || 1))}</strong>`;
+    return `
+      <div class="hint-text" style="margin-top:6px;">${meta} ${shBadge}</div>
+      ${p.trigger_error_summary ? `<div class="hint-text" style="color:#1e293b;"><strong>Lỗi kích hoạt:</strong> ${escapeHtml(p.trigger_error_summary)}</div>` : ""}
+      ${fakeDiff ? renderUnifiedDiffHtml(fakeDiff) : `<div class="hint-text" style="color:#1e293b; white-space:pre-wrap; margin-top:6px;">${escapeHtml(it.synthesized_content)}</div>`}
+    `;
+  }
+
+  if (et === "skill_compaction") {
+    const shBadge = _renderShadowBadge(p.shadow_eval);
+    const lineDelta = (Number(p.after_lines) || 0) - (Number(p.before_lines) || 0);
+    const tokDelta = (Number(p.after_tokens_est) || 0) - (Number(p.before_tokens_est) || 0);
+    const statLine = `Skill: <code>${escapeHtml(p.target_skill_id || p.skill_id || "—")}</code> &bull; Patch: <strong>${p.before_patch_blocks ?? "?"}&rarr;${p.after_patch_blocks ?? "?"}</strong> &bull; Dòng: <strong>${p.before_lines ?? "?"}&rarr;${p.after_lines ?? "?"} (${lineDelta >= 0 ? "+" : ""}${lineDelta})</strong> &bull; Token ước lượng: <strong>~${p.before_tokens_est ?? "?"}&rarr;${p.after_tokens_est ?? "?"} (${tokDelta >= 0 ? "+" : ""}${tokDelta})</strong> &bull; Khử trùng: <strong>${p.duplicates_removed ?? 0}</strong>`;
+    const diffHtml = p.unified_diff
+      ? `<details class="gov-details" style="margin-top:6px;" open><summary>Xem Unified Diff nén Skill</summary>${renderUnifiedDiffHtml(p.unified_diff)}</details>`
+      : "";
+    return `<div class="hint-text" style="margin-top:6px;">${statLine} ${shBadge}</div>${diffHtml}`;
+  }
+
+  if (et === "tool_upgrade") {
+    const ev = p.eval_summary && typeof p.eval_summary === "object" ? p.eval_summary : {};
+    const ch = ev.champion || {};
+    const cl = ev.challenger || {};
+    const wins = Array.isArray(p.winning_criteria) ? p.winning_criteria : [];
+    const winPills = wins.map((w) => `<span class="pill pill-ok">${escapeHtml(w)}</span>`).join(" ");
+    const hasBench = Object.keys(ch).length > 0 || Object.keys(cl).length > 0;
+    const fmtNum = (v, unit = "") => (typeof v === "number" ? `${v.toFixed(1)}${unit}` : escapeHtml(String(v ?? "—")));
+    const fmtPct = (v) => (typeof v === "number" ? `${Math.round(v * 100)}%` : "—");
+    const benchTable = hasBench
+      ? `<table class="data-table mini-bench-table" style="margin-top:6px;">
+          <thead><tr><th>Phiên bản</th><th>Pass Rate</th><th>p50 (ms)</th><th>p95 (ms)</th><th>AST LOC</th><th>AST Complexity</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Champion v${escapeHtml(String(p.from_version ?? "?"))}</strong></td><td>${fmtPct(ch.pass_rate)}</td><td>${fmtNum(ch.p50_ms)}</td><td>${fmtNum(ch.p95_ms)}</td><td>${escapeHtml(String(ch.ast_loc ?? "—"))}</td><td>${escapeHtml(String(ch.ast_complexity ?? "—"))}</td></tr>
+            <tr class="bench-winner"><td><strong>Challenger v${escapeHtml(String(p.candidate_version ?? "?"))}</strong></td><td>${fmtPct(cl.pass_rate)}</td><td>${fmtNum(cl.p50_ms)}</td><td>${fmtNum(cl.p95_ms)}</td><td>${escapeHtml(String(cl.ast_loc ?? "—"))}</td><td>${escapeHtml(String(cl.ast_complexity ?? "—"))}</td></tr>
+          </tbody>
+        </table>`
+      : "";
+    const diffHtml = p.unified_diff
+      ? `<details class="gov-details" style="margin-top:6px;"><summary>Xem Unified Diff nâng cấp Python Tool</summary>${renderUnifiedDiffHtml(p.unified_diff)}</details>`
+      : "";
+    return `
+      <div class="hint-text" style="margin-top:6px;">Tool: <code>${escapeHtml(p.tool_name || "—")}</code> &bull; Phiên bản: <strong>v${escapeHtml(String(p.from_version ?? "?"))} &rarr; v${escapeHtml(String(p.candidate_version ?? "?"))}</strong> (${escapeHtml(p.role || "challenger")}) ${winPills}</div>
+      ${p.change_reason ? `<div class="hint-text" style="color:#1e293b;"><strong>Lý do:</strong> ${escapeHtml(p.change_reason)}</div>` : ""}
+      ${benchTable}
+      ${diffHtml}
+    `;
+  }
+
+  return `<div class="hint-text" style="color:#1e293b; white-space:pre-wrap; margin-top:6px;">${escapeHtml(it.synthesized_content)}</div>`;
+}
+
 async function loadStagingDigest() {
   try {
     const digest = await api("/api/v1/staging/digest?warn_before_hours=48");
     const banner = document.getElementById("stagingAlertBanner");
-    const bannerText = document.getElementById("stagingAlertText");
     const tabBtn = document.getElementById("tabBtnKnowledge");
 
     if (tabBtn) {
@@ -957,13 +1057,13 @@ async function loadStagingDigest() {
 
     if (!digest.items || !digest.items.length) {
       metaEl.textContent =
-        "Trí nhớ hội thoại hiện đang TỰ ĐỘNG lưu thẳng vĩnh viễn vào Trí nhớ Dài hạn (Tab 4) và FTS5 — không lưu tạm 7 ngày, không làm bẩn 7 kho RAG gốc. Mục này hiện không có đề xuất vá Skill (skills/*.md) nào chờ duyệt.";
+        "Hiện không có đề xuất vá Skill (SK-15), nén Skill (SKC), nâng cấp Python Tool (SK-19) hay mục tri thức tạm nào chờ duyệt. Trí nhớ hội thoại vẫn tự động lưu thẳng vào Trí nhớ Dài hạn (Tab 4).";
       listEl.innerHTML = "";
       return;
     }
 
     metaEl.textContent =
-      `Hiện có ${digest.total_pending} mục chờ duyệt thủ công (chủ yếu là đề xuất vá file Skill sau khi QA tự sửa lỗi — không tự động ghi đè để đảm bảo an toàn).`;
+      `Hiện có ${digest.total_pending} đề xuất chờ duyệt thủ công trong Diff Studio (không bao giờ tự ghi đè Champion hay skills/*.md).`;
 
     const bucketOpts = cachedBucketEntries.length
       ? cachedBucketEntries
@@ -979,32 +1079,50 @@ async function loadStagingDigest() {
 
     listEl.innerHTML = digest.items
       .map((it) => {
-        const isSkillPatch = it.entry_type === "skill_patch";
-        const typePill = isSkillPatch
-          ? `<span class="pill pill-warn">SKILL PATCH (SK-15)</span>`
-          : `<span class="pill pill-info">TRI THỨC RAG</span>`;
+        const et = String(it.entry_type || "rag_fact");
+        const isSkillPatch = et === "skill_patch";
+        const isSkillComp = et === "skill_compaction";
+        const isToolUp = et === "tool_upgrade";
+        const lockBucket = isSkillPatch || isSkillComp || isToolUp;
+
+        let typePill = `<span class="pill pill-info">TRI THỨC RAG</span>`;
+        if (isSkillPatch) typePill = `<span class="pill pill-warn">SKILL PATCH (SK-15)</span>`;
+        else if (isSkillComp) typePill = `<span class="pill pill-purple">SKILL COMPACTION</span>`;
+        else if (isToolUp) typePill = `<span class="pill pill-ok">TOOL UPGRADE (SK-19)</span>`;
+
         const expPill = it.expiring_soon
           ? `<span class="pill pill-danger">SẮP HẾT HẠN — còn ${it.hours_remaining}h</span>`
           : `<span class="pill pill-info">Còn ${it.days_remaining} ngày (${it.hours_remaining}h)</span>`;
-        const bSelHtml = isSkillPatch
-          ? `<option value="skill_evolution" selected>Thư viện Skills (Backup + Khóa Frontmatter)</option>`
-          : bucketOpts
-              .map(([bid, binfo]) => `<option value="${bid}" ${bid === it.suggested_bucket ? "selected" : ""}>${bid} — ${escapeHtml(binfo.name)}</option>`)
-              .join("");
-        const approveLabel = isSkillPatch ? "Duyệt vá Skill (tự backup _history/)" : "Lưu vĩnh viễn vào Kho RAG";
+
+        let bSelHtml = "";
+        if (isSkillPatch || isSkillComp) {
+          bSelHtml = `<option value="skill_evolution" selected>Thư viện Skills (Backup _history/ + Khóa Frontmatter)</option>`;
+        } else if (isToolUp) {
+          bSelHtml = `<option value="python_tool_vault" selected>Python Tool Vault (Promote Champion + Lưu Archived)</option>`;
+        } else {
+          bSelHtml = bucketOpts
+            .map(([bid, binfo]) => `<option value="${bid}" ${bid === it.suggested_bucket ? "selected" : ""}>${bid} — ${escapeHtml(binfo.name)}</option>`)
+            .join("");
+        }
+
+        let approveLabel = "Lưu vĩnh viễn vào Kho RAG";
+        if (isSkillPatch) approveLabel = "Duyệt vá Skill (tự backup _history/)";
+        else if (isSkillComp) approveLabel = "Duyệt nén Skill (tự backup _history/)";
+        else if (isToolUp) approveLabel = "Promote thành Champion mới";
+
         return `
           <div class="staging-item-box ${it.expiring_soon ? "urgent" : ""}" data-cid="${escapeHtml(it.candidate_id)}">
             <div class="staging-item-head">
               <div>
                 ${typePill} <strong>[${escapeHtml(it.candidate_id)}] ${escapeHtml(it.title)}</strong>
-                <div class="hint-text">Phân loại: <strong>${escapeHtml(it.category_label)}</strong> • Độ tin cậy: ${Math.round(it.confidence_score * 100)}% • Phiên: <code>${escapeHtml(it.session_id)}</code></div>
+                <div class="hint-text">Phân loại: <strong>${escapeHtml(it.category_label)}</strong> &bull; Độ tin cậy: ${Math.round(it.confidence_score * 100)}% &bull; Phiên: <code>${escapeHtml(it.session_id)}</code></div>
               </div>
               <div>${expPill}</div>
             </div>
-            <div class="hint-text" style="color:#1e293b; white-space:pre-wrap; margin-top:6px;">${escapeHtml(it.synthesized_content)}</div>
+            ${_renderStagingStructuredPreview(it)}
             <div class="staging-item-controls">
-              <label class="label-small">${isSkillPatch ? "Đích áp dụng:" : "Kho RAG đích:"}</label>
-              <select class="stg-bucket" ${isSkillPatch ? "disabled" : ""}>${bSelHtml}</select>
+              <label class="label-small">${lockBucket ? "Đích áp dụng:" : "Kho RAG đích:"}</label>
+              <select class="stg-bucket" ${lockBucket ? "disabled" : ""}>${bSelHtml}</select>
               <label class="label-small">Quyết định:</label>
               <select class="stg-decision">
                 <option value="skip">Để lại xem sau</option>
@@ -1016,6 +1134,406 @@ async function loadStagingDigest() {
       })
       .join("");
   } catch (_) {}
+}
+
+/* ============================================================================
+ * PHA 4 GOVERNANCE STUDIO: SKILL SCORECARD, PYTHON VAULT v2, SK-20 CODE ADVISOR
+ * ============================================================================ */
+
+function _gradeBadge(grade) {
+  const g = String(grade || "").toLowerCase();
+  if (g === "healthy") return '<span class="pill pill-ok">healthy</span>';
+  if (g === "compaction_due") return '<span class="pill pill-purple">compaction_due</span>';
+  if (g === "needs_tuning") return '<span class="pill pill-danger">needs_tuning</span>';
+  if (g === "watch") return '<span class="pill pill-warn">watch</span>';
+  return `<span class="pill pill-info">${escapeHtml(g || "insufficient_data")}</span>`;
+}
+
+async function loadSkillScorecard() {
+  const wrap = document.getElementById("skillScorecardTableWrap");
+  const statusEl = document.getElementById("scorecardStatus");
+  if (!wrap) return;
+  try {
+    const res = await api("/api/v1/learning/skills/scorecard?trace_limit=200");
+    const taskRate = typeof res.global_first_pass_qa_rate_per_task === "number" ? res.global_first_pass_qa_rate_per_task : res.global_first_pass_qa_rate;
+    const roundRate = typeof res.global_first_pass_qa_rate === "number" ? res.global_first_pass_qa_rate : 1.0;
+    const taskCnt = Number(res.qa_tasks_count || 0);
+    const roundCnt = Number(res.qa_samples || 0);
+    const elT = document.getElementById("scKpiTaskFp");
+    const elR = document.getElementById("scKpiRoundFp");
+    const elRet = document.getElementById("scKpiRetry");
+    const elC = document.getElementById("scKpiCompact");
+    if (elT) elT.textContent = taskCnt > 0 ? `${(taskRate * 100).toFixed(1)}% (${taskCnt})` : "Chưa có QA";
+    if (elR) elR.textContent = roundCnt > 0 ? `${(roundRate * 100).toFixed(1)}% (${roundCnt})` : "Chưa có QA";
+    if (elRet) elRet.textContent = `${Number(res.global_avg_retry_count || 0).toFixed(2)} / ${res.traces_analyzed || 0}`;
+    if (elC) elC.textContent = String(res.compaction_due_count || 0);
+
+    const rows = (res.skills || [])
+      .map((s) => {
+        const qaCell = s.qa_samples > 0
+          ? `${(Number(s.first_pass_qa_rate_per_task ?? s.first_pass_qa_rate) * 100).toFixed(0)}% task · ${(Number(s.first_pass_qa_rate) * 100).toFixed(0)}% round`
+          : "—";
+        const patchCell = `${s.patch_approved_count || 0}/${s.patch_rejected_count || 0}/${s.patch_pending_count || 0}`;
+        return `
+          <tr>
+            <td><code>${escapeHtml(s.skill_id)}</code> <span class="hint-text">v${escapeHtml(s.skill_version || "1.0.0")}</span></td>
+            <td>${escapeHtml(s.name)}</td>
+            <td>${s.line_count || 0} dòng (${s.patch_blocks_count || 0} patch)</td>
+            <td>${qaCell}</td>
+            <td>${patchCell}</td>
+            <td>${_gradeBadge(s.health_grade)}</td>
+            <td class="inline-checks">
+              <button type="button" class="btn btn-secondary btn-sm btn-sk-compact" data-sid="${escapeHtml(s.skill_id)}">Compact</button>
+              <button type="button" class="btn btn-secondary btn-sm btn-sk-history" data-sid="${escapeHtml(s.skill_id)}">Lịch sử (${s.history_count || 0})</button>
+            </td>
+          </tr>`;
+      })
+      .join("");
+    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Skill</th><th>Tên</th><th>Kích thước</th><th>First-pass QA</th><th>Patch (A/R/P)</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>${rows}</tbody></table>`;
+    if (statusEl) statusEl.textContent = `Đã tải Scorecard ${res.total_skills || 0} Skills (${res.traces_analyzed || 0} traces gần nhất).`;
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Không tải được Scorecard: ${err.message}`;
+  }
+}
+
+async function saveSkillScorecardSnapshot() {
+  const btn = document.getElementById("btnSnapshotScorecard");
+  const statusEl = document.getElementById("scorecardStatus");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/v1/learning/skills/scorecard/snapshot?trace_limit=200", { method: "POST" });
+    if (statusEl) statusEl.textContent = `Đã lưu snapshot ${res.saved_snapshots_count || 0}/${res.total_skills || 0} Skills vào skill_metrics_snapshots.`;
+    await loadSkillScorecard();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Lỗi lưu snapshot: ${err.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function compactSkillNow(skillId) {
+  const statusEl = document.getElementById("scorecardStatus");
+  if (statusEl) statusEl.textContent = `Đang kiểm toán nén Skill ${skillId}...`;
+  try {
+    const res = await api(`/api/v1/learning/skills/${encodeURIComponent(skillId)}/compact`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ force: false, stage_to_hitl: true }),
+    });
+    if (statusEl) statusEl.textContent = res.summary_vi || `Hoàn tất kiểm toán nén ${skillId} (${res.decision}).`;
+    if (res.staged_candidate_id) await loadStagingDigest();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Lỗi nén ${skillId}: ${err.message}`;
+  }
+}
+
+async function openSkillHistory(skillId) {
+  const drawer = document.getElementById("skillHistoryDrawer");
+  if (!drawer) return;
+  drawer.classList.remove("hidden");
+  drawer.innerHTML = `<div class="hint-text">Đang tải lịch sử backup <code>${escapeHtml(skillId)}</code>...</div>`;
+  try {
+    const res = await api(`/api/v1/learning/skills/${encodeURIComponent(skillId)}/history?limit=15`);
+    const backups = res.backups || [];
+    const clusters = res.failure_clusters || [];
+    const bHtml = backups.length
+      ? backups
+          .map((b) => {
+            const fname = b.filename || b.backup_filename || "";
+            return `<tr><td><code>${escapeHtml(fname)}</code></td><td>${escapeHtml(b.modified_at || b.created_at || "—")}</td><td>${escapeHtml(String(b.size_bytes || "—"))} B</td><td><button type="button" class="btn btn-secondary btn-sm btn-sk-rollback" data-sid="${escapeHtml(skillId)}" data-backup="${escapeHtml(fname)}">Rollback bản này</button></td></tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="4" class="hint-text">Chưa có bản backup trong <code>skills/_history/</code> (tự tạo khi duyệt bản vá Skill đầu tiên).</td></tr>`;
+    const cHtml = clusters.length
+      ? `<ul class="clean-list">${clusters.map((c) => `<li><code>${escapeHtml(c.status)}</code> (&times;${c.occurrence_count}) — ${escapeHtml(c.sample_error || c.normalized_signature)}</li>`).join("")}</ul>`
+      : `<div class="hint-text">Không có cụm lỗi QA đang gom cho <code>${escapeHtml(skillId)}</code>.</div>`;
+    drawer.innerHTML = `
+      <div class="sub-box-header">
+        <strong>Lịch sử &amp; Rollback 1 chạm: <code>${escapeHtml(skillId)}</code></strong>
+        <button type="button" class="btn btn-secondary btn-sm btn-close-drawer" data-target="skillHistoryDrawer">Đóng</button>
+      </div>
+      <table class="data-table"><thead><tr><th>Tệp backup (_history/)</th><th>Thời điểm</th><th>Kích thước</th><th>Khôi phục</th></tr></thead><tbody>${bHtml}</tbody></table>
+      <div style="margin-top:8px;"><strong>Cụm lỗi QA (${clusters.length}):</strong>${cHtml}</div>
+    `;
+  } catch (err) {
+    drawer.innerHTML = `<div class="hint-text">Lỗi tải lịch sử ${escapeHtml(skillId)}: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function rollbackSkillNow(skillId, backupFilename) {
+  const statusEl = document.getElementById("scorecardStatus");
+  if (!confirm(`Khôi phục ${skillId} về bản backup '${backupFilename}'? Hệ thống sẽ tự lưu bản pre_rollback trước khi ghi.`)) return;
+  try {
+    const res = await api(`/api/v1/learning/skills/${encodeURIComponent(skillId)}/rollback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ backup_filename: backupFilename, reason: "Tab 3 1-click rollback" }),
+    });
+    if (statusEl) statusEl.textContent = `Đã rollback ${skillId} thành công (${res.restored_from || backupFilename}).`;
+    await Promise.allSettled([loadSkillScorecard(), openSkillHistory(skillId)]);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Lỗi rollback ${skillId}: ${err.message}`;
+  }
+}
+
+async function loadPythonToolVault() {
+  const wrap = document.getElementById("pyVaultTableWrap");
+  const statusEl = document.getElementById("pyVaultStatus");
+  if (!wrap) return;
+  try {
+    const res = await api("/api/v1/tools/python-vault");
+    const tools = res.tools || [];
+    const verified = tools.filter((t) => String(t.status || "").toLowerCase() === "verified").length;
+    const quar = tools.filter((t) => String(t.status || "").toLowerCase() === "quarantined").length;
+    const totRuns = tools.reduce((acc, t) => acc + Number(t.usage_count || 0), 0);
+    const totFails = tools.reduce((acc, t) => acc + Number(t.failure_count || 0), 0);
+    const elTot = document.getElementById("pvKpiTotal");
+    const elVer = document.getElementById("pvKpiVerified");
+    const elQ = document.getElementById("pvKpiQuarantined");
+    const elR = document.getElementById("pvKpiRuns");
+    if (elTot) elTot.textContent = String(tools.length);
+    if (elVer) elVer.textContent = String(verified);
+    if (elQ) elQ.textContent = String(quar);
+    if (elR) elR.textContent = `${totRuns} / ${totFails}`;
+
+    const rows = tools
+      .map((t) => {
+        const st = String(t.status || "verified").toLowerCase();
+        const stPill = st === "verified" ? '<span class="pill pill-ok">verified</span>' : `<span class="pill pill-danger">${escapeHtml(st)}</span>`;
+        return `
+          <tr>
+            <td><code>${escapeHtml(t.tool_name)}</code></td>
+            <td>v${escapeHtml(String(t.version || 1))}</td>
+            <td>${stPill}</td>
+            <td>${escapeHtml(t.category || "iso")}</td>
+            <td>${Number(t.usage_count || 0)} chạy · ${Number(t.failure_count || 0)} lỗi</td>
+            <td class="inline-checks">
+              <button type="button" class="btn btn-secondary btn-sm btn-pv-versions" data-tool="${escapeHtml(t.tool_name)}">Phiên bản &amp; Lỗi</button>
+              <button type="button" class="btn btn-secondary btn-sm btn-pv-rollback" data-tool="${escapeHtml(t.tool_name)}">Rollback</button>
+            </td>
+          </tr>`;
+      })
+      .join("");
+    wrap.innerHTML = tools.length
+      ? `<table class="data-table"><thead><tr><th>Tool</th><th>Ver</th><th>Trạng thái</th><th>Nhóm</th><th>Vận hành</th><th>Thao tác</th></tr></thead><tbody>${rows}</tbody></table>`
+      : `<div class="hint-text">Chưa có Python tool nào trong Vault.</div>`;
+    if (statusEl) statusEl.textContent = `Vault hiện có ${tools.length} tool (${verified} verified, ${quar} quarantined).`;
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Không tải được Python Tool Vault: ${err.message}`;
+  }
+}
+
+async function verifyAllPythonTools() {
+  const btn = document.getElementById("btnVerifyAllPyVault");
+  const statusEl = document.getElementById("pyVaultStatus");
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = "Đang chạy hồi quy AST + Sandbox toàn bộ Python Tool Vault...";
+  try {
+    const res = await api("/api/v1/tools/python-vault/verify-all", { method: "POST" });
+    if (statusEl) statusEl.textContent = `Verify All: ${res.passed_tools ?? "?"}/${res.total_tools ?? "?"} tool đạt 100% test (healthy=${res.healthy ? "true" : "false"}).`;
+    await loadPythonToolVault();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Lỗi Verify All: ${err.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function sweepPythonRepairs() {
+  const btn = document.getElementById("btnSweepPyRepairs");
+  const statusEl = document.getElementById("pyVaultStatus");
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = "SK-19 đang quét tool lỗi/quarantined (tối đa 2 lượt/tool/ngày)...";
+  try {
+    const res = await api("/api/v1/tools/python-vault/sweep-repairs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ only_quarantined: false, enable_llm: false, stage_to_hitl: true }),
+    });
+    if (statusEl) statusEl.textContent = `SK-19 sweep xong: kiểm tra ${res.inspected_count ?? res.candidates_checked ?? 0} tool, đẩy Staging ${res.staged_count ?? 0} đề xuất.`;
+    await Promise.allSettled([loadPythonToolVault(), loadStagingDigest()]);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Lỗi sweep SK-19: ${err.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function openPyToolVersions(toolName) {
+  const drawer = document.getElementById("pyVaultDetailDrawer");
+  if (!drawer) return;
+  drawer.classList.remove("hidden");
+  drawer.innerHTML = `<div class="hint-text">Đang tải lịch sử phiên bản <code>${escapeHtml(toolName)}</code>...</div>`;
+  try {
+    const res = await api(`/api/v1/tools/python-vault/${encodeURIComponent(toolName)}/versions?limit=15&failure_limit=10`);
+    const vers = res.versions || [];
+    const fails = res.failures || [];
+    const vHtml = vers.length
+      ? vers
+          .map((v) => {
+            const canRb = v.role === "archived" && Number(v.pass_rate || 0) >= 1.0;
+            const rbBtn = canRb
+              ? `<button type="button" class="btn btn-secondary btn-sm btn-pv-rollback" data-tool="${escapeHtml(toolName)}" data-ver="${escapeHtml(String(v.version))}">Rollback v${escapeHtml(String(v.version))}</button>`
+              : "—";
+            return `<tr><td>v${escapeHtml(String(v.version))}</td><td><code>${escapeHtml(v.role || "")}</code></td><td>${Math.round(Number(v.pass_rate || 0) * 100)}%</td><td>${typeof v.p50_ms === "number" ? v.p50_ms.toFixed(1) : "—"} ms</td><td>${escapeHtml(String(v.ast_loc ?? "—"))} / CC ${escapeHtml(String(v.ast_complexity ?? "—"))}</td><td>${escapeHtml(v.change_reason || "")}</td><td>${rbBtn}</td></tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="7" class="hint-text">Chưa có bản ghi phiên bản.</td></tr>`;
+    const fHtml = fails.length
+      ? `<ul class="clean-list">${fails.map((f) => `<li><code>${escapeHtml(f.created_at || "")}</code> [${escapeHtml(f.error_type || "err")}] ${escapeHtml(f.error_message || "")}</li>`).join("")}</ul>`
+      : `<div class="hint-text">Không có sự kiện lỗi nào được ghi nhận (0 failures).</div>`;
+    drawer.innerHTML = `
+      <div class="sub-box-header">
+        <strong>Tool <code>${escapeHtml(toolName)}</code> (v${escapeHtml(String(res.active_version || 1))} · lượt SK-19 hôm nay: ${res.attempts_today ?? 0}/${res.daily_limit ?? 2})</strong>
+        <button type="button" class="btn btn-secondary btn-sm btn-close-drawer" data-target="pyVaultDetailDrawer">Đóng</button>
+      </div>
+      <table class="data-table"><thead><tr><th>Ver</th><th>Vai trò</th><th>Pass</th><th>p50</th><th>LOC / CC</th><th>Lý do</th><th>Rollback</th></tr></thead><tbody>${vHtml}</tbody></table>
+      <div style="margin-top:8px;"><strong>Nhật ký lỗi đã ẩn PII (${fails.length}):</strong>${fHtml}</div>
+    `;
+  } catch (err) {
+    drawer.innerHTML = `<div class="hint-text">Lỗi tải phiên bản: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function rollbackPyToolNow(toolName, targetVersion) {
+  const statusEl = document.getElementById("pyVaultStatus");
+  const verLabel = targetVersion ? `v${targetVersion}` : "bản archived đạt 100% test gần nhất";
+  if (!confirm(`Rollback Python tool '${toolName}' về ${verLabel}?`)) return;
+  try {
+    const body = { reason: "Tab 3 1-click rollback" };
+    if (targetVersion) body.target_version = Number(targetVersion);
+    const res = await api(`/api/v1/tools/python-vault/${encodeURIComponent(toolName)}/rollback`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (statusEl) statusEl.textContent = res.message_vi || `Đã rollback ${toolName} thành công.`;
+    await Promise.allSettled([loadPythonToolVault(), openPyToolVersions(toolName)]);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Rollback ${toolName} không thành công: ${err.message}`;
+  }
+}
+
+function _sevBadge(sev) {
+  const s = String(sev || "P2").toUpperCase();
+  if (s === "P0") return '<span class="pill sev-p0">P0</span>';
+  if (s === "P1") return '<span class="pill sev-p1">P1</span>';
+  return '<span class="pill sev-p2">P2</span>';
+}
+
+function _renderCodeAdvisorItems(items) {
+  const listEl = document.getElementById("codeAdvisorList");
+  if (!listEl) return;
+  if (!items || !items.length) {
+    listEl.innerHTML = `<div class="hint-text">Chưa có đề xuất nào khớp bộ lọc. Nhấn <strong>Quét SK-20 ngay (Chỉ đọc)</strong> để chạy 4 bộ phân tích.</div>`;
+    return;
+  }
+  listEl.innerHTML = items
+    .map((p) => {
+      const st = String(p.status || "open").toLowerCase();
+      const stPill =
+        st === "accepted"
+          ? '<span class="pill pill-ok">accepted</span>'
+          : st === "dismissed"
+          ? '<span class="pill pill-muted-dark">dismissed</span>'
+          : '<span class="pill pill-info">open</span>';
+      const loc = p.file_path ? `<code>${escapeHtml(p.file_path)}${p.line_number ? `:${p.line_number}` : ""}</code>` : "";
+      const diffBlock = p.unified_diff_draft
+        ? `<details class="gov-details" style="margin-top:6px;"><summary>Xem nháp <code>unified_diff_draft</code> (CHỈ ĐỌC)</summary>${renderUnifiedDiffHtml(p.unified_diff_draft)}</details>`
+        : "";
+      const cmdBlock = p.verify_command
+        ? `<div class="cmd-box"><span>Verify:</span> <code>${escapeHtml(p.verify_command)}</code></div>`
+        : "";
+      const actions =
+        st === "open"
+          ? `<button type="button" class="btn btn-secondary btn-sm btn-adv-status" data-pid="${escapeHtml(p.proposal_id)}" data-status="accepted">Accept (ghi nhận)</button>
+             <button type="button" class="btn btn-secondary btn-sm btn-adv-status" data-pid="${escapeHtml(p.proposal_id)}" data-status="dismissed">Dismiss (bỏ qua)</button>`
+          : `<button type="button" class="btn btn-secondary btn-sm btn-adv-status" data-pid="${escapeHtml(p.proposal_id)}" data-status="open">Mở lại (open)</button>`;
+      return `
+        <div class="advisor-item">
+          <div class="staging-item-head">
+            <div>
+              ${_sevBadge(p.severity)} <span class="pill pill-info">${escapeHtml(p.category)}</span> ${stPill}
+              <strong>[${escapeHtml(p.proposal_id)}] ${escapeHtml(p.title)}</strong>
+              <div class="hint-text">${loc} ${p.metric_summary ? `&bull; <code>${escapeHtml(p.metric_summary)}</code>` : ""} &bull; Lặp: &times;${p.occurrences || 1}</div>
+            </div>
+            <div class="inline-checks">${actions}</div>
+          </div>
+          ${p.rationale_vi ? `<div class="hint-text" style="color:#1e293b; margin-top:4px;">${escapeHtml(p.rationale_vi)}</div>` : ""}
+          ${cmdBlock}
+          ${diffBlock}
+        </div>`;
+    })
+    .join("");
+}
+
+async function loadCodeAdvisorProposals() {
+  const statusEl = document.getElementById("codeAdvisorStatus");
+  const st = document.getElementById("advFilterStatus")?.value ?? "open";
+  const sev = document.getElementById("advFilterSeverity")?.value ?? "";
+  const cat = document.getElementById("advFilterCategory")?.value ?? "";
+  try {
+    const qs = new URLSearchParams({ status: st, severity: sev, category: cat, limit: "100" });
+    const res = await api(`/api/v1/learning/code-advisor/proposals?${qs.toString()}`);
+    const sc = res.status_counts || {};
+    const elCounts = document.getElementById("advKpiStatusCounts");
+    if (elCounts) elCounts.textContent = `${sc.open || 0} / ${sc.accepted || 0} / ${sc.dismissed || 0}`;
+    const items = res.proposals || [];
+    const p0 = items.filter((i) => i.severity === "P0").length;
+    const p1 = items.filter((i) => i.severity === "P1").length;
+    const p2 = items.filter((i) => i.severity === "P2").length;
+    const elSev = document.getElementById("advKpiSevCounts");
+    if (elSev) elSev.textContent = `${p0} / ${p1} / ${p2}`;
+    _renderCodeAdvisorItems(items);
+    if (statusEl) statusEl.textContent = `Hiển thị ${items.length} đề xuất CHỈ ĐỌC (bộ lọc: ${st || "all"}).`;
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Không tải được đề xuất SK-20: ${err.message}`;
+  }
+}
+
+async function runCodeAdvisorScanNow() {
+  const btn = document.getElementById("btnRunCodeAdvisor");
+  const statusEl = document.getElementById("codeAdvisorStatus");
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = "SK-20 đang quét CHỈ ĐỌC (AST, Telemetry v2, Docs parity, Vercel budget)... 0 tệp bị sửa.";
+  try {
+    const res = await api("/api/v1/learning/code-advisor/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ trace_limit: 200, reopen_dismissed: false, persist_to_db: true, emit_trace: true }),
+    });
+    const elScore = document.getElementById("advKpiScore");
+    const elBudget = document.getElementById("advKpiBudget");
+    if (elScore) elScore.textContent = `${res.advisor_score}/100`;
+    if (elBudget) {
+      const ok = res.dependency_summary?.budget_ok !== false;
+      elBudget.textContent = ok ? `ĐẠT (${res.dependency_summary?.core_count ?? 0} gói)` : "VƯỢT TRẦN!";
+    }
+    const per = res.persistence || {};
+    if (statusEl) {
+      statusEl.textContent = `Quét ${res.scan_id} hoàn tất (${res.latency_ms} ms, files_written=0): ${res.total_findings} phát hiện (mới: ${per.created || 0}, gộp: ${per.dedup_updated || 0}, giữ dismissed: ${per.kept_dismissed || 0}).`;
+    }
+    await loadCodeAdvisorProposals();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Lỗi quét SK-20: ${err.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function updateCodeProposalStatus(proposalId, status) {
+  const statusEl = document.getElementById("codeAdvisorStatus");
+  try {
+    await api(`/api/v1/learning/code-advisor/proposals/${encodeURIComponent(proposalId)}/status`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status }),
+    });
+    if (statusEl) statusEl.textContent = `Đã cập nhật cờ DB ${proposalId} -> '${status}' (0 tệp mã nguồn bị thay đổi).`;
+    await loadCodeAdvisorProposals();
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Lỗi cập nhật ${proposalId}: ${err.message}`;
+  }
 }
 
 async function runSyncDriveToRag() {
@@ -1087,7 +1605,7 @@ async function submitStagingDecisions() {
     }
   });
   if (!decisions.length) {
-    alert("Bạn hãy chọn 'Lưu vĩnh viễn vào Kho RAG' hoặc 'Không lưu (Loại bỏ)' cho ít nhất 1 mục.");
+    alert("Bạn hãy chọn Duyệt (approve) hoặc Loại bỏ (reject) cho ít nhất 1 mục.");
     return;
   }
   const btn = document.getElementById("btnSubmitStagingReview");
@@ -1136,7 +1654,7 @@ async function loadSkillsAndMemory() {
     .map(
       (s) => `
       <div class="skill-card">
-        <h4>${escapeHtml(s.skill_id)} — ${escapeHtml(s.name)}</h4>
+        <h4>${escapeHtml(s.skill_id)} — ${escapeHtml(s.name)} <span class="pill pill-info">v${escapeHtml(s.version || "1.0.0")}</span></h4>
         <div class="hint-text">Agent: <strong>${escapeHtml(s.owner_agent)}</strong> • Model: <code>${escapeHtml(s.model_tier)}</code></div>
         <div class="hint-text">Kho RAG: ${escapeHtml((s.knowledge_buckets || []).join(", ") || "Không yêu cầu")}</div>
         <div class="hint-text">Bàn giao tới: ${escapeHtml((s.handoff_targets || []).join(", ") || "-")}</div>
@@ -1184,6 +1702,37 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnRefreshStaging").onclick = loadStagingDigest;
   document.getElementById("btnRefreshGovernor").onclick = loadLearningGovernorHub;
   document.getElementById("btnRunLearningGovernor").onclick = runLearningGovernorNow;
+  document.getElementById("btnRefreshScorecard")?.addEventListener("click", loadSkillScorecard);
+  document.getElementById("btnSnapshotScorecard")?.addEventListener("click", saveSkillScorecardSnapshot);
+  document.getElementById("btnRefreshPyVault")?.addEventListener("click", loadPythonToolVault);
+  document.getElementById("btnVerifyAllPyVault")?.addEventListener("click", verifyAllPythonTools);
+  document.getElementById("btnSweepPyRepairs")?.addEventListener("click", sweepPythonRepairs);
+  document.getElementById("btnRefreshCodeAdvisor")?.addEventListener("click", loadCodeAdvisorProposals);
+  document.getElementById("btnRunCodeAdvisor")?.addEventListener("click", runCodeAdvisorScanNow);
+  document.getElementById("advFilterStatus")?.addEventListener("change", loadCodeAdvisorProposals);
+  document.getElementById("advFilterSeverity")?.addEventListener("change", loadCodeAdvisorProposals);
+  document.getElementById("advFilterCategory")?.addEventListener("change", loadCodeAdvisorProposals);
+
+  // Delegated click handlers (an toàn XSS, không inline onclick)
+  document.getElementById("tab-knowledge")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    if (btn.classList.contains("btn-close-drawer")) {
+      document.getElementById(btn.dataset.target)?.classList.add("hidden");
+    } else if (btn.classList.contains("btn-sk-compact")) {
+      compactSkillNow(btn.dataset.sid);
+    } else if (btn.classList.contains("btn-sk-history")) {
+      openSkillHistory(btn.dataset.sid);
+    } else if (btn.classList.contains("btn-sk-rollback")) {
+      rollbackSkillNow(btn.dataset.sid, btn.dataset.backup);
+    } else if (btn.classList.contains("btn-pv-versions")) {
+      openPyToolVersions(btn.dataset.tool);
+    } else if (btn.classList.contains("btn-pv-rollback")) {
+      rollbackPyToolNow(btn.dataset.tool, btn.dataset.ver || null);
+    } else if (btn.classList.contains("btn-adv-status")) {
+      updateCodeProposalStatus(btn.dataset.pid, btn.dataset.status);
+    }
+  });
   document.getElementById("editDeltaForm").onsubmit = submitEditDeltaForm;
   document.getElementById("btnSubmitStagingReview").onclick = submitStagingDecisions;
   document.getElementById("btnApproveAllStaging").onclick = () => {

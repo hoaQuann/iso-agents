@@ -16,7 +16,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from src import __version__
@@ -986,7 +986,7 @@ def get_skills_effectiveness_scorecard(
     trace_limit: int = 200,
     history_limit: int = 30,
 ) -> dict[str, Any]:
-    """Tính & trả Scorecard hiệu quả cho `SK-01..SK-19` (first-pass QA, retry, edit-delta, tokens, patch acceptance, compaction)."""
+    """Tính & trả Scorecard hiệu quả cho `SK-01..SK-20` (first-pass QA per-round & per-task, retry, edit-delta, tokens, patch acceptance, compaction)."""
     from src.agents.skill_evolution_engine import compute_skill_scorecards
     from src.knowledge.learning_store import get_learning_store
 
@@ -1008,7 +1008,7 @@ def get_skills_effectiveness_scorecard(
 
 @app.post("/api/v1/learning/skills/scorecard/snapshot")
 def save_skills_scorecard_snapshot(trace_limit: int = 200) -> dict[str, Any]:
-    """Tính & lưu bền ảnh chụp Scorecard toàn bộ 19 Skills vào bảng `skill_metrics_snapshots`."""
+    """Tính & lưu bền ảnh chụp Scorecard toàn bộ 20 Skills vào bảng `skill_metrics_snapshots`."""
     from src.agents.skill_evolution_engine import compute_skill_scorecards
 
     return compute_skill_scorecards(trace_limit=trace_limit, save_snapshot=True, emit_trace=True)
@@ -1091,6 +1091,84 @@ def rollback_skill_endpoint(skill_id: str, req: SkillRollbackRequest | None = No
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class CodeAdvisorScanRequest(BaseModel):
+    categories: list[str] | None = None
+    trace_limit: int = Field(default=200, ge=20, le=500)
+    reopen_dismissed: bool = False
+    persist_to_db: bool = True
+    emit_trace: bool = True
+
+
+class CodeProposalStatusRequest(BaseModel):
+    status: str = Field(..., description="open | accepted | dismissed (CHỈ cập nhật cờ trong DB, 0 ghi tệp mã nguồn)")
+
+
+@app.post("/api/v1/learning/code-advisor/scan")
+def run_code_advisor_scan_endpoint(req: CodeAdvisorScanRequest | None = None) -> dict[str, Any]:
+    """Chạy quét **CHỈ ĐỌC** (`SK-20`) qua 4 bộ phân tích tất định và lưu đề xuất vào `code_improvement_proposals` (0 ghi tệp)."""
+    from src.agents.code_advisor_agent import run_code_advisor_scan
+
+    body = req or CodeAdvisorScanRequest()
+    report = run_code_advisor_scan(
+        categories=body.categories,
+        trace_limit=body.trace_limit,
+        reopen_dismissed=body.reopen_dismissed,
+        persist_to_db=body.persist_to_db,
+        emit_trace=body.emit_trace,
+    )
+    return report.model_dump(mode="json")
+
+
+@app.get("/api/v1/learning/code-advisor/proposals")
+def list_code_advisor_proposals_endpoint(
+    status: str = "",
+    severity: str = "",
+    category: str = "",
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Liệt kê đề xuất cải tiến mã nguồn CHỈ ĐỌC (`SK-20`) từ bảng `code_improvement_proposals`."""
+    from src.knowledge.learning_store import get_learning_store
+
+    lstore = get_learning_store()
+    items = lstore.list_code_proposals(
+        status=status,
+        severity=severity,
+        category=category,
+        limit=limit,
+    )
+    return {
+        "ok": True,
+        "read_only_enforced": True,
+        "count": len(items),
+        "status_counts": lstore.count_code_proposals_by_status(),
+        "proposals": items,
+    }
+
+
+@app.post("/api/v1/learning/code-advisor/proposals/{proposal_id}/status")
+def update_code_advisor_proposal_status_endpoint(
+    proposal_id: str,
+    req: CodeProposalStatusRequest,
+) -> dict[str, Any]:
+    """Đánh dấu trạng thái đề xuất `SK-20` (`open | accepted | dismissed`) — CHỈ đổi cờ DB, tuyệt đối 0 sửa mã nguồn."""
+    from src.knowledge.learning_store import get_learning_store
+
+    lstore = get_learning_store()
+    try:
+        updated = lstore.update_code_proposal_status(proposal_id, req.status)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy đề xuất '{proposal_id}'.")
+    return {
+        "ok": True,
+        "read_only_enforced": True,
+        "files_written": 0,
+        "proposal": updated,
+        "status_counts": lstore.count_code_proposals_by_status(),
+    }
 
 
 @app.post("/api/v1/learning/edit-delta")

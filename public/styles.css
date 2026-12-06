@@ -476,6 +476,78 @@ body {
 .gov-details > summary { cursor: pointer; font-weight: 600; color: var(--primary); }
 .diff-excerpt { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; white-space: pre-wrap; word-break: break-word; }
 
+/* PHA 4 DIFF & GOVERNANCE STUDIO */
+.pill-purple { background: #ede9fe; color: #5b21b6; }
+.pill-muted-dark { background: #e2e8f0; color: #475569; }
+.sev-p0 { background: #991b1b; color: #fff; font-weight: 700; }
+.sev-p1 { background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5; }
+.sev-p2 { background: #fef3c7; color: #92400e; border: 1px solid #fcd34d; }
+.advisor-title-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.badge-readonly {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: #ecfdf5;
+  color: #065f46;
+  border: 1px solid #6ee7b7;
+}
+.shadow-ab-badge { margin-left: 4px; }
+.studio-select {
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+  background: #fff;
+  margin-left: 4px;
+}
+.studio-drawer {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid #bfdbfe;
+  border-radius: 8px;
+  background: #f0f7ff;
+}
+.diff-viewer {
+  margin-top: 6px;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 7px;
+  padding: 8px 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  max-height: 280px;
+  overflow: auto;
+}
+.diff-line { display: block; padding: 0 12px; white-space: pre; }
+.diff-add { background: rgba(22, 163, 74, 0.24); color: #bbf7d0; }
+.diff-del { background: rgba(220, 38, 38, 0.24); color: #fecaca; }
+.diff-hunk { background: rgba(59, 130, 246, 0.22); color: #bfdbfe; font-weight: 600; }
+.diff-meta { color: #94a3b8; font-weight: 600; }
+.diff-ctx { color: #cbd5e1; }
+.mini-bench-table { font-size: 12px; }
+.mini-bench-table tr.bench-winner td { background: #f0fdf4; }
+.advisor-item {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background: #f8fafc;
+}
+.cmd-box {
+  margin-top: 5px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: #f1f5f9;
+  font-size: 11.5px;
+  color: #334155;
+  overflow-x: auto;
+}
+
 @media (max-width: 900px) {
   .app-shell { grid-template-columns: 1fr; }
   .sidebar { display: none; }

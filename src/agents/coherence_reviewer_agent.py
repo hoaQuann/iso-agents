@@ -116,6 +116,12 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "opt_benchmark_champion_challenger",
         "opt_stage_tool_upgrade",
         "opt_rollback_tool_version",
+        # Read-Only Core Code & Repo Health Advisor (SK-20)
+        "adv_scan_code_quality",
+        "adv_correlate_trace_hotspots",
+        "adv_check_config_doc_parity",
+        "adv_check_dependency_budget",
+        "adv_list_code_proposals",
     }
 )
 
