@@ -18,3 +18,5 @@ node_modules/
 services/crawler-worker/storage/
 services/crawler-worker/dist/
 services/crawler-worker/.env
+services/searxng/.env
+services/searxng/.env.searxng

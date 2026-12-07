@@ -2012,20 +2012,30 @@ document.addEventListener("DOMContentLoaded", async () => {
       const topic = (document.getElementById("drTopicInput")?.value || "").trim();
       const bucket = document.getElementById("drBucketSelect")?.value || "kb_vietnam_laws";
       const seed = (document.getElementById("drSeedUrlInput")?.value || "").trim();
+      const provider = document.getElementById("drProviderSelect")?.value || "auto";
       const statusEl = document.getElementById("drStatus");
       if (topic.length < 3) {
         if (statusEl) statusEl.textContent = "Vui lòng nhập chuyên đề tối thiểu 3 ký tự.";
         return;
       }
+      if (statusEl && !seed) statusEl.textContent = "Đang tìm nguồn công khai qua API (tự động fallback nếu lỗi)...";
       const res = await api("/api/v1/deep-research/discover", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ topic_query: topic, target_bucket: bucket, seed_urls: seed ? [seed] : [] }),
+        body: JSON.stringify({
+          topic_query: topic,
+          target_bucket: bucket,
+          seed_urls: seed ? [seed] : [],
+          provider,
+        }),
       });
       if (statusEl) {
-        statusEl.textContent = res.ok
-          ? `Đã đưa ${res.queued_count} nguồn vào hàng chờ duyệt.`
-          : `${res.error_code || "Notice"}: ${res.message || "Chưa cấu hình search API — hãy nhập Seed URL thủ công."}`;
+        if (res.ok) {
+          const provTag = res.provider ? ` · Nguồn API: ${res.provider}${res.fallback_used ? " (fallback)" : ""}` : "";
+          statusEl.textContent = `Đã đưa ${res.queued_count} nguồn vào hàng chờ duyệt${provTag}.`;
+        } else {
+          statusEl.textContent = `${res.error_code || "Notice"}: ${res.message || "Chưa cấu hình search API — hãy nhập Seed URL thủ công."}`;
+        }
       }
       await loadDeepResearchQueue();
     };
@@ -2041,7 +2051,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     try {
       const res = await api("/api/v1/deep-research/questions?limit=15");
       if (badgeEl) {
-        const apiState = res.search_api_configured ? "Search API: Sẵn sàng" : "Search API: Chưa cài key (chỉ chạy nguồn đã duyệt)";
+        const chain = Array.isArray(res.configured_search_providers) ? res.configured_search_providers : [];
+        const apiState = chain.length
+          ? `Chuỗi Search: ${chain.join(" → ")}`
+          : (res.search_api_configured ? "Search API: Sẵn sàng" : "Search API: Chưa cài key (chỉ chạy nguồn đã duyệt)");
         badgeEl.textContent = `Hôm nay: ${res.ran_today}/${res.daily_cap} câu · ${apiState}`;
       }
       const items = res.items || [];
@@ -2098,13 +2111,17 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (btnRqDry) {
     btnRqDry.onclick = async () => {
       const statusEl = document.getElementById("rqStatus");
+      const searchProvider = document.getElementById("drProviderSelect")?.value || "auto";
       const res = await api("/api/v1/deep-research/autonomous/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dry_run: true, use_open_search_api: true }),
+        body: JSON.stringify({ dry_run: true, use_open_search_api: true, search_provider: searchProvider }),
       });
       if (statusEl) {
-        statusEl.textContent = `Dry-Run (${res.status}): dự kiến chạy ${(res.planned_questions || []).length} câu · Nguồn đã duyệt: ${res.approved_sources_count} · Search API: ${res.search_api_configured ? "có" : "chưa cài key"}.`;
+        const chain = Array.isArray(res.configured_search_providers) && res.configured_search_providers.length
+          ? res.configured_search_providers.join(" → ")
+          : (res.search_api_configured ? "có" : "chưa cài key");
+        statusEl.textContent = `Dry-Run (${res.status}): dự kiến chạy ${(res.planned_questions || []).length} câu · Nguồn đã duyệt: ${res.approved_sources_count} · Chuỗi Search: ${chain}.`;
       }
       await loadResearchQuestionsQueue();
     };
@@ -2113,11 +2130,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (btnRqRun) {
     btnRqRun.onclick = async () => {
       const statusEl = document.getElementById("rqStatus");
+      const searchProvider = document.getElementById("drProviderSelect")?.value || "auto";
       if (statusEl) statusEl.textContent = "Đang chạy chu kỳ Deep Research tự động (giới hạn 3 câu/ngày)...";
       const res = await api("/api/v1/deep-research/autonomous/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dry_run: false, use_open_search_api: true }),
+        body: JSON.stringify({ dry_run: false, use_open_search_api: true, search_provider: searchProvider }),
       });
       if (statusEl) {
         statusEl.textContent = `Hoàn tất (${res.status}): xử lý ${res.processed_count || 0} câu · Đẩy Staging: ${res.staged_count || 0} · Domain mới chờ duyệt: ${res.new_domains_queued || 0}.`;

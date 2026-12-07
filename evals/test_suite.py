@@ -5467,11 +5467,12 @@ def test_r1_r4_web_ingest_dns_ssrf_and_sk18_full_text_sliding_scan(tmp_path: Pat
     assert res["results"][0]["status"] == "blocked_policy"
 
 
-def test_r2_deep_research_six_stages_fail_closed(tmp_path: Path) -> None:
+def test_r2_deep_research_six_stages_fail_closed(tmp_path: Path, monkeypatch) -> None:
     """Kiểm chứng đầy đủ 6 giai đoạn Deep Research fail-closed (R2)."""
     import gzip
     from datetime import datetime, timedelta
     import httpx
+    from src.core.settings import get_settings
     from src.knowledge.db_adapter import DualDatabaseAdapter
     from src.knowledge.deep_research_engine import (
         AccessRestrictedError,
@@ -5498,13 +5499,20 @@ def test_r2_deep_research_six_stages_fail_closed(tmp_path: Path) -> None:
     init_rag_schema(db)
 
     # Giai đoạn 1: Thiếu search API key -> DiscoveryUnavailable (hạ cấp manual, không scrape SERP)
-    disc = discover_candidate_sources(
-        topic_query="Nghị định 08/2022/NĐ-CP bảo vệ môi trường",
-        target_bucket="kb_vietnam_laws",
-        db=db,
-        emit_trace=False,
-    )
-    assert disc["ok"] is False and disc["error_code"] == "DiscoveryUnavailable"
+    for _k in ("TAVILY_API_KEY", "GEMINI_API_KEY", "SEARXNG_BASE_URL", "GOOGLE_CSE_API_KEY", "GOOGLE_CSE_CX"):
+        monkeypatch.setenv(_k, "")
+    monkeypatch.setenv("ENABLE_GEMINI_SEARCH_GROUNDING", "false")
+    get_settings.cache_clear()
+    try:
+        disc = discover_candidate_sources(
+            topic_query="Nghị định 08/2022/NĐ-CP bảo vệ môi trường",
+            target_bucket="kb_vietnam_laws",
+            db=db,
+            emit_trace=False,
+        )
+        assert disc["ok"] is False and disc["error_code"] == "DiscoveryUnavailable"
+    finally:
+        get_settings.cache_clear()
 
     # Giai đoạn 2: Hàng đợi duyệt nguồn `web_source_approval_queue`
     qstore = WebSourceApprovalQueueStore(adapter=db)
@@ -5853,6 +5861,10 @@ def test_autonomous_self_questioning_deep_research_loop(tmp_path: Path, monkeypa
         refresh_interval_days=30,
     )
 
+    monkeypatch.setenv("TAVILY_API_KEY", "")
+    monkeypatch.setenv("ENABLE_GEMINI_SEARCH_GROUNDING", "false")
+    monkeypatch.setenv("GOOGLE_CSE_API_KEY", "")
+    monkeypatch.setenv("GOOGLE_CSE_CX", "")
     monkeypatch.setenv("SEARXNG_BASE_URL", "https://search.local.example")
     get_settings.cache_clear()
 
@@ -5934,17 +5946,172 @@ def test_autonomous_self_questioning_deep_research_loop(tmp_path: Path, monkeypa
 
         # Kiểm tra REST endpoints & Tab 3 UI markers
         monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_path / "auto_dr_api.db"))
-        monkeypatch.delenv("SEARXNG_BASE_URL", raising=False)
+        monkeypatch.setenv("SEARXNG_BASE_URL", "")
+        monkeypatch.setenv("TAVILY_API_KEY", "")
+        monkeypatch.setenv("GEMINI_API_KEY", "")
+        monkeypatch.setenv("ENABLE_GEMINI_SEARCH_GROUNDING", "false")
+        monkeypatch.setenv("GOOGLE_CSE_API_KEY", "")
+        monkeypatch.setenv("GOOGLE_CSE_CX", "")
         get_settings.cache_clear()
         tc = TestClient(app)
         assert tc.post("/api/v1/deep-research/questions", json={"replenish": True, "max_new_questions": 4}).json()["added_count"] == 4
         ql = tc.get("/api/v1/deep-research/questions").json()
         assert ql["count"] == 4 and ql["daily_cap"] == 3 and ql["search_api_configured"] is False
+        assert ql["configured_search_providers"] == []
         qid = ql["items"][0]["question_id"]
         assert tc.post(f"/api/v1/deep-research/questions/{qid}/status", json={"status": "skipped"}).json()["status"] == "skipped"
         assert tc.post("/api/v1/deep-research/autonomous/run", json={"dry_run": True}).json()["dry_run"] is True
         html = tc.get("/").text
-        assert "autonomousResearchBox" in html and "btnRqReplenish" in html and "btnRqRunNow" in html
+        assert "autonomousResearchBox" in html and "btnRqReplenish" in html and "btnRqRunNow" in html and "drProviderSelect" in html
+    finally:
+        get_settings.cache_clear()
+
+
+def test_multi_provider_search_auto_fallback_chain(monkeypatch) -> None:
+    """Kiểm chứng chuỗi 3 API tìm kiếm web mở tự động fallback (tavily -> gemini_grounding -> searxng) + SSRF redirect fail-closed."""
+    import httpx
+    from src.core.settings import get_settings
+    from src.knowledge.deep_research_engine import (
+        get_configured_search_providers,
+        search_web_with_fallback,
+    )
+
+    monkeypatch.setenv("TAVILY_API_KEY", "unit_test_tavily_token")
+    monkeypatch.setenv("GEMINI_API_KEY", "unit_test_gemini_token")
+    monkeypatch.setenv("ENABLE_GEMINI_SEARCH_GROUNDING", "true")
+    monkeypatch.setenv("GEMINI_GROUNDING_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("SEARXNG_BASE_URL", "http://127.0.0.1:8888")
+    monkeypatch.setenv("GOOGLE_CSE_API_KEY", "")
+    monkeypatch.setenv("GOOGLE_CSE_CX", "")
+    monkeypatch.setenv("BING_SEARCH_API_KEY", "retired_legacy_token")
+    monkeypatch.setenv("SEARCH_PROVIDER_ORDER", "tavily,gemini_grounding,searxng")
+    get_settings.cache_clear()
+
+    try:
+        # 1) Thứ tự chuẩn (Bing v7 đã ngừng không bao giờ vào chuỗi auto)
+        assert get_configured_search_providers() == ["tavily", "gemini_grounding", "searxng"]
+
+        monkeypatch.setenv("SEARCH_PROVIDER_ORDER", "searxng,tavily")
+        get_settings.cache_clear()
+        assert get_configured_search_providers() == ["searxng", "tavily", "gemini_grounding"]
+
+        monkeypatch.setenv("SEARCH_PROVIDER_ORDER", "tavily,gemini_grounding,searxng")
+        get_settings.cache_clear()
+
+        # 2) Bing v7 trả ProviderRetired rõ ràng
+        bing_res = search_web_with_fallback("ISO 9001:2015", provider="bing")
+        assert bing_res["ok"] is False and bing_res["error_code"] == "ProviderRetired"
+
+        # 3) Cascade fallback: Tavily 429 -> Gemini Grounding 503 -> SearXNG 200
+        def _cascade_transport(req: httpx.Request) -> httpx.Response:
+            if req.url.host == "api.tavily.com":
+                assert req.headers.get("authorization") == "Bearer unit_test_tavily_token"
+                return httpx.Response(429, json={"error": "rate_limit"})
+            if req.url.host == "generativelanguage.googleapis.com":
+                assert req.headers.get("x-goog-api-key") == "unit_test_gemini_token"
+                assert "unit_test_gemini_token" not in str(req.url)
+                return httpx.Response(503, json={"error": "overloaded"})
+            if req.url.host == "127.0.0.1" and req.url.path == "/search":
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [
+                            {"url": "http://127.0.0.1/private-admin", "title": "Unsafe", "content": "drop"},
+                            {"url": "https://chinhphu.vn/van-ban/nd-08-2022", "title": "NĐ 08/2022", "content": "BVMT"},
+                        ]
+                    },
+                )
+            raise AssertionError(f"Unexpected URL: {req.url}")
+
+        with httpx.Client(transport=httpx.MockTransport(_cascade_transport)) as client:
+            cres = search_web_with_fallback("Nghị định 08/2022/NĐ-CP", max_results=5, http_client=client)
+        assert cres["ok"] is True
+        assert cres["provider"] == "searxng"
+        assert cres["fallback_used"] is True
+        assert [a["status"] for a in cres["attempts"]] == ["error", "error", "ok"]
+        assert [h["url"] for h in cres["hits"]] == ["https://chinhphu.vn/van-ban/nd-08-2022"]
+
+        # 4) Tavily rỗng -> tự fallback sang Gemini Grounding + giải mã 1-hop redirect + chặn SSRF fail-closed
+        def _gemini_transport(req: httpx.Request) -> httpx.Response:
+            if req.url.host == "api.tavily.com":
+                return httpx.Response(200, json={"results": []})
+            if req.url.host == "generativelanguage.googleapis.com":
+                assert req.headers.get("x-goog-api-key") == "unit_test_gemini_token"
+                return httpx.Response(
+                    200,
+                    json={
+                        "candidates": [
+                            {
+                                "content": {"parts": [{"text": "Tóm tắt quy định chính thức."}]},
+                                "groundingMetadata": {
+                                    "groundingChunks": [
+                                        {
+                                            "web": {
+                                                "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/ok1",
+                                                "title": "vbpl.vn",
+                                            }
+                                        },
+                                        {
+                                            "web": {
+                                                "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/ssrf",
+                                                "title": "vbpl.vn",
+                                            }
+                                        },
+                                        {
+                                            "web": {
+                                                "uri": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/head405",
+                                                "title": "tcvn.gov.vn",
+                                            }
+                                        },
+                                    ]
+                                },
+                            }
+                        ]
+                    },
+                )
+            if req.url.host == "vertexaisearch.cloud.google.com":
+                if req.url.path.endswith("/ok1"):
+                    return httpx.Response(302, headers={"location": "https://vbpl.vn/doc-1"})
+                if req.url.path.endswith("/ssrf"):
+                    return httpx.Response(302, headers={"location": "http://127.0.0.1/secret"})
+                if req.url.path.endswith("/head405"):
+                    if req.method == "HEAD":
+                        return httpx.Response(405)
+                    return httpx.Response(302, headers={"location": "https://tcvn.gov.vn/tieu-chuan"})
+            raise AssertionError(f"Unexpected URL: {req.method} {req.url}")
+
+        with httpx.Client(transport=httpx.MockTransport(_gemini_transport)) as client:
+            gres = search_web_with_fallback("Luật Tiêu chuẩn Quy chuẩn", max_results=5, http_client=client)
+        assert gres["ok"] is True
+        assert gres["provider"] == "gemini_grounding"
+        assert gres["fallback_used"] is True
+        assert [a["status"] for a in gres["attempts"]] == ["empty", "ok"]
+        # Redirect SSRF phải bị chặn hẳn (KHÔNG rơi về https://vbpl.vn/ từ title!)
+        assert [h["url"] for h in gres["hits"]] == ["https://vbpl.vn/doc-1", "https://tcvn.gov.vn/tieu-chuan"]
+
+        # 5) Tavily happy path (lọc URL nội bộ)
+        def _tavily_ok(req: httpx.Request) -> httpx.Response:
+            assert req.url.host == "api.tavily.com"
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"url": "http://192.168.1.1/router", "title": "LAN", "content": "blocked"},
+                        {"url": "https://iso.org/standard/62085.html", "title": "ISO 9001:2015", "content": "QMS"},
+                    ]
+                },
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(_tavily_ok)) as client:
+            tres = search_web_with_fallback("ISO 9001:2015", max_results=5, http_client=client)
+        assert tres["ok"] is True and tres["provider"] == "tavily" and tres["fallback_used"] is False
+        assert [h["url"] for h in tres["hits"]] == ["https://iso.org/standard/62085.html"]
+
+        # 6) Cả 3 provider đều lỗi -> DiscoveryUnavailable + ghi nhận đủ 3 lần thử
+        with httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(500))) as client:
+            fres = search_web_with_fallback("ISO 14001:2015", max_results=3, http_client=client)
+        assert fres["ok"] is False and fres["error_code"] == "DiscoveryUnavailable"
+        assert fres["fallback_used"] is True and len(fres["attempts"]) == 3
     finally:
         get_settings.cache_clear()
 

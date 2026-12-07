@@ -36,13 +36,16 @@ from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.deep_research_engine import (
     DEFAULT_USER_AGENT,
     DeepResearchError,
+    SearchProviderName,
     SynthesisSourceInput,
     WebSourceApprovalQueueStore,
     apply_conditional_refresh_result,
     fetch_authorized_url_fail_closed,
+    get_configured_search_providers,
     infer_authority_tier,
     sanitize_and_scan_web_content,
     scan_due_periodic_refreshes,
+    search_web_with_fallback,
     synthesize_evergreen_markdown_bundle,
 )
 from src.knowledge.web_staging_bridge import (
@@ -501,57 +504,16 @@ def search_web_via_official_api(
     query: str,
     *,
     max_results: int = 6,
-    provider: Literal["auto", "google_cse", "bing", "searxng"] = "auto",
+    provider: SearchProviderName = "auto",
     http_client: httpx.Client | None = None,
 ) -> dict[str, Any]:
-    """Gọi 1 trong 3 API tìm kiếm hợp pháp (Google CSE / Bing / SearXNG). Thiếu key -> `DiscoveryUnavailable`."""
-    settings = get_settings()
-    chosen = provider
-    if chosen == "auto":
-        if settings.google_cse_api_key.strip() and settings.google_cse_cx.strip():
-            chosen = "google_cse"
-        elif settings.bing_search_api_key.strip():
-            chosen = "bing"
-        elif settings.searxng_base_url.strip():
-            chosen = "searxng"
-        else:
-            return {"ok": False, "error_code": "DiscoveryUnavailable", "provider": "none", "hits": []}
-
-    lim = max(1, min(10, int(max_results)))
-    hits: list[dict[str, str]] = []
-    owns = http_client is None
-    client = http_client or httpx.Client(timeout=15.0, headers={"User-Agent": DEFAULT_USER_AGENT})
-    try:
-        if chosen == "google_cse":
-            r = client.get(
-                "https://www.googleapis.com/customsearch/v1",
-                params={"key": settings.google_cse_api_key.strip(), "cx": settings.google_cse_cx.strip(), "q": query, "num": lim},
-            )
-            r.raise_for_status()
-            for it in (r.json().get("items") or [])[:lim]:
-                hits.append({"url": str(it.get("link") or ""), "title": str(it.get("title") or ""), "snippet": str(it.get("snippet") or "")})
-        elif chosen == "bing":
-            r = client.get(
-                "https://api.bing.microsoft.com/v7.0/search",
-                params={"q": query, "count": lim, "mkt": "vi-VN"},
-                headers={"Ocp-Apim-Subscription-Key": settings.bing_search_api_key.strip()},
-            )
-            r.raise_for_status()
-            for it in ((r.json().get("webPages") or {}).get("value") or [])[:lim]:
-                hits.append({"url": str(it.get("url") or ""), "title": str(it.get("name") or ""), "snippet": str(it.get("snippet") or "")})
-        else:
-            base = settings.searxng_base_url.strip().rstrip("/")
-            r = client.get(f"{base}/search", params={"q": query, "format": "json"})
-            r.raise_for_status()
-            for it in (r.json().get("results") or [])[:lim]:
-                hits.append({"url": str(it.get("url") or ""), "title": str(it.get("title") or ""), "snippet": str(it.get("content") or "")})
-        return {"ok": True, "error_code": "", "provider": chosen, "hits": hits}
-    except Exception as exc:
-        logger.warning("Open search API (%s) lỗi: %s", chosen, exc)
-        return {"ok": False, "error_code": "DiscoveryUnavailable", "provider": chosen, "hits": [], "detail": type(exc).__name__}
-    finally:
-        if owns:
-            client.close()
+    """Ủy quyền sang chuỗi tự động fallback 3 API hợp pháp (`tavily -> gemini_grounding -> searxng`)."""
+    return search_web_with_fallback(
+        query,
+        max_results=max_results,
+        provider=provider,
+        http_client=http_client,
+    )
 
 
 def _collect_approved_hosts_and_seeds(
@@ -584,7 +546,7 @@ def _process_single_question(
     db: DualDatabaseAdapter,
     max_pages: int,
     use_open_search_api: bool,
-    search_provider: Literal["auto", "google_cse", "bing", "searxng"],
+    search_provider: SearchProviderName,
     http_client: httpx.Client | None,
     dns_resolver: Callable[[str, int], list[str]] | None,
     now_dt: datetime,
@@ -870,7 +832,7 @@ def run_daily_autonomous_research_cycle(
     max_pages_per_question: int | None = None,
     max_run_seconds: int | None = None,
     use_open_search_api: bool = True,
-    search_provider: Literal["auto", "google_cse", "bing", "searxng"] = "auto",
+    search_provider: SearchProviderName = "auto",
     run_due_refreshes: bool = True,
     base_allowlist_cfg: dict[str, Any] | None = None,
     http_client: httpx.Client | None = None,
@@ -939,11 +901,8 @@ def run_daily_autonomous_research_cycle(
 
     rt_cfg = src_queue.build_runtime_allowlist(base_cfg=base_allowlist_cfg, enable_approved_db_sources=True)
     approved_sources_count = sum(1 for s in (rt_cfg.get("sources") or []) if s.get("enabled", False))
-    search_api_configured = bool(
-        (settings.google_cse_api_key.strip() and settings.google_cse_cx.strip())
-        or settings.bing_search_api_key.strip()
-        or settings.searxng_base_url.strip()
-    )
+    configured_providers = get_configured_search_providers(settings)
+    search_api_configured = bool(configured_providers)
 
     if dry_run:
         return {
@@ -958,6 +917,7 @@ def run_daily_autonomous_research_cycle(
             "max_run_seconds": time_cap,
             "approved_sources_count": approved_sources_count,
             "search_api_configured": search_api_configured,
+            "configured_search_providers": configured_providers,
             "replenished_count": int(replenished.get("added_count", 0)),
             "planned_questions": picked,
             "queue_counts": qstore.summary_counts(),
@@ -1014,6 +974,7 @@ def run_daily_autonomous_research_cycle(
         "remaining_today": max(0, daily_cap - (ran_today + len(processed))),
         "approved_sources_count": approved_sources_count,
         "search_api_configured": search_api_configured,
+        "configured_search_providers": configured_providers,
         "replenished_count": int(replenished.get("added_count", 0)),
         "processed_count": len(processed),
         "staged_count": len(staged_ids),

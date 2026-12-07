@@ -485,7 +485,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
           <!-- CARD A5: DEEP RESEARCH R2 — HÀNG ĐỢI DUYỆT NGUỒN WEB (FAIL-CLOSED) -->
           <div class="card" id="deepResearchQueueCard">
             <h3>Deep Research R2: Hàng Đợi Duyệt Nguồn Web (Fail-Closed)</h3>
-            <p class="hint-text">Khám phá nguồn ứng viên qua API hợp pháp (hoặc nhập tay <code>seed_urls</code>). Mọi tên miền mới bắt buộc duyệt tay trước khi thu thập với <code>robots.txt</code>, <code>redirect: manual</code> và DNS-SSRF.</p>
+            <p class="hint-text">Khám phá nguồn ứng viên qua chuỗi 3 API hợp pháp tự động fallback (<strong>Tavily &rarr; Gemini Grounding &rarr; SearXNG</strong>) hoặc nhập tay <code>seed_urls</code>. Mọi tên miền mới bắt buộc duyệt tay trước khi thu thập với <code>robots.txt</code>, <code>redirect: manual</code> và DNS-SSRF.</p>
             <div class="grid-2" style="gap:8px; margin-top:8px;">
               <div class="field">
                 <label>Chuyên đề nghiên cứu *</label>
@@ -504,9 +504,21 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
                 </select>
               </div>
             </div>
-            <div class="field" style="margin-top:6px;">
-              <label>Seed URL thủ công <em>(để trống nếu dùng API tìm kiếm hợp pháp)</em></label>
-              <input id="drSeedUrlInput" type="url" placeholder="https://vbpl.vn/..." />
+            <div class="grid-2" style="gap:8px; margin-top:6px;">
+              <div class="field">
+                <label>Seed URL thủ công <em>(để trống để tự tìm qua API)</em></label>
+                <input id="drSeedUrlInput" type="url" placeholder="https://vbpl.vn/..." />
+              </div>
+              <div class="field">
+                <label>API tìm kiếm web mở</label>
+                <select id="drProviderSelect" class="studio-select">
+                  <option value="auto">Tự động fallback (Tavily &rarr; Gemini &rarr; SearXNG)</option>
+                  <option value="tavily">Tavily Search API (1.000 free/tháng)</option>
+                  <option value="gemini_grounding">Gemini Grounding (dùng sẵn GEMINI_API_KEY)</option>
+                  <option value="searxng">SearXNG cục bộ (Docker 127.0.0.1:8888)</option>
+                  <option value="google_cse">Google CSE (legacy — ngừng 01/01/2027)</option>
+                </select>
+              </div>
             </div>
             <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:8px;">
               <button type="button" id="btnDrDiscover" class="btn btn-primary btn-sm">Gửi vào hàng chờ duyệt</button>

@@ -1573,6 +1573,7 @@ def api_deep_research_discover(req: DeepResearchDiscoverRequest) -> dict[str, An
     """Deep Research R2 Giai đoạn 1: Khám phá nguồn qua API hợp pháp hoặc nạp tay `seed_urls` vào hàng chờ duyệt."""
     from src.knowledge.deep_research_engine import (
         SSRFBlockedError,
+        VALID_SEARCH_PROVIDERS,
         WebSourceApprovalQueueStore,
         discover_candidate_sources,
     )
@@ -1588,7 +1589,7 @@ def api_deep_research_discover(req: DeepResearchDiscoverRequest) -> dict[str, An
                 rationale=req.rationale or "Người dùng đề xuất thủ công chờ duyệt.",
             )
             return {"ok": True, "mode": "manual_seed", "queued_count": 1, "queued": [item]}
-        prov = req.provider if req.provider in ("auto", "google_cse", "bing", "searxng") else "auto"
+        prov = req.provider if req.provider in VALID_SEARCH_PROVIDERS else "auto"
         return discover_candidate_sources(
             topic_query=req.topic_query,
             target_bucket=req.target_bucket,
@@ -1694,6 +1695,7 @@ def api_deep_research_list_questions(status: str = "", target_bucket: str = "", 
     from datetime import datetime as _dt
 
     from src.knowledge.autonomous_research_loop import ResearchQuestionQueueStore
+    from src.knowledge.deep_research_engine import get_configured_search_providers
 
     cfg = get_settings()
     store = ResearchQuestionQueueStore()
@@ -1701,11 +1703,7 @@ def api_deep_research_list_questions(status: str = "", target_bucket: str = "", 
     ran_today = store.count_runs_on_date(today_prefix)
     daily_cap = max(1, min(10, int(cfg.deep_research_daily_questions)))
     items = store.list_questions(status=status, target_bucket=target_bucket, limit=limit)
-    search_api_ready = bool(
-        (cfg.google_cse_api_key.strip() and cfg.google_cse_cx.strip())
-        or cfg.bing_search_api_key.strip()
-        or cfg.searxng_base_url.strip()
-    )
+    configured_providers = get_configured_search_providers(cfg)
     return {
         "ok": True,
         "count": len(items),
@@ -1713,7 +1711,9 @@ def api_deep_research_list_questions(status: str = "", target_bucket: str = "", 
         "ran_today": ran_today,
         "remaining_today": max(0, daily_cap - ran_today),
         "auto_enabled": bool(cfg.enable_auto_deep_research),
-        "search_api_configured": search_api_ready,
+        "search_api_configured": bool(configured_providers),
+        "configured_search_providers": configured_providers,
+        "search_provider_order": cfg.search_provider_order,
         "summary_counts": store.summary_counts(),
         "items": items,
     }
@@ -1763,8 +1763,9 @@ def api_deep_research_update_question_status(question_id: str, req: ResearchQues
 def api_deep_research_autonomous_run(req: AutonomousResearchRunRequest) -> dict[str, Any]:
     """Chạy 1 chu kỳ Tự đặt câu hỏi + Deep Research (mặc định `dry_run=true`; mọi kết quả đều vào Staging duyệt tay)."""
     from src.knowledge.autonomous_research_loop import run_daily_autonomous_research_cycle
+    from src.knowledge.deep_research_engine import VALID_SEARCH_PROVIDERS
 
-    prov = req.search_provider if req.search_provider in ("auto", "google_cse", "bing", "searxng") else "auto"
+    prov = req.search_provider if req.search_provider in VALID_SEARCH_PROVIDERS else "auto"
     return run_daily_autonomous_research_cycle(
         dry_run=bool(req.dry_run),
         max_questions_per_day=req.max_questions,

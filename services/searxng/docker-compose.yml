@@ -1,0 +1,32 @@
+# SearXNG cục bộ (tùy chọn — lớp dự phòng thứ 3 cho Deep Research R2)
+# - Chỉ bind localhost (127.0.0.1:8888), KHÔNG mở ra mạng LAN/Internet.
+# - Trần RAM 384 MB khi bật; khi chạy `docker compose down` tốn 0 MB RAM.
+# - Xem hướng dẫn khởi chạy tại services/searxng/README.md.
+
+services:
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: iso-agent-searxng
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8888:8080"
+    mem_limit: 384m
+    cpus: "0.75"
+    environment:
+      SEARXNG_BASE_URL: "http://127.0.0.1:8888/"
+      SEARXNG_SECRET: "${SEARXNG_SECRET:?Thieu bien SEARXNG_SECRET - xem services/searxng/README.md}"
+      UWSGI_WORKERS: "1"
+      UWSGI_THREADS: "2"
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"

@@ -524,21 +524,360 @@ class WebSourceApprovalQueueStore:
 
 
 # ==============================================================================
-# GIAI ĐOẠN 1: KHÁM PHÁ NGUỒN QUA API TÌM KIẾM HỢP PHÁP (`DiscoveryStage`)
+# GIAI ĐOẠN 1: CHUỖI 3 API TÌM KIẾM WEB MỞ TỰ ĐỘNG FALLBACK (`DiscoveryStage`)
 # ==============================================================================
+SearchProviderName = Literal["auto", "tavily", "gemini_grounding", "searxng", "google_cse", "bing"]
+VALID_SEARCH_PROVIDERS: tuple[str, ...] = ("auto", "tavily", "gemini_grounding", "searxng", "google_cse", "bing")
+_DEFAULT_PROVIDER_ORDER: tuple[str, ...] = ("tavily", "gemini_grounding", "searxng")
+_GROUNDING_REDIRECT_HOST = "vertexaisearch.cloud.google.com"
+
+
+def _is_provider_configured(name: str, settings: Any) -> bool:
+    if name == "tavily":
+        return bool(str(getattr(settings, "tavily_api_key", "") or "").strip())
+    if name == "gemini_grounding":
+        return bool(getattr(settings, "enable_gemini_search_grounding", True)) and bool(
+            getattr(settings, "has_valid_gemini_api_key", False)
+        )
+    if name == "searxng":
+        base = str(getattr(settings, "searxng_base_url", "") or "").strip()
+        return base.startswith(("http://", "https://"))
+    if name == "google_cse":
+        return bool(str(getattr(settings, "google_cse_api_key", "") or "").strip()) and bool(
+            str(getattr(settings, "google_cse_cx", "") or "").strip()
+        )
+    return False
+
+
+def get_configured_search_providers(settings: Any | None = None) -> list[str]:
+    """Trả về danh sách các nhà cung cấp tìm kiếm web mở ĐÃ sẵn sàng theo đúng thứ tự fallback.
+
+    Mặc định: `tavily -> gemini_grounding -> searxng` (+ legacy `google_cse` nếu còn key cũ trước 01/01/2027).
+    Bing v7 đã ngừng hoạt động từ 11/08/2025 nên không đưa vào chuỗi tự động.
+    """
+    cfg = settings if settings is not None else get_settings()
+    raw_order = str(getattr(cfg, "search_provider_order", "") or "")
+    parsed_order = [p.strip().lower() for p in re.split(r"[,;\s]+", raw_order) if p.strip()]
+    ordered_candidates: list[str] = []
+    for p in (*parsed_order, *_DEFAULT_PROVIDER_ORDER, "google_cse"):
+        if p in ("tavily", "gemini_grounding", "searxng", "google_cse") and p not in ordered_candidates:
+            ordered_candidates.append(p)
+    return [p for p in ordered_candidates if _is_provider_configured(p, cfg)]
+
+
+def _resolve_grounding_redirect_url(
+    client: httpx.Client,
+    raw_uri: str,
+    *,
+    fallback_title_or_domain: str = "",
+) -> str:
+    """Giải mã an toàn URL redirect của Gemini Grounding (1 hop `follow_redirects=False`, kiểm SSRF)."""
+    uri = str(raw_uri or "").strip()
+    if not uri:
+        return ""
+    host = normalize_hostname(urlparse(uri).hostname or "")
+    if host != _GROUNDING_REDIRECT_HOST:
+        return uri if is_safe_public_url(uri)[0] else ""
+
+    # Thử đọc header Location không đi theo redirect (HEAD trước, 405 -> GET stream đóng ngay)
+    for method in ("HEAD", "GET"):
+        try:
+            with client.stream(method, uri, follow_redirects=False, timeout=5.0) as r:
+                loc = (r.headers.get("location") or "").strip()
+                if r.status_code in REDIRECT_STATUSES and loc:
+                    resolved = urljoin(uri, loc)
+                    if not is_safe_public_url(resolved)[0]:
+                        return ""
+                    if normalize_hostname(urlparse(resolved).hostname or "") != _GROUNDING_REDIRECT_HOST:
+                        return resolved
+                if method == "HEAD" and r.status_code in (405, 403, 400):
+                    continue
+                break
+        except Exception as exc:
+            logger.debug("Không giải mã được redirect grounding (%s): %s", method, exc)
+            break
+
+    # Fallback cuối: nếu title/domain là tên miền công khai hợp lệ (VD: `vbpl.vn`) -> trả homepage https://domain/
+    dom_cand = normalize_hostname(fallback_title_or_domain)
+    if dom_cand and "." in dom_cand and " " not in dom_cand and dom_cand != _GROUNDING_REDIRECT_HOST:
+        candidate_url = f"https://{dom_cand}/"
+        if is_safe_public_url(candidate_url)[0]:
+            return candidate_url
+    return ""
+
+
+def _search_via_tavily(client: httpx.Client, api_key: str, query: str, limit: int) -> list[dict[str, str]]:
+    resp = client.post(
+        "https://api.tavily.com/search",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={
+            "query": query,
+            "max_results": limit,
+            "search_depth": "basic",
+            "include_answer": False,
+            "include_raw_content": False,
+        },
+        timeout=18.0,
+    )
+    resp.raise_for_status()
+    hits: list[dict[str, str]] = []
+    for item in (resp.json().get("results") or [])[:limit]:
+        u = str(item.get("url") or "").strip()
+        if u and is_safe_public_url(u)[0]:
+            hits.append(
+                {
+                    "url": u,
+                    "title": str(item.get("title") or "").strip()[:200],
+                    "snippet": str(item.get("content") or "").strip()[:400],
+                }
+            )
+    return hits
+
+
+def _search_via_gemini_grounding(
+    client: httpx.Client,
+    api_key: str,
+    models: list[str],
+    query: str,
+    limit: int,
+) -> tuple[list[dict[str, str]], str]:
+    prompt = (
+        f"Tìm tối đa {limit} nguồn tài liệu công khai, chính thức, uy tín (ưu tiên .gov.vn, chinhphu.vn, vbpl.vn, "
+        f"tcvn.gov.vn, iso.org) trả lời chủ đề: {query}. Tóm tắt ngắn 2 câu tiếng Việt có dẫn nguồn Google Search."
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "tools": [{"google_search": {}}],
+        "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+    }
+    last_err: Exception | None = None
+    for model_id in models:
+        clean_m = str(model_id or "").strip()
+        if not clean_m:
+            continue
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_m}:generateContent"
+        try:
+            resp = client.post(
+                url,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=payload,
+                timeout=25.0,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            cands = data.get("candidates") or []
+            gm = (cands[0].get("groundingMetadata") if cands and isinstance(cands[0], dict) else None) or {}
+            chunks = gm.get("groundingChunks") or []
+            text_parts = (
+                ((cands[0].get("content") or {}).get("parts") or [])
+                if cands and isinstance(cands[0], dict)
+                else []
+            )
+            summary_snip = " ".join(str(p.get("text") or "").strip() for p in text_parts if isinstance(p, dict))[:260]
+            hits: list[dict[str, str]] = []
+            seen_u: set[str] = set()
+            for ch in chunks:
+                web = ch.get("web") if isinstance(ch, dict) else None
+                if not isinstance(web, dict):
+                    continue
+                raw_uri = str(web.get("uri") or "").strip()
+                title = str(web.get("title") or "").strip()[:200]
+                domain_hint = str(web.get("domain") or title).strip()
+                resolved = _resolve_grounding_redirect_url(client, raw_uri, fallback_title_or_domain=domain_hint)
+                if not resolved or resolved in seen_u:
+                    continue
+                seen_u.add(resolved)
+                hits.append({"url": resolved, "title": title or resolved, "snippet": summary_snip})
+                if len(hits) >= limit:
+                    break
+            return hits, clean_m
+        except Exception as exc:
+            last_err = exc
+            logger.debug("Gemini Grounding model '%s' lỗi (thử fallback kế tiếp): %s", clean_m, type(exc).__name__)
+    if last_err is not None:
+        raise last_err
+    return [], ""
+
+
+def _search_via_searxng(client: httpx.Client, base_url: str, query: str, limit: int) -> list[dict[str, str]]:
+    base = base_url.strip().rstrip("/")
+    resp = client.get(f"{base}/search", params={"q": query, "format": "json", "language": "vi"}, timeout=15.0)
+    resp.raise_for_status()
+    hits: list[dict[str, str]] = []
+    for item in (resp.json().get("results") or [])[:limit]:
+        u = str(item.get("url") or "").strip()
+        if u and is_safe_public_url(u)[0]:
+            hits.append(
+                {
+                    "url": u,
+                    "title": str(item.get("title") or "").strip()[:200],
+                    "snippet": str(item.get("content") or "").strip()[:400],
+                }
+            )
+    return hits
+
+
+def _search_via_legacy_google_cse(
+    client: httpx.Client, api_key: str, cx: str, query: str, limit: int
+) -> list[dict[str, str]]:
+    resp = client.get(
+        "https://www.googleapis.com/customsearch/v1",
+        params={"key": api_key, "cx": cx, "q": query, "num": limit},
+        timeout=15.0,
+    )
+    resp.raise_for_status()
+    hits: list[dict[str, str]] = []
+    for item in (resp.json().get("items") or [])[:limit]:
+        u = str(item.get("link") or "").strip()
+        if u and is_safe_public_url(u)[0]:
+            hits.append(
+                {
+                    "url": u,
+                    "title": str(item.get("title") or "").strip()[:200],
+                    "snippet": str(item.get("snippet") or "").strip()[:400],
+                }
+            )
+    return hits
+
+
+def search_web_with_fallback(
+    query: str,
+    *,
+    max_results: int = 6,
+    provider: SearchProviderName = "auto",
+    http_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Tìm kiếm web mở qua chuỗi tự động fallback: `tavily -> gemini_grounding -> searxng` (+ legacy `google_cse`).
+
+    Khi 1 provider lỗi (`429`/timeout/hết quota) hoặc trả 0 kết quả hợp lệ, tự chuyển sang provider kế tiếp.
+    TUYỆT ĐỐI KHÔNG scrape SERP và KHÔNG ghi log API key.
+    """
+    settings = get_settings()
+    req_prov = str(provider or "auto").strip().lower()
+    if req_prov == "bing":
+        return {
+            "ok": False,
+            "error_code": "ProviderRetired",
+            "provider": "bing",
+            "fallback_used": False,
+            "configured_providers": get_configured_search_providers(settings),
+            "attempts": [{"provider": "bing", "status": "retired", "detail": "Bing Web Search API v7 retired 2025-08-11"}],
+            "hits": [],
+            "message": "Bing Web Search API v7 đã ngừng hoạt động từ 11/08/2025. Hãy dùng `auto` (tavily -> gemini_grounding -> searxng).",
+        }
+
+    configured = get_configured_search_providers(settings)
+    if req_prov == "auto":
+        chain = configured
+    elif req_prov in ("tavily", "gemini_grounding", "searxng", "google_cse"):
+        if not _is_provider_configured(req_prov, settings):
+            return {
+                "ok": False,
+                "error_code": "DiscoveryUnavailable",
+                "provider": req_prov,
+                "fallback_used": False,
+                "configured_providers": configured,
+                "attempts": [{"provider": req_prov, "status": "not_configured", "detail": "missing_env"}],
+                "hits": [],
+                "message": f"Chưa cấu hình biến môi trường cho provider '{req_prov}'.",
+            }
+        chain = [req_prov]
+    else:
+        chain = configured
+
+    if not chain:
+        return {
+            "ok": False,
+            "error_code": "DiscoveryUnavailable",
+            "provider": "none",
+            "fallback_used": False,
+            "configured_providers": [],
+            "attempts": [],
+            "hits": [],
+            "message": "Chưa cấu hình API tìm kiếm web mở (TAVILY_API_KEY, GEMINI_API_KEY với ENABLE_GEMINI_SEARCH_GROUNDING=true, hoặc SEARXNG_BASE_URL). Đang hạ cấp về nguồn đã duyệt / nhập tay seed_urls.",
+        }
+
+    lim = max(1, min(10, int(max_results)))
+    attempts: list[dict[str, str]] = []
+    owns_client = http_client is None
+    client = http_client or httpx.Client(timeout=20.0, headers={"User-Agent": DEFAULT_USER_AGENT})
+    try:
+        for idx, prov in enumerate(chain):
+            try:
+                model_used = ""
+                if prov == "tavily":
+                    hits = _search_via_tavily(client, settings.tavily_api_key.strip(), query, lim)
+                elif prov == "gemini_grounding":
+                    g_models = list(
+                        dict.fromkeys(
+                            m.strip()
+                            for m in (
+                                settings.gemini_grounding_model,
+                                getattr(settings, "gemini_model_flash", ""),
+                                "gemini-2.5-flash",
+                            )
+                            if str(m or "").strip()
+                        )
+                    )
+                    hits, model_used = _search_via_gemini_grounding(
+                        client, settings.gemini_api_key.strip(), g_models, query, lim
+                    )
+                elif prov == "searxng":
+                    hits = _search_via_searxng(client, settings.searxng_base_url, query, lim)
+                else:
+                    hits = _search_via_legacy_google_cse(
+                        client, settings.google_cse_api_key.strip(), settings.google_cse_cx.strip(), query, lim
+                    )
+
+                if hits:
+                    attempts.append({"provider": prov, "status": "ok", "detail": f"{len(hits)} hits" + (f" ({model_used})" if model_used else "")})
+                    return {
+                        "ok": True,
+                        "error_code": "",
+                        "provider": prov,
+                        "model": model_used,
+                        "fallback_used": idx > 0,
+                        "configured_providers": configured,
+                        "attempts": attempts,
+                        "hits": hits,
+                    }
+                attempts.append({"provider": prov, "status": "empty", "detail": "0 valid public URLs"})
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code if exc.response is not None else 0
+                logger.warning("Search provider '%s' trả HTTP %s — thử provider kế tiếp.", prov, code)
+                attempts.append({"provider": prov, "status": "error", "detail": f"HTTP {code}"})
+            except Exception as exc:
+                logger.warning("Search provider '%s' lỗi (%s) — thử provider kế tiếp.", prov, type(exc).__name__)
+                attempts.append({"provider": prov, "status": "error", "detail": type(exc).__name__})
+    finally:
+        if owns_client:
+            client.close()
+
+    return {
+        "ok": False,
+        "error_code": "DiscoveryUnavailable",
+        "provider": chain[-1],
+        "fallback_used": len(attempts) > 1,
+        "configured_providers": configured,
+        "attempts": attempts,
+        "hits": [],
+        "message": f"Toàn bộ chuỗi tìm kiếm ({' -> '.join(chain)}) đều không khả dụng hoặc không trả URL công khai hợp lệ. Hãy nhập tay seed_urls.",
+    }
+
+
 def discover_candidate_sources(
     *,
     topic_query: str,
     target_bucket: str,
     max_results: int = 8,
-    provider: Literal["auto", "google_cse", "bing", "searxng"] = "auto",
+    provider: SearchProviderName = "auto",
     db: DualDatabaseAdapter | None = None,
     http_client: httpx.Client | None = None,
     emit_trace: bool = True,
 ) -> dict[str, Any]:
-    """Tìm kiếm nguồn ứng viên qua API công khai hợp pháp và đưa vào `web_source_approval_queue`.
+    """Tìm kiếm nguồn ứng viên qua chuỗi 3 API hợp pháp (tự động fallback) và đưa vào `web_source_approval_queue`.
 
-    TUYỆT ĐỐI KHÔNG scrape SERP. Nếu thiếu key/quota/kết nối -> trả `DiscoveryUnavailable`
+    TUYỆT ĐỐI KHÔNG scrape SERP. Nếu tất cả provider lỗi/thiếu key -> trả `DiscoveryUnavailable`
     để hạ cấp an toàn sang chế độ nhập tay `seed_urls`.
     """
     if target_bucket not in VALID_RAG_BUCKETS:
@@ -547,87 +886,39 @@ def discover_candidate_sources(
     if len(query) < 3:
         raise ValueError("topic_query cần tối thiểu 3 ký tự.")
 
-    settings = get_settings()
-    chosen = provider
-    if chosen == "auto":
-        if settings.google_cse_api_key.strip() and settings.google_cse_cx.strip():
-            chosen = "google_cse"
-        elif settings.bing_search_api_key.strip():
-            chosen = "bing"
-        elif settings.searxng_base_url.strip():
-            chosen = "searxng"
-        else:
-            if emit_trace:
-                record_trace_event(
-                    "web_research",
-                    payload={"stage": "discovery", "status": "degraded", "error_code": "DiscoveryUnavailable", "topic": query[:120], "total_tokens": 0},
-                )
-            return {
-                "ok": False,
-                "error_code": "DiscoveryUnavailable",
-                "degraded_mode": "manual_seed_urls",
-                "message": "Chưa cấu hình API tìm kiếm hợp pháp (GOOGLE_CSE_API_KEY/CX, BING_SEARCH_API_KEY hoặc SEARXNG_BASE_URL). Vui lòng nhập tay seed_urls vào hàng chờ duyệt.",
-                "queued": [],
-            }
-
-    lim = max(1, min(10, int(max_results)))
-    raw_hits: list[dict[str, str]] = []
-    owns_client = http_client is None
-    client = http_client or httpx.Client(timeout=15.0, headers={"User-Agent": DEFAULT_USER_AGENT})
-    try:
-        if chosen == "google_cse":
-            resp = client.get(
-                "https://www.googleapis.com/customsearch/v1",
-                params={"key": settings.google_cse_api_key.strip(), "cx": settings.google_cse_cx.strip(), "q": query, "num": lim},
-            )
-            resp.raise_for_status()
-            for item in (resp.json().get("items") or [])[:lim]:
-                raw_hits.append(
-                    {"url": str(item.get("link") or ""), "title": str(item.get("title") or ""), "snippet": str(item.get("snippet") or "")}
-                )
-        elif chosen == "bing":
-            resp = client.get(
-                "https://api.bing.microsoft.com/v7.0/search",
-                params={"q": query, "count": lim, "mkt": "vi-VN"},
-                headers={"Ocp-Apim-Subscription-Key": settings.bing_search_api_key.strip()},
-            )
-            resp.raise_for_status()
-            for item in ((resp.json().get("webPages") or {}).get("value") or [])[:lim]:
-                raw_hits.append(
-                    {"url": str(item.get("url") or ""), "title": str(item.get("name") or ""), "snippet": str(item.get("snippet") or "")}
-                )
-        else:
-            base = settings.searxng_base_url.strip().rstrip("/")
-            resp = client.get(f"{base}/search", params={"q": query, "format": "json"})
-            resp.raise_for_status()
-            for item in (resp.json().get("results") or [])[:lim]:
-                raw_hits.append(
-                    {"url": str(item.get("url") or ""), "title": str(item.get("title") or ""), "snippet": str(item.get("content") or "")}
-                )
-    except Exception as exc:
-        logger.warning("DiscoveryStage (%s) lỗi (hạ cấp manual_seed_urls): %s", chosen, exc)
+    sres = search_web_with_fallback(query, max_results=max_results, provider=provider, http_client=http_client)
+    if not sres.get("ok"):
         if emit_trace:
             record_trace_event(
                 "web_research",
-                payload={"stage": "discovery", "provider": chosen, "status": "degraded", "error_code": "DiscoveryUnavailable", "total_tokens": 0},
+                payload={
+                    "stage": "discovery",
+                    "provider": sres.get("provider", "none"),
+                    "status": "degraded",
+                    "error_code": sres.get("error_code", "DiscoveryUnavailable"),
+                    "attempts": sres.get("attempts", []),
+                    "topic": query[:120],
+                    "total_tokens": 0,
+                },
             )
         return {
             "ok": False,
-            "error_code": "DiscoveryUnavailable",
-            "provider": chosen,
+            "error_code": sres.get("error_code", "DiscoveryUnavailable"),
+            "provider": sres.get("provider", "none"),
+            "fallback_used": bool(sres.get("fallback_used")),
+            "configured_providers": sres.get("configured_providers", []),
+            "attempts": sres.get("attempts", []),
             "degraded_mode": "manual_seed_urls",
-            "message": f"API tìm kiếm '{chosen}' tạm không khả dụng ({type(exc).__name__}). Hãy dùng chế độ nhập tay seed_urls.",
+            "message": sres.get("message", "Không thể tìm kiếm web mở."),
             "queued": [],
         }
-    finally:
-        if owns_client:
-            client.close()
 
+    chosen = str(sres["provider"])
     queue_store = WebSourceApprovalQueueStore(adapter=db)
     queued: list[dict[str, Any]] = []
     skipped_unsafe = 0
-    for hit in raw_hits:
-        u = hit.get("url", "").strip()
+    for hit in sres.get("hits") or []:
+        u = str(hit.get("url") or "").strip()
         if not u or not is_safe_public_url(u)[0]:
             skipped_unsafe += 1
             continue
@@ -647,6 +938,7 @@ def discover_candidate_sources(
             payload={
                 "stage": "discovery",
                 "provider": chosen,
+                "fallback_used": bool(sres.get("fallback_used")),
                 "status": "ok",
                 "target_bucket": target_bucket,
                 "queued_count": len(queued),
@@ -657,6 +949,9 @@ def discover_candidate_sources(
     return {
         "ok": True,
         "provider": chosen,
+        "fallback_used": bool(sres.get("fallback_used")),
+        "configured_providers": sres.get("configured_providers", []),
+        "attempts": sres.get("attempts", []),
         "topic_query": query,
         "target_bucket": target_bucket,
         "queued_count": len(queued),
