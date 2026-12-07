@@ -171,7 +171,17 @@ def infer_authority_tier(domain_or_url: str) -> AuthorityTier:
     host = normalize_hostname(urlparse(raw).hostname if "://" in raw else raw)
     if (
         host.endswith((".gov.vn", ".gov", ".chinhphu.vn", ".quochoi.vn"))
-        or host in ("vbpl.vn", "tcvn.gov.vn", "most.gov.vn", "moit.gov.vn", "monre.gov.vn", "moh.gov.vn")
+        or host
+        in (
+            "chinhphu.vn",
+            "quochoi.vn",
+            "vbpl.vn",
+            "tcvn.gov.vn",
+            "most.gov.vn",
+            "moit.gov.vn",
+            "monre.gov.vn",
+            "moh.gov.vn",
+        )
     ):
         return "gov_official"
     if host in ("iso.org", "www.iso.org", "iec.ch", "www.iec.ch", "astm.org", "iatfglobaloversight.org") or host.endswith(

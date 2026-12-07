@@ -5515,6 +5515,11 @@ def test_r2_deep_research_six_stages_fail_closed(tmp_path: Path) -> None:
         rationale="Cổng pháp luật chính thức",
     )
     assert sub["authority_tier"] == "gov_official" and sub["status"] == "pending_approval"
+    from src.knowledge.deep_research_engine import infer_authority_tier
+
+    assert infer_authority_tier("https://chinhphu.vn/he-thong-van-ban") == "gov_official"
+    assert infer_authority_tier("https://quochoi.vn/") == "gov_official"
+    assert infer_authority_tier("https://thuvienphapluat.vn/") == "community"
     appr = qstore.approve_candidate(
         sub["candidate_id"],
         approved_by="qa_admin",
