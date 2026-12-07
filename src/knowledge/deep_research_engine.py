@@ -23,7 +23,9 @@ from html.parser import HTMLParser
 import json
 import logging
 import re
+import ssl
 from typing import Any, Callable, Literal
+import unicodedata
 from urllib.parse import urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 from uuid import uuid4
@@ -94,8 +96,30 @@ _LEGACY_CLIP_ZERO_RE = re.compile(
     r"^rect\(\s*(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*\s*\)$"
 )
 _VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
-_NOISE_TAGS = frozenset({"script", "style", "noscript", "svg", "template"})
+_NOISE_TAGS = frozenset({"script", "style", "noscript", "svg", "template", "nav", "header", "footer", "aside", "menu"})
+_ASPNET_ROOT_FORM_IDS = frozenset({"form1", "aspnetform"})
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_LEGAL_CODE_RE = re.compile(r"\b(\d{1,4}/\d{4})(?:/[a-z0-9-]+)?\b", re.IGNORECASE)
+_STD_CODE_RE = re.compile(r"\b((?:iso|tcvn|qcvn|iec|iatf|astm)\s*\d+)(?:[-:]\d+)*\b", re.IGNORECASE)
+_DOMAIN_ACRONYMS = frozenset({
+    "5s", "oee", "tpm", "vsm", "fmea", "ncr", "ims", "hls", "aql", "cpk", "dpmo", "nfc",
+    "pt1", "pt2", "pt3", "pt4", "pt5", "pt6", "pt7", "pt8", "lean", "kaizen", "haccp",
+    "5-why", "ishikawa", "timwood", "aiag-vda", "pareto", "audit", "tccs", "unicode",
+})
+_RELEVANCE_STOPWORDS = frozenset({
+    "theo", "trong", "ngoai", "duoc", "nhung", "cung", "hoac", "nham", "viec", "tren", "duoi",
+    "quy", "yeu", "cau", "huong", "dan", "cua", "cho", "voi", "cac", "tai", "viet", "nam",
+    "doanh", "nghiep", "luat", "nghi", "thong", "cach", "phuong", "phap", "trinh", "nguyen",
+    "tac", "tieu", "chi", "danh", "gia", "quan", "thuc", "hien", "xay", "dung", "phan", "biet",
+    "cap", "nhat", "lien", "email", "sdt", "mst", "dieu", "khoan", "noi", "thay", "doi", "ban",
+    "hanh", "ngay", "thang", "mot", "hai", "khong", "phai", "va", "den", "khi", "nhu", "sau",
+    "truoc", "can", "co", "de", "so", "he", "ly", "an", "gi", "la",
+})
+_GENERIC_VN_BIGRAMS = frozenset({
+    "quy dinh", "nghi dinh", "thong tu", "doanh nghiep", "viet nam", "he thong", "quan ly",
+    "huong dan", "tieu chuan", "yeu cau", "phuong phap", "danh gia", "noi dung", "ban hanh",
+    "ap dung", "thuc hien", "dieu khoan", "xay dung", "co quan", "phap luat", "van ban",
+})
 
 
 # ==============================================================================
@@ -117,6 +141,10 @@ class SSRFBlockedError(DeepResearchError):
 
 class RobotsDisallowedError(DeepResearchError):
     error_code = "RobotsDisallowed"
+
+
+class TLSVerificationError(DeepResearchError):
+    error_code = "TLSVerificationError"
 
 
 class AccessRestrictedError(DeepResearchError):
@@ -161,8 +189,43 @@ class ResearchSynthesisBundle(BaseModel):
     evergreen_markdown: str
     sk18_full_scan_passed: bool
     sk18_violations: list[str] = Field(default_factory=list)
+    synthesis_mode: str = "extractive_deterministic"
     rag_eval_delta: dict[str, float] | None = None
     staged_candidate_id: str = ""
+
+
+def _build_strict_ssl_context() -> ssl.SSLContext | bool:
+    """Khởi tạo SSLContext nghiêm ngặt ưu tiên kho CA hệ điều hành (`truststore`).
+
+    Khắc phục `CERTIFICATE_VERIFY_FAILED` cho các cổng `.gov.vn` (VD `tcvn.gov.vn`) trên Windows
+    mà TUYỆT ĐỐI không tắt kiểm chứng chứng chỉ TLS. Fallback về xác thực TLS mặc định (`certifi`) khi thiếu gói.
+    """
+    try:
+        import truststore
+
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except ImportError:
+        return True
+    except Exception as exc:
+        logger.debug("Không khởi tạo được truststore SSLContext, fallback certifi mặc định: %s", exc)
+        return True
+
+
+def _is_tls_verification_error(exc: BaseException) -> bool:
+    """Nhận diện lỗi xác thực chứng chỉ SSL/TLS qua chuỗi nguyên nhân exception."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    for _ in range(8):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLError) or type(cur).__name__ in ("SSLError", "SSLCertVerificationError"):
+            return True
+        msg = str(cur).lower()
+        if "certificate_verify_failed" in msg or "[ssl:" in msg or "certificate verify failed" in msg:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def infer_authority_tier(domain_or_url: str) -> AuthorityTier:
@@ -800,7 +863,11 @@ def search_web_with_fallback(
     lim = max(1, min(10, int(max_results)))
     attempts: list[dict[str, str]] = []
     owns_client = http_client is None
-    client = http_client or httpx.Client(timeout=20.0, headers={"User-Agent": DEFAULT_USER_AGENT})
+    client = http_client or httpx.Client(
+        timeout=20.0,
+        headers={"User-Agent": DEFAULT_USER_AGENT},
+        verify=_build_strict_ssl_context(),
+    )
     try:
         for idx, prov in enumerate(chain):
             try:
@@ -1035,6 +1102,11 @@ def check_robots_txt_fail_closed(
             delays.append(float(rr.seconds) / float(rr.requests))
         return True, max(delays) if delays else 0.0
     except Exception as exc:
+        if _is_tls_verification_error(exc):
+            logger.warning("robots.txt lỗi xác thực TLS cho %s: %s", origin, exc)
+            raise TLSVerificationError(
+                f"Lỗi xác thực chứng chỉ TLS khi kiểm tra robots.txt ({origin}): {exc}"
+            ) from exc
         logger.debug("robots.txt fail-closed deny cho %s: %s", origin, exc)
         return False, 0.0
 
@@ -1055,7 +1127,11 @@ def fetch_authorized_url_fail_closed(
 ) -> dict[str, Any]:
     """Tải 1 URL tuân thủ: `follow_redirects=False` + DNS-SSRF từng hop + `robots.txt` + dừng `401/403/407/451`."""
     owns_client = http_client is None
-    client = http_client or httpx.Client(timeout=20.0, headers={"User-Agent": DEFAULT_USER_AGENT})
+    client = http_client or httpx.Client(
+        timeout=20.0,
+        headers={"User-Agent": DEFAULT_USER_AGENT},
+        verify=_build_strict_ssl_context(),
+    )
     registry = WebCrawlRegistryStore(adapter=db) if db is not None else None
     req_headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept-Language": "vi-VN,vi;q=0.9,en;q=0.6"}
     if etag.strip():
@@ -1102,82 +1178,91 @@ def fetch_authorized_url_fail_closed(
                 if not allowed_rb:
                     raise RobotsDisallowedError(f"robots.txt từ chối hoặc không tải được (fail-closed): {current_url}")
 
-            with client.stream("GET", current_url, headers=req_headers, follow_redirects=False) as resp:
-                code = int(resp.status_code)
-                if code in REDIRECT_STATUSES:
-                    loc = resp.headers.get("location")
-                    if not loc:
-                        raise SSRFBlockedError(f"HTTP {code} thiếu header Location: {current_url}")
-                    if hop >= max_hops:
-                        raise SSRFBlockedError(f"Vượt quá {max_hops} bước redirect: {current_url}")
-                    current_url = urljoin(current_url, loc)
-                    continue
+            try:
+                with client.stream("GET", current_url, headers=req_headers, follow_redirects=False) as resp:
+                    code = int(resp.status_code)
+                    if code in REDIRECT_STATUSES:
+                        loc = resp.headers.get("location")
+                        if not loc:
+                            raise SSRFBlockedError(f"HTTP {code} thiếu header Location: {current_url}")
+                        if hop >= max_hops:
+                            raise SSRFBlockedError(f"Vượt quá {max_hops} bước redirect: {current_url}")
+                        current_url = urljoin(current_url, loc)
+                        continue
 
-                if code in STOP_AUTH_STATUSES:
-                    if registry is not None:
-                        canon = canonicalize_url(current_url)
-                        registry.upsert_record(
-                            url_hash=compute_url_hash(canon),
-                            source_id=str(matched_src["id"]),
-                            canonical_url=canon,
-                            hostname=normalize_hostname(urlparse(canon).hostname or ""),
-                            title="",
-                            content_hash="",
-                            etag="",
-                            last_modified="",
-                            target_bucket=str(matched_src.get("target_bucket") or ""),
-                            candidate_id="",
-                            status="restricted_stopped",
-                            crawler_mode=str(matched_src.get("mode") or "http_cheerio"),
-                            note=f"Dừng ngay theo chính sách tuân thủ: HTTP {code}",
-                            last_http_status=code,
-                        )
-                    raise AccessRestrictedError(f"Nguồn từ chối truy cập HTTP {code} (dừng fail-closed): {current_url}", http_status=code)
+                    if code in STOP_AUTH_STATUSES:
+                        if registry is not None:
+                            canon = canonicalize_url(current_url)
+                            registry.upsert_record(
+                                url_hash=compute_url_hash(canon),
+                                source_id=str(matched_src["id"]),
+                                canonical_url=canon,
+                                hostname=normalize_hostname(urlparse(canon).hostname or ""),
+                                title="",
+                                content_hash="",
+                                etag="",
+                                last_modified="",
+                                target_bucket=str(matched_src.get("target_bucket") or ""),
+                                candidate_id="",
+                                status="restricted_stopped",
+                                crawler_mode=str(matched_src.get("mode") or "http_cheerio"),
+                                note=f"Dừng ngay theo chính sách tuân thủ: HTTP {code}",
+                                last_http_status=code,
+                            )
+                        raise AccessRestrictedError(f"Nguồn từ chối truy cập HTTP {code} (dừng fail-closed): {current_url}", http_status=code)
 
-                if code == 304:
+                    if code == 304:
+                        return {
+                            "ok": True,
+                            "not_modified": True,
+                            "status_code": 304,
+                            "final_url": current_url,
+                            "source_id": str(matched_src["id"]),
+                            "etag": resp.headers.get("etag") or etag,
+                            "last_modified": resp.headers.get("last-modified") or last_modified,
+                            "body": b"",
+                            "content_type": "",
+                        }
+
+                    if code in (429, 503):
+                        ra = parse_retry_after_seconds(resp.headers.get("retry-after"))
+                        raise RateLimitedError(f"HTTP {code} (Retry-After={ra}s): {current_url}", http_status=code)
+
+                    cl = resp.headers.get("content-length")
+                    if cl and cl.isdigit() and int(cl) > max_bytes:
+                        raise GzipBombError(f"Content-Length {cl} > trần {max_bytes} bytes.")
+
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes(32_768):
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            raise GzipBombError(f"Stream vượt trần {max_bytes} bytes: {current_url}")
+
+                    body = safe_gunzip_bytes(bytes(buf), max_bytes=max(max_bytes, MAX_DECOMPRESSED_BYTES))
+                    ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                    if "xml" in ctype or body.lstrip()[:5] == b"<?xml":
+                        assert_safe_xml_bytes(body)
+
                     return {
-                        "ok": True,
-                        "not_modified": True,
-                        "status_code": 304,
+                        "ok": code == 200,
+                        "not_modified": False,
+                        "status_code": code,
                         "final_url": current_url,
                         "source_id": str(matched_src["id"]),
-                        "etag": resp.headers.get("etag") or etag,
-                        "last_modified": resp.headers.get("last-modified") or last_modified,
-                        "body": b"",
-                        "content_type": "",
+                        "target_bucket": str(matched_src.get("target_bucket") or ""),
+                        "etag": (resp.headers.get("etag") or "")[:160],
+                        "last_modified": (resp.headers.get("last-modified") or "")[:120],
+                        "content_type": ctype,
+                        "body": body,
                     }
-
-                if code in (429, 503):
-                    ra = parse_retry_after_seconds(resp.headers.get("retry-after"))
-                    raise RateLimitedError(f"HTTP {code} (Retry-After={ra}s): {current_url}", http_status=code)
-
-                cl = resp.headers.get("content-length")
-                if cl and cl.isdigit() and int(cl) > max_bytes:
-                    raise GzipBombError(f"Content-Length {cl} > trần {max_bytes} bytes.")
-
-                buf = bytearray()
-                for chunk in resp.iter_bytes(32_768):
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        raise GzipBombError(f"Stream vượt trần {max_bytes} bytes: {current_url}")
-
-                body = safe_gunzip_bytes(bytes(buf), max_bytes=max(max_bytes, MAX_DECOMPRESSED_BYTES))
-                ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-                if "xml" in ctype or body.lstrip()[:5] == b"<?xml":
-                    assert_safe_xml_bytes(body)
-
-                return {
-                    "ok": code == 200,
-                    "not_modified": False,
-                    "status_code": code,
-                    "final_url": current_url,
-                    "source_id": str(matched_src["id"]),
-                    "target_bucket": str(matched_src.get("target_bucket") or ""),
-                    "etag": (resp.headers.get("etag") or "")[:160],
-                    "last_modified": (resp.headers.get("last-modified") or "")[:120],
-                    "content_type": ctype,
-                    "body": body,
-                }
+            except DeepResearchError:
+                raise
+            except Exception as exc:
+                if _is_tls_verification_error(exc):
+                    raise TLSVerificationError(
+                        f"Lỗi xác thực chứng chỉ TLS khi tải {current_url}: {exc}"
+                    ) from exc
+                raise
         raise SSRFBlockedError(f"Vượt quá {max_hops} bước redirect: {url}")
     finally:
         if owns_client:
@@ -1187,7 +1272,7 @@ def fetch_authorized_url_fail_closed(
 # ==============================================================================
 # GIAI ĐOẠN 4: LÀM SẠCH HTML (`clip-path` + CSS) & QUÉT `SK-18` TOÀN VĂN
 # ==============================================================================
-def is_hidden_inline_style_py(style_raw: str) -> bool:
+def _is_hidden_inline_style_py(style_raw: str, *, allow_display_none: bool = False) -> bool:
     """Kiểm tra inline CSS từng declaration (xử lý `/*comment*/` -> space, `!important`, `clip-path`)."""
     s = _CSS_NL_RE.sub("\n", style_raw or "")
     s = _STYLE_TOK_RE.sub(lambda m: m.group(1) if m.group(1) else (" " if m.group(2) else '""'), s)
@@ -1198,6 +1283,8 @@ def is_hidden_inline_style_py(style_raw: str) -> bool:
         p = prop.strip(" \t\n").lower()
         v = _IMPORTANT_RE.sub("", val.strip(" \t\n").lower()).rstrip(" \t\n")
         if (p, v) in _HIDING_DECLS:
+            if allow_display_none and p == "display" and v == "none":
+                continue
             return True
         if p in _ZERO_PROPS and _ZERO_VAL_RE.fullmatch(v):
             return True
@@ -1209,37 +1296,89 @@ def is_hidden_inline_style_py(style_raw: str) -> bool:
     return False
 
 
+def is_hidden_inline_style_py(style_raw: str) -> bool:
+    """Kiểm tra inline CSS từng declaration (xử lý `/*comment*/` -> space, `!important`, `clip-path`)."""
+    return _is_hidden_inline_style_py(style_raw, allow_display_none=False)
+
+
+_ASPNET_VIEWSTATE_RE = re.compile(r"\b__VIEWSTATE\b")
+
+
+def _has_aspnet_viewstate_marker(html: str) -> bool:
+    """Kiểm tra tài liệu HTML có chứa marker ASP.NET WebForms `__VIEWSTATE` hay không."""
+    return bool(_ASPNET_VIEWSTATE_RE.search(html or ""))
+
+
+def _is_aspnet_root_form_wrapper(tag: str, amap: dict[str, str]) -> bool:
+    """Nhận diện thẻ `<form>` bao trùm toàn trang ASP.NET WebForms CHỈ theo `id` (`form1`/`aspnetForm`)."""
+    if tag != "form":
+        return False
+    return amap.get("id", "").strip().lower() in _ASPNET_ROOT_FORM_IDS
+
+
+def _pop_open_tag(stack: list[str], tag: str, max_unwind: int = 8) -> None:
+    for idx in range(len(stack) - 1, max(-1, len(stack) - 1 - max_unwind), -1):
+        if stack[idx] == tag:
+            del stack[idx:]
+            return
+
+
 class _SafeAiHtmlParser(HTMLParser):
-    def __init__(self) -> None:
+    def __init__(self, *, has_aspnet_viewstate: bool = False) -> None:
         super().__init__(convert_charrefs=True)
         self._skip_depth = 0
+        self._skip_tag = ""
+        self._open_tags: list[str] = []
+        self._has_aspnet_viewstate = bool(has_aspnet_viewstate)
+        self._used_root_form_exception = False
         self.parts: list[str] = []
         self.removed_hidden = 0
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         if self._skip_depth > 0:
-            if t not in _VOID_TAGS:
+            if t == self._skip_tag and t not in _VOID_TAGS:
                 self._skip_depth += 1
             return
+        if t == "body" and "head" in self._open_tags:
+            _pop_open_tag(self._open_tags, "head")
         amap = {k.lower(): (v or "") for k, v in attrs}
+        is_direct_body_child = bool(self._open_tags) and self._open_tags[-1] == "body"
+        is_root_form_candidate = (
+            self._has_aspnet_viewstate
+            and not self._used_root_form_exception
+            and is_direct_body_child
+            and _is_aspnet_root_form_wrapper(t, amap)
+        )
         hidden = (
             t in _NOISE_TAGS
             or amap.get("aria-hidden", "").strip().lower() == "true"
             or ("hidden" in amap and amap["hidden"].strip().lower() != "false")
-            or is_hidden_inline_style_py(amap.get("style", ""))
+            or _is_hidden_inline_style_py(amap.get("style", ""), allow_display_none=is_root_form_candidate)
         )
         if hidden:
             self.removed_hidden += 1
             if t not in _VOID_TAGS:
+                self._skip_tag = t
                 self._skip_depth = 1
             return
+        if is_root_form_candidate:
+            self._used_root_form_exception = True
+        if t not in _VOID_TAGS:
+            self._open_tags.append(t)
         if t in ("p", "div", "section", "article", "h1", "h2", "h3", "h4", "li", "tr", "br"):
             self.parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if self._skip_depth > 0 and tag.lower() not in _VOID_TAGS:
-            self._skip_depth -= 1
+        t = tag.lower()
+        if self._skip_depth > 0:
+            if t == self._skip_tag and t not in _VOID_TAGS:
+                self._skip_depth -= 1
+                if self._skip_depth == 0:
+                    self._skip_tag = ""
+            return
+        if t not in _VOID_TAGS and self._open_tags:
+            _pop_open_tag(self._open_tags, t)
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth == 0 and data:
@@ -1248,13 +1387,14 @@ class _SafeAiHtmlParser(HTMLParser):
 
 def sanitize_html_for_ai_py(html: str) -> dict[str, Any]:
     """Trích văn bản sạch NFC chống Indirect Prompt Injection."""
-    tm = _TITLE_RE.search(html or "")
+    raw = html or ""
+    tm = _TITLE_RE.search(raw)
     raw_title = tm.group(1) if tm else ""
     clean_title, t_inv = strip_invisible_ai_chars(raw_title)
     clean_title = normalize_tcvn6909(" ".join(clean_title.split()))[:240]
 
-    p = _SafeAiHtmlParser()
-    p.feed(html or "")
+    p = _SafeAiHtmlParser(has_aspnet_viewstate=_has_aspnet_viewstate_marker(raw))
+    p.feed(raw)
     p.close()
     clean_txt, inv = strip_invisible_ai_chars("".join(p.parts))
     clean_txt = normalize_tcvn6909(clean_txt)
@@ -1359,6 +1499,122 @@ def _extract_keywords(topic_query: str, text: str, max_kw: int = 10) -> list[str
     return out
 
 
+def _fold_vietnamese_ascii(text: str) -> str:
+    """Chuyển tiếng Việt NFC sang chữ thường không dấu (đ -> d) để đối chiếu từ khóa tất định."""
+    norm = normalize_tcvn6909(str(text or "")).replace("đ", "d").replace("Đ", "D")
+    decomposed = unicodedata.normalize("NFD", norm)
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return " ".join(stripped.lower().split())
+
+
+def evaluate_source_topic_relevance(
+    topic_query: str,
+    *,
+    title: str = "",
+    content_markdown: str = "",
+    legal_doc_no: str = "",
+) -> dict[str, Any]:
+    """Cổng tất định kiểm tra mức liên quan giữa nguồn web đã tải và `topic_query` (chặn rác trang chủ)."""
+    q_fold = _fold_vietnamese_ascii(topic_query)
+    hay_fold = _fold_vietnamese_ascii(f"{title}\n{legal_doc_no}\n{content_markdown[:MAX_SOURCE_CHARS_ROUND1]}")
+
+    legal_codes = sorted({m.group(1).lower() for m in _LEGAL_CODE_RE.finditer(q_fold)})
+    std_codes = sorted({" ".join(m.group(1).lower().split()) for m in _STD_CODE_RE.finditer(q_fold)})
+    explicit_codes = legal_codes + std_codes
+
+    matched_codes: list[str] = []
+    for code in legal_codes:
+        if re.search(rf"(?<!\d){re.escape(code)}(?!\d)", hay_fold):
+            matched_codes.append(code)
+    for sc in std_codes:
+        prefix, num = sc.split(None, 1) if " " in sc else ("", sc)
+        if re.search(rf"\b{re.escape(prefix)}\s*{re.escape(num)}\b", hay_fold):
+            matched_codes.append(sc)
+
+    raw_tokens = re.findall(r"[a-z0-9]+(?:-[a-z0-9]+)?", q_fold)
+    acronyms = sorted({tok for tok in raw_tokens if tok in _DOMAIN_ACRONYMS})
+    matched_acronyms = [a for a in acronyms if re.search(rf"(?<![a-z0-9]){re.escape(a)}(?![a-z0-9])", hay_fold)]
+
+    content_tokens: list[str] = []
+    seen_tok: set[str] = set()
+    for tok in raw_tokens:
+        if len(tok) < 2 or tok.isdigit() or tok in _RELEVANCE_STOPWORDS or tok in _DOMAIN_ACRONYMS:
+            continue
+        if tok not in seen_tok:
+            seen_tok.add(tok)
+            content_tokens.append(tok)
+
+    matched_tokens = [
+        t for t in content_tokens if re.search(rf"(?<![a-z0-9]){re.escape(t)}(?![a-z0-9])", hay_fold)
+    ]
+
+    # Bigram tiếng Việt (ghép 2 âm tiết/từ chuyên môn liền kề, loại cụm hành chính chung chung)
+    bigrams: list[str] = []
+    seen_bg: set[str] = set()
+    for i in range(len(raw_tokens) - 1):
+        a, b = raw_tokens[i], raw_tokens[i + 1]
+        if a in _RELEVANCE_STOPWORDS or b in _RELEVANCE_STOPWORDS:
+            continue
+        if a.isdigit() or b.isdigit() or len(a) < 2 or len(b) < 2:
+            continue
+        bg = f"{a} {b}"
+        if bg in _GENERIC_VN_BIGRAMS or bg in seen_bg:
+            continue
+        seen_bg.add(bg)
+        bigrams.append(bg)
+    matched_bigrams = [bg for bg in bigrams if re.search(rf"(?<![a-z0-9]){re.escape(bg)}(?![a-z0-9])", hay_fold)]
+
+    title_fold = _fold_vietnamese_ascii(f"{title} {legal_doc_no}")
+    coverage = (len(matched_tokens) / len(content_tokens)) if content_tokens else 0.0
+    # Đếm số đoạn văn (hoặc tiêu đề) thật sự nhắc tới cụm từ/mã chính -> chặn trang chủ tin tổng hợp chỉ có 1 headline lạc lõng
+    body_paras = [_fold_vietnamese_ascii(p) for p in re.split(r"\n{2,}", content_markdown[:MAX_SOURCE_CHARS_ROUND1]) if len(p.strip()) >= 25]
+    key_terms = matched_codes + matched_acronyms + matched_bigrams
+    title_has_key = any(re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", title_fold) for k in key_terms) if key_terms else False
+    para_term_counts = (
+        [sum(1 for k in key_terms if re.search(rf"(?<![a-z0-9]){re.escape(k)}(?![a-z0-9])", p)) for p in body_paras]
+        if key_terms
+        else []
+    )
+    matching_paras = sum(1 for c in para_term_counts if c > 0)
+    max_para_terms = max(para_term_counts, default=0)
+    long_doc_scattered = len(content_markdown) > 3_000 and (not title_has_key) and (
+        matching_paras < 2 or (not matched_codes and max_para_terms < 2)
+    )
+
+    if explicit_codes:
+        passed = bool(matched_codes) and not long_doc_scattered
+        reason = "matched_explicit_code" if passed else ("scattered_single_mention_in_long_page" if matched_codes else "missing_explicit_code")
+    elif acronyms:
+        has_acr_ctx = len(matched_acronyms) >= 1 and (len(matched_bigrams) >= 1 or len(matched_tokens) >= 2)
+        passed = has_acr_ctx and not long_doc_scattered
+        reason = "matched_acronym_and_context" if passed else ("scattered_single_mention_in_long_page" if has_acr_ctx else "missing_domain_acronym_or_context")
+    elif len(bigrams) >= 2:
+        has_bg = len(matched_bigrams) >= 2 and coverage >= 0.35
+        passed = has_bg and not long_doc_scattered
+        reason = "matched_topic_phrases" if passed else ("scattered_single_mention_in_long_page" if has_bg else "low_topic_phrase_overlap")
+    elif len(content_tokens) >= 2:
+        min_tok = min(3, len(content_tokens))
+        passed = len(matched_bigrams) >= 1 or (len(matched_tokens) >= min_tok and coverage >= 0.50)
+        reason = "matched_topic_keywords" if passed else "low_topic_keyword_overlap"
+    else:
+        passed = bool(matched_tokens) or not raw_tokens
+        reason = "short_query_match" if passed else "short_query_mismatch"
+
+    return {
+        "passed": passed,
+        "reason": reason,
+        "explicit_codes": explicit_codes,
+        "matched_codes": matched_codes,
+        "matched_acronyms": matched_acronyms,
+        "matched_bigrams_count": len(matched_bigrams),
+        "title_has_key": title_has_key,
+        "matching_paras_count": matching_paras,
+        "matched_tokens_count": len(matched_tokens),
+        "total_content_tokens": len(content_tokens),
+        "keyword_coverage": round(coverage, 3),
+    }
+
+
 def synthesize_evergreen_markdown_bundle(
     *,
     topic_query: str,
@@ -1366,14 +1622,17 @@ def synthesize_evergreen_markdown_bundle(
     sources: list[SynthesisSourceInput],
     doc_code: str = "",
     stage_to_buffer: bool = False,
+    require_topic_relevance: bool = True,
     db: DualDatabaseAdapter | None = None,
     emit_trace: bool = True,
 ) -> dict[str, Any]:
-    """Chạy 3 vòng tổng hợp (Phân rã -> Xác minh chéo ưu tiên `.gov.vn` -> Evergreen Markdown).
+    """Chạy 3 vòng tổng hợp trích xuất tất định (Phân rã -> Xác minh chéo ưu tiên `.gov.vn` -> Evergreen Markdown).
 
-    Fail-closed: nếu không có nguồn sạch, phát hiện `SK18InjectionHit`, hoặc toàn bộ nguồn `superseded`
-    mà không có bản thay thế `in_force`/`amended` -> hủy bundle (`SynthesisConflictOrFailure`).
+    Fail-closed: nếu không có nguồn sạch, phát hiện `SK18InjectionHit`, toàn bộ nguồn `superseded`
+    mà không có bản thay thế `in_force`/`amended`, hoặc toàn bộ nguồn lệch chủ đề (`TopicRelevanceMismatch`)
+    -> hủy bundle, không đẩy rác vào Staging.
     """
+    synthesis_mode = "extractive_deterministic"
     if target_bucket not in VALID_RAG_BUCKETS:
         raise ValueError(f"target_bucket không hợp lệ: '{target_bucket}'")
     if not sources:
@@ -1440,6 +1699,38 @@ def synthesize_evergreen_markdown_bundle(
     if len(active_sources) < len(clean_sources):
         conflicts_resolved += len(clean_sources) - len(active_sources)
 
+    # Cổng kiểm tra độ liên quan chủ đề tất định (chống đóng gói rác trang chủ/tin không liên quan)
+    topic_nfc = normalize_tcvn6909(topic_query).strip()
+    relevance_checks: list[dict[str, Any]] = []
+    dropped_irrelevant_urls: list[str] = []
+    if require_topic_relevance:
+        relevant_sources: list[dict[str, Any]] = []
+        for cs in active_sources:
+            rel = evaluate_source_topic_relevance(
+                topic_nfc,
+                title=cs["title"],
+                content_markdown=cs["markdown"],
+                legal_doc_no=cs["legal_doc_no"],
+            )
+            relevance_checks.append({"url": cs["url"], **rel})
+            if rel["passed"]:
+                relevant_sources.append(cs)
+            else:
+                dropped_irrelevant_urls.append(cs["url"])
+        if not relevant_sources:
+            return {
+                "ok": False,
+                "error_code": "TopicRelevanceMismatch",
+                "synthesis_mode": synthesis_mode,
+                "reason": (
+                    f"Nguồn đã tải không đủ độ liên quan với chủ đề '{topic_nfc[:120]}' "
+                    f"(đã loại {len(dropped_irrelevant_urls)} nguồn lệch chủ đề — fail-closed, không đưa rác vào Staging)."
+                ),
+                "dropped_irrelevant_urls": dropped_irrelevant_urls,
+                "relevance_checks": relevance_checks,
+            }
+        active_sources = relevant_sources
+
     top_source = max(active_sources, key=lambda x: x["authority_rank"])
     winner_tier = str(top_source["authority_tier"])
     if len({cs["effective_status"] for cs in active_sources}) > 1:
@@ -1447,7 +1738,6 @@ def synthesize_evergreen_markdown_bundle(
     winning_status = str(top_source["effective_status"])
 
     # Vòng 3: Xuất Evergreen Markdown theo chuẩn EXTERNAL_AI_KB_INGESTION_PROMPT.md
-    topic_nfc = normalize_tcvn6909(topic_query).strip()
     today_tag = datetime.now().strftime("%Y%m%d")
     slug = re.sub(r"[^a-zA-Z0-9]+", "_", topic_nfc).strip("_").lower()[:36] or "topic"
     bundle_id = f"rsb_{today_tag}_{slug}"
@@ -1490,6 +1780,8 @@ def synthesize_evergreen_markdown_bundle(
         "| :--- | :---: | :---: | :---: | :--- |",
     ]
     for cs in clean_sources:
+        if cs["url"] in dropped_irrelevant_urls:
+            continue
         src_table.append(
             f"| {cs['url']} | `{cs['authority_tier']}` | `{cs['effective_status']}` | `{cs['content_sha256'][:12]}` | `{cs['fetched_at']}` |"
         )
@@ -1507,6 +1799,7 @@ def synthesize_evergreen_markdown_bundle(
         "keywords": keywords,
         "summary": normalize_tcvn6909((ordered_claims[0] if ordered_claims else topic_nfc)[:280]),
         "provenance_urls": [cs["url"] for cs in active_sources],
+        "synthesis_mode": synthesis_mode,
         "verified_at": verified_at,
         "refresh_interval_days": refresh_days,
         "content_sha256": body_sha,
@@ -1545,22 +1838,33 @@ def synthesize_evergreen_markdown_bundle(
             confidence_score=0.86 if winner_tier in ("gov_official", "standards_body") else 0.78,
             source_excerpt=frontmatter["summary"][:300],
             dedup_hash=body_sha,
-            payload={"bundle_id": bundle_id, "doc_code": final_doc_code, "provenance_urls": frontmatter["provenance_urls"]},
+            payload={
+                "bundle_id": bundle_id,
+                "doc_code": final_doc_code,
+                "provenance_urls": frontmatter["provenance_urls"],
+                "synthesis_mode": synthesis_mode,
+            },
             ttl_days=14,
         )
         staged_cid = str((created or {}).get("candidate_id") or "")
 
+    kept_source_records = [
+        {k: v for k, v in cs.items() if k not in ("markdown", "authority_rank")}
+        for cs in clean_sources
+        if cs["url"] not in dropped_irrelevant_urls
+    ]
     bundle = ResearchSynthesisBundle(
         bundle_id=bundle_id,
         topic_query=topic_nfc,
         target_bucket=target_bucket,
-        source_records=[{k: v for k, v in cs.items() if k not in ("markdown", "authority_rank")} for cs in clean_sources],
+        source_records=kept_source_records,
         round1_claims_count=len(all_claims),
         round2_conflicts_resolved=conflicts_resolved,
         round2_authority_winner=winner_tier,
         evergreen_markdown_frontmatter=frontmatter,
         evergreen_markdown=evergreen_md,
         sk18_full_scan_passed=True,
+        synthesis_mode=synthesis_mode,
         staged_candidate_id=staged_cid,
     )
     if emit_trace:
@@ -1570,14 +1874,21 @@ def synthesize_evergreen_markdown_bundle(
                 "stage": "synthesis",
                 "bundle_id": bundle_id,
                 "target_bucket": target_bucket,
-                "sources_count": len(clean_sources),
+                "synthesis_mode": synthesis_mode,
+                "sources_count": len(kept_source_records),
+                "dropped_irrelevant_count": len(dropped_irrelevant_urls),
                 "claims_count": len(all_claims),
                 "conflicts_resolved": conflicts_resolved,
                 "staged_candidate_id": staged_cid,
                 "total_tokens": 0,
             },
         )
-    return {"ok": True, "bundle": bundle.model_dump()}
+    return {
+        "ok": True,
+        "synthesis_mode": synthesis_mode,
+        "dropped_irrelevant_urls": dropped_irrelevant_urls,
+        "bundle": bundle.model_dump(),
+    }
 
 
 def check_rag_eval_regression_gate(

@@ -45,13 +45,14 @@ ALLOWED_IMPORTS: frozenset[str] = frozenset(
         "itertools",
         "decimal",
         "fractions",
-        "io",
     }
 )
 
 FORBIDDEN_CALL_NAMES: frozenset[str] = frozenset(
     {
         "open",
+        "FileIO",
+        "open_code",
         "eval",
         "exec",
         "compile",
@@ -72,6 +73,87 @@ FORBIDDEN_CALL_NAMES: frozenset[str] = frozenset(
     }
 )
 
+# Tiền tố thuộc tính nội bộ / frame / coroutine / generator / traceback / code object bị cấm tuyệt đối
+FORBIDDEN_ATTR_PREFIXES: tuple[str, ...] = (
+    "_",
+    "gi_",
+    "cr_",
+    "ag_",
+    "f_",
+    "tb_",
+    "co_",
+)
+
+# Danh sách tên thuộc tính / biểu tượng tái xuất nguy hiểm bị cấm trên `ast.Attribute`, `from ... import ...` và `_safe_import`
+FORBIDDEN_ATTR_NAMES: frozenset[str] = frozenset(
+    {
+        "sys",
+        "os",
+        "io",
+        "types",
+        "builtins",
+        "bltns",
+        "importlib",
+        "subprocess",
+        "socket",
+        "pathlib",
+        "shutil",
+        "ctypes",
+        "inspect",
+        "gc",
+        "codecs",
+        "signal",
+        "threading",
+        "multiprocessing",
+        "pickle",
+        "marshal",
+        "operator",
+        "enum",
+        "copyreg",
+        "functools",
+        "random",
+        "numbers",
+        "abc",
+        "decoder",
+        "encoder",
+        "scanner",
+        "keyword",
+        "reprlib",
+        "bisect",
+        "heapq",
+        "warnings",
+        "weakref",
+        "type",
+        "object",
+        "super",
+        "memoryview",
+        "dir",
+        "mro",
+        "open",
+        "FileIO",
+        "open_code",
+        "eval",
+        "exec",
+        "compile",
+        "globals",
+        "locals",
+        "vars",
+        "getattr",
+        "setattr",
+        "delattr",
+        "breakpoint",
+        "input",
+    }
+)
+
+_SAFE_BUILTINS_LIST: tuple[str, ...] = (
+    "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
+    "frozenset", "int", "isinstance", "iter", "len", "list", "map", "max", "min",
+    "next", "pow", "print", "range", "reversed", "round", "set", "slice", "sorted",
+    "str", "sum", "tuple", "zip", "Exception", "RuntimeError", "ValueError", "KeyError",
+    "IndexError", "TypeError", "ZeroDivisionError",
+)
+
 
 class SandboxExecutionResult(BaseModel):
     """Kết quả thực thi có kiểm soát từ `run_sandboxed_analysis`."""
@@ -87,8 +169,45 @@ class SandboxExecutionResult(BaseModel):
     truncated: bool = False
 
 
+def _collect_safe_re_aliases(tree: ast.AST) -> set[str]:
+    """Thu thập các định danh được ràng buộc duy nhất với `import re` (không bị gán đè/shadow) để cho phép `re.compile`."""
+    re_bound: set[str] = set()
+    other_bound: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod = (alias.name or "").strip()
+                bound = (alias.asname or mod.split(".")[0]).strip()
+                if not bound:
+                    continue
+                if mod == "re":
+                    re_bound.add(bound)
+                else:
+                    other_bound.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                bound = (alias.asname or alias.name or "").strip()
+                if bound:
+                    other_bound.add(bound)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            other_bound.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            other_bound.add(node.name)
+        elif isinstance(node, ast.arg):
+            other_bound.add(node.arg)
+        elif isinstance(node, ast.ExceptHandler) and isinstance(node.name, str):
+            other_bound.add(node.name)
+        elif isinstance(node, ast.MatchAs) and node.name:
+            other_bound.add(node.name)
+        elif isinstance(node, ast.MatchStar) and node.name:
+            other_bound.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            other_bound.add(node.rest)
+    return re_bound - other_bound
+
+
 def validate_code_ast_safety(code: str) -> list[str]:
-    """Kiểm duyệt tĩnh cây cú pháp AST — chặn 100% lệnh hệ thống, đọc file `.env` và kỹ thuật dunder escape."""
+    """Kiểm duyệt tĩnh cây cú pháp AST — chặn lệnh hệ thống, đọc file `.env`, frame/module escape & dunder."""
     violations: list[str] = []
     if not (code or "").strip():
         return ["Mã Python rỗng."]
@@ -100,19 +219,56 @@ def validate_code_ast_safety(code: str) -> list[str]:
     except SyntaxError as exc:
         return [f"Lỗi cú pháp Python tại dòng {exc.lineno}: {exc.msg}"]
 
+    safe_re_aliases = _collect_safe_re_aliases(tree)
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                root_mod = alias.name.split(".")[0]
-                if root_mod not in ALLOWED_IMPORTS:
+                mod_name = (alias.name or "").strip()
+                if "." in mod_name or mod_name not in ALLOWED_IMPORTS:
                     violations.append(f"Cấm import module ngoài danh sách trắng: '{alias.name}'")
+                if alias.asname and (
+                    (alias.asname.startswith("__") and alias.asname.endswith("__"))
+                    or alias.asname in FORBIDDEN_CALL_NAMES
+                ):
+                    violations.append(f"Cấm đặt bí danh import nguy hiểm: '{alias.asname}'")
         elif isinstance(node, ast.ImportFrom):
-            mod = (node.module or "").split(".")[0]
-            if not mod or mod not in ALLOWED_IMPORTS:
+            if int(node.level or 0) > 0:
+                violations.append("Cấm relative import trong Sandbox.")
+            mod_name = (node.module or "").strip()
+            if not mod_name or "." in mod_name or mod_name not in ALLOWED_IMPORTS:
                 violations.append(f"Cấm import từ module ngoài danh sách trắng: '{node.module}'")
+            for alias in node.names:
+                sym = (alias.name or "").strip()
+                is_safe_re_compile_alias = (
+                    mod_name == "re"
+                    and sym == "compile"
+                    and bool(alias.asname)
+                    and alias.asname not in FORBIDDEN_CALL_NAMES
+                    and not (alias.asname.startswith("__") and alias.asname.endswith("__"))
+                )
+                if sym == "*":
+                    violations.append(f"Cấm wildcard import từ '{node.module}' trong Sandbox.")
+                elif sym.startswith(FORBIDDEN_ATTR_PREFIXES) or (
+                    sym in FORBIDDEN_ATTR_NAMES and not is_safe_re_compile_alias
+                ):
+                    violations.append(f"Cấm import biểu tượng nội bộ/nguy hiểm: '{mod_name}.{sym}'")
+                if alias.asname and (
+                    (alias.asname.startswith("__") and alias.asname.endswith("__"))
+                    or alias.asname in FORBIDDEN_CALL_NAMES
+                ):
+                    violations.append(f"Cấm đặt bí danh import nguy hiểm: '{alias.asname}'")
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__") and node.attr.endswith("__"):
-                violations.append(f"Cấm truy cập thuộc tính nội bộ dunder: '.{node.attr}'")
+            if node.attr.startswith(FORBIDDEN_ATTR_PREFIXES):
+                violations.append(f"Cấm truy cập thuộc tính nội bộ/frame/private: '.{node.attr}'")
+            elif node.attr in FORBIDDEN_ATTR_NAMES:
+                is_safe_re_compile = (
+                    node.attr == "compile"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in safe_re_aliases
+                )
+                if not is_safe_re_compile:
+                    violations.append(f"Cấm truy cập thuộc tính/module bị cấm: '.{node.attr}'")
         elif isinstance(node, ast.Name):
             if node.id.startswith("__") and node.id.endswith("__"):
                 violations.append(f"Cấm tham chiếu biến dunder nội bộ: '{node.id}'")
@@ -263,8 +419,22 @@ def is_docker_available() -> bool:
     try:
         res = subprocess.run([exe, "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True, timeout=2.0)
         return res.returncode == 0
-    except Exception:
+    except Exception as exc:
+        logger.debug("Docker daemon chưa sẵn sàng khi kiểm tra sandbox: %s", exc)
         return False
+
+
+def check_docker_sandbox_availability(*, require_docker: bool = False) -> tuple[bool, str]:
+    """Kiểm tra trạng thái Docker Hardened Sandbox; trả `(False, lý_do)` nếu `require_docker=True` mà Docker tắt."""
+    if is_docker_available():
+        return True, ""
+    if require_docker:
+        return (
+            False,
+            "FAIL-CLOSED SANDBOX: Yêu cầu Docker Hardened Sandbox (`require_docker=True`) "
+            "nhưng Docker daemon không khả dụng; từ chối fallback sang `subprocess_ast`.",
+        )
+    return False, "Docker daemon không khả dụng (fallback sang `subprocess_ast`)."
 
 
 def _truncate_output(text: str) -> tuple[str, bool]:
@@ -290,38 +460,68 @@ def _try_parse_json(stdout: str) -> Any | None:
         return None
 
 
+def _build_safe_import_snippet() -> str:
+    """Sinh `_safe_import` chỉ cho phép top-level module trong `ALLOWED_IMPORTS`, bọc `SimpleNamespace` lọc bỏ mọi submodule/attr cấm."""
+    return (
+        "import types as _types\n"
+        "_ALLOWED_IMPORTS = frozenset(" + repr(sorted(ALLOWED_IMPORTS)) + ")\n"
+        "_FORBIDDEN_ATTRS = frozenset(" + repr(sorted(FORBIDDEN_ATTR_NAMES)) + ")\n"
+        "_FORBIDDEN_PREFIXES = " + repr(FORBIDDEN_ATTR_PREFIXES) + "\n"
+        "def _wrap_safe_module(mod_name, raw_mod):\n"
+        "    _attrs = {}\n"
+        "    for _k in _b.dir(raw_mod):\n"
+        "        if _k.startswith(_FORBIDDEN_PREFIXES):\n"
+        "            continue\n"
+        "        if _k in _FORBIDDEN_ATTRS and not (mod_name == 're' and _k == 'compile'):\n"
+        "            continue\n"
+        "        try:\n"
+        "            _v = _b.getattr(raw_mod, _k)\n"
+        "        except AttributeError:\n"
+        "            continue\n"
+        "        if _b.isinstance(_v, _types.ModuleType):\n"
+        "            continue\n"
+        "        _attrs[_k] = _v\n"
+        "    return _types.SimpleNamespace(**_attrs)\n"
+        "def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):\n"
+        "    if level != 0:\n"
+        "        raise ImportError('Relative import not allowed in sandbox')\n"
+        "    mod_name = str(name or '')\n"
+        "    if '.' in mod_name or mod_name not in _ALLOWED_IMPORTS:\n"
+        "        raise ImportError(f'Module not allowed: {name}')\n"
+        "    _raw = _b.__import__(mod_name, globals, locals, (), 0)\n"
+        "    _proxy = _wrap_safe_module(mod_name, _raw)\n"
+        "    if fromlist:\n"
+        "        for _sym in fromlist:\n"
+        "            _s = str(_sym or '')\n"
+        "            _ok_re_compile = (mod_name == 're' and _s == 'compile')\n"
+        "            if _s == '*' or _s.startswith(_FORBIDDEN_PREFIXES) or (_s in _FORBIDDEN_ATTRS and not _ok_re_compile):\n"
+        "                raise ImportError(f'Symbol not allowed: {mod_name}.{_s}')\n"
+        "            if not _b.hasattr(_proxy, _s):\n"
+        "                raise ImportError(f'Symbol not allowed or missing: {mod_name}.{_s}')\n"
+        "    return _proxy\n"
+    )
+
+
 def _build_restricted_runner_script(user_code: str) -> str:
     """Đóng gói mã đã qua AST check trong môi trường builtins thu hẹp, nạp `INPUT_DATA` từ `stdin` JSON."""
-    safe_builtins_list = [
-        "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
-        "frozenset", "int", "isinstance", "iter", "len", "list", "map", "max", "min",
-        "next", "pow", "print", "range", "reversed", "round", "set", "slice", "sorted",
-        "str", "sum", "tuple", "zip", "Exception", "RuntimeError", "ValueError", "KeyError",
-        "IndexError", "TypeError", "ZeroDivisionError",
-    ]
     return (
         "import builtins as _b, json as _json, sys as _sys\n"
         "_sys.stdin.reconfigure(encoding='utf-8')\n"
         "_sys.stdout.reconfigure(encoding='utf-8')\n"
         "_sys.stderr.reconfigure(encoding='utf-8')\n"
-        "_ALLOWED_IMPORTS = " + repr(sorted(ALLOWED_IMPORTS)) + "\n"
-        "def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):\n"
-        "    root = str(name).split('.')[0]\n"
-        "    if root not in _ALLOWED_IMPORTS:\n"
-        "        raise ImportError(f'Module not allowed: {name}')\n"
-        "    return _b.__import__(name, globals, locals, fromlist, level)\n"
-        "_SAFE_BUILTINS = {k: getattr(_b, k) for k in " + repr(safe_builtins_list) + "}\n"
-        f"def _safe_pow(a, b, mod=None):\n"
-        f"    if mod is None and isinstance(b, (int, float)) and abs(b) > {MAX_AST_POW_EXPONENT}:\n"
-        f"        raise ValueError('Số mũ pow() vượt ngưỡng an toàn sandbox ({MAX_AST_POW_EXPONENT})')\n"
-        f"    return _b.pow(a, b) if mod is None else _b.pow(a, b, mod)\n"
-        "_SAFE_BUILTINS['pow'] = _safe_pow\n"
-        "_SAFE_BUILTINS['__import__'] = _safe_import\n"
-        "_raw_in = _sys.stdin.read()\n"
-        "INPUT_DATA = _json.loads(_raw_in) if _raw_in.strip() else {}\n"
-        f"_USER_SRC = {json.dumps(user_code)}\n"
-        "_ns = {'__builtins__': _SAFE_BUILTINS, 'INPUT_DATA': INPUT_DATA}\n"
-        "exec(compile(_USER_SRC, '<sandbox>', 'exec'), _ns)\n"
+        + _build_safe_import_snippet()
+        + "_SAFE_BUILTINS = {k: getattr(_b, k) for k in " + repr(list(_SAFE_BUILTINS_LIST)) + "}\n"
+        + f"def _safe_pow(a, b, mod=None):\n"
+        + f"    if mod is None and isinstance(b, (int, float)) and abs(b) > {MAX_AST_POW_EXPONENT}:\n"
+        + f"        raise ValueError('Số mũ pow() vượt ngưỡng an toàn sandbox ({MAX_AST_POW_EXPONENT})')\n"
+        + f"    return _b.pow(a, b) if mod is None else _b.pow(a, b, mod)\n"
+        + "_SAFE_BUILTINS['pow'] = _safe_pow\n"
+        + "_SAFE_BUILTINS['__import__'] = _safe_import\n"
+        + "_raw_in = _sys.stdin.read()\n"
+        + "INPUT_DATA = _json.loads(_raw_in) if _raw_in.strip() else {}\n"
+        + f"_USER_SRC = {json.dumps(user_code)}\n"
+        + "_ns = {'__builtins__': _SAFE_BUILTINS, 'INPUT_DATA': INPUT_DATA}\n"
+        + "exec(compile(_USER_SRC, '<sandbox>', 'exec'), _ns)\n"
     )
 
 
@@ -333,13 +533,6 @@ def _run_via_subprocess_ast(
     max_memory_mb: int = DEFAULT_SANDBOX_MEMORY_MB,
 ) -> SandboxExecutionResult:
     """Chạy mã đã kiểm định AST trong tiến trình Python cô lập (`-I`, env tối giản, giới hạn RAM, timeout cứng)."""
-    safe_builtins_list = [
-        "abs", "all", "any", "bool", "dict", "enumerate", "filter", "float",
-        "frozenset", "int", "isinstance", "iter", "len", "list", "map", "max", "min",
-        "next", "pow", "print", "range", "reversed", "round", "set", "slice", "sorted",
-        "str", "sum", "tuple", "zip", "Exception", "RuntimeError", "ValueError", "KeyError",
-        "IndexError", "TypeError", "ZeroDivisionError",
-    ]
     mem_bytes = max(64, int(max_memory_mb or DEFAULT_SANDBOX_MEMORY_MB)) * 1024 * 1024
     runner = (
         "import builtins as _b, json as _json, sys as _sys\n"
@@ -352,25 +545,20 @@ def _run_via_subprocess_ast(
         "    try:\n"
         "        import resource as _res\n"
         f"        _res.setrlimit(_res.RLIMIT_AS, ({mem_bytes}, {mem_bytes}))\n"
-        "    except Exception:\n"
+        "    except (ImportError, OSError, ValueError) as _rerr:\n"
         "        _res = None\n"
-        "_ALLOWED_IMPORTS = " + repr(sorted(ALLOWED_IMPORTS)) + "\n"
-        "def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):\n"
-        "    root = str(name).split('.')[0]\n"
-        "    if root not in _ALLOWED_IMPORTS:\n"
-        "        raise ImportError(f'Module not allowed: {name}')\n"
-        "    return _b.__import__(name, globals, locals, fromlist, level)\n"
-        f"def _safe_pow(a, b, mod=None):\n"
-        f"    if mod is None and isinstance(b, (int, float)) and abs(b) > {MAX_AST_POW_EXPONENT}:\n"
-        f"        raise ValueError('Số mũ pow() vượt ngưỡng an toàn sandbox ({MAX_AST_POW_EXPONENT})')\n"
-        f"    return _b.pow(a, b) if mod is None else _b.pow(a, b, mod)\n"
-        "_SAFE_BUILTINS = {k: getattr(_b, k) for k in " + repr(safe_builtins_list) + "}\n"
-        "_SAFE_BUILTINS['pow'] = _safe_pow\n"
-        "_SAFE_BUILTINS['__import__'] = _safe_import\n"
-        "_payload = _json.loads(_sys.stdin.read() or '{}')\n"
-        "_user_code = _payload.get('code', '')\n"
-        "_ns = {'__builtins__': _SAFE_BUILTINS, 'INPUT_DATA': _payload.get('input_data')}\n"
-        "exec(compile(_user_code, '<sandbox>', 'exec'), _ns)\n"
+        + _build_safe_import_snippet()
+        + f"def _safe_pow(a, b, mod=None):\n"
+        + f"    if mod is None and isinstance(b, (int, float)) and abs(b) > {MAX_AST_POW_EXPONENT}:\n"
+        + f"        raise ValueError('Số mũ pow() vượt ngưỡng an toàn sandbox ({MAX_AST_POW_EXPONENT})')\n"
+        + f"    return _b.pow(a, b) if mod is None else _b.pow(a, b, mod)\n"
+        + "_SAFE_BUILTINS = {k: getattr(_b, k) for k in " + repr(list(_SAFE_BUILTINS_LIST)) + "}\n"
+        + "_SAFE_BUILTINS['pow'] = _safe_pow\n"
+        + "_SAFE_BUILTINS['__import__'] = _safe_import\n"
+        + "_payload = _json.loads(_sys.stdin.read() or '{}')\n"
+        + "_user_code = _payload.get('code', '')\n"
+        + "_ns = {'__builtins__': _SAFE_BUILTINS, 'INPUT_DATA': _payload.get('input_data')}\n"
+        + "exec(compile(_user_code, '<sandbox>', 'exec'), _ns)\n"
     )
 
     # Dùng ensure_ascii=True để an toàn 100% với tiếng Việt UTF-8 trên Windows `python -I` (bỏ qua PYTHONIOENCODING)
@@ -434,10 +622,23 @@ def _run_via_docker_hardened(
     session_input_dir: Path | None,
     timeout_seconds: float,
     docker_image: str = "python:3.11-slim",
+    fail_closed: bool = False,
 ) -> SandboxExecutionResult:
     """Chạy trong Docker Container gia cố bảo mật (không mạng, rootfs chỉ đọc, drop toàn bộ Linux capabilities)."""
     exe = shutil.which("docker")
     if not exe:
+        if fail_closed:
+            reason = (
+                "FAIL-CLOSED SANDBOX: Không tìm thấy `docker` CLI khi bật `require_docker=True`; "
+                "từ chối fallback sang `subprocess_ast`."
+            )
+            return SandboxExecutionResult(
+                success=False,
+                mode="blocked_security",
+                blocked_reason=reason,
+                stderr=reason,
+                return_code=-3,
+            )
         return _run_via_subprocess_ast(code, input_data=input_data, timeout_seconds=timeout_seconds)
 
     with tempfile.TemporaryDirectory(prefix="iso_sandbox_") as tmp_dir:
@@ -505,10 +706,12 @@ def run_sandboxed_analysis(
     input_data: Any = None,
     session_input_dir: str | Path | None = None,
     prefer_docker: bool | None = None,
+    require_docker: bool = False,
     timeout_seconds: float | None = None,
 ) -> SandboxExecutionResult:
     """Điểm gọi duy nhất cho Programmatic Tool Calling (`execute_code`).
     Luôn kiểm duyệt AST trước -> chạy Docker Hardened (nếu bật & sẵn sàng) hoặc Subprocess AST Cô lập.
+    Đặt `require_docker=True` để fail-closed (từ chối fallback sang `subprocess_ast`) khi Docker daemon tắt.
     """
     from src.core.settings import get_settings
 
@@ -531,13 +734,25 @@ def run_sandboxed_analysis(
         )
 
     in_dir = Path(session_input_dir) if session_input_dir else None
-    if use_docker and is_docker_available():
-        return _run_via_docker_hardened(
-            code,
-            input_data=input_data if input_data is not None else {},
-            session_input_dir=in_dir,
-            timeout_seconds=timeout,
-        )
+    if use_docker or require_docker:
+        docker_ready, docker_reason = check_docker_sandbox_availability(require_docker=require_docker)
+        if docker_ready:
+            return _run_via_docker_hardened(
+                code,
+                input_data=input_data if input_data is not None else {},
+                session_input_dir=in_dir,
+                timeout_seconds=timeout,
+                fail_closed=require_docker,
+            )
+        if require_docker:
+            logger.warning("%s", docker_reason)
+            return SandboxExecutionResult(
+                success=False,
+                mode="blocked_security",
+                blocked_reason=docker_reason,
+                stderr=docker_reason,
+                return_code=-3,
+            )
 
     return _run_via_subprocess_ast(
         code,

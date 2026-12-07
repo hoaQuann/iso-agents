@@ -63,14 +63,14 @@ def _is_circuit_breaker_error(exc: Exception) -> bool:
     if any(auth in msg for auth in ("401", "403", "api_key_invalid", "permission_denied", "invalid api key")):
         return False
     breaker_signals = (
-        "429", "resource_exhausted", "quota", "rate limit",
-        "503", "unavailable", "high demand", "overloaded",
+        "resource_exhausted", "quota", "rate limit", "rate_limit",
+        "too many requests", "unavailable", "high demand", "overloaded",
     )
-    return any(sig in msg for sig in breaker_signals)
+    return bool(re.search(r"(?<!\d)(?:429|503)(?!\d)", msg)) or any(sig in msg for sig in breaker_signals)
 
 
 def _select_gemini_models_with_breaker(chain: list[str], *, now: float | None = None) -> list[str]:
-    """Lọc bỏ model đang cooldown `429/503`; nếu TẤT CẢ đều đang cooldown, thử model hết hạn sớm nhất để tránh deadlock."""
+    """Lọc bỏ model đang cooldown `429/503`; nếu TẤT CẢ đều đang cooldown, thử duy nhất 1 model hết hạn sớm nhất để tránh deadlock."""
     if not chain:
         return []
     cur = time.monotonic() if now is None else float(now)
@@ -89,7 +89,7 @@ def _select_gemini_models_with_breaker(chain: list[str], *, now: float | None = 
     if active:
         return active
     cooling.sort(key=lambda item: (item[0], item[1]))
-    return [mname for _, _, mname in cooling]
+    return [cooling[0][2]]
 
 
 def _record_gemini_model_success(model_name: str) -> None:
@@ -1023,7 +1023,7 @@ class GeminiRouter:
 
         Cơ chế bảo vệ:
         1. Dùng trọn chuỗi fallback `gemini_fallback_models_for_tier("gemini_vision")` + retry exponential backoff cho lỗi tạm thời (`429/500/503/timeout`), dừng ngay với `401/403`.
-        2. Tự động chia đôi batch (`8 -> 4 -> 2 -> 1` trang) nếu payload > 15 MB, gặp lỗi, trả rỗng hoặc bị cắt cụt `MAX_TOKENS`.
+        2. Tự động chia đôi batch (`8 -> 4 -> 2 -> 1` trang) nếu payload > 15 MB, lỗi kích thước/timeout/400/parse, trả rỗng hoặc bị cắt cụt `MAX_TOKENS` — KHÔNG chia đôi khi gặp lỗi quota/quá tải (`429`/`503`) để tránh nhân áp lực quota.
         3. Cô lập lỗi theo từng batch (không vứt bỏ các batch đã OCR thành công) và ghi rõ `self.last_ocr_report` (`missing_page_ranges`, `coverage_ratio`, `is_complete`).
         Trả về `(markdown_text, engine_name)`.
         """
@@ -1166,13 +1166,16 @@ class GeminiRouter:
             fr = str(getattr(cands[0], "finish_reason", "") or "").upper()
             return "MAX_TOKENS" in fr
 
-        def _call_gemini_pdf_batch(pdf_bytes: bytes, page_label: str) -> tuple[str, bool, str]:
-            """Trả về `(markdown_text, was_truncated_max_tokens, error_message)`."""
+        def _call_gemini_pdf_batch(pdf_bytes: bytes, page_label: str) -> tuple[str, bool, str, bool]:
+            """Trả về `(markdown_text, was_truncated_max_tokens, error_message, is_quota_or_overload)`."""
             batch_prompt = f"{ocr_prompt}\n\n(Phạm vi đang đọc: {page_label})"
             last_err = ""
+            quota_only_failure = False
             primary_model = candidate_models[0] if candidate_models else ""
             for attempt in range(retries + 1):
                 saw_retryable = False
+                saw_quota_or_overload = False
+                saw_non_quota_batch_err = False
                 active_models = _select_gemini_models_with_breaker(candidate_models)
                 for model_name in active_models:
                     try:
@@ -1197,15 +1200,23 @@ class GeminiRouter:
                         txt = self._strip_outer_markdown_fence(getattr(resp, "text", None) or "")
                         truncated = _is_max_tokens_finish(resp)
                         if txt:
-                            return txt, truncated, ""
+                            return txt, truncated, "", False
                         last_err = f"model '{model_name}' trả kết quả OCR rỗng"
                         saw_retryable = True
+                        saw_non_quota_batch_err = True
                     except Exception as exc:
                         last_err = f"{model_name}: {str(exc)[:160]}"
                         _record_gemini_model_failure(model_name, exc)
+                        if _is_circuit_breaker_error(exc):
+                            saw_quota_or_overload = True
+                        else:
+                            exc_low = str(exc or "").lower()
+                            is_model_404 = any(s in exc_low for s in ("404", "not_found", "is not found"))
+                            if not is_model_404:
+                                saw_non_quota_batch_err = True
                         if not _is_retryable_gemini_model_error(exc):
-                            # Lỗi xác thực 401/403 hoặc vượt ngân sách token -> dừng ngay, không lặp vô ích
-                            return "", False, last_err
+                            # Lỗi xác thực 401/403, vượt ngân sách token hoặc 400 -> dừng retry lô hiện tại
+                            return "", False, last_err, False
                         saw_retryable = True
                         logger.warning(
                             "OCR PDF '%s' (%s) lỗi tạm thời trên '%s' (lần %d/%d): %s",
@@ -1216,11 +1227,12 @@ class GeminiRouter:
                             retries + 1,
                             str(exc)[:120],
                         )
+                quota_only_failure = saw_quota_or_overload and not saw_non_quota_batch_err
                 if saw_retryable and attempt < retries and base_delay > 0:
                     time.sleep(base_delay * (2**attempt))
                 elif not saw_retryable:
                     break
-            return "", False, last_err or "OCR trả về rỗng"
+            return "", False, last_err or "OCR trả về rỗng", quota_only_failure
 
         collected: list[str] = []
         covered_page_set: set[int] = set()
@@ -1259,7 +1271,7 @@ class GeminiRouter:
                 _ocr_page_range(mid, end_idx)
                 return
 
-            md, was_truncated, err = _call_gemini_pdf_batch(slice_bytes, label)
+            md, was_truncated, err, is_quota_or_overload = _call_gemini_pdf_batch(slice_bytes, label)
             if md and (not was_truncated or span <= min_span):
                 tag = f"<!-- Trang {p_start}-{p_end} -->"
                 collected.append(f"{tag}\n{md}")
@@ -1268,11 +1280,13 @@ class GeminiRouter:
                     logger.warning("OCR PDF '%s' (%s) chạm giới hạn MAX_TOKENS ở mức nhỏ nhất (%d trang).", path.name, label, span)
                 return
 
-            # Lỗi tạm thời / trả rỗng / bị cắt cụt MAX_TOKENS -> tự chia đôi batch (8 -> 4 -> 2 -> 1) chống rớt trang!
+            # Chỉ chia đôi batch (8 -> 4 -> 2 -> 1) cho lỗi kích thước/timeout/400/parse/rỗng/MAX_TOKENS;
+            # KHÔNG chia đôi khi gặp 401/403, vượt ngân sách token hoặc lỗi quota/quá tải tạm thời (429/503)!
             is_auth_or_budget = any(
                 k in err.lower() for k in ("401", "403", "api_key_invalid", "permission_denied", "ngân sách token")
             )
-            if span > min_span and not is_auth_or_budget:
+            skip_subdivide_quota = (not was_truncated) and is_quota_or_overload
+            if span > min_span and not is_auth_or_budget and not skip_subdivide_quota:
                 mid = start_idx + (span // 2)
                 subdivided_count += 1
                 why = "chạm MAX_TOKENS" if was_truncated else (err or "rỗng")
@@ -1280,6 +1294,13 @@ class GeminiRouter:
                 _ocr_page_range(start_idx, mid)
                 _ocr_page_range(mid, end_idx)
                 return
+            if skip_subdivide_quota and span > min_span:
+                logger.warning(
+                    "OCR PDF '%s' (%s) gặp lỗi quota/quá tải (429/503) — không chia đôi lô %d trang để tránh nhân áp lực quota.",
+                    path.name,
+                    label,
+                    span,
+                )
 
             # Nếu chạm MAX_TOKENS ở leaf nhưng vẫn có text -> giữ text (đã xử lý trên); tới đây là thất bại thật
             reason = err or "OCR trả về rỗng sau khi thử lại"

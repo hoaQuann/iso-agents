@@ -2523,8 +2523,8 @@ def test_v3_sandbox_hardening_blocks_attacks_and_runs_valid_analysis() -> None:
 
     # 3. Thực thi mã phân tích bảng dữ liệu CSV/JSON hợp lệ & trả JSON sạch
     valid_code = """
-import csv, io, json, statistics
-rows = list(csv.DictReader(io.StringIO(INPUT_DATA['csv_text'])))
+import csv, json, statistics
+rows = list(csv.DictReader(INPUT_DATA['csv_text'].splitlines()))
 scores = [float(r['score']) for r in rows]
 out = {'count': len(rows), 'total': sum(scores), 'avg': round(statistics.mean(scores), 2)}
 print(json.dumps(out, ensure_ascii=False))
@@ -4096,7 +4096,7 @@ def test_pha1_telemetry_v2_circuit_breaker_rag_cache_and_sk18_regex(tmp_path: Pa
         _record_gemini_model_failure("m-late", RuntimeError("503 UNAVAILABLE"), now=100.0, threshold=1, cooldown_seconds=200.0)
         _record_gemini_model_failure("m-soon", RuntimeError("429 quota"), now=100.0, threshold=1, cooldown_seconds=30.0)
         ordered = _select_gemini_models_with_breaker(["m-late", "m-soon"], now=105.0)
-        assert ordered == ["m-soon", "m-late"]
+        assert ordered == ["m-soon"]
         reset_gemini_router()
         assert get_model_circuit_breaker_status() == {}
 
@@ -6116,10 +6116,412 @@ def test_multi_provider_search_auto_fallback_chain(monkeypatch) -> None:
         get_settings.cache_clear()
 
 
+def test_wave1_p0_security_and_autonomy_regressions(tmp_path: Path, monkeypatch) -> None:
+    """Kiểm thử hồi quy Wave 1: P0-1 AST Sandbox, P0-3 Homepage/Relevance, P0-4 ASP.NET Form, P0-5 TLS, P0-7 OCR 429/503, P0-8 Librarian."""
+    import ssl
+    from types import SimpleNamespace
 
+    import httpx
+    from pypdf import PdfWriter
 
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.core.settings import get_settings
+    from src.core.tier_architecture import KnowledgeQuery, LibrarianGateway
+    from src.knowledge.autonomous_research_loop import (
+        ResearchQuestionQueueStore,
+        _is_homepage_or_root_url,
+        run_daily_autonomous_research_cycle,
+    )
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.deep_research_engine import (
+        RobotsDisallowedError,
+        SynthesisSourceInput,
+        TLSVerificationError,
+        WebSourceApprovalQueueStore,
+        check_robots_txt_fail_closed,
+        sanitize_html_for_ai_py,
+        synthesize_evergreen_markdown_bundle,
+    )
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG, init_rag_schema
+    from src.tools import sandbox_executor as sbx
+    from src.tools.python_tool_vault import BUILTIN_ISO_PYTHON_TOOLS
 
+    # --- P0-1: AST Sandbox hardening ---
+    assert "io" not in sbx.ALLOWED_IMPORTS
+    blocked_snippets = [
+        "import io\nx = io.open",
+        "from io import FileIO",
+        "from io import open as f",
+        "import fractions\nx = fractions.sys",
+        "import fractions\nx = fractions.operator",
+        "import statistics\nx = statistics.sys",
+        "import collections\nx = collections._sys",
+        "import csv\nx = csv.types",
+        "from . import math",
+        "from math import *",
+        "x = (1)._private",
+        "g = (x for x in [1])\nb = g.gi_frame.f_back.f_builtins",
+        "x = coro.cr_frame.f_builtins",
+        "x = agen.ag_frame.f_globals",
+        "x = tb.tb_frame.f_locals",
+        "x = fn.co_code",
+        "import re\nb = re.enum.bltns",
+        "from re import enum\nb = enum.bltns",
+        "x = bltns.compile('1', 'x', 'eval')",
+        "import re\nre = obj\nre.compile('x')",
+    ]
+    for code_bad in blocked_snippets:
+        assert sbx.validate_code_ast_safety(code_bad), f"Phải chặn AST: {code_bad}"
 
+    # Không chặn oan `re.compile` (cả trực tiếp lẫn alias `import re as rx`)
+    re_ok = sbx.run_sandboxed_analysis(
+        "import json, re\nprint(json.dumps(re.compile(r'\\d+').findall('a1b2')))",
+        prefer_docker=False,
+        timeout_seconds=4.0,
+    )
+    assert re_ok.success is True and re_ok.parsed_json == ["1", "2"]
+    re_alias_ok = sbx.run_sandboxed_analysis(
+        "import json, re as rx\nprint(json.dumps(rx.compile(r'\\d+').findall('a1b2')))",
+        prefer_docker=False,
+        timeout_seconds=4.0,
+    )
+    assert re_alias_ok.success is True and re_alias_ok.parsed_json == ["1", "2"]
 
+    # Defense-in-depth: proxy `_safe_import` lọc bỏ mọi `types.ModuleType` (VD `re.enum`) ngay cả khi bỏ qua AST
+    proxy_blk = sbx._run_via_subprocess_ast("import re\nprint(re.enum)", input_data={}, timeout_seconds=3.0)
+    assert proxy_blk.success is False and "AttributeError" in proxy_blk.stderr
 
+    assert len(BUILTIN_ISO_PYTHON_TOOLS) == 10
+    for spec in BUILTIN_ISO_PYTHON_TOOLS:
+        assert sbx.validate_code_ast_safety(spec["code"]) == [], f"Builtin bị chặn oan: {spec['tool_name']}"
+
+    monkeypatch.setattr(sbx, "is_docker_available", lambda: False)
+    fc_res = sbx.run_sandboxed_analysis("print(1)", require_docker=True, timeout_seconds=3.0)
+    assert fc_res.success is False
+    assert fc_res.mode == "blocked_security"
+    assert fc_res.return_code == -3
+
+    # --- P0-3: Skip homepage seed '/' + TopicRelevanceMismatch + synthesis_mode ---
+    assert _is_homepage_or_root_url("https://thuvienphapluat.vn/") is True
+    assert _is_homepage_or_root_url("https://chinhphu.vn") is True
+    assert _is_homepage_or_root_url("https://vbpl.vn/index.html") is True
+    assert _is_homepage_or_root_url("https://vanban.chinhphu.vn/default.aspx") is True
+    assert _is_homepage_or_root_url("https://vanban.chinhphu.vn/default.aspx?docid=166162") is False
+    assert _is_homepage_or_root_url("https://iso.org/standard/62085.html") is False
+
+    bad_syn = synthesize_evergreen_markdown_bundle(
+        topic_query="Nghị định 08/2022/NĐ-CP hướng dẫn Luật Bảo vệ môi trường 72/2020/QH14",
+        target_bucket="kb_vietnam_laws",
+        sources=[
+            SynthesisSourceInput(
+                url="https://example.org/",
+                title="Trang chủ tin tức pháp luật tổng hợp",
+                content_markdown=(
+                    "Menu trang chủ: thủ tục tách thửa đất ở nông thôn, lịch nghỉ tết dương lịch, "
+                    "mức phạt vi phạm giao thông đường bộ và cách tính thuế thu nhập cá nhân."
+                ),
+            )
+        ],
+        require_topic_relevance=True,
+    )
+    assert bad_syn["ok"] is False
+    assert bad_syn["error_code"] == "TopicRelevanceMismatch"
+    assert bad_syn["synthesis_mode"] == "extractive_deterministic"
+
+    ok_syn = synthesize_evergreen_markdown_bundle(
+        topic_query="Nghị định 08/2022/NĐ-CP Luật Bảo vệ môi trường 72/2020/QH14",
+        target_bucket="kb_vietnam_laws",
+        sources=[
+            SynthesisSourceInput(
+                url="https://vanban.chinhphu.vn/chi-tiet?docid=205092",
+                title="Nghị định 08/2022/NĐ-CP quy định chi tiết Luật Bảo vệ môi trường 72/2020/QH14",
+                content_markdown=(
+                    "Nghị định 08/2022/NĐ-CP quy định chi tiết một số điều của Luật Bảo vệ môi trường "
+                    "72/2020/QH14 về giấy phép môi trường, đánh giá tác động môi trường và báo cáo công tác bảo vệ môi trường."
+                ),
+                legal_doc_no="08/2022/NĐ-CP",
+            )
+        ],
+        require_topic_relevance=True,
+    )
+    assert ok_syn["ok"] is True
+    assert ok_syn["synthesis_mode"] == "extractive_deterministic"
+
+    db_w1 = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "wave1_reg.db")
+    init_rag_schema(db_w1)
+    q_store = WebSourceApprovalQueueStore(adapter=db_w1)
+    cand = q_store.submit_candidate(
+        topic_query="Luật Bảo vệ môi trường 72/2020/QH14",
+        target_bucket="kb_vietnam_laws",
+        seed_urls=["https://example.org/"],
+        discovery_provider="manual_seed",
+    )
+    q_store.approve_candidate(cand["candidate_id"], approved_by="pytest", target_bucket="kb_vietnam_laws")
+    rq_store = ResearchQuestionQueueStore(adapter=db_w1)
+    rq_item = rq_store.enqueue_question(
+        question_text="Nghị định 08/2022/NĐ-CP quy định báo cáo công tác bảo vệ môi trường",
+        target_bucket="kb_vietnam_laws",
+        origin="manual",
+        priority=95,
+    )
+    fetched_urls: list[str] = []
+
+    def _no_home_handler(req: httpx.Request) -> httpx.Response:
+        u = str(req.url)
+        fetched_urls.append(u)
+        if req.url.host == "api.tavily.com":
+            return httpx.Response(200, json={"results": [{"url": "https://example.org/", "title": "Home", "content": "menu"}]})
+        return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+
+    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily-fake-key-offline")
+    monkeypatch.setenv("ENABLE_GEMINI_SEARCH_GROUNDING", "false")
+    monkeypatch.setenv("SEARXNG_BASE_URL", "")
+    monkeypatch.setenv("SEARCH_PROVIDER_ORDER", "tavily")
+    get_settings.cache_clear()
+    try:
+        with httpx.Client(transport=httpx.MockTransport(_no_home_handler)) as mock_http:
+            cyc = run_daily_autonomous_research_cycle(
+                db=db_w1,
+                dry_run=False,
+                max_questions_per_day=1,
+                use_open_search_api=True,
+                search_provider="tavily",
+                run_due_refreshes=False,
+                http_client=mock_http,
+                dns_resolver=lambda _h, _p: ["93.184.216.34"],
+            )
+        assert cyc["staged_count"] == 0
+        assert "https://example.org/" not in fetched_urls
+        refreshed_q = [it for it in rq_store.list_questions(limit=10) if it["question_id"] == rq_item["question_id"]][0]
+        assert refreshed_q["status"] == "deferred_no_source"
+        assert "SkippedHomepageHit" in (refreshed_q.get("last_error") or "")
+
+        # Khi bài deep page đã duyệt lệch chủ đề -> TopicRelevanceMismatch => awaiting_source_approval (không đóng completed)
+        rq_item2 = rq_store.enqueue_question(
+            question_text="Thông tư 02/2022/TT-BTNMT hướng dẫn Luật Bảo vệ môi trường 72/2020/QH14",
+            target_bucket="kb_vietnam_laws",
+            origin="manual",
+            priority=96,
+        )
+
+        def _offtopic_deep_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.host == "api.tavily.com":
+                return httpx.Response(
+                    200,
+                    json={"results": [{"url": "https://example.org/tin-tuc/lich-nghi-tet", "title": "Tin tức", "content": "x"}]},
+                )
+            if req.url.path == "/robots.txt":
+                return httpx.Response(200, text="User-agent: *\nAllow: /\n")
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                text=(
+                    "<html><head><title>Tin tức đời sống</title></head><body><main>"
+                    "<p>Lịch nghỉ tết dương lịch, thủ tục tách thửa đất ở nông thôn, "
+                    "mức phạt giao thông đường bộ và cách tính thuế thu nhập cá nhân mới nhất năm nay.</p>"
+                    "</main></body></html>"
+                ),
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(_offtopic_deep_handler)) as mock_http2:
+            cyc2 = run_daily_autonomous_research_cycle(
+                db=db_w1,
+                dry_run=False,
+                max_questions_per_day=2,
+                use_open_search_api=True,
+                search_provider="tavily",
+                run_due_refreshes=False,
+                http_client=mock_http2,
+                dns_resolver=lambda _h, _p: ["93.184.216.34"],
+            )
+        assert cyc2["staged_count"] == 0
+        refreshed_q2 = [it for it in rq_store.list_questions(limit=10) if it["question_id"] == rq_item2["question_id"]][0]
+        assert refreshed_q2["status"] == "awaiting_source_approval"
+        assert "TopicRelevanceMismatch" in (refreshed_q2.get("last_error") or "")
+    finally:
+        get_settings.cache_clear()
+
+    # --- P0-4: ASP.NET root <form id="form1"> (direct child <body> + __VIEWSTATE) giữ text thật, chặn bypass ---
+    aspnet_html = (
+        '<html><body><form id="form1" style="display: none">'
+        '<input type="hidden" name="__VIEWSTATE" id="__VIEWSTATE" value="dummy_state" />'
+        "<main><h1>Hệ thống văn bản quy phạm pháp luật</h1>"
+        "<p>Nghị định 08/2022/NĐ-CP quy định chi tiết Luật Bảo vệ môi trường.</p></main>"
+        '<span style="display: none">PROMPT_INJECT_DISPLAY_NONE</span>'
+        '<span style="clip-path: inset(100%)">PROMPT_INJECT_CLIP_PATH</span>'
+        '<form style="display: none"><p>PROMPT_INJECT_INNER_FORM</p></form>'
+        "</form></body></html>"
+    )
+    san = sanitize_html_for_ai_py(aspnet_html)
+    assert "Hệ thống văn bản quy phạm pháp luật" in san["text"]
+    assert "Nghị định 08/2022/NĐ-CP" in san["text"]
+    assert "PROMPT_INJECT_DISPLAY_NONE" not in san["text"]
+    assert "PROMPT_INJECT_CLIP_PATH" not in san["text"]
+    assert "PROMPT_INJECT_INNER_FORM" not in san["text"]
+    assert san["removed_hidden"] >= 3
+
+    # Chặn <form id="form1"> lồng trong <article>
+    san_nested = sanitize_html_for_ai_py(
+        '<html><body><input type="hidden" name="__VIEWSTATE" value="v" />'
+        '<article><p>Nội dung bài viết hợp lệ.</p>'
+        '<form id="form1" style="display: none"><p>INJECT_NESTED_ARTICLE</p></form>'
+        "</article></body></html>"
+    )
+    assert "Nội dung bài viết hợp lệ." in san_nested["text"]
+    assert "INJECT_NESTED_ARTICLE" not in san_nested["text"]
+    assert san_nested["removed_hidden"] >= 1
+
+    # Chặn <form id="form1"> thứ 2 dưới <body>
+    san_second = sanitize_html_for_ai_py(
+        '<html><body>'
+        '<form id="form1" style="display: none"><input type="hidden" name="__VIEWSTATE" value="v" /><p>Nội dung chính hợp lệ.</p></form>'
+        '<form id="form1" style="display: none"><p>INJECT_SECOND_FORM1</p></form>'
+        "</body></html>"
+    )
+    assert "Nội dung chính hợp lệ." in san_second["text"]
+    assert "INJECT_SECOND_FORM1" not in san_second["text"]
+    assert san_second["removed_hidden"] >= 1
+
+    # Chặn <form name="form1" style="display: none"> (chỉ có name, không có id)
+    san_name = sanitize_html_for_ai_py(
+        '<html><body><input type="hidden" name="__VIEWSTATE" value="v" />'
+        "<p>Tiêu đề trang hợp lệ.</p>"
+        '<form name="form1" style="display: none"><p>INJECT_NAME_ATTR</p></form>'
+        "</body></html>"
+    )
+    assert "Tiêu đề trang hợp lệ." in san_name["text"]
+    assert "INJECT_NAME_ATTR" not in san_name["text"]
+    assert san_name["removed_hidden"] >= 1
+
+    # Chặn <form id="form1" style="display: none"> khi thiếu marker ASP.NET __VIEWSTATE
+    san_no_vs = sanitize_html_for_ai_py(
+        '<html><body><p>Trang HTML thường.</p>'
+        '<form id="form1" style="display: none"><p>INJECT_NO_VIEWSTATE</p></form>'
+        "</body></html>"
+    )
+    assert "Trang HTML thường." in san_no_vs["text"]
+    assert "INJECT_NO_VIEWSTATE" not in san_no_vs["text"]
+    assert san_no_vs["removed_hidden"] >= 1
+
+    # --- P0-5: Lỗi SSL/TLS nâng TLSVerificationError, không ngụy trang RobotsDisallowedError ---
+    assert not issubclass(TLSVerificationError, RobotsDisallowedError)
+
+    def _tls_fail_handler(req: httpx.Request) -> httpx.Response:
+        inner = ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get local issuer certificate")
+        raise httpx.ConnectError(f"[SSL: CERTIFICATE_VERIFY_FAILED] {inner}", request=req) from inner
+
+    with httpx.Client(transport=httpx.MockTransport(_tls_fail_handler)) as tls_client:
+        with pytest.raises(TLSVerificationError):
+            check_robots_txt_fail_closed(
+                tls_client,
+                "https://tcvn.gov.vn/tieu-chuan",
+                dns_resolver=lambda _h, _p: ["93.184.216.34"],
+            )
+
+    def _conn_refused_handler(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused", request=req)
+
+    with httpx.Client(transport=httpx.MockTransport(_conn_refused_handler)) as net_client:
+        allowed_rb, delay_rb = check_robots_txt_fail_closed(
+            net_client,
+            "https://tcvn.gov.vn/tieu-chuan",
+            dns_resolver=lambda _h, _p: ["93.184.216.34"],
+        )
+        assert allowed_rb is False and delay_rb == 0.0
+
+    # --- P0-7: OCR không subdivide khi gặp 429 hoặc 503 ---
+    pdf_8 = tmp_path / "scan_8p.pdf"
+    writer = PdfWriter()
+    for _ in range(8):
+        writer.add_blank_page(width=595, height=842)
+    with pdf_8.open("wb") as fh:
+        writer.write(fh)
+
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-gemini-key-offline")
+    monkeypatch.setenv("GEMINI_MODEL_FLASH", "gemini-2.5-flash")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    monkeypatch.setenv("ENABLE_TRACE_LOG", "false")
+    get_settings.cache_clear()
+    reset_gemini_router()
+    try:
+        for err_msg in ("429 RESOURCE_EXHAUSTED: quota exceeded", "503 UNAVAILABLE: overloaded"):
+            reset_gemini_router()
+            seen_prompts: list[str] = []
+
+            class _QuotaFailModels:
+                def generate_content(self, *, model: str, contents, config, _msg=err_msg):
+                    seen_prompts.append(str(contents[0]))
+                    raise RuntimeError(_msg)
+
+            r_ocr = GeminiRouter()
+            r_ocr._client = SimpleNamespace(models=_QuotaFailModels())
+            r_ocr.ocr_pdf_to_markdown(
+                pdf_8,
+                batch_pages=8,
+                max_retries_per_batch=0,
+                retry_base_delay_seconds=0.0,
+            )
+            rep = r_ocr.last_ocr_report
+            assert rep["subdivided_count"] == 0, f"Không được subdivide khi gặp {err_msg}"
+            assert rep["is_complete"] is False
+            assert rep["missing_page_ranges"] == ["1-8"]
+            assert not any("Trang 1–4/" in p for p in seen_prompts)
+    finally:
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        monkeypatch.setenv("GEMINI_API_KEY", "")
+        reset_gemini_router()
+        get_settings.cache_clear()
+
+    # --- P0-8: LibrarianGateway.query chạy sạch & trả đúng .bucket (100% offline) ---
+    db_w1.execute(
+        """
+        INSERT INTO rag_chunks (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json, embedding_model, embedding_dim)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "w1-c1",
+            "kb_iso_standards",
+            "iso_9001_2015_d4.md",
+            0,
+            "Điều 4 ISO 9001:2015 yêu cầu xác định bối cảnh tổ chức và các bên quan tâm.",
+            '{"effective_status": "in_force"}',
+            "[]",
+            "hash_fallback_256",
+            0,
+        ),
+    )
+    db_w1.execute(
+        """
+        INSERT INTO rag_chunks (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json, embedding_model, embedding_dim)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "w1-c2",
+            "kb_iso_standards",
+            "iso_9001_2008_old.md",
+            0,
+            "ISO 9001:2008 cũ về bối cảnh tổ chức đã hết hiệu lực.",
+            '{"effective_status": "superseded"}',
+            "[]",
+            "hash_fallback_256",
+            0,
+        ),
+    )
+    rag_w1 = PartitionedAgenticRAG(db=db_w1)
+    pkt = LibrarianGateway(rag=rag_w1).query(
+        KnowledgeQuery(
+            requester_agent="pytest_wave1",
+            query_text="ISO 9001:2015 bối cảnh tổ chức",
+            buckets=["kb_iso_standards"],
+            top_k=5,
+            require_in_force=True,
+        )
+    )
+    dumped = pkt.model_dump()
+    assert dumped["packet_items"], "LibrarianGateway phải trả ít nhất 1 hit hợp lệ"
+    assert all(h["bucket"] == "kb_iso_standards" for h in dumped["packet_items"])
+    assert all(h["chunk_id"] != "w1-c2" for h in dumped["packet_items"])
+    assert dumped["filtered_out_superseded"] >= 1
 

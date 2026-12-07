@@ -174,7 +174,11 @@ class LibrarianGateway:
     def query(self, kq: KnowledgeQuery) -> KnowledgePacket:
         target_buckets = [b for b in kq.buckets if b in VALID_RAG_BUCKETS] or list(VALID_RAG_BUCKETS)
         rag = self._get_rag()
-        raw_hits = rag.search_multi_bucket(query=kq.query_text, buckets=target_buckets, top_k=kq.top_k)
+        raw_hits = rag.multi_bucket_search(
+            query=kq.query_text,
+            buckets=target_buckets,
+            top_k_per_bucket=kq.top_k,
+        )
 
         items: list[KnowledgePacketItem] = []
         filtered_superseded = 0
@@ -186,11 +190,15 @@ class LibrarianGateway:
             if kq.require_in_force and eff_status == "superseded":
                 filtered_superseded += 1
                 continue
-            chunk_id = str(h.get("chunk_id") if isinstance(h, dict) else getattr(h, "chunk_id", ""))
-            bucket = str(h.get("bucket_id") or h.get("bucket") if isinstance(h, dict) else getattr(h, "bucket_id", ""))
-            source_file = str(h.get("source_file") if isinstance(h, dict) else getattr(h, "source_file", ""))
-            score = float(h.get("score", 0.0) if isinstance(h, dict) else getattr(h, "score", 0.0))
-            content = str(h.get("content") if isinstance(h, dict) else getattr(h, "content", ""))
+            chunk_id = str((h.get("chunk_id") or "") if isinstance(h, dict) else (getattr(h, "chunk_id", "") or ""))
+            bucket = str(
+                (h.get("bucket") or h.get("bucket_id") or "")
+                if isinstance(h, dict)
+                else (getattr(h, "bucket", None) or getattr(h, "bucket_id", "") or "")
+            )
+            source_file = str((h.get("source_file") or "") if isinstance(h, dict) else (getattr(h, "source_file", "") or ""))
+            score = float((h.get("score") or 0.0) if isinstance(h, dict) else (getattr(h, "score", 0.0) or 0.0))
+            content = str((h.get("content") or "") if isinstance(h, dict) else (getattr(h, "content", "") or ""))
             items.append(
                 KnowledgePacketItem(
                     chunk_id=chunk_id,

@@ -56,6 +56,7 @@ const ZERO_VALUE_RE = /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?[a-z%]*$/;
 const IMPORTANT_SUFFIX_RE = /![ \t\n]*important$/;
 const INVISIBLE_AI_CHARS_RE = /[\u200b\u200c\u200d\ufeff\u2060\u180e\x00-\x08\x0b\x0c\x0e-\x1f]/g;
 const RAW_NOISE_TAGS: ReadonlySet<string> = new Set(['script', 'style', 'noscript']);
+const ASPNET_ROOT_FORM_IDS: ReadonlySet<string> = new Set(['form1', 'aspnetform']);
 const CLIP_PATH_HIDE_RE = /^(?:inset\(\s*(?:5[0-9]|[6-9]\d|\d{3,})(?:\.\d+)?%(?:\s|$|\))|circle\(\s*(?:0+(?:\.0+)?|\.0+)[a-z%]*(?:\s+at\b|\s*\))|ellipse\(\s*(?:(?:0+(?:\.0+)?|\.0+)[a-z%]*\s+[\d.a-z%+-]+|[\d.a-z%+-]+\s+(?:0+(?:\.0+)?|\.0+)[a-z%]*)(?:\s+at\b|\s*\))|polygon\(\s*(?:(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+){2,}(?:0+(?:\.0+)?|\.0+)[a-z%]*\s*\)|rect\(\s*(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*\s*\))$/;
 const LEGACY_CLIP_ZERO_RE = /^rect\(\s*(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*\s*\)$/;
 
@@ -81,12 +82,7 @@ export function stripZeroWidthAndControlChars(input: string): { text: string; re
     return { text, removed };
 }
 
-/**
- * Kiểm tra inline CSS `style` có ẩn phần tử khỏi người đọc không (từng declaration một):
- * đổi `/*...*\/` thành dấu cách (`no/**\/ne` KHÔNG biến thành `none`), bỏ `!important`,
- * giữ nguyên `opacity:0.95` hay `line-height:0.9`.
- */
-export function isHiddenInlineStyle(styleValue: string): boolean {
+function checkHiddenInlineStyle(styleValue: string, allowDisplayNone: boolean): boolean {
     if (!styleValue) return false;
     const norm = styleValue.replace(/\r\n?|\f/g, '\n');
     const blanked = norm.replace(STYLE_TOKEN_RE, (_m, esc: string | undefined, comment: string | undefined) => {
@@ -103,7 +99,11 @@ export function isHiddenInlineStyle(styleValue: string): boolean {
             .toLowerCase()
             .replace(IMPORTANT_SUFFIX_RE, '')
             .trim();
-        if ((prop === 'display' && val === 'none') || (prop === 'visibility' && val === 'hidden')) {
+        if (prop === 'display' && val === 'none') {
+            if (allowDisplayNone) continue;
+            return true;
+        }
+        if (prop === 'visibility' && val === 'hidden') {
             return true;
         }
         if (ZERO_HIDING_PROPERTIES.has(prop) && ZERO_VALUE_RE.test(val)) {
@@ -120,6 +120,37 @@ export function isHiddenInlineStyle(styleValue: string): boolean {
 }
 
 /**
+ * Kiểm tra inline CSS `style` có ẩn phần tử khỏi người đọc không (từng declaration một):
+ * đổi `/*...*\/` thành dấu cách (`no/**\/ne` KHÔNG biến thành `none`), bỏ `!important`,
+ * giữ nguyên `opacity:0.95` hay `line-height:0.9`.
+ */
+export function isHiddenInlineStyle(styleValue: string): boolean {
+    return checkHiddenInlineStyle(styleValue, false);
+}
+
+const ASPNET_VIEWSTATE_RE = /\b__VIEWSTATE\b/;
+
+function hasAspNetViewStateMarker(html: string): boolean {
+    return ASPNET_VIEWSTATE_RE.test(String(html || ''));
+}
+
+function isAspNetRootFormWrapper(tag: string, attrs: Record<string, string>): boolean {
+    if (tag !== 'form') return false;
+    const fid = (attrs.id || '').trim().toLowerCase();
+    return ASPNET_ROOT_FORM_IDS.has(fid);
+}
+
+function popOpenTag(stack: string[], tag: string, maxUnwind = 8): void {
+    const floor = Math.max(0, stack.length - maxUnwind);
+    for (let idx = stack.length - 1; idx >= floor; idx -= 1) {
+        if (stack[idx] === tag) {
+            stack.length = idx;
+            return;
+        }
+    }
+}
+
+/**
  * Làm sạch HTML chống Indirect Prompt Injection (học từ `Scrapling Convertor._sanitize_for_ai`):
  * gỡ `<!-- comments -->`, `<template>`, `aria-hidden="true"`, thuộc tính `hidden` (kể cả `<slot hidden>`),
  * phần tử ẩn bằng inline CSS (quét cân bằng độ sâu thẻ để không cắt nhầm thẻ lồng nhau),
@@ -132,6 +163,9 @@ export function sanitizeHtmlForAi(html: string): {
     removedInvisibleChars: number;
 } {
     const src = String(html || '');
+    const hasViewState = hasAspNetViewStateMarker(src);
+    const openTags: string[] = [];
+    let usedRootFormException = false;
     const out: string[] = [];
     const len = src.length;
     let i = 0;
@@ -178,6 +212,9 @@ export function sanitizeHtmlForAi(html: string): {
                     if (skipDepth === 0) skipTag = '';
                 }
             } else {
+                if (!VOID_HTML_TAGS.has(closeName) && openTags.length > 0) {
+                    popOpenTag(openTags, closeName);
+                }
                 out.push(src.slice(lt, gt + 1));
             }
             i = gt + 1;
@@ -215,13 +252,19 @@ export function sanitizeHtmlForAi(html: string): {
             continue;
         }
 
+        if (tag === 'body' && openTags.includes('head')) {
+            popOpenTag(openTags, 'head');
+        }
         const attrSlice = inside.slice(tagM[0].length, selfClosing ? inside.length - 1 : inside.length);
         const attrs = parseTagAttributes(attrSlice);
         const hiddenByTag = tag === 'template';
         const hiddenByAttr =
             (attrs['aria-hidden'] || '').toLowerCase() === 'true' ||
             ('hidden' in attrs && attrs.hidden.toLowerCase() !== 'false');
-        const hiddenByStyle = 'style' in attrs && isHiddenInlineStyle(attrs.style);
+        const isDirectBodyChild = openTags.length > 0 && openTags[openTags.length - 1] === 'body';
+        const isRootFormCandidate =
+            hasViewState && !usedRootFormException && isDirectBodyChild && isAspNetRootFormWrapper(tag, attrs);
+        const hiddenByStyle = 'style' in attrs && checkHiddenInlineStyle(attrs.style, isRootFormCandidate);
 
         if (hiddenByTag || hiddenByAttr || hiddenByStyle) {
             removedHiddenCount += 1;
@@ -234,6 +277,12 @@ export function sanitizeHtmlForAi(html: string): {
             continue;
         }
 
+        if (isRootFormCandidate) {
+            usedRootFormException = true;
+        }
+        if (!selfClosing && !VOID_HTML_TAGS.has(tag)) {
+            openTags.push(tag);
+        }
         out.push(src.slice(lt, gt + 1));
         i = gt + 1;
     }
@@ -413,11 +462,115 @@ function getMetaContent(html: string, keys: string[]): string {
     return '';
 }
 
-function stripChromeTags(html: string): string {
-    return html
+/**
+ * Gỡ các `<form>` chrome thông thường; CHỈ mở vỏ (unwrap) tối đa 1 `<form id="form1"|"aspnetForm">`
+ * là con trực tiếp của `<body>` khi tài liệu có marker ASP.NET `__VIEWSTATE`.
+ */
+function stripNonRootForms(html: string, hasViewState: boolean): string {
+    const out: string[] = [];
+    const formStack: Array<'unwrap' | 'drop'> = [];
+    const openTags: string[] = [];
+    let unwrappedRoot = false;
+    let dropDepth = 0;
+    let i = 0;
+    const len = html.length;
+    while (i < len) {
+        const lt = html.indexOf('<', i);
+        if (lt === -1) {
+            if (dropDepth === 0) out.push(html.slice(i));
+            break;
+        }
+        if (dropDepth === 0 && lt > i) out.push(html.slice(i, lt));
+        if (html[lt + 1] === '!' || html[lt + 1] === '?') {
+            const gtDecl = html.indexOf('>', lt + 2);
+            const next = gtDecl === -1 ? len : gtDecl + 1;
+            if (dropDepth === 0) out.push(html.slice(lt, next));
+            i = next;
+            continue;
+        }
+        const gt = findTagCloseIndex(html, lt);
+        if (gt === -1) {
+            if (dropDepth === 0) out.push(html.slice(lt));
+            break;
+        }
+        const inside = html.slice(lt + 1, gt).trim();
+        if (inside.startsWith('/')) {
+            const closeName = inside.slice(1).split(/\s+/)[0].toLowerCase();
+            if (closeName === 'form') {
+                const top = formStack.pop();
+                if (top === 'drop') {
+                    dropDepth = Math.max(0, dropDepth - 1);
+                    if (dropDepth === 0) out.push(' ');
+                } else if (top === 'unwrap' && dropDepth === 0) {
+                    popOpenTag(openTags, 'form');
+                }
+                i = gt + 1;
+                continue;
+            }
+            if (dropDepth === 0) {
+                if (!VOID_HTML_TAGS.has(closeName) && openTags.length > 0) {
+                    popOpenTag(openTags, closeName);
+                }
+                out.push(html.slice(lt, gt + 1));
+            }
+            i = gt + 1;
+            continue;
+        }
+        const selfClosing = inside.endsWith('/');
+        const tagM = /^([a-zA-Z][a-zA-Z0-9:_-]*)/.exec(inside);
+        if (!tagM) {
+            if (dropDepth === 0) out.push(html.slice(lt, gt + 1));
+            i = gt + 1;
+            continue;
+        }
+        const tag = tagM[1].toLowerCase();
+        if (tag === 'form') {
+            const attrSlice = inside.slice(tagM[0].length, selfClosing ? inside.length - 1 : inside.length);
+            const attrs = parseTagAttributes(attrSlice);
+            const isDirectBodyChild = openTags.length > 0 && openTags[openTags.length - 1] === 'body';
+            const canUnwrap =
+                hasViewState &&
+                !unwrappedRoot &&
+                formStack.length === 0 &&
+                dropDepth === 0 &&
+                isDirectBodyChild &&
+                isAspNetRootFormWrapper('form', attrs);
+            if (!selfClosing) {
+                if (canUnwrap) {
+                    unwrappedRoot = true;
+                    formStack.push('unwrap');
+                    openTags.push('form');
+                } else {
+                    formStack.push('drop');
+                    dropDepth += 1;
+                }
+            }
+            i = gt + 1;
+            continue;
+        }
+        if (dropDepth === 0) {
+            if (tag === 'body' && openTags.includes('head')) {
+                popOpenTag(openTags, 'head');
+            }
+            if (!selfClosing && !VOID_HTML_TAGS.has(tag)) {
+                openTags.push(tag);
+            }
+            out.push(html.slice(lt, gt + 1));
+        }
+        i = gt + 1;
+    }
+    return out.join('');
+}
+
+function stripChromeTags(html: string, hasViewState = hasAspNetViewStateMarker(html)): string {
+    const preCleaned = html
         .replace(/<!--[\s\S]*?-->/g, ' ')
         .replace(/<\/?shadow-root\b[^>]*>/gi, '')
-        .replace(/<(script|style|noscript|svg|canvas|iframe|nav|footer|header|aside|form|template)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+        .replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ');
+    return stripNonRootForms(preCleaned, hasViewState).replace(
+        /<(svg|canvas|iframe|nav|footer|header|aside|template)\b[^>]*>[\s\S]*?<\/\1>/gi,
+        ' ',
+    );
 }
 
 function extractMainFragment(
@@ -666,7 +819,7 @@ export async function extractHtmlDocument(
         }
     }
 
-    const cleanedHtml = stripChromeTags(safeHtml);
+    const cleanedHtml = stripChromeTags(safeHtml, hasAspNetViewStateMarker(html));
     const mainPicked = extractMainFragment(cleanedHtml, effectiveOpts);
     if (mainPicked.relocated) relocatedFields.push('content_selector');
     const fragment = mainPicked.fragment;

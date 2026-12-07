@@ -516,6 +516,15 @@ def search_web_via_official_api(
     )
 
 
+def _is_homepage_or_root_url(url: str) -> bool:
+    """Trả True nếu URL là trang chủ gốc (`/` hoặc rỗng/index mặc định không có query định danh)."""
+    parsed = urlparse(str(url or "").strip())
+    path = (parsed.path or "/").strip().lower()
+    if path in ("", "/", "/index.html", "/index.htm", "/index.php", "/default.aspx", "/home", "/trang-chu"):
+        return not bool((parsed.query or "").strip())
+    return False
+
+
 def _collect_approved_hosts_and_seeds(
     rt_cfg: dict[str, Any], target_bucket: str
 ) -> tuple[dict[str, dict[str, Any]], list[tuple[str, str]]]:
@@ -560,6 +569,7 @@ def _process_single_question(
     host_to_src, bucket_seeds = _collect_approved_hosts_and_seeds(rt_cfg, bucket)
     urls_to_fetch: list[tuple[str, str]] = []
     seen_fetch: set[str] = set()
+    fetch_errors: list[str] = []
     new_domains_queued = 0
     discovery_code = "skipped"
 
@@ -574,6 +584,9 @@ def _process_single_question(
             canon = canonicalize_url(u)
             h = normalize_hostname(urlparse(canon).hostname or "")
             if h in host_to_src:
+                if _is_homepage_or_root_url(canon):
+                    fetch_errors.append(f"SkippedHomepageHit({canon})")
+                    continue
                 if canon not in seen_fetch and len(urls_to_fetch) < max_pages:
                     seen_fetch.add(canon)
                     urls_to_fetch.append((canon, str(host_to_src[h]["id"])))
@@ -592,19 +605,22 @@ def _process_single_question(
                 except Exception as exc:
                     logger.debug("Bỏ qua nguồn ứng viên không hợp lệ '%s': %s", canon, exc)
 
-    # B) Bổ sung seed URLs của các nguồn ĐÃ duyệt thuộc cùng `target_bucket`
-    for su, sid in bucket_seeds:
-        if len(urls_to_fetch) >= max_pages:
-            break
-        canon = canonicalize_url(su)
-        if canon not in seen_fetch:
-            seen_fetch.add(canon)
-            urls_to_fetch.append((canon, sid))
+    # B) CHỈ bổ sung deep seed URLs (tuyệt đối KHÔNG nhồi trang chủ gốc `/`) khi tắt open search API
+    #    hoặc toàn bộ chuỗi Search API không khả dụng (`DiscoveryUnavailable`), tránh đầu độc Staging bằng rác trang chủ.
+    if (not use_open_search_api) or discovery_code == "DiscoveryUnavailable":
+        for su, sid in bucket_seeds:
+            if len(urls_to_fetch) >= max_pages:
+                break
+            canon = canonicalize_url(su)
+            if _is_homepage_or_root_url(canon):
+                continue
+            if canon not in seen_fetch:
+                seen_fetch.add(canon)
+                urls_to_fetch.append((canon, sid))
 
     # C) Thu thập fail-closed + làm sạch + quét trượt toàn văn SK-18
     reg_store = WebCrawlRegistryStore(adapter=db)
     synth_inputs: list[SynthesisSourceInput] = []
-    fetch_errors: list[str] = []
     for target_url, sid in urls_to_fetch[:max_pages]:
         try:
             fres = fetch_authorized_url_fail_closed(
@@ -628,6 +644,8 @@ def _process_single_question(
             if not san["ok"] or len(san["clean_markdown"]) < 40:
                 if san.get("quarantined"):
                     fetch_errors.append(f"SK18InjectionHit({target_url})")
+                else:
+                    fetch_errors.append(f"EmptyContent({target_url}, len={len(san['clean_markdown'])})")
                 continue
             c_url = canonicalize_url(fres["final_url"])
             ref_days = 30 if bucket in ("kb_vietnam_laws", "kb_conformity_regulations") else 90
@@ -665,13 +683,15 @@ def _process_single_question(
         except Exception as exc:
             fetch_errors.append(f"{type(exc).__name__}: {str(exc)[:100]}")
 
-    # D) Tổng hợp 3 vòng -> Evergreen Markdown -> đẩy `knowledge_staging_buffer` (CHỜ DUYỆT TAY!)
+    # D) Tổng hợp trích xuất tất định (3 vòng + relevance gate) -> Evergreen Markdown -> `knowledge_staging_buffer`
+    relevance_mismatch_note = ""
     if synth_inputs:
         syn = synthesize_evergreen_markdown_bundle(
             topic_query=qtext,
             target_bucket=bucket,
             sources=synth_inputs,
             stage_to_buffer=True,
+            require_topic_relevance=True,
             db=db,
             emit_trace=False,
         )
@@ -693,30 +713,45 @@ def _process_single_question(
                 "status": "completed",
                 "target_bucket": bucket,
                 "discovery": discovery_code,
+                "synthesis_mode": str(syn.get("synthesis_mode") or "extractive_deterministic"),
                 "approved_urls_fetched": len(synth_inputs),
                 "new_domains_queued": new_domains_queued,
                 "staged_candidate_id": staged_cid,
             }
-        err_msg = str(syn.get("reason") or syn.get("error_code") or "synthesis_failed")
-        qstore.update_status(
-            qid,
-            status="failed",
-            increment_attempts=True,
-            approved_urls_fetched=len(synth_inputs),
-            new_domains_queued=new_domains_queued,
-            last_error=err_msg[:380],
-            last_run_at=now_iso,
-            next_retry_at=retry_iso,
-        )
-        return {"question_id": qid, "status": "failed", "discovery": discovery_code, "error": err_msg}
+        err_code = str(syn.get("error_code") or "")
+        err_msg = str(syn.get("reason") or err_code or "synthesis_failed")
+        if err_code == "TopicRelevanceMismatch":
+            relevance_mismatch_note = err_msg
+            fetch_errors.append(f"TopicRelevanceMismatch: {err_msg[:140]}")
+        else:
+            qstore.update_status(
+                qid,
+                status="failed",
+                increment_attempts=True,
+                approved_urls_fetched=len(synth_inputs),
+                new_domains_queued=new_domains_queued,
+                last_error=err_msg[:380],
+                last_run_at=now_iso,
+                next_retry_at=retry_iso,
+            )
+            return {"question_id": qid, "status": "failed", "discovery": discovery_code, "error": err_msg}
 
-    if new_domains_queued > 0:
+    if new_domains_queued > 0 or relevance_mismatch_note:
+        parts: list[str] = []
+        if new_domains_queued > 0:
+            parts.append(f"Đã đưa {new_domains_queued} domain mới vào hàng chờ duyệt Tab 3.")
+        if relevance_mismatch_note:
+            parts.append("Nguồn đã duyệt không đủ liên quan chủ đề — chờ bổ sung/duyệt nguồn chi tiết.")
+        if fetch_errors:
+            parts.append(f"Chi tiết: {'; '.join(fetch_errors)}")
+        status_note = " ".join(parts)[:380]
         qstore.update_status(
             qid,
             status="awaiting_source_approval",
             increment_attempts=True,
+            approved_urls_fetched=len(synth_inputs),
             new_domains_queued=new_domains_queued,
-            last_error=f"Đã đưa {new_domains_queued} domain mới vào hàng chờ duyệt Tab 3.",
+            last_error=status_note,
             last_run_at=now_iso,
             next_retry_at=retry_iso,
         )
@@ -726,6 +761,7 @@ def _process_single_question(
             "target_bucket": bucket,
             "discovery": discovery_code,
             "new_domains_queued": new_domains_queued,
+            "note": status_note,
         }
 
     note = "; ".join(fetch_errors)[:320] or (

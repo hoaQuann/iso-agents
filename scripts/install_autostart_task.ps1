@@ -51,6 +51,31 @@ function Test-BackendHealthy {
     }
 }
 
+function Get-ActiveWatchdogMeta {
+    $pidFile = Join-Path $LogDir "backend.pid"
+    if (-not (Test-Path $pidFile)) { return $null }
+    try {
+        $pm = Get-Content -Path $pidFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue | ConvertFrom-Json
+        $wpid = 0
+        if ($null -eq $pm -or -not [int]::TryParse([string]$pm.wrapper_pid, [ref]$wpid) -or $wpid -le 0) {
+            return $null
+        }
+        $wp = Get-Process -Id $wpid -ErrorAction SilentlyContinue
+        if (-not $wp -or $wp.ProcessName -notmatch "^(powershell|pwsh)$") {
+            return $null
+        }
+        try {
+            $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $wpid" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($cim -and $cim.CommandLine -and ($cim.CommandLine -notlike "*start_local_tunnel.ps1*")) {
+                return $null
+            }
+        } catch {}
+        return $pm
+    } catch {
+        return $null
+    }
+}
+
 function Stop-IsoAgentProcesses {
     param([switch]$IncludeOllama)
 
@@ -117,19 +142,13 @@ function Show-Status {
         Write-Host "Health (:$Port): KHÔNG PHẢN HỒI (chưa chạy)" -ForegroundColor DarkYellow
     }
 
-    $pidFile = Join-Path $LogDir "backend.pid"
-    $watchdogAlive = $false
-    if (Test-Path $pidFile) {
-        try {
-            $pm = Get-Content $pidFile -Raw | ConvertFrom-Json
-            if ($pm.wrapper_pid -and (Get-Process -Id $pm.wrapper_pid -ErrorAction SilentlyContinue)) {
-                $watchdogAlive = $true
-                Write-Host "Watchdog: ACTIVE (WrapperPID=$($pm.wrapper_pid), BackendPID=$($pm.backend_pid), Since=$($pm.started_at))" -ForegroundColor Green
-            }
-        } catch {}
+    $activeMeta = Get-ActiveWatchdogMeta
+    $watchdogAlive = ($null -ne $activeMeta)
+    if ($watchdogAlive) {
+        Write-Host "Watchdog: ACTIVE (WrapperPID=$($activeMeta.wrapper_pid), BackendPID=$($activeMeta.backend_pid), Since=$($activeMeta.started_at))" -ForegroundColor Green
     }
     if ($healthOk -and $task -and $task.State -ne "Running" -and -not $watchdogAlive) {
-        Write-Host "Cảnh báo: Backend đang chạy tách rời khỏi Task Scheduler/Watchdog — chạy '.\scripts\install_autostart_task.ps1 -Action restart' để gắn lại auto-restart." -ForegroundColor Yellow
+        Write-Host "Cảnh báo: Backend đang chạy tách rời khỏi Task Scheduler/Watchdog — chạy '.\scripts\install_autostart_task.ps1 -Action start' (gắn lại) hoặc '-Action restart' để khôi phục auto-restart." -ForegroundColor Yellow
     }
 
     try {
@@ -202,7 +221,20 @@ switch ($Action) {
             try { Enable-ScheduledTask -TaskName $TaskName | Out-Null } catch {}
         }
         if (Test-BackendHealthy) {
-            Write-Host "Hệ thống ISO Agent đã đang chạy sẵn tại http://localhost:$Port." -ForegroundColor Green
+            if ($null -ne (Get-ActiveWatchdogMeta)) {
+                Write-Host "Hệ thống ISO Agent đã đang chạy sẵn tại http://localhost:$Port." -ForegroundColor Green
+                Show-Status
+                if ($OpenBrowser) {
+                    Start-Process "http://localhost:$Port"
+                }
+                return
+            }
+            Write-Host "Backend đang chạy mồ côi tại http://localhost:$Port (Watchdog đã dừng) -> kích hoạt Task '$TaskName' để gắn lại Watchdog..." -ForegroundColor Yellow
+            Start-ScheduledTask -TaskName $TaskName
+            for ($w = 0; $w -lt 12; $w++) {
+                Start-Sleep -Seconds 1
+                if ($null -ne (Get-ActiveWatchdogMeta)) { break }
+            }
             Show-Status
             if ($OpenBrowser) {
                 Start-Process "http://localhost:$Port"
