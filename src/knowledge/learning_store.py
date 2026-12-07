@@ -700,6 +700,7 @@ class LearningGovernanceStore:
         - Nếu đã có bản `open`: gộp (`occurrences += 1`), cập nhật metric/diff mới nhất.
         - Nếu đã `dismissed`: tôn trọng quyết định người dùng (giữ `dismissed`) trừ khi `reopen_dismissed=True`.
         - Nếu đã `accepted`: giữ `accepted` và chỉ cập nhật `last_seen_at`/`occurrences`.
+        - Nếu đã `deferred`: giữ `deferred` (trừ khi `reopen_dismissed=True` hoặc mức độ tăng lên `P0`).
         - Tuyệt đối CHỈ ghi DB — không bao giờ ghi/sửa tệp mã nguồn.
         """
         fp = (fingerprint or "").strip().lower()[:96]
@@ -742,8 +743,18 @@ class LearningGovernanceStore:
                     (new_occ, scan_id[:64], ts, pid),
                 )
                 return {"proposal_id": pid, "fingerprint": fp, "status": "accepted", "action": "kept_accepted", "occurrences": new_occ}
+            if old_status == "deferred" and not reopen_dismissed and sev != "P0":
+                self.db.execute(
+                    """
+                    UPDATE code_improvement_proposals
+                    SET occurrences = ?, scan_id = ?, last_seen_at = ?
+                    WHERE proposal_id = ?
+                    """,
+                    (new_occ, scan_id[:64], ts, pid),
+                )
+                return {"proposal_id": pid, "fingerprint": fp, "status": "deferred", "action": "kept_deferred", "occurrences": new_occ}
 
-            action = "reopened" if old_status in ("dismissed", "accepted") else "dedup_updated"
+            action = "reopened" if old_status in ("dismissed", "accepted", "deferred") else "dedup_updated"
             self.db.execute(
                 """
                 UPDATE code_improvement_proposals
@@ -863,10 +874,12 @@ class LearningGovernanceStore:
         return self._row_to_code_proposal(row) if row is not None else None
 
     def update_code_proposal_status(self, proposal_id: str, status: str) -> dict[str, Any] | None:
-        """Cập nhật cờ trạng thái (`open | accepted | dismissed`) trong DB — 0 ghi tệp mã nguồn."""
+        """Cập nhật cờ trạng thái (`open | accepted | dismissed | deferred`) trong DB — 0 ghi tệp mã nguồn."""
         st = (status or "").strip().lower()
-        if st not in ("open", "accepted", "dismissed"):
-            raise ValueError(f"Trạng thái không hợp lệ '{status}'. Chỉ chấp nhận: open, accepted, dismissed.")
+        if st not in ("open", "accepted", "dismissed", "deferred"):
+            raise ValueError(
+                f"Trạng thái không hợp lệ '{status}'. Chỉ chấp nhận: open, accepted, dismissed, deferred."
+            )
         pid = (proposal_id or "").strip().upper()
         existing = self.get_code_proposal(pid)
         if existing is None:
@@ -884,12 +897,14 @@ class LearningGovernanceStore:
         rows = self.db.fetchall(
             "SELECT status, COUNT(*) FROM code_improvement_proposals GROUP BY status"
         )
-        counts = {"open": 0, "accepted": 0, "dismissed": 0, "total": 0}
+        counts = {"open": 0, "accepted": 0, "dismissed": 0, "deferred": 0, "total": 0}
         for st, cnt in rows:
             k = str(st or "").lower()
             n = int(cnt or 0)
             if k in counts:
                 counts[k] = n
+            elif k:
+                counts[k] = counts.get(k, 0) + n
             counts["total"] += n
         return counts
 

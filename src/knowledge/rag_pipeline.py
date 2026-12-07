@@ -40,6 +40,7 @@ class _BucketVectorSnapshot:
 
 _BUCKET_VECTOR_CACHE: OrderedDict[tuple[str, str, bool], _BucketVectorSnapshot] = OrderedDict()
 _QUERY_EMBED_CACHE: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
+_BUCKET_EMB_SIG_CACHE: dict[tuple[str, str], tuple[tuple[Any, ...], str, int]] = {}
 _RAG_CACHE_STATS: dict[str, int] = {
     "bucket_hits": 0,
     "bucket_misses": 0,
@@ -49,10 +50,11 @@ _RAG_CACHE_STATS: dict[str, int] = {
 
 
 def clear_rag_vector_cache() -> None:
-    """Xóa sạch RAM cache của bucket vector/BM25 và query-embedding LRU cache."""
+    """Xóa sạch RAM cache của bucket vector/BM25, chữ ký embedding và query-embedding LRU cache."""
     with _RAG_CACHE_LOCK:
         _BUCKET_VECTOR_CACHE.clear()
         _QUERY_EMBED_CACHE.clear()
+        _BUCKET_EMB_SIG_CACHE.clear()
         for k in _RAG_CACHE_STATS:
             _RAG_CACHE_STATS[k] = 0
 
@@ -492,10 +494,93 @@ class PartitionedAgenticRAG:
         if not self.router.is_ollama or self.router.is_dry_run:
             return False
         try:
-            fit = self.router.hardware_profile().hardware_fit
+            hp_attr = getattr(self.router, "hardware_profile", None)
+            prof = hp_attr() if callable(hp_attr) else hp_attr
+            fit = str(getattr(prof, "hardware_fit", "") or "").lower()
             return fit in ("yellow", "red")
-        except Exception:
+        except Exception as exc:
+            logger.debug("Không đọc được hardware_profile để kiểm guard swap VRAM: %s", exc)
             return False
+
+    def _dominant_bucket_embedding(self, bucket: str) -> tuple[str, int]:
+        """Lấy `(embedding_model, embedding_dim)` chiếm đa số trong `rag_chunks` của 1 kho (có cache nhẹ theo fast_tag)."""
+        fast_tag = self._sqlite_fast_tag()
+        sig_key = (self._db_cache_key(), bucket)
+        if fast_tag is not None:
+            with _RAG_CACHE_LOCK:
+                cached = _BUCKET_EMB_SIG_CACHE.get(sig_key)
+                if cached is not None and cached[0] == fast_tag:
+                    return cached[1], cached[2]
+        try:
+            row = self.db.fetchone(
+                """
+                SELECT COALESCE(embedding_model, ''), COALESCE(embedding_dim, 0), COUNT(*) AS c
+                FROM rag_chunks
+                WHERE bucket = ? AND COALESCE(embedding_dim, 0) > 0
+                GROUP BY embedding_model, embedding_dim
+                ORDER BY c DESC
+                LIMIT 1
+                """,
+                (bucket,),
+            )
+            emb_model = str(row[0] or "").strip().lower() if row else ""
+            emb_dim = int(row[1] or 0) if row else 0
+        except Exception as exc:
+            logger.debug("Không đọc được chữ ký embedding kho '%s': %s", bucket, exc)
+            return "", 0
+        if fast_tag is not None:
+            with _RAG_CACHE_LOCK:
+                _BUCKET_EMB_SIG_CACHE[sig_key] = (fast_tag, emb_model, emb_dim)
+        return emb_model, emb_dim
+
+    def _resolve_vector_query_plan(
+        self,
+        buckets: list[str],
+        *,
+        use_vector: bool | None,
+        has_precomputed_embedding: bool = False,
+    ) -> tuple[bool, bool]:
+        """Trả về `(vector_enabled, force_local_ollama_embed)` bảo vệ đồng nhất chiều vector `1024d` (`ollama:bge-m3`)."""
+        base_enabled = (not self._should_skip_local_vector_embedding()) if use_vector is None else bool(use_vector)
+        if not base_enabled or has_precomputed_embedding or self.router.is_dry_run:
+            return base_enabled, False
+
+        eff_emb_fn = getattr(self.router, "effective_embedding_provider", None)
+        eff_emb_prov = str(eff_emb_fn() if callable(eff_emb_fn) else self.router.provider).lower()
+        if eff_emb_prov != "gemini":
+            return True, False
+
+        # Khi đang chạy Gemini Cloud nhưng kho RAG lưu `ollama:*` (VD: `ollama:bge-m3`, 1024 chiều),
+        # tránh gọi `gemini-embedding-001` lệch chiều: ưu tiên dùng `ollama:bge-m3` cục bộ khi `EMBEDDING_PROVIDER=auto`,
+        # hoặc chuyển thẳng sang nhánh FTS5/BM25 siêu tốc nếu Ollama tắt.
+        has_local_bge_bucket = False
+        first_local_bkt = ""
+        first_local_dim = 0
+        for bkt in buckets:
+            em, edim = self._dominant_bucket_embedding(bkt)
+            if em.startswith(("ollama:", "llama_cpp:")) and edim >= 512:
+                has_local_bge_bucket = True
+                first_local_bkt = bkt
+                first_local_dim = edim
+                break
+        if not has_local_bge_bucket:
+            return True, False
+
+        cfg_emb = str(getattr(getattr(self.router, "settings", None), "effective_embedding_provider", "auto") or "auto").lower()
+        probe_fn = getattr(self.router, "_is_local_ollama_reachable", None)
+        if cfg_emb == "auto" and callable(probe_fn) and probe_fn():
+            return True, True
+
+        warn_key = (first_local_bkt, -first_local_dim)
+        if warn_key not in _WARNED_DIM_MISMATCH_BUCKETS:
+            _WARNED_DIM_MISMATCH_BUCKETS.add(warn_key)
+            logger.warning(
+                "Kho '%s' dùng embedding local %d chiều (`ollama:bge-m3`), không khớp Gemini embedding "
+                "(Ollama cục bộ không sẵn sàng hoặc EMBEDDING_PROVIDER=gemini) — tự chuyển sang FTS5/BM25 để không trộn vector lệch chiều.",
+                first_local_bkt,
+                first_local_dim,
+            )
+        return False, False
 
     def _search_bucket_fts5_candidates(
         self,
@@ -771,11 +856,17 @@ class PartitionedAgenticRAG:
                 _BUCKET_VECTOR_CACHE.popitem(last=False)
         return snap
 
-    def _embed_query_cached(self, query: str) -> list[float]:
+    def _embed_query_cached(self, query: str, *, force_local_ollama: bool = False) -> list[float]:
         """LRU cache (`maxsize=128`) cho vector truy vấn đã chuẩn hóa; bỏ qua lưu cache nếu rơi về `hash_fallback` khi chạy thật."""
         norm_q = re.sub(r"\s+", " ", (query or "").strip().lower())
-        embed_model = self.router.resolve_model_name("gemini_embedding")
-        cache_key = (str(self.router.provider), str(embed_model), norm_q)
+        if force_local_ollama:
+            emb_prov = "ollama"
+            embed_model = str(getattr(getattr(self.router, "settings", None), "ollama_model_embedding", "bge-m3"))
+        else:
+            eff_fn = getattr(self.router, "effective_embedding_provider", None)
+            emb_prov = str(eff_fn() if callable(eff_fn) else self.router.provider)
+            embed_model = self.router.resolve_model_name("gemini_embedding")
+        cache_key = (emb_prov, str(embed_model), norm_q)
         with _RAG_CACHE_LOCK:
             hit = _QUERY_EMBED_CACHE.get(cache_key)
             if hit is not None:
@@ -784,7 +875,15 @@ class PartitionedAgenticRAG:
                 return hit
             _RAG_CACHE_STATS["query_misses"] += 1
 
-        vec = self.router.embed_texts([query])[0]
+        if force_local_ollama:
+            local_fn = getattr(self.router, "_embed_texts_local", None)
+            local_vecs = local_fn([query]) if callable(local_fn) else None
+            if local_vecs:
+                vec = local_vecs[0]
+            else:
+                return []
+        else:
+            vec = self.router.embed_texts([query])[0]
         last_used = str(getattr(self.router, "last_embedding_model_used", "") or "")
         if (not self.router.is_dry_run) and last_used.startswith("hash_fallback_"):
             return vec
@@ -808,7 +907,11 @@ class PartitionedAgenticRAG:
         final_top_k = top_k or int(self.defaults.get("rerank_top_k", 5))
         vec_w = float(self.defaults.get("vector_weight", 0.6))
         bm25_w = float(self.defaults.get("bm25_weight", 0.4))
-        vector_enabled = (not self._should_skip_local_vector_embedding()) if use_vector is None else use_vector
+        vector_enabled, force_local_embed = self._resolve_vector_query_plan(
+            [bucket],
+            use_vector=use_vector,
+            has_precomputed_embedding=(query_embedding is not None),
+        )
 
         q_tokens_all = _tokenize_vi(query)
         q_tokens = [t for t in q_tokens_all if t not in _VI_STOPWORDS] or q_tokens_all
@@ -889,7 +992,11 @@ class PartitionedAgenticRAG:
 
         q_emb: list[float] | None = None
         if vector_enabled:
-            q_emb = query_embedding if query_embedding is not None else self._embed_query_cached(query)
+            if query_embedding is not None:
+                q_emb = query_embedding
+            else:
+                cand_emb = self._embed_query_cached(query, force_local_ollama=force_local_embed)
+                q_emb = cand_emb if cand_emb else None
 
         # Tính thứ hạng RRF (Reciprocal Rank Fusion) ổn định khi có vector tương thích chiều
         bm25_order = sorted(range(len(records)), key=lambda i: raw_bm25[i], reverse=True)
@@ -991,8 +1098,18 @@ class PartitionedAgenticRAG:
         top_k_per_bucket: int = 3,
     ) -> list[RetrievedChunk]:
         target_buckets = buckets or self.route_buckets_for_query(query)
-        vector_enabled = not self._should_skip_local_vector_embedding()
-        shared_q_emb = self._embed_query_cached(query) if vector_enabled else None
+        vector_enabled, force_local_embed = self._resolve_vector_query_plan(
+            target_buckets,
+            use_vector=None,
+            has_precomputed_embedding=False,
+        )
+        shared_q_emb: list[float] | None = None
+        if vector_enabled:
+            cand_q = self._embed_query_cached(query, force_local_ollama=force_local_embed)
+            if cand_q:
+                shared_q_emb = cand_q
+            else:
+                vector_enabled = False
 
         merged: list[RetrievedChunk] = []
         seen_ids: set[str] = set()
@@ -1012,7 +1129,11 @@ class PartitionedAgenticRAG:
         min_score = float(self.defaults.get("min_relevance_score", 0.25))
         if merged and merged[0].score < min_score and (vector_enabled or merged[0].score > 0.0):
             expanded = f"{query} huong dan ap dung yeu cau tai lieu bieu mau"
-            exp_emb = self._embed_query_cached(expanded) if vector_enabled else None
+            exp_emb = (
+                self._embed_query_cached(expanded, force_local_ollama=force_local_embed) or None
+                if vector_enabled
+                else None
+            )
             for bkt in target_buckets:
                 for h in self.search_bucket(
                     bkt,

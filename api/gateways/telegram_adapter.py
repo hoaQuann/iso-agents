@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 import logging
+import re
+import traceback
 from typing import Any
 
 import httpx
@@ -22,18 +24,43 @@ logger = logging.getLogger("iso_agent.telegram_gateway")
 
 TELEGRAM_API_ROOT = "https://api.telegram.org"
 _OFFSET_KV_KEY = "telegram_polling_offset"
+_TELEGRAM_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+", re.IGNORECASE)
+_MAX_CONCURRENT_UPDATES = 4
+
+
+def redact_telegram_token(text: Any) -> str:
+    """Che mọi chuỗi `bot<id>:<token>` thành `bot[REDACTED]` để tránh lộ token trong log/tin nhắn."""
+    if text is None:
+        return ""
+    raw = str(text)
+    if not raw:
+        return ""
+    return _TELEGRAM_TOKEN_RE.sub("bot[REDACTED]", raw)
 
 
 def _format_polling_error(exc: BaseException, *, now: datetime | None = None) -> str:
-    """Định dạng lỗi Telegram Long Polling kèm timestamp và tên class (tránh dòng rỗng khi `str(exc) == ''`)."""
+    """Định dạng lỗi Telegram Long Polling kèm timestamp, bóc sâu `__cause__` và che token `bot[REDACTED]`."""
     ts = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
     etype = type(exc).__name__
-    detail = str(exc).strip()
+    detail = redact_telegram_token(str(exc).strip())
     if not detail:
-        cause = exc.__cause__ or exc.__context__
-        if cause is not None:
-            c_detail = str(cause).strip()
-            detail = f"{type(cause).__name__}: {c_detail}" if c_detail else type(cause).__name__
+        seen: set[int] = {id(exc)}
+        cur: BaseException | None = exc.__cause__ or exc.__context__
+        deepest_distinct = ""
+        for _ in range(8):
+            if cur is None or id(cur) in seen:
+                break
+            seen.add(id(cur))
+            ctype = type(cur).__name__
+            c_detail = redact_telegram_token(str(cur).strip())
+            if c_detail:
+                detail = f"{ctype}: {c_detail}" if ctype != etype else c_detail
+                break
+            if ctype != etype:
+                deepest_distinct = ctype
+            cur = cur.__cause__ or cur.__context__
+        if not detail and deepest_distinct:
+            detail = deepest_distinct
     body = f"{etype}: {detail}" if detail else etype
     return f"[{ts}] {body}"
 
@@ -52,6 +79,8 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         self._poll_task: asyncio.Task[Any] | None = None
         self._stop_event = asyncio.Event()
         self._chat_locks: dict[str, asyncio.Lock] = {}
+        self._update_semaphore: asyncio.Semaphore | None = None
+        self._in_flight_tasks: set[asyncio.Task[Any]] = set()
         self._offset: int = self._load_persisted_offset()
 
     @staticmethod
@@ -119,11 +148,11 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     logger.warning(
                         "Telegram sendMessage HTTP %s: %s",
                         resp.status_code,
-                        resp.text[:240],
+                        redact_telegram_token(resp.text[:240]),
                     )
                 return resp.status_code == 200
         except Exception as exc:
-            logger.warning("Telegram sendMessage failed: %s", exc)
+            logger.warning("Telegram sendMessage failed: %s", redact_telegram_token(exc))
             return False
 
     async def _send_chat_action(self, chat_id: str, action: str = "typing") -> None:
@@ -137,7 +166,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     json={"chat_id": str(chat_id), "action": action},
                 )
         except Exception as exc:
-            logger.debug("Bỏ qua lỗi gửi Telegram sendChatAction(%s): %s", action, exc)
+            logger.debug("Bỏ qua lỗi gửi Telegram sendChatAction(%s): %s", action, redact_telegram_token(exc))
 
     async def _typing_keepalive(
         self,
@@ -163,7 +192,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     json={"callback_query_id": callback_query_id, "text": text[:190]},
                 )
         except Exception as exc:
-            logger.debug("Bỏ qua lỗi Telegram answerCallbackQuery: %s", exc)
+            logger.debug("Bỏ qua lỗi Telegram answerCallbackQuery: %s", redact_telegram_token(exc))
 
     async def _download_telegram_file(self, file_id: str) -> bytes:
         async with httpx.AsyncClient(timeout=30.0) as client:
@@ -178,7 +207,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
 
     async def process_update(self, update: dict[str, Any]) -> dict[str, Any]:
         """Xử lý 1 bản tin Telegram Update (callback_query, text message hoặc voice note)."""
-        # 1. Nút bấm Inline (duyệt HITL #1 hoặc duyệt Staging 7 ngày)
+        # 1. Nút bấm Inline (duyệt HITL #1 hoặc duyệt Staging 7 ngày) — ack TRƯỚC khi thực thi tác vụ nặng
         cb = update.get("callback_query")
         if isinstance(cb, dict):
             uid = str((cb.get("from") or {}).get("id", ""))
@@ -186,14 +215,34 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             cb_id = str(cb.get("id", ""))
             data = str(cb.get("data", ""))
 
-            res = await asyncio.to_thread(self.handle_signed_callback, uid, data)
-            if not res.get("ok"):
-                await self._answer_callback_query(cb_id, res.get("error", "Từ chối."))
+            if not self.is_user_allowed(uid):
+                await self._answer_callback_query(cb_id, "Từ chối truy cập.")
+                return {"ok": False, "error": "Người dùng không thuộc danh sách trắng (GATEWAY_ALLOWED_USER_IDS)."}
+
+            await self._answer_callback_query(cb_id, "Đang xử lý yêu cầu...")
+            async with self._get_chat_lock(chat_id):
+                try:
+                    res = await asyncio.to_thread(self.handle_signed_callback, uid, data)
+                except Exception as exc:
+                    safe_err = redact_telegram_token(f"{type(exc).__name__}: {exc}")
+                    logger.error(
+                        "Telegram callback handling failed for user %s:\n%s",
+                        uid,
+                        redact_telegram_token(traceback.format_exc()),
+                    )
+                    await self.send_text(
+                        chat_id,
+                        "Xin lỗi, bot gặp lỗi khi xử lý thao tác duyệt. Vui lòng thử lại sau.",
+                    )
+                    return {"ok": False, "error": safe_err}
+
+                if not res.get("ok"):
+                    err_msg = redact_telegram_token(str(res.get("error", "Từ chối.")))
+                    await self.send_text(chat_id, f"Không thể thực hiện: {err_msg}")
+                    return res
+                msg = redact_telegram_token(str(res.get("message", "Đã thực hiện.")))
+                await self.send_text(chat_id, msg)
                 return res
-            msg = str(res.get("message", "Đã thực hiện."))
-            await self._answer_callback_query(cb_id, "Thành công!")
-            await self.send_text(chat_id, msg)
-            return res
 
         # 2. Tin nhắn chữ hoặc tin nhắn thoại (Voice-to-Action)
         msg = update.get("message")
@@ -223,11 +272,23 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                         caption=caption,
                     )
                 except Exception as exc:
-                    logger.exception("Telegram document handling failed for user %s", uid)
-                    res = {"allowed": True, "error": str(exc), "reply": f"Xin lỗi, lỗi khi xử lý tệp đính kèm: {exc}"}
+                    logger.error(
+                        "Telegram document handling failed for user %s:\n%s",
+                        uid,
+                        redact_telegram_token(traceback.format_exc()),
+                    )
+                    res = {
+                        "allowed": True,
+                        "error": redact_telegram_token(f"{type(exc).__name__}: {exc}"),
+                        "reply": "Xin lỗi, bot gặp lỗi khi xử lý tệp đính kèm. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
+                    }
                 finally:
                     stop_typing.set()
-                    await typing_task
+                    typing_task.cancel()
+                    try:
+                        await typing_task
+                    except asyncio.CancelledError:
+                        logger.debug("Typing keepalive stopped for chat %s.", chat_id)
                 if res.get("reply"):
                     v_buttons = None
                     h1 = res.get("hitl_1_proposal")
@@ -251,15 +312,23 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     mime = str(voice.get("mime_type") or "audio/ogg")
                     res = await asyncio.to_thread(self.handle_incoming_voice, uid, audio_bytes, mime_type=mime)
                 except Exception as exc:
-                    logger.exception("Telegram voice handling failed for user %s", uid)
+                    logger.error(
+                        "Telegram voice handling failed for user %s:\n%s",
+                        uid,
+                        redact_telegram_token(traceback.format_exc()),
+                    )
                     res = {
                         "allowed": True,
-                        "error": str(exc),
-                        "reply": f"Xin lỗi, bot gặp lỗi khi xử lý tin nhắn thoại: {exc}",
+                        "error": redact_telegram_token(f"{type(exc).__name__}: {exc}"),
+                        "reply": "Xin lỗi, bot gặp lỗi khi xử lý tin nhắn thoại. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
                     }
                 finally:
                     stop_typing.set()
-                    await typing_task
+                    typing_task.cancel()
+                    try:
+                        await typing_task
+                    except asyncio.CancelledError:
+                        logger.debug("Typing keepalive stopped for chat %s.", chat_id)
                 if res.get("reply"):
                     v_buttons = None
                     h1 = res.get("hitl_1_proposal")
@@ -283,15 +352,23 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             try:
                 res = await asyncio.to_thread(self.handle_incoming_text, uid, text)
             except Exception as exc:
-                logger.exception("Telegram text handling failed for user %s", uid)
+                logger.error(
+                    "Telegram text handling failed for user %s:\n%s",
+                    uid,
+                    redact_telegram_token(traceback.format_exc()),
+                )
                 res = {
                     "allowed": True,
-                    "error": str(exc),
-                    "reply": f"Xin lỗi, bot gặp lỗi khi xử lý yêu cầu: {exc}",
+                    "error": redact_telegram_token(f"{type(exc).__name__}: {exc}"),
+                    "reply": "Xin lỗi, bot gặp lỗi khi xử lý yêu cầu. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
                 }
             finally:
                 stop_typing.set()
-                await typing_task
+                typing_task.cancel()
+                try:
+                    await typing_task
+                except asyncio.CancelledError:
+                    logger.debug("Typing keepalive stopped for chat %s.", chat_id)
 
             if res.get("digest") and (res["digest"].get("items") or []):
                 await self.send_text(chat_id, str(res["reply"]))
@@ -330,6 +407,30 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         except asyncio.TimeoutError:
             logger.debug("Telegram polling backoff %.1fs elapsed, retrying getUpdates.", seconds)
 
+    def _dispatch_update(self, upd: dict[str, Any], upd_id: int) -> asyncio.Task[Any]:
+        """Điều phối `process_update` bất đồng bộ có giới hạn (`Semaphore(4)`) để 1 chat nặng không chặn chat khác."""
+        if self._update_semaphore is None:
+            self._update_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_UPDATES)
+        sem = self._update_semaphore
+
+        async def _runner() -> None:
+            async with sem:
+                try:
+                    await self.process_update(upd)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(
+                        "Telegram update #%s unhandled error: %s",
+                        upd_id,
+                        redact_telegram_token(f"{type(exc).__name__}: {exc}"),
+                    )
+
+        task = asyncio.create_task(_runner())
+        self._in_flight_tasks.add(task)
+        task.add_done_callback(self._in_flight_tasks.discard)
+        return task
+
     async def _polling_loop(self) -> None:
         logger.info("Telegram Gateway polling started (allowed users: %d)", len(self.config.allowed_user_ids))
         consecutive_errors = 0
@@ -354,9 +455,9 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                             new_off = max(self._offset, upd_id + 1)
                             if new_off != self._offset:
                                 self._offset = new_off
-                                self._save_persisted_offset(new_off)
-                            logger.info("Telegram update #%s received — processing...", upd_id)
-                            await self.process_update(upd)
+                                await asyncio.to_thread(self._save_persisted_offset, new_off)
+                            logger.info("Telegram update #%s received — dispatching async...", upd_id)
+                            self._dispatch_update(upd, upd_id)
                     else:
                         consecutive_errors += 1
                         delay = _polling_backoff_seconds(consecutive_errors)
@@ -367,7 +468,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                             resp.status_code,
                             consecutive_errors,
                             delay,
-                            resp.text[:200],
+                            redact_telegram_token(resp.text[:200]),
                         )
                         await self._sleep_or_stop(delay)
             except asyncio.CancelledError:
@@ -395,4 +496,10 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             try:
                 await self._poll_task
             except asyncio.CancelledError:
-                pass
+                logger.debug("Telegram polling loop cancelled on shutdown.")
+        pending = [t for t in list(self._in_flight_tasks) if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._in_flight_tasks.clear()

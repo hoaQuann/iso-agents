@@ -472,7 +472,7 @@ def _inspect_python_file_ast(
                                 f"+# [SK-20 DRAFT] Tách các nhánh logic lớn trong `{qual}` ({fn_loc} LOC) thành helper `_step_*()`\n"
                                 f" {lines[child.lineno - 1] if child.lineno <= len(lines) else ''}\n"
                             ),
-                            verify_command=f"uv run python -m py_compile {rel_path} && uv run pytest -q evals/test_suite.py",
+                            verify_command=f"uv run python -m py_compile {rel_path}; if ($LASTEXITCODE -eq 0) {{ uv run pytest -q evals/test_suite.py }}",
                         )
                     )
                 if cc >= FUNC_CC_P2:
@@ -651,7 +651,7 @@ def correlate_trace_hotspots(
         lat = tr.get("latency_ms")
         if isinstance(lat, (int, float)) and not isinstance(lat, bool) and lat >= 0:
             lat_by_ev.setdefault(ev, []).append(float(lat))
-        if bool(tr.get("fallback_used")) or tr.get("ok") is False:
+        if bool(tr.get("fallback_triggered")) or bool(tr.get("fallback_used")) or tr.get("ok") is False:
             fb_by_ev[ev] += 1
         blob = f"{tr.get('error', '')} {tr.get('reason', '')} {tr.get('status', '')} {tr.get('fallback_reason', '')}".lower()
         if "429" in blob or "resource_exhausted" in blob or "rate limit" in blob:
@@ -659,11 +659,19 @@ def correlate_trace_hotspots(
         if "timeout" in blob or "timed out" in blob:
             timeout_hits += 1
         if ev == "pdf_ocr":
-            if int(tr.get("pages_failed") or 0) > 0 or bool(tr.get("incomplete")) or tr.get("ok") is False:
+            if (
+                tr.get("is_complete") is False
+                or bool(tr.get("missing_page_ranges"))
+                or int(tr.get("pages_failed") or 0) > 0
+                or bool(tr.get("incomplete"))
+                or tr.get("ok") is False
+            ):
                 ocr_incomplete += 1
         if ev == "python_tool_run" and tr.get("ok") is False:
             py_tool_fails += 1
-        rag_score = tr.get("rag_top_score", tr.get("top_score"))
+        rag_score = tr.get("top_rag_score")
+        if rag_score is None:
+            rag_score = tr.get("rag_top_score", tr.get("top_score"))
         if isinstance(rag_score, (int, float)) and not isinstance(rag_score, bool) and 0 < float(rag_score) < 0.35:
             low_rag_hits += 1
         if ev == "qa_critic":
@@ -1026,7 +1034,7 @@ def _check_doc_file_parity(
     if live_sk > 0:
         checks.append(("skills_count", re.compile(r"(?<!\d)(1[6-9]|2[0-5])\s+(?:Markdown\s+)?Skills?\b", re.IGNORECASE), live_sk, "Skills"))
     if live_rt > 0:
-        checks.append(("fastapi_routes", re.compile(r"(?<!\d)(4\d|5\d|6\d)\s+(?:FastAPI\s+|REST\s+)?(?:routes?|endpoints?)\b", re.IGNORECASE), live_rt, "FastAPI routes"))
+        checks.append(("fastapi_routes", re.compile(r"(?<!\d)(4\d|5\d|6\d|7\d|8\d|9\d)\s+(?:FastAPI\s+|REST\s+)?(?:routes?|endpoints?)\b", re.IGNORECASE), live_rt, "FastAPI routes"))
     if live_ct > 0:
         checks.append(("chat_tools_count", re.compile(r"(?<!\d)(1[0-5])\s+(?:native\s+)?chat\s+tools?\b", re.IGNORECASE), live_ct, "chat tools"))
 
@@ -1263,7 +1271,14 @@ def run_code_advisor_scan(
     sev_order = {"P0": 0, "P1": 1, "P2": 2}
     drafts.sort(key=lambda d: (sev_order.get(d.severity, 9), d.category, d.file_path, d.line_number))
 
-    persist_counts = {"created": 0, "dedup_updated": 0, "kept_dismissed": 0, "kept_accepted": 0, "reopened": 0}
+    persist_counts = {
+        "created": 0,
+        "dedup_updated": 0,
+        "kept_dismissed": 0,
+        "kept_accepted": 0,
+        "kept_deferred": 0,
+        "reopened": 0,
+    }
     out_proposals: list[dict[str, Any]] = []
     for d in drafts:
         if persist_to_db:
@@ -1370,6 +1385,7 @@ def run_code_advisor_scan(
                 "created_count": persist_counts["created"],
                 "dedup_updated_count": persist_counts["dedup_updated"],
                 "kept_dismissed_count": persist_counts["kept_dismissed"],
+                "kept_deferred_count": persist_counts["kept_deferred"],
                 "budget_ok": bool(dep_summary.get("budget_ok", True)),
                 "ok": True,
                 "latency_ms": latency_ms,

@@ -13,7 +13,8 @@ import platform
 import re
 import shutil
 import subprocess
-from functools import lru_cache
+import threading
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel
@@ -21,6 +22,9 @@ from pydantic import BaseModel
 logger = logging.getLogger("iso_agent.hardware_profiler")
 
 HardwareFit = Literal["green", "yellow", "red", "cloud_managed"]
+LOW_RAM_RED_THRESHOLD_MB = 1500
+HARDWARE_PROFILE_CACHE_TTL_SECONDS = 45.0
+_HARDWARE_PROFILE_CACHE_MAXSIZE = 4
 
 
 class HardwareProfile(BaseModel):
@@ -139,12 +143,17 @@ def _probe_nvidia_gpu_mb() -> tuple[str, int, int]:
     if not exe:
         return "", 0, 0
     try:
+        run_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": 2.5,
+            "check": False,
+        }
+        if platform.system().lower() == "windows":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         res = subprocess.run(
             [exe, "--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=2.5,
-            check=False,
+            **run_kwargs,
         )
         if res.returncode == 0 and res.stdout.strip():
             return _parse_nvidia_smi_csv(res.stdout)
@@ -186,29 +195,79 @@ def evaluate_hardware_profile(
     """Tính toán trạng thái khớp phần cứng (Green/Yellow/Red/cloud_managed) & tự co giãn `effective_num_ctx`."""
     unload_min = parse_keep_alive_minutes(keep_alive)
 
-    # Nhánh Cloud hoặc Dry-Run: trả kết quả tức thì (< 5 ms), không gọi nvidia-smi
-    if dry_run or provider != "ollama":
-        return HardwareProfile(
-            hardware_fit="cloud_managed",
-            local_backend="cloud_api",
-            model_name=model_name,
-            effective_num_ctx=configured_num_ctx,
-            idle_unload_minutes=0,
-            sequential_subagents_recommended=False,
-            recommendation_vi="Đang chạy Cloud API / Dry-Run — hạ tầng suy luận do đám mây quản lý.",
-        )
-
+    # Luôn đo RAM & VRAM thực tế kể cả chế độ Cloud/Gemini để giám sát sức khỏe laptop (không trả 0/0 MB).
     ram_total, ram_free = ram_override_mb if ram_override_mb is not None else _probe_system_ram_mb()
     if nvidia_smi_output is not None:
         gpu_name, vram_total, vram_free = _parse_nvidia_smi_csv(nvidia_smi_output)
     else:
         gpu_name, vram_total, vram_free = _probe_nvidia_gpu_mb()
 
+    # Nhánh Cloud hoặc Dry-Run: giữ số đo RAM/VRAM thật; nếu không dry-run và RAM cạn < 1500 MB -> RED
+    if dry_run or provider != "ollama":
+        if not dry_run and 0 < ram_free < LOW_RAM_RED_THRESHOLD_MB:
+            return HardwareProfile(
+                hardware_fit="red",
+                local_backend="cloud_api",
+                model_name=model_name,
+                gpu_name=gpu_name,
+                vram_total_mb=vram_total,
+                vram_free_mb=vram_free,
+                ram_total_mb=ram_total,
+                ram_free_mb=ram_free,
+                effective_num_ctx=configured_num_ctx,
+                idle_unload_minutes=0,
+                sequential_subagents_recommended=False,
+                recommendation_vi=(
+                    f"RED — RAM khả dụng hệ thống quá thấp ({ram_free}/{ram_total} MB < {LOW_RAM_RED_THRESHOLD_MB} MB) "
+                    "dù đang chạy Cloud API; tạm hoãn tác vụ nền nặng (Deep Research / crawl)."
+                ),
+            )
+        return HardwareProfile(
+            hardware_fit="cloud_managed",
+            local_backend="cloud_api",
+            model_name=model_name,
+            gpu_name=gpu_name,
+            vram_total_mb=vram_total,
+            vram_free_mb=vram_free,
+            ram_total_mb=ram_total,
+            ram_free_mb=ram_free,
+            effective_num_ctx=configured_num_ctx,
+            idle_unload_minutes=0,
+            sequential_subagents_recommended=False,
+            recommendation_vi=(
+                f"Đang chạy Cloud API / Dry-Run — hạ tầng suy luận do đám mây quản lý "
+                f"(RAM máy: {ram_free}/{ram_total} MB trống"
+                + (f", GPU: {gpu_name} {vram_free}/{vram_total} MB trống)." if vram_total > 0 else ").")
+            ),
+        )
+
     model_mb = estimate_model_quant_mb(model_name)
     kv_q8 = os.environ.get("OLLAMA_KV_CACHE_TYPE", "q8_0").strip().lower() != "f16"
     kv_mb = estimate_kv_cache_mb(configured_num_ctx, kv_q8=kv_q8)
     overhead_mb = 600  # ~0.6 GB RuntimeOverhead
     needed_mb = model_mb + kv_mb + overhead_mb
+
+    # 0. Sàn cứng bảo vệ RAM cạn (< 1500 MB trống) — KHÔNG cho `physical_hybrid_cap` ghi đè!
+    if 0 < ram_free < LOW_RAM_RED_THRESHOLD_MB:
+        min_ctx = min(configured_num_ctx, 2048)
+        return HardwareProfile(
+            hardware_fit="red",
+            local_backend=local_backend,
+            model_name=model_name,
+            gpu_name=gpu_name or "CPU",
+            vram_total_mb=vram_total,
+            vram_free_mb=vram_free,
+            ram_total_mb=ram_total,
+            ram_free_mb=ram_free,
+            estimated_vram_needed_mb=needed_mb,
+            effective_num_ctx=min_ctx,
+            idle_unload_minutes=unload_min,
+            sequential_subagents_recommended=True,
+            recommendation_vi=(
+                f"RED — RAM khả dụng quá thấp ({ram_free}/{ram_total} MB < {LOW_RAM_RED_THRESHOLD_MB} MB) "
+                f"cho {model_name}. Thu hẹp ngữ cảnh còn {min_ctx} tokens và tạm hoãn tác vụ nền nặng."
+            ),
+        )
 
     # 1. GREEN: Nằm gọn <= 85% VRAM trống -> 100% GPU, cho phép tự nới ngữ cảnh!
     if vram_free > 0 and needed_mb <= int(0.85 * vram_free):
@@ -249,7 +308,7 @@ def evaluate_hardware_profile(
         else int(0.60 * ram_free)
     )
     hybrid_capacity = vram_free + effective_ram_for_hybrid
-    if vram_total >= 3800 and ram_total >= 12000:
+    if vram_total >= 3800 and ram_total >= 12000 and ram_free >= LOW_RAM_RED_THRESHOLD_MB:
         physical_hybrid_cap = int(0.85 * vram_total) + int(0.35 * ram_total)
         hybrid_capacity = max(hybrid_capacity, physical_hybrid_cap)
     if needed_mb <= hybrid_capacity:
@@ -295,7 +354,15 @@ def evaluate_hardware_profile(
     )
 
 
-@lru_cache(maxsize=4)
+_PROFILE_CACHE_LOCK = threading.Lock()
+_PROFILE_CACHE: dict[tuple[Any, ...], tuple[float, HardwareProfile]] = {}
+
+
+def _clear_hardware_profile_cache() -> None:
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE.clear()
+
+
 def get_cached_hardware_profile(
     provider: str,
     dry_run: bool,
@@ -303,8 +370,19 @@ def get_cached_hardware_profile(
     model_name: str,
     configured_num_ctx: int,
     keep_alive: str,
+    *,
+    ttl_seconds: float = HARDWARE_PROFILE_CACHE_TTL_SECONDS,
 ) -> HardwareProfile:
-    return evaluate_hardware_profile(
+    """Bộ đệm TTL (mặc định 45s, an toàn đa luồng) để tránh đóng băng `ram_free_mb`/`vram_free_mb` từ lúc boot."""
+    key = (provider, bool(dry_run), local_backend, model_name, int(configured_num_ctx), keep_alive)
+    now_mono = time.monotonic()
+    eff_ttl = max(0.0, float(ttl_seconds))
+    with _PROFILE_CACHE_LOCK:
+        hit = _PROFILE_CACHE.get(key)
+        if hit is not None and (now_mono - hit[0]) < eff_ttl:
+            return hit[1]
+
+    profile = evaluate_hardware_profile(
         provider=provider,
         dry_run=dry_run,
         local_backend=local_backend,
@@ -312,6 +390,17 @@ def get_cached_hardware_profile(
         configured_num_ctx=configured_num_ctx,
         keep_alive=keep_alive,
     )
+    with _PROFILE_CACHE_LOCK:
+        if len(_PROFILE_CACHE) >= _HARDWARE_PROFILE_CACHE_MAXSIZE and key not in _PROFILE_CACHE:
+            oldest_key = min(_PROFILE_CACHE.items(), key=lambda kv: kv[1][0])[0]
+            _PROFILE_CACHE.pop(oldest_key, None)
+        _PROFILE_CACHE[key] = (time.monotonic(), profile)
+    return profile
+
+
+# Giữ tương thích ngược với caller gọi `get_cached_hardware_profile.cache_clear()` (vd: `llm_router.py:1572`).
+get_cached_hardware_profile.cache_clear = _clear_hardware_profile_cache  # type: ignore[attr-defined]
+get_cached_hardware_profile.ttl_seconds = HARDWARE_PROFILE_CACHE_TTL_SECONDS  # type: ignore[attr-defined]
 
 
 def get_current_hardware_profile() -> HardwareProfile:

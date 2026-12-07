@@ -128,7 +128,7 @@ export function isHiddenInlineStyle(styleValue: string): boolean {
     return checkHiddenInlineStyle(styleValue, false);
 }
 
-const ASPNET_VIEWSTATE_RE = /\b__VIEWSTATE\b/;
+const ASPNET_VIEWSTATE_RE = /<input\b[^>]*\b(?:name|id)\s*=\s*(?:"__VIEWSTATE"|'__VIEWSTATE')/i;
 
 function hasAspNetViewStateMarker(html: string): boolean {
     return ASPNET_VIEWSTATE_RE.test(String(html || ''));

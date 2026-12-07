@@ -33,17 +33,54 @@ const state = {
   uploadedFlowchartPath: null,
 };
 
+function isAllowedQueryBackendUrl(rawUrl) {
+  const clean = String(rawUrl || "").trim().replace(/\/+$/, "");
+  if (!clean) return true;
+  try {
+    const parsed = new URL(clean, window.location.origin);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+    if (parsed.origin === window.location.origin) return true;
+    const host = (parsed.hostname || "").toLowerCase();
+    return parsed.protocol === "http:" && (host === "localhost" || host === "127.0.0.1");
+  } catch (_) {
+    return false;
+  }
+}
+
+function isSafeHttpBackendUrl(rawUrl) {
+  const clean = String(rawUrl || "").trim().replace(/\/+$/, "");
+  if (!clean) return true;
+  try {
+    const parsed = new URL(clean);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function getApiBase() {
   const paramUrl = new URLSearchParams(window.location.search).get("backend");
   if (paramUrl !== null) {
     const cleanParam = paramUrl.trim().replace(/\/+$/, "");
-    localStorage.setItem("iso_backend_url", cleanParam);
-    return cleanParam;
+    if (isAllowedQueryBackendUrl(cleanParam)) {
+      if (cleanParam) {
+        const normalized = new URL(cleanParam, window.location.origin).href.replace(/\/+$/, "");
+        localStorage.setItem("iso_backend_url", normalized);
+        return normalized;
+      }
+      localStorage.removeItem("iso_backend_url");
+      return "";
+    }
+    console.warn("Bỏ qua tham số ?backend= ngoài origin cho phép (chỉ chấp nhận cùng origin hoặc http://localhost|127.0.0.1).");
   }
   const saved = (localStorage.getItem("iso_backend_url") || "").trim().replace(/\/+$/, "");
-  if (saved) return saved;
+  if (saved && isSafeHttpBackendUrl(saved)) return saved;
   const cfg = (window.ISO_AGENT_CONFIG && window.ISO_AGENT_CONFIG.API_BASE_URL) || "";
-  return String(cfg).trim().replace(/\/+$/, "");
+  const cleanCfg = String(cfg).trim().replace(/\/+$/, "");
+  return cleanCfg && isSafeHttpBackendUrl(cleanCfg) ? cleanCfg : "";
 }
 
 function getAccessPassword() {
@@ -52,13 +89,79 @@ function getAccessPassword() {
 
 function apiUrl(path) {
   const base = getApiBase();
-  const full = base ? `${base}${path}` : path;
-  const pw = getAccessPassword();
-  if (pw && path.startsWith("/api/v1/download/")) {
-    const sep = full.includes("?") ? "&" : "?";
-    return `${full}${sep}pw=${encodeURIComponent(pw)}`;
+  return base ? `${base}${path}` : path;
+}
+
+function _formatApiErrorDetail(err, fallback) {
+  if (!err || typeof err !== "object") return fallback;
+  if (typeof err.detail === "string") return err.detail;
+  return JSON.stringify(err.detail ?? err);
+}
+
+function _extractFilenameFromDisposition(headerVal, fallbackName) {
+  const raw = String(headerVal || "");
+  const utf8Match = raw.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ""));
+    } catch (_) {}
   }
-  return full;
+  const asciiMatch = raw.match(/filename\s*=\s*("?)([^";]+)\1/i);
+  if (asciiMatch && asciiMatch[2]) {
+    return asciiMatch[2].trim();
+  }
+  return fallbackName;
+}
+
+async function downloadProtectedFile(path, fallbackFilename = "download", triggerEl = null) {
+  if (!path || (triggerEl && triggerEl.dataset.downloading === "1")) return;
+  if (triggerEl) {
+    triggerEl.dataset.downloading = "1";
+    triggerEl.classList.add("disabled");
+    triggerEl.setAttribute("aria-busy", "true");
+  }
+  try {
+    const headers = new Headers();
+    const pw = getAccessPassword();
+    if (pw) headers.set("X-Access-Password", pw);
+    let res = await fetch(apiUrl(path), { method: "GET", headers });
+    if (res.status === 401) {
+      const entered = window.prompt("Hệ thống đang bật mã bảo vệ Cloudflare Tunnel. Vui lòng nhập mã truy cập (ACCESS_PASSWORD):");
+      if (entered !== null && entered.trim()) {
+        sessionStorage.setItem("iso_access_pw", entered.trim());
+        headers.set("X-Access-Password", entered.trim());
+        res = await fetch(apiUrl(path), { method: "GET", headers });
+      }
+    }
+    if (!res.ok) {
+      let detail = res.statusText || `HTTP ${res.status}`;
+      try {
+        detail = _formatApiErrorDetail(await res.json(), detail);
+      } catch (_) {}
+      throw new Error(detail);
+    }
+    const blob = await res.blob();
+    const fname = _extractFilenameFromDisposition(res.headers.get("Content-Disposition"), fallbackFilename);
+    const blobUrl = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    }
+  } catch (err) {
+    alert(`Lỗi tải tệp: ${err?.message || err}`);
+  } finally {
+    if (triggerEl) {
+      delete triggerEl.dataset.downloading;
+      triggerEl.classList.remove("disabled");
+      triggerEl.removeAttribute("aria-busy");
+    }
+  }
 }
 
 async function api(path, options = {}) {
@@ -77,10 +180,10 @@ async function api(path, options = {}) {
     }
   }
   if (!res.ok) {
-    let detail = res.statusText;
+    let detail = res.statusText || `HTTP ${res.status}`;
     try {
       const err = await res.json();
-      detail = err.detail || JSON.stringify(err);
+      detail = typeof err.detail === "string" ? err.detail : JSON.stringify(err.detail ?? err);
     } catch (_) {}
     throw new Error(detail);
   }
@@ -88,10 +191,12 @@ async function api(path, options = {}) {
 }
 
 function escapeHtml(text) {
-  return String(text || "")
+  return String(text ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function initCheckGrids() {
@@ -183,13 +288,13 @@ async function loadHealth(retryOnWake = true) {
               ? "LLM: Vertex Express Live"
               : "LLM: Gemini Live";
       const llmBadge = h.dry_run_mode
-        ? `<span class="pill pill-warn">${llmLabel}</span>`
-        : `<span class="pill pill-ok">${llmLabel}</span>`;
+        ? `<span class="pill pill-warn">${escapeHtml(llmLabel)}</span>`
+        : `<span class="pill pill-ok">${escapeHtml(llmLabel)}</span>`;
       let hwBadge = "";
       if (h.hardware_fit && h.hardware_fit !== "cloud_managed") {
         const hwClass = h.hardware_fit === "green" ? "pill-ok" : h.hardware_fit === "yellow" ? "pill-warn" : "pill-danger";
         const vramTxt = h.vram_total_mb ? `${h.vram_free_mb}/${h.vram_total_mb}MB VRAM` : `${h.ram_free_mb || 0}MB RAM`;
-        hwBadge = `<span class="pill ${hwClass}" title="${escapeHtml(h.hardware_recommendation || "")}">HW: ${escapeHtml(h.hardware_fit.toUpperCase())} • ${vramTxt} • ctx ${h.effective_num_ctx || 4096}</span>`;
+        hwBadge = `<span class="pill ${hwClass}" title="${escapeHtml(h.hardware_recommendation || "")}">HW: ${escapeHtml(h.hardware_fit.toUpperCase())} • ${escapeHtml(vramTxt)} • ctx ${Number(h.effective_num_ctx || 4096)}</span>`;
       }
       const hybridOcrBadge =
         (h.gemini_auth_mode === "ollama_local" || h.gemini_auth_mode === "llama_cpp_local") && h.hybrid_gemini_ocr_ready
@@ -253,14 +358,22 @@ async function refreshSessionList(selectSessionId = null) {
     `;
     div.onclick = (e) => {
       if (e.target.classList.contains("session-del")) return;
-      openSession(s.session_id);
+      openSession(s.session_id).catch((err) => alert(`Lỗi mở phiên: ${err?.message || err}`));
     };
-    div.querySelector(".session-del").onclick = async (e) => {
+    const delBtn = div.querySelector(".session-del");
+    delBtn.onclick = async (e) => {
       e.stopPropagation();
       if (!confirm(`Xóa phiên '${s.title}' và toàn bộ lịch sử trò chuyện của phiên này?`)) return;
-      await api(`/api/v1/conversations/${s.session_id}`, { method: "DELETE" });
-      if (state.activeSessionId === s.session_id) state.activeSessionId = null;
-      await refreshSessionList();
+      delBtn.disabled = true;
+      try {
+        await api(`/api/v1/conversations/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
+        if (state.activeSessionId === s.session_id) state.activeSessionId = null;
+        await refreshSessionList();
+      } catch (err) {
+        alert(`Lỗi xóa phiên: ${err?.message || err}`);
+      } finally {
+        delBtn.disabled = false;
+      }
     };
     listEl.appendChild(div);
   }
@@ -486,8 +599,9 @@ function renderHitlPlan(taskId, plan, generatedDocs = []) {
   tbody.innerHTML = plan.documents
     .map((d) => {
       const done = doneMap.get(d.doc_code);
+      const dlPath = `/api/v1/download/${encodeURIComponent(taskId)}/doc/${encodeURIComponent(d.doc_code)}`;
       const statusCell = done
-        ? `<a class="btn btn-success btn-sm" href="${apiUrl(`/api/v1/download/${taskId}/doc/${encodeURIComponent(d.doc_code)}`)}">Tải .docx (${done.qa_passed ? "QA Đạt" : "Cảnh báo"})</a>`
+        ? `<a class="btn btn-success btn-sm" href="${escapeHtml(apiUrl(dlPath))}" data-download-path="${escapeHtml(dlPath)}" data-download-name="${escapeHtml(`${d.doc_code}.docx`)}">Tải .docx (${done.qa_passed ? "QA Đạt" : "Cảnh báo"})</a>`
         : `<span class="pill pill-info" id="doc-status-${escapeHtml(d.doc_code)}">Chờ phê duyệt</span>`;
       const tplHint = d.selected_template_path
         ? `<div class="hint-text" style="margin-top:2px;font-size:11px;opacity:0.85;">Mẫu Drive: <code>${escapeHtml(d.selected_template_path)}</code></div>`
@@ -529,7 +643,10 @@ function renderHitlPlan(taskId, plan, generatedDocs = []) {
 
   const zipBtn = document.getElementById("btnDownloadZip");
   if (generatedDocs.length > 0) {
-    zipBtn.href = apiUrl(`/api/v1/download/${taskId}/bundle.zip`);
+    const zipPath = `/api/v1/download/${encodeURIComponent(taskId)}/bundle.zip`;
+    zipBtn.href = apiUrl(zipPath);
+    zipBtn.dataset.downloadPath = zipPath;
+    zipBtn.dataset.downloadName = `${taskId}_Bo_Ho_So_ISO.zip`;
     zipBtn.classList.remove("hidden");
   } else {
     zipBtn.classList.add("hidden");
@@ -603,13 +720,17 @@ async function runStep2PerDocExecution() {
         const qaOk = res.qa_report && res.qa_report.passed;
         const warnCount = ((res.qa_report && res.qa_report.issues) || []).length;
         const badge = qaOk ? "QA Đạt" : `Cảnh báo (${warnCount})`;
-        cell.outerHTML = `<a class="btn btn-success btn-sm" href="${apiUrl(`/api/v1/download/${state.activeTaskId}/doc/${encodeURIComponent(d.doc_code)}`)}">Tải .docx (${badge})</a>`;
+        const dlPath = `/api/v1/download/${encodeURIComponent(state.activeTaskId)}/doc/${encodeURIComponent(d.doc_code)}`;
+        cell.outerHTML = `<a class="btn btn-success btn-sm" href="${escapeHtml(apiUrl(dlPath))}" data-download-path="${escapeHtml(dlPath)}" data-download-name="${escapeHtml(`${d.doc_code}.docx`)}">Tải .docx (${escapeHtml(badge)})</a>`;
       }
     }
 
     text.textContent = `Hoàn tất ${completed}/${docs.length} tài liệu Word chuẩn TCVN 6909:2001 và đã lưu bền vững vào DB!`;
     const zipBtn = document.getElementById("btnDownloadZip");
-    zipBtn.href = apiUrl(`/api/v1/download/${state.activeTaskId}/bundle.zip`);
+    const zipPath = `/api/v1/download/${encodeURIComponent(state.activeTaskId)}/bundle.zip`;
+    zipBtn.href = apiUrl(zipPath);
+    zipBtn.dataset.downloadPath = zipPath;
+    zipBtn.dataset.downloadName = `${state.activeTaskId}_Bo_Ho_So_ISO.zip`;
     zipBtn.classList.remove("hidden");
     await openSession(state.activeSessionId, true);
   } catch (err) {
@@ -1784,92 +1905,177 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.querySelector('.tab-btn[data-tab="knowledge"]').click();
   };
 
-  document.getElementById("btnNewSession").onclick = async () => {
-    const created = await api("/api/v1/conversations", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: "Phiên tư vấn ISO mới" }),
-    });
-    await refreshSessionList(created.session_id);
+  // Tải tệp có xác thực header X-Access-Password qua fetch + Blob (không lộ mật khẩu trên URL `?pw=`)
+  document.addEventListener("click", (e) => {
+    const anchor = e.target && e.target.closest ? e.target.closest("a[data-download-path]") : null;
+    if (!anchor) return;
+    e.preventDefault();
+    const path = anchor.dataset.downloadPath || "";
+    const fname = anchor.dataset.downloadName || "download";
+    downloadProtectedFile(path, fname, anchor);
+  });
+
+  const btnNewSession = document.getElementById("btnNewSession");
+  btnNewSession.onclick = async () => {
+    btnNewSession.disabled = true;
+    try {
+      const created = await api("/api/v1/conversations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Phiên tư vấn ISO mới" }),
+      });
+      await refreshSessionList(created.session_id);
+    } catch (err) {
+      alert(`Lỗi tạo phiên mới: ${err?.message || err}`);
+    } finally {
+      btnNewSession.disabled = false;
+    }
   };
 
   // Multimodal file uploads
-  document.getElementById("fOrgPdf").onchange = async (e) => {
+  const fOrgPdf = document.getElementById("fOrgPdf");
+  fOrgPdf.onchange = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-    const fd = new FormData();
-    fd.append("file", file);
-    const res = await api("/api/v1/upload/org-pdf", { method: "POST", body: fd });
-    state.uploadedOrgTree = res.org_tree;
-    state.uploadedOrgPdfPath = res.saved_path;
     const pre = document.getElementById("orgTreePreview");
-    pre.textContent = res.ascii_tree;
-    pre.classList.remove("hidden");
+    fOrgPdf.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await api("/api/v1/upload/org-pdf", { method: "POST", body: fd });
+      state.uploadedOrgTree = res.org_tree;
+      state.uploadedOrgPdfPath = res.saved_path;
+      pre.textContent = res.ascii_tree;
+      pre.classList.remove("hidden");
+    } catch (err) {
+      if (pre) {
+        pre.textContent = `Lỗi tải PDF sơ đồ tổ chức: ${err?.message || err}`;
+        pre.classList.remove("hidden");
+      } else {
+        alert(`Lỗi tải PDF sơ đồ tổ chức: ${err?.message || err}`);
+      }
+    } finally {
+      fOrgPdf.disabled = false;
+    }
   };
 
-  document.getElementById("fFlowImg").onchange = async (e) => {
+  const fFlowImg = document.getElementById("fFlowImg");
+  fFlowImg.onchange = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-    const fd = new FormData();
-    fd.append("file", file);
-    const res = await api("/api/v1/upload/flowchart-image", { method: "POST", body: fd });
-    state.uploadedFlowchart = res.production_flow;
-    state.uploadedFlowchartPath = res.saved_path;
-    document.getElementById("flowStatus").textContent = `Đã scan lưu đồ sản xuất (${res.production_flow.steps.length} công đoạn).`;
+    const statusEl = document.getElementById("flowStatus");
+    fFlowImg.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await api("/api/v1/upload/flowchart-image", { method: "POST", body: fd });
+      state.uploadedFlowchart = res.production_flow;
+      state.uploadedFlowchartPath = res.saved_path;
+      if (statusEl) statusEl.textContent = `Đã scan lưu đồ sản xuất (${res.production_flow.steps.length} công đoạn).`;
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Lỗi scan lưu đồ: ${err?.message || err}`;
+      else alert(`Lỗi scan lưu đồ: ${err?.message || err}`);
+    } finally {
+      fFlowImg.disabled = false;
+    }
   };
 
-  document.getElementById("fTraineeFile").onchange = async (e) => {
+  const fTraineeFile = document.getElementById("fTraineeFile");
+  fTraineeFile.onchange = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-    const fd = new FormData();
-    fd.append("file", file);
-    const res = await api("/api/v1/upload/trainees", { method: "POST", body: fd });
-    document.getElementById("traineeTableBody").innerHTML = "";
-    res.trainees.forEach((t) => addTraineeRow(t));
+    fTraineeFile.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await api("/api/v1/upload/trainees", { method: "POST", body: fd });
+      document.getElementById("traineeTableBody").innerHTML = "";
+      res.trainees.forEach((t) => addTraineeRow(t));
+    } catch (err) {
+      alert(`Lỗi tải danh sách học viên: ${err?.message || err}`);
+    } finally {
+      fTraineeFile.disabled = false;
+    }
   };
 
   // RAG upload & search
-  document.getElementById("ragUploadForm").onsubmit = async (e) => {
+  const ragUploadForm = document.getElementById("ragUploadForm");
+  ragUploadForm.onsubmit = async (e) => {
     e.preventDefault();
     const file = document.getElementById("ragUploadFile").files[0];
     const bucket = document.getElementById("ragUploadBucket").value;
+    const statusEl = document.getElementById("ragUploadStatus");
+    const submitBtn = ragUploadForm.querySelector('button[type="submit"]');
     if (!file) return;
-    const fd = new FormData();
-    fd.append("bucket", bucket);
-    fd.append("file", file);
-    const res = await api("/api/v1/rag/upload", { method: "POST", body: fd });
-    document.getElementById("ragUploadStatus").textContent = `Đã nạp thành công '${res.file_name}' vào ${res.bucket} (${res.chunks_added} chunks).`;
-    await loadKnowledgeTab();
+    if (submitBtn) submitBtn.disabled = true;
+    if (statusEl) statusEl.textContent = `Đang nạp '${file.name}' vào ${bucket}...`;
+    try {
+      const fd = new FormData();
+      fd.append("bucket", bucket);
+      fd.append("file", file);
+      const res = await api("/api/v1/rag/upload", { method: "POST", body: fd });
+      if (statusEl) statusEl.textContent = `Đã nạp thành công '${res.file_name}' vào ${res.bucket} (${res.chunks_added} chunks).`;
+      await loadKnowledgeTab();
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Lỗi nạp tài liệu RAG: ${err?.message || err}`;
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
   };
 
-  document.getElementById("btnTestRag").onclick = async () => {
+  const btnTestRag = document.getElementById("btnTestRag");
+  btnTestRag.onclick = async () => {
     const q = document.getElementById("ragQueryInput").value.trim();
+    const resEl = document.getElementById("ragSearchResults");
     if (!q) return;
-    const res = await api("/api/v1/rag/search", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: q, top_k_per_bucket: 2 }),
-    });
-    document.getElementById("ragSearchResults").innerHTML = res.results
-      .map(
-        (h) => `
-        <div class="sub-box">
-          <div class="sub-box-title">${escapeHtml(h.bucket)} • ${escapeHtml(h.source_file)} (Score: ${h.score})</div>
-          <div class="hint-text">${escapeHtml(h.content.slice(0, 350))}...</div>
-        </div>`
-      )
-      .join("");
+    btnTestRag.disabled = true;
+    try {
+      const res = await api("/api/v1/rag/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query: q, top_k_per_bucket: 2 }),
+      });
+      resEl.innerHTML = (res.results || [])
+        .map(
+          (h) => `
+          <div class="sub-box">
+            <div class="sub-box-title">${escapeHtml(h.bucket)} • ${escapeHtml(h.source_file)} (Score: ${escapeHtml(h.score)})</div>
+            <div class="hint-text">${escapeHtml(String(h.content || "").slice(0, 350))}...</div>
+          </div>`
+        )
+        .join("");
+    } catch (err) {
+      if (resEl) resEl.innerHTML = `<div class="hint-text">Lỗi tìm kiếm RAG: ${escapeHtml(err?.message || err)}</div>`;
+    } finally {
+      btnTestRag.disabled = false;
+    }
   };
 
   const backendInput = document.getElementById("backendUrlInput");
   if (backendInput) {
     backendInput.value = getApiBase();
-    document.getElementById("btnSaveBackendUrl").onclick = async () => {
+    const btnSaveBackend = document.getElementById("btnSaveBackendUrl");
+    btnSaveBackend.onclick = async () => {
       const clean = backendInput.value.trim().replace(/\/+$/, "");
-      localStorage.setItem("iso_backend_url", clean);
-      const ok = await loadHealth();
-      if (ok) {
-        await Promise.all([loadKnowledgeTab(), refreshSessionList()]);
+      if (!isSafeHttpBackendUrl(clean)) {
+        alert("URL Backend không hợp lệ (chỉ chấp nhận http:// hoặc https:// không kèm thông tin đăng nhập/query).");
+        return;
+      }
+      btnSaveBackend.disabled = true;
+      try {
+        if (clean) localStorage.setItem("iso_backend_url", clean);
+        else localStorage.removeItem("iso_backend_url");
+        const ok = await loadHealth();
+        if (ok) {
+          const settled = await Promise.allSettled([loadKnowledgeTab(), refreshSessionList()]);
+          settled.forEach((r) => {
+            if (r.status === "rejected") console.warn("Lỗi tải lại sau khi đổi Backend URL:", r.reason);
+          });
+        }
+      } catch (err) {
+        alert(`Lỗi kết nối Backend URL: ${err?.message || err}`);
+      } finally {
+        btnSaveBackend.disabled = false;
       }
     };
   }
@@ -1966,13 +2172,20 @@ document.addEventListener("DOMContentLoaded", async () => {
         btn.onclick = async () => {
           const cid = btn.getAttribute("data-dr-id");
           const act = btn.getAttribute("data-dr-act");
-          await api(`/api/v1/deep-research/source-queue/${encodeURIComponent(cid)}/review`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ action: act, reviewer: "tab3_admin" }),
-          });
-          if (statusEl) statusEl.textContent = `Đã ${act === "approve" ? "phê duyệt" : "từ chối"} nguồn ${cid}.`;
-          await loadDeepResearchQueue();
+          btn.disabled = true;
+          try {
+            await api(`/api/v1/deep-research/source-queue/${encodeURIComponent(cid)}/review`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: act, reviewer: "tab3_admin" }),
+            });
+            if (statusEl) statusEl.textContent = `Đã ${act === "approve" ? "phê duyệt" : "từ chối"} nguồn ${cid}.`;
+            await loadDeepResearchQueue();
+          } catch (err) {
+            if (statusEl) statusEl.textContent = `Lỗi xử lý nguồn ${cid}: ${err?.message || err}`;
+          } finally {
+            btn.disabled = false;
+          }
         };
       });
     } catch (err) {
@@ -1986,23 +2199,39 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (btnSecExp) {
     btnSecExp.onclick = async () => {
       const statusEl = document.getElementById("secretaryStatus");
-      const res = await api("/api/v1/observability/secretary-report/export?window_days=30", { method: "POST" });
-      if (statusEl) statusEl.textContent = `Đã xuất báo cáo ${res.report_date} vào outputs/reports/ (.md, .json, .csv).`;
-      await loadSecretaryOpsWidget();
+      btnSecExp.disabled = true;
+      try {
+        if (statusEl) statusEl.textContent = "Đang xuất báo cáo Thư ký (.md, .json, .csv)...";
+        const res = await api("/api/v1/observability/secretary-report/export?window_days=30", { method: "POST" });
+        if (statusEl) statusEl.textContent = `Đã xuất báo cáo ${res.report_date} vào outputs/reports/ (.md, .json, .csv).`;
+        await loadSecretaryOpsWidget();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Lỗi xuất báo cáo Thư ký: ${err?.message || err}`;
+      } finally {
+        btnSecExp.disabled = false;
+      }
     };
   }
   const btnTriage = document.getElementById("btnTriageProposalsDry");
   if (btnTriage) {
     btnTriage.onclick = async () => {
       const statusEl = document.getElementById("secretaryStatus");
-      const res = await api("/api/v1/observability/proposals/triage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dry_run: true }),
-      });
-      const c = res.counts || {};
-      if (statusEl) {
-        statusEl.textContent = `Triage (dry-run): ${res.open_total} open — P0=${c.P0_critical || 0}, P1 hotspot=${c.P1_hotspot || 0}, P1 refactor=${c.P1_refactor || 0}, P2 backlog=${c.P2_backlog || 0}.`;
+      btnTriage.disabled = true;
+      try {
+        if (statusEl) statusEl.textContent = "Đang phân loại backlog SK-20 (dry-run)...";
+        const res = await api("/api/v1/observability/proposals/triage", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dry_run: true }),
+        });
+        const c = res.counts || {};
+        if (statusEl) {
+          statusEl.textContent = `Triage (dry-run): ${res.open_total} open — P0=${c.P0_critical || 0}, P1 hotspot=${c.P1_hotspot || 0}, P1 refactor=${c.P1_refactor || 0}, P2 backlog=${c.P2_backlog || 0}.`;
+        }
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Lỗi triage SK-20: ${err?.message || err}`;
+      } finally {
+        btnTriage.disabled = false;
       }
     };
   }
@@ -2018,26 +2247,37 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (statusEl) statusEl.textContent = "Vui lòng nhập chuyên đề tối thiểu 3 ký tự.";
         return;
       }
-      if (statusEl && !seed) statusEl.textContent = "Đang tìm nguồn công khai qua API (tự động fallback nếu lỗi)...";
-      const res = await api("/api/v1/deep-research/discover", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          topic_query: topic,
-          target_bucket: bucket,
-          seed_urls: seed ? [seed] : [],
-          provider,
-        }),
-      });
-      if (statusEl) {
-        if (res.ok) {
-          const provTag = res.provider ? ` · Nguồn API: ${res.provider}${res.fallback_used ? " (fallback)" : ""}` : "";
-          statusEl.textContent = `Đã đưa ${res.queued_count} nguồn vào hàng chờ duyệt${provTag}.`;
-        } else {
-          statusEl.textContent = `${res.error_code || "Notice"}: ${res.message || "Chưa cấu hình search API — hãy nhập Seed URL thủ công."}`;
+      btnDrDiscover.disabled = true;
+      try {
+        if (statusEl) {
+          statusEl.textContent = seed
+            ? "Đang gửi Seed URL vào hàng chờ duyệt..."
+            : "Đang tìm nguồn công khai qua API (tự động fallback nếu lỗi)...";
         }
+        const res = await api("/api/v1/deep-research/discover", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            topic_query: topic,
+            target_bucket: bucket,
+            seed_urls: seed ? [seed] : [],
+            provider,
+          }),
+        });
+        if (statusEl) {
+          if (res.ok) {
+            const provTag = res.provider ? ` · Nguồn API: ${res.provider}${res.fallback_used ? " (fallback)" : ""}` : "";
+            statusEl.textContent = `Đã đưa ${res.queued_count} nguồn vào hàng chờ duyệt${provTag}.`;
+          } else {
+            statusEl.textContent = `${res.error_code || "Notice"}: ${res.message || "Chưa cấu hình search API — hãy nhập Seed URL thủ công."}`;
+          }
+        }
+        await loadDeepResearchQueue();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Lỗi tìm/nạp nguồn Deep Research: ${err?.message || err}`;
+      } finally {
+        btnDrDiscover.disabled = false;
       }
-      await loadDeepResearchQueue();
     };
   }
   const btnDrRef = document.getElementById("btnDrRefreshQueue");
@@ -2071,8 +2311,8 @@ document.addEventListener("DOMContentLoaded", async () => {
               ? `<button type="button" class="btn btn-secondary btn-sm" data-rq-id="${escapeHtml(q.question_id)}" data-rq-st="${toggleAct}" style="margin-top:4px;">${toggleLbl}</button>`
               : `<span class="hint-text">Staged: <code>${escapeHtml(q.staged_candidate_id || "OK")}</code></span>`;
           return `<div class="sub-box">
-            <div class="sub-box-title">[P${q.priority}] ${escapeHtml(q.question_text)}</div>
-            <div class="hint-text">Kho: <code>${escapeHtml(q.target_bucket)}</code> · Nguồn: <code>${escapeHtml(q.origin)}</code> · Trạng thái: <code>${escapeHtml(q.status)}</code> (${q.attempts}/${q.max_attempts})</div>
+            <div class="sub-box-title">[P${escapeHtml(q.priority)}] ${escapeHtml(q.question_text)}</div>
+            <div class="hint-text">Kho: <code>${escapeHtml(q.target_bucket)}</code> · Nguồn: <code>${escapeHtml(q.origin)}</code> · Trạng thái: <code>${escapeHtml(q.status)}</code> (${escapeHtml(q.attempts)}/${escapeHtml(q.max_attempts)})</div>
             ${btnHtml}
           </div>`;
         })
@@ -2081,12 +2321,19 @@ document.addEventListener("DOMContentLoaded", async () => {
         btn.onclick = async () => {
           const qid = btn.getAttribute("data-rq-id");
           const st = btn.getAttribute("data-rq-st");
-          await api(`/api/v1/deep-research/questions/${encodeURIComponent(qid)}/status`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ status: st }),
-          });
-          await loadResearchQuestionsQueue();
+          btn.disabled = true;
+          try {
+            await api(`/api/v1/deep-research/questions/${encodeURIComponent(qid)}/status`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ status: st }),
+            });
+            await loadResearchQuestionsQueue();
+          } catch (err) {
+            if (statusEl) statusEl.textContent = `Lỗi cập nhật câu hỏi ${qid}: ${err?.message || err}`;
+          } finally {
+            btn.disabled = false;
+          }
         };
       });
     } catch (err) {
@@ -2098,13 +2345,21 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (btnRqRep) {
     btnRqRep.onclick = async () => {
       const statusEl = document.getElementById("rqStatus");
-      const res = await api("/api/v1/deep-research/questions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ replenish: true, max_new_questions: 6 }),
-      });
-      if (statusEl) statusEl.textContent = `AI đã tự bổ sung ${res.added_count || 0} câu hỏi mới vào hàng đợi.`;
-      await loadResearchQuestionsQueue();
+      btnRqRep.disabled = true;
+      try {
+        if (statusEl) statusEl.textContent = "Đang tự sinh câu hỏi mới từ các kho RAG mỏng...";
+        const res = await api("/api/v1/deep-research/questions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ replenish: true, max_new_questions: 6 }),
+        });
+        if (statusEl) statusEl.textContent = `AI đã tự bổ sung ${res.added_count || 0} câu hỏi mới vào hàng đợi.`;
+        await loadResearchQuestionsQueue();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Lỗi bổ sung câu hỏi: ${err?.message || err}`;
+      } finally {
+        btnRqRep.disabled = false;
+      }
     };
   }
   const btnRqDry = document.getElementById("btnRqDryRun");
@@ -2112,18 +2367,26 @@ document.addEventListener("DOMContentLoaded", async () => {
     btnRqDry.onclick = async () => {
       const statusEl = document.getElementById("rqStatus");
       const searchProvider = document.getElementById("drProviderSelect")?.value || "auto";
-      const res = await api("/api/v1/deep-research/autonomous/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dry_run: true, use_open_search_api: true, search_provider: searchProvider }),
-      });
-      if (statusEl) {
-        const chain = Array.isArray(res.configured_search_providers) && res.configured_search_providers.length
-          ? res.configured_search_providers.join(" → ")
-          : (res.search_api_configured ? "có" : "chưa cài key");
-        statusEl.textContent = `Dry-Run (${res.status}): dự kiến chạy ${(res.planned_questions || []).length} câu · Nguồn đã duyệt: ${res.approved_sources_count} · Chuỗi Search: ${chain}.`;
+      btnRqDry.disabled = true;
+      try {
+        if (statusEl) statusEl.textContent = "Đang chạy thử (dry-run) chu kỳ Deep Research...";
+        const res = await api("/api/v1/deep-research/autonomous/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dry_run: true, use_open_search_api: true, search_provider: searchProvider }),
+        });
+        if (statusEl) {
+          const chain = Array.isArray(res.configured_search_providers) && res.configured_search_providers.length
+            ? res.configured_search_providers.join(" → ")
+            : (res.search_api_configured ? "có" : "chưa cài key");
+          statusEl.textContent = `Dry-Run (${res.status}): dự kiến chạy ${(res.planned_questions || []).length} câu · Nguồn đã duyệt: ${res.approved_sources_count} · Chuỗi Search: ${chain}.`;
+        }
+        await loadResearchQuestionsQueue();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Lỗi Dry-Run Deep Research: ${err?.message || err}`;
+      } finally {
+        btnRqDry.disabled = false;
       }
-      await loadResearchQuestionsQueue();
     };
   }
   const btnRqRun = document.getElementById("btnRqRunNow");
@@ -2131,27 +2394,37 @@ document.addEventListener("DOMContentLoaded", async () => {
     btnRqRun.onclick = async () => {
       const statusEl = document.getElementById("rqStatus");
       const searchProvider = document.getElementById("drProviderSelect")?.value || "auto";
-      if (statusEl) statusEl.textContent = "Đang chạy chu kỳ Deep Research tự động (giới hạn 3 câu/ngày)...";
-      const res = await api("/api/v1/deep-research/autonomous/run", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dry_run: false, use_open_search_api: true, search_provider: searchProvider }),
-      });
-      if (statusEl) {
-        statusEl.textContent = `Hoàn tất (${res.status}): xử lý ${res.processed_count || 0} câu · Đẩy Staging: ${res.staged_count || 0} · Domain mới chờ duyệt: ${res.new_domains_queued || 0}.`;
+      btnRqRun.disabled = true;
+      try {
+        if (statusEl) statusEl.textContent = "Đang chạy chu kỳ Deep Research tự động (giới hạn 3 câu/ngày)...";
+        const res = await api("/api/v1/deep-research/autonomous/run", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ dry_run: false, use_open_search_api: true, search_provider: searchProvider }),
+        });
+        if (statusEl) {
+          statusEl.textContent = `Hoàn tất (${res.status}): xử lý ${res.processed_count || 0} câu · Đẩy Staging: ${res.staged_count || 0} · Domain mới chờ duyệt: ${res.new_domains_queued || 0}.`;
+        }
+        await Promise.allSettled([loadResearchQuestionsQueue(), loadDeepResearchQueue(), loadSecretaryOpsWidget()]);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = `Lỗi chạy chu kỳ Deep Research: ${err?.message || err}`;
+      } finally {
+        btnRqRun.disabled = false;
       }
-      await Promise.all([loadResearchQuestionsQueue(), loadDeepResearchQueue(), loadSecretaryOpsWidget()]);
     };
   }
 
   const healthy = await loadHealth();
   if (healthy) {
-    await Promise.all([
+    const bootResults = await Promise.allSettled([
       loadKnowledgeTab(),
       refreshSessionList(),
       loadSecretaryOpsWidget(),
       loadDeepResearchQueue(),
       loadResearchQuestionsQueue(),
     ]);
+    bootResults.forEach((r) => {
+      if (r.status === "rejected") console.warn("Lỗi khởi nạp tab lúc boot:", r.reason);
+    });
   }
 });

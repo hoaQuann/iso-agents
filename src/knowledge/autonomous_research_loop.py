@@ -34,11 +34,15 @@ from src.core.telemetry import record_trace_event
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.deep_research_engine import (
+    DEFAULT_EXCLUDED_SEARCH_DOMAINS,
     DEFAULT_USER_AGENT,
+    RESTRICTED_COOLDOWN_DAYS,
+    AccessRestrictedError,
     DeepResearchError,
     SearchProviderName,
     SynthesisSourceInput,
     WebSourceApprovalQueueStore,
+    _build_strict_ssl_context,
     apply_conditional_refresh_result,
     fetch_authorized_url_fail_closed,
     get_configured_search_providers,
@@ -54,6 +58,7 @@ from src.knowledge.web_staging_bridge import (
     canonicalize_url,
     compute_content_hash,
     compute_url_hash,
+    is_hostname_allowed,
     is_safe_public_url,
     normalize_hostname,
 )
@@ -74,6 +79,9 @@ QuestionStatus = Literal[
 HARD_MAX_QUESTIONS_PER_DAY = 10
 HARD_MAX_PAGES_PER_QUESTION = 10
 HARD_MAX_RUN_SECONDS = 900
+DEFAULT_RETRY_DELAY_HOURS = 20
+STALE_RUNNING_MINUTES = 30
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
 
 # Biểu thức ẩn PII cơ bản trước khi lưu câu hỏi từ Chat vào `research_question_queue`
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -144,16 +152,27 @@ class ResearchQuestionQueueStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     last_run_at TEXT NOT NULL DEFAULT '',
-                    next_retry_at TEXT NOT NULL DEFAULT ''
+                    next_retry_at TEXT NOT NULL DEFAULT '',
+                    target_url TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            self._ensure_question_columns(cur)
             cur.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_rq_status_priority
                 ON research_question_queue(status, priority DESC, created_at ASC)
                 """
             )
+
+    def _ensure_question_columns(self, cur: Any) -> None:
+        if getattr(self.db, "is_postgres", False):
+            cur.execute("ALTER TABLE research_question_queue ADD COLUMN IF NOT EXISTS target_url TEXT NOT NULL DEFAULT ''")
+            return
+        cur.execute("PRAGMA table_info(research_question_queue)")
+        existing = {str(r[1]) for r in cur.fetchall()}
+        if "target_url" not in existing:
+            cur.execute("ALTER TABLE research_question_queue ADD COLUMN target_url TEXT NOT NULL DEFAULT ''")
 
     def enqueue_question(
         self,
@@ -163,6 +182,7 @@ class ResearchQuestionQueueStore:
         origin: QuestionOrigin = "manual",
         priority: int = 50,
         max_attempts: int = 3,
+        target_url: str = "",
         now_iso: str = "",
     ) -> dict[str, Any]:
         """Thêm 1 câu hỏi vào hàng đợi (ẩn PII + chống trùng theo `question_hash`)."""
@@ -171,26 +191,38 @@ class ResearchQuestionQueueStore:
         cleaned = _redact_question_pii(question_text)
         if len(cleaned) < 10:
             raise ValueError("Câu hỏi nghiên cứu cần tối thiểu 10 ký tự.")
+        clean_turl = ""
+        raw_turl = str(target_url or "").strip()
+        if raw_turl and is_safe_public_url(raw_turl)[0]:
+            clean_turl = canonicalize_url(raw_turl)[:2048]
         qh = _question_hash(cleaned, target_bucket)
         prio = max(1, min(100, int(priority)))
         ts = now_iso or datetime.now().isoformat(timespec="seconds")
 
         existing = self.db.fetchone(
-            "SELECT question_id, status, priority FROM research_question_queue WHERE question_hash = ?",
+            "SELECT question_id, status, priority, target_url FROM research_question_queue WHERE question_hash = ?",
             (qh,),
         )
         if existing is not None:
-            qid, cur_status, cur_prio = str(existing[0]), str(existing[1]), int(existing[2] or 50)
-            if prio > cur_prio and cur_status in ("queued", "deferred_no_source", "awaiting_source_approval"):
+            qid, cur_status, cur_prio, cur_turl = (
+                str(existing[0]),
+                str(existing[1]),
+                int(existing[2] or 50),
+                str(existing[3] or ""),
+            )
+            upd_prio = max(prio, cur_prio) if cur_status in ("queued", "deferred_no_source", "awaiting_source_approval", "failed") else cur_prio
+            upd_turl = cur_turl or clean_turl
+            if upd_prio != cur_prio or upd_turl != cur_turl:
                 self.db.execute(
-                    "UPDATE research_question_queue SET priority = ?, updated_at = ? WHERE question_id = ?",
-                    (prio, ts, qid),
+                    "UPDATE research_question_queue SET priority = ?, target_url = ?, updated_at = ? WHERE question_id = ?",
+                    (upd_prio, upd_turl, ts, qid),
                 )
             return {
                 "question_id": qid,
                 "status": cur_status,
                 "deduplicated": True,
                 "target_bucket": target_bucket,
+                "target_url": upd_turl,
                 "question_text": cleaned,
             }
 
@@ -199,10 +231,10 @@ class ResearchQuestionQueueStore:
             """
             INSERT INTO research_question_queue
             (question_id, question_hash, question_text, target_bucket, origin, priority, status,
-             attempts, max_attempts, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)
+             attempts, max_attempts, created_at, updated_at, target_url)
+            VALUES (?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?)
             """,
-            (qid, qh, cleaned, target_bucket, origin, prio, max(1, min(5, int(max_attempts))), ts, ts),
+            (qid, qh, cleaned, target_bucket, origin, prio, max(1, min(5, int(max_attempts))), ts, ts, clean_turl),
         )
         return {
             "question_id": qid,
@@ -211,8 +243,34 @@ class ResearchQuestionQueueStore:
             "target_bucket": target_bucket,
             "origin": origin,
             "priority": prio,
+            "target_url": clean_turl,
             "question_text": cleaned,
         }
+
+    def release_stale_running(self, *, now_iso: str = "", stale_minutes: int = STALE_RUNNING_MINUTES) -> int:
+        """Tự giải phóng bản ghi `running` bị treo quá `stale_minutes` phút về `queued`."""
+        ref_dt = datetime.fromisoformat(now_iso[:19]) if now_iso else datetime.now()
+        cutoff_iso = (ref_dt - timedelta(minutes=max(1, int(stale_minutes)))).isoformat(timespec="seconds")
+        now_s = ref_dt.isoformat(timespec="seconds")
+        stale_rows = self.db.fetchall(
+            "SELECT question_id FROM research_question_queue WHERE status = 'running' AND updated_at <= ?",
+            (cutoff_iso,),
+        )
+        if not stale_rows:
+            return 0
+        note = f"Tự giải phóng trạng thái running quá hạn (>{int(stale_minutes)} phút)."
+        for (qid,) in stale_rows:
+            self.db.execute(
+                """
+                UPDATE research_question_queue
+                SET status = 'queued',
+                    last_error = CASE WHEN last_error = '' THEN ? ELSE last_error END,
+                    updated_at = ?
+                WHERE question_id = ? AND status = 'running'
+                """,
+                (note, now_s, str(qid)),
+            )
+        return len(stale_rows)
 
     def count_runs_on_date(self, day_prefix: str) -> int:
         row = self.db.fetchone(
@@ -222,25 +280,26 @@ class ResearchQuestionQueueStore:
         return int(row[0] or 0) if row else 0
 
     def pick_next_questions(self, *, limit: int = 3, now_iso: str = "") -> list[dict[str, Any]]:
-        """Lấy tối đa `limit` câu hỏi đến hạn chạy, ưu tiên `priority DESC`."""
+        """Lấy tối đa `limit` câu hỏi đến hạn chạy (gồm cả `failed` retry), rải round-robin theo bucket tránh starvation."""
         ref = now_iso or datetime.now().isoformat(timespec="seconds")
         lim = max(1, min(HARD_MAX_QUESTIONS_PER_DAY, int(limit)))
+        pool_lim = min(80, lim * 8)
         rows = self.db.fetchall(
             """
-            SELECT question_id, question_text, target_bucket, origin, priority, status, attempts, max_attempts
+            SELECT question_id, question_text, target_bucket, origin, priority, status, attempts, max_attempts, target_url
             FROM research_question_queue
             WHERE (
                 status = 'queued'
-                OR (status IN ('deferred_no_source', 'awaiting_source_approval')
+                OR (status IN ('deferred_no_source', 'awaiting_source_approval', 'failed')
                     AND (next_retry_at = '' OR next_retry_at <= ?))
             )
               AND attempts < max_attempts
             ORDER BY priority DESC, created_at ASC
             LIMIT ?
             """,
-            (ref, lim),
+            (ref, pool_lim),
         )
-        return [
+        items = [
             {
                 "question_id": str(r[0]),
                 "question_text": str(r[1]),
@@ -250,9 +309,34 @@ class ResearchQuestionQueueStore:
                 "status": str(r[5]),
                 "attempts": int(r[6] or 0),
                 "max_attempts": int(r[7] or 3),
+                "target_url": str(r[8] or ""),
             }
             for r in rows
         ]
+        if len(items) <= 1 or lim == 1:
+            return items[:lim]
+        # Round-robin theo bucket theo thứ tự ưu tiên bucket có câu hỏi priority cao nhất trước
+        by_bucket: dict[str, list[dict[str, Any]]] = {}
+        bucket_order: list[str] = []
+        for it in items:
+            b = it["target_bucket"]
+            if b not in by_bucket:
+                by_bucket[b] = []
+                bucket_order.append(b)
+            by_bucket[b].append(it)
+        picked: list[dict[str, Any]] = []
+        while len(picked) < lim and bucket_order:
+            next_order: list[str] = []
+            for b in bucket_order:
+                if len(picked) >= lim:
+                    break
+                lst = by_bucket[b]
+                if lst:
+                    picked.append(lst.pop(0))
+                if lst:
+                    next_order.append(b)
+            bucket_order = next_order
+        return picked
 
     def update_status(
         self,
@@ -261,22 +345,39 @@ class ResearchQuestionQueueStore:
         status: QuestionStatus,
         priority: int | None = None,
         increment_attempts: bool = False,
+        reset_attempts: bool | None = None,
         approved_urls_fetched: int | None = None,
         new_domains_queued: int | None = None,
         staged_candidate_id: str | None = None,
         last_error: str | None = None,
         last_run_at: str | None = None,
         next_retry_at: str | None = None,
+        now_iso: str = "",
     ) -> dict[str, Any]:
         row = self.db.fetchone(
-            "SELECT attempts, priority, approved_urls_fetched, new_domains_queued, staged_candidate_id, last_error, last_run_at, next_retry_at FROM research_question_queue WHERE question_id = ?",
+            "SELECT status, attempts, max_attempts, priority, approved_urls_fetched, new_domains_queued, staged_candidate_id, last_error, last_run_at, next_retry_at FROM research_question_queue WHERE question_id = ?",
             (question_id,),
         )
         if row is None:
             raise KeyError(f"Không tìm thấy question_id '{question_id}'.")
-        ts = datetime.now().isoformat(timespec="seconds")
-        new_att = int(row[0] or 0) + (1 if increment_attempts else 0)
-        new_prio = max(1, min(100, int(priority))) if priority is not None else int(row[1] or 50)
+        prev_status = str(row[0] or "")
+        prev_att = int(row[1] or 0)
+        prev_max_att = int(row[2] or 3)
+        ts = now_iso or datetime.now().isoformat(timespec="seconds")
+        auto_reset = (
+            reset_attempts is None
+            and status == "queued"
+            and not increment_attempts
+            and (
+                prev_status in ("skipped", "failed")
+                or (prev_status in ("deferred_no_source", "awaiting_source_approval") and prev_att >= prev_max_att)
+            )
+        )
+        if reset_attempts is True or auto_reset:
+            new_att = 0
+        else:
+            new_att = prev_att + (1 if increment_attempts else 0)
+        new_prio = max(1, min(100, int(priority))) if priority is not None else int(row[3] or 50)
         self.db.execute(
             """
             UPDATE research_question_queue
@@ -288,12 +389,12 @@ class ResearchQuestionQueueStore:
                 status,
                 new_prio,
                 new_att,
-                int(approved_urls_fetched if approved_urls_fetched is not None else (row[2] or 0)),
-                int(new_domains_queued if new_domains_queued is not None else (row[3] or 0)),
-                str(staged_candidate_id if staged_candidate_id is not None else (row[4] or ""))[:64],
-                str(last_error if last_error is not None else (row[5] or ""))[:400],
-                str(last_run_at if last_run_at is not None else (row[6] or ""))[:64],
-                str(next_retry_at if next_retry_at is not None else (row[7] or ""))[:64],
+                int(approved_urls_fetched if approved_urls_fetched is not None else (row[4] or 0)),
+                int(new_domains_queued if new_domains_queued is not None else (row[5] or 0)),
+                str(staged_candidate_id if staged_candidate_id is not None else (row[6] or ""))[:64],
+                str(last_error if last_error is not None else (row[7] or ""))[:400],
+                str(last_run_at if last_run_at is not None else (row[8] or ""))[:64],
+                str(next_retry_at if next_retry_at is not None else (row[9] or ""))[:64],
                 ts,
                 question_id,
             ),
@@ -321,7 +422,7 @@ class ResearchQuestionQueueStore:
             f"""
             SELECT question_id, question_text, target_bucket, origin, priority, status,
                    attempts, max_attempts, approved_urls_fetched, new_domains_queued,
-                   staged_candidate_id, last_error, created_at, updated_at, last_run_at, next_retry_at
+                   staged_candidate_id, last_error, created_at, updated_at, last_run_at, next_retry_at, target_url
             FROM research_question_queue
             {where_sql}
             ORDER BY priority DESC, created_at DESC
@@ -347,6 +448,7 @@ class ResearchQuestionQueueStore:
                 "updated_at": r[13],
                 "last_run_at": r[14] or "",
                 "next_retry_at": r[15] or "",
+                "target_url": r[16] or "",
             }
             for r in rows
         ]
@@ -505,6 +607,8 @@ def search_web_via_official_api(
     *,
     max_results: int = 6,
     provider: SearchProviderName = "auto",
+    include_domains: list[str] | tuple[str, ...] | None = None,
+    exclude_domains: list[str] | tuple[str, ...] | None = None,
     http_client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Ủy quyền sang chuỗi tự động fallback 3 API hợp pháp (`tavily -> gemini_grounding -> searxng`)."""
@@ -512,6 +616,8 @@ def search_web_via_official_api(
         query,
         max_results=max_results,
         provider=provider,
+        include_domains=include_domains,
+        exclude_domains=exclude_domains,
         http_client=http_client,
     )
 
@@ -546,6 +652,35 @@ def _collect_approved_hosts_and_seeds(
     return host_to_src, bucket_seeds
 
 
+def _match_approved_source(
+    hostname: str,
+    host_to_src: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Khớp chính xác hostname, hoặc subdomain chính thức của host `.gov.vn`/`chinhphu.vn`/`quochoi.vn` đã duyệt."""
+    nh = normalize_hostname(hostname)
+    if not nh:
+        return None
+    if nh in host_to_src:
+        return host_to_src[nh]
+    for allowed_h, src in host_to_src.items():
+        if is_hostname_allowed(nh, (allowed_h,)):
+            return src
+    return None
+
+
+def _extract_embedded_target_url(q_item: dict[str, Any]) -> str:
+    direct = str(q_item.get("target_url") or "").strip()
+    if direct and is_safe_public_url(direct)[0]:
+        return canonicalize_url(direct)
+    if str(q_item.get("origin") or "") == "refresh_superseded":
+        m = _URL_IN_TEXT_RE.search(str(q_item.get("question_text") or ""))
+        if m:
+            cand = m.group(0).rstrip(".,;:")
+            if is_safe_public_url(cand)[0]:
+                return canonicalize_url(cand)
+    return ""
+
+
 def _process_single_question(
     *,
     q_item: dict[str, Any],
@@ -559,51 +694,189 @@ def _process_single_question(
     http_client: httpx.Client | None,
     dns_resolver: Callable[[str, int], list[str]] | None,
     now_dt: datetime,
+    robots_cache: dict[str, dict[str, Any]] | None = None,
+    blocked_hosts: set[str] | None = None,
+    last_host_fetch_at: dict[str, float] | None = None,
+    cooldown_days: int = RESTRICTED_COOLDOWN_DAYS,
 ) -> dict[str, Any]:
     qid = q_item["question_id"]
     qtext = q_item["question_text"]
     bucket = q_item["target_bucket"]
     now_iso = now_dt.isoformat(timespec="seconds")
-    retry_iso = (now_dt + timedelta(hours=24)).isoformat(timespec="seconds")
+    retry_iso = (now_dt + timedelta(hours=DEFAULT_RETRY_DELAY_HOURS)).isoformat(timespec="seconds")
+    cycle_blocked = blocked_hosts if blocked_hosts is not None else set()
+    reg_store = WebCrawlRegistryStore(adapter=db)
+
+    # Đánh dấu `running` trong suốt phiên xử lý; nếu ngoại lệ bất ngờ, hạ về `failed` có `next_retry_at`
+    qstore.update_status(qid, status="running", last_run_at=now_iso, now_iso=now_iso)
+    try:
+        return _execute_single_question_body(
+            q_item=q_item,
+            qstore=qstore,
+            src_queue=src_queue,
+            reg_store=reg_store,
+            rt_cfg=rt_cfg,
+            db=db,
+            max_pages=max_pages,
+            use_open_search_api=use_open_search_api,
+            search_provider=search_provider,
+            http_client=http_client,
+            dns_resolver=dns_resolver,
+            now_dt=now_dt,
+            now_iso=now_iso,
+            retry_iso=retry_iso,
+            robots_cache=robots_cache,
+            cycle_blocked=cycle_blocked,
+            last_host_fetch_at=last_host_fetch_at,
+            cooldown_days=cooldown_days,
+        )
+    except Exception as exc:
+        err_note = f"{type(exc).__name__}: {str(exc)[:300]}"
+        logger.warning("Lỗi không mong đợi khi xử lý câu hỏi %s: %s", qid, err_note)
+        qstore.update_status(
+            qid,
+            status="failed",
+            increment_attempts=True,
+            last_error=err_note[:380],
+            last_run_at=now_iso,
+            next_retry_at=retry_iso,
+            now_iso=now_iso,
+        )
+        return {"question_id": qid, "status": "failed", "target_bucket": bucket, "error": err_note}
+
+
+def _execute_single_question_body(
+    *,
+    q_item: dict[str, Any],
+    qstore: ResearchQuestionQueueStore,
+    src_queue: WebSourceApprovalQueueStore,
+    reg_store: WebCrawlRegistryStore,
+    rt_cfg: dict[str, Any],
+    db: DualDatabaseAdapter,
+    max_pages: int,
+    use_open_search_api: bool,
+    search_provider: SearchProviderName,
+    http_client: httpx.Client | None,
+    dns_resolver: Callable[[str, int], list[str]] | None,
+    now_dt: datetime,
+    now_iso: str,
+    retry_iso: str,
+    robots_cache: dict[str, dict[str, Any]] | None,
+    cycle_blocked: set[str],
+    last_host_fetch_at: dict[str, float] | None,
+    cooldown_days: int,
+) -> dict[str, Any]:
+    qid = q_item["question_id"]
+    qtext = q_item["question_text"]
+    bucket = q_item["target_bucket"]
 
     host_to_src, bucket_seeds = _collect_approved_hosts_and_seeds(rt_cfg, bucket)
     urls_to_fetch: list[tuple[str, str]] = []
     seen_fetch: set[str] = set()
+    seen_search_urls: set[str] = set()
     fetch_errors: list[str] = []
     new_domains_queued = 0
     discovery_code = "skipped"
 
-    # A) Tìm kiếm web mở qua API hợp pháp -> chia đôi: domain ĐÃ duyệt (fetch) vs domain MỚI (pending_approval)
-    if use_open_search_api:
-        sres = search_web_via_official_api(qtext, max_results=6, provider=search_provider, http_client=http_client)
-        discovery_code = "ok" if sres["ok"] else str(sres.get("error_code") or "DiscoveryUnavailable")
+    def _enqueue_if_fetchable(canon_url: str, src_id: str) -> bool:
+        if canon_url in seen_fetch or len(urls_to_fetch) >= max_pages:
+            return False
+        if _is_homepage_or_root_url(canon_url):
+            fetch_errors.append(f"SkippedHomepageHit({canon_url})")
+            seen_fetch.add(canon_url)
+            return False
+        h = normalize_hostname(urlparse(canon_url).hostname or "")
+        if h in cycle_blocked or reg_store.is_host_in_restricted_cooldown(h, now_dt=now_dt, cooldown_days=cooldown_days):
+            cycle_blocked.add(h)
+            fetch_errors.append(f"HostRestrictedCooldown({h})")
+            seen_fetch.add(canon_url)
+            return False
+        if reg_store.is_url_in_restricted_cooldown(compute_url_hash(canon_url), now_dt=now_dt, cooldown_days=cooldown_days):
+            fetch_errors.append(f"UrlRestrictedCooldown({canon_url})")
+            seen_fetch.add(canon_url)
+            return False
+        seen_fetch.add(canon_url)
+        urls_to_fetch.append((canon_url, src_id))
+        return True
+
+    def _consume_search_hits(sres: dict[str, Any], *, queue_unapproved: bool) -> None:
+        nonlocal new_domains_queued
+        prov_label = str(sres.get("provider") or "search_api")
         for hit in sres.get("hits") or []:
             u = str(hit.get("url") or "").strip()
             if not u or not is_safe_public_url(u)[0]:
                 continue
             canon = canonicalize_url(u)
+            if canon in seen_search_urls:
+                continue
+            seen_search_urls.add(canon)
             h = normalize_hostname(urlparse(canon).hostname or "")
-            if h in host_to_src:
-                if _is_homepage_or_root_url(canon):
-                    fetch_errors.append(f"SkippedHomepageHit({canon})")
-                    continue
-                if canon not in seen_fetch and len(urls_to_fetch) < max_pages:
-                    seen_fetch.add(canon)
-                    urls_to_fetch.append((canon, str(host_to_src[h]["id"])))
-            else:
+            matched = _match_approved_source(h, host_to_src)
+            if matched is not None:
+                _enqueue_if_fetchable(canon, str(matched["id"]))
+            elif queue_unapproved:
                 try:
                     sub = src_queue.submit_candidate(
                         topic_query=qtext,
                         target_bucket=bucket,
                         seed_urls=[canon],
                         snippet_preview=f"{hit.get('title', '')} — {hit.get('snippet', '')}".strip(" —"),
-                        discovery_provider=str(sres.get("provider") or "search_api"),
+                        discovery_provider=prov_label,
                         rationale=f"Tự động phát hiện từ câu hỏi `{qid}` (chờ duyệt tay trước khi tải).",
                     )
                     if not sub.get("deduplicated"):
                         new_domains_queued += 1
                 except Exception as exc:
                     logger.debug("Bỏ qua nguồn ứng viên không hợp lệ '%s': %s", canon, exc)
+
+    # 0) Ưu tiên fetch trực tiếp `target_url` (đặc biệt cho câu hỏi `refresh_superseded`)
+    embedded_url = _extract_embedded_target_url(q_item)
+    if embedded_url:
+        emb_host = normalize_hostname(urlparse(embedded_url).hostname or "")
+        emb_src = _match_approved_source(emb_host, host_to_src)
+        if emb_src is not None:
+            _enqueue_if_fetchable(embedded_url, str(emb_src["id"]))
+
+    # A) Tìm kiếm 2 pha qua API hợp pháp:
+    #    - Pha 1 (Tavily `include_domains`): ưu tiên domain đã duyệt (không nằm trong cooldown 403)
+    #    - Pha 2 (mở + `exclude_domains` MXH rác): chạy khi Pha 1 chưa đủ hit approved (< min(2, max_pages))
+    if use_open_search_api and not (q_item.get("origin") == "refresh_superseded" and urls_to_fetch):
+        configured_provs = get_configured_search_providers()
+        can_tavily_pass1 = "tavily" in configured_provs and search_provider in ("auto", "tavily")
+        eligible_approved_hosts = [
+            h
+            for h in sorted(host_to_src.keys())
+            if h not in cycle_blocked
+            and not reg_store.is_host_in_restricted_cooldown(h, now_dt=now_dt, cooldown_days=cooldown_days)
+        ]
+        pass1_ok = False
+        if can_tavily_pass1 and eligible_approved_hosts:
+            sres_p1 = search_web_via_official_api(
+                qtext,
+                max_results=6,
+                provider="tavily",
+                include_domains=eligible_approved_hosts,
+                exclude_domains=DEFAULT_EXCLUDED_SEARCH_DOMAINS,
+                http_client=http_client,
+            )
+            pass1_ok = bool(sres_p1.get("ok"))
+            discovery_code = "ok" if pass1_ok else str(sres_p1.get("error_code") or "DiscoveryUnavailable")
+            if pass1_ok:
+                _consume_search_hits(sres_p1, queue_unapproved=False)
+
+        if len(urls_to_fetch) < min(2, max_pages):
+            sres_p2 = search_web_via_official_api(
+                qtext,
+                max_results=6,
+                provider=search_provider,
+                exclude_domains=DEFAULT_EXCLUDED_SEARCH_DOMAINS,
+                http_client=http_client,
+            )
+            if sres_p2.get("ok"):
+                discovery_code = "ok"
+                _consume_search_hits(sres_p2, queue_unapproved=True)
+            elif not pass1_ok:
+                discovery_code = str(sres_p2.get("error_code") or "DiscoveryUnavailable")
 
     # B) CHỈ bổ sung deep seed URLs (tuyệt đối KHÔNG nhồi trang chủ gốc `/`) khi tắt open search API
     #    hoặc toàn bộ chuỗi Search API không khả dụng (`DiscoveryUnavailable`), tránh đầu độc Staging bằng rác trang chủ.
@@ -614,14 +887,15 @@ def _process_single_question(
             canon = canonicalize_url(su)
             if _is_homepage_or_root_url(canon):
                 continue
-            if canon not in seen_fetch:
-                seen_fetch.add(canon)
-                urls_to_fetch.append((canon, sid))
+            _enqueue_if_fetchable(canon, sid)
 
     # C) Thu thập fail-closed + làm sạch + quét trượt toàn văn SK-18
-    reg_store = WebCrawlRegistryStore(adapter=db)
     synth_inputs: list[SynthesisSourceInput] = []
     for target_url, sid in urls_to_fetch[:max_pages]:
+        thost = normalize_hostname(urlparse(target_url).hostname or "")
+        if thost in cycle_blocked:
+            fetch_errors.append(f"HostRestrictedCooldown({thost})")
+            continue
         try:
             fres = fetch_authorized_url_fail_closed(
                 target_url,
@@ -630,6 +904,9 @@ def _process_single_question(
                 db=db,
                 http_client=http_client,
                 dns_resolver=dns_resolver,
+                robots_cache=robots_cache,
+                last_host_fetch_at=last_host_fetch_at,
+                now_iso=now_iso,
             )
             if fres.get("not_modified") or not fres.get("ok"):
                 continue
@@ -678,6 +955,10 @@ def _process_single_question(
                     effective_status="in_force",
                 )
             )
+        except AccessRestrictedError as exc:
+            if thost:
+                cycle_blocked.add(thost)
+            fetch_errors.append(f"{exc.error_code}: {str(exc)[:100]}")
         except DeepResearchError as exc:
             fetch_errors.append(f"{exc.error_code}: {str(exc)[:100]}")
         except Exception as exc:
@@ -707,6 +988,7 @@ def _process_single_question(
                 last_error="; ".join(fetch_errors)[:380],
                 last_run_at=now_iso,
                 next_retry_at="",
+                now_iso=now_iso,
             )
             return {
                 "question_id": qid,
@@ -733,6 +1015,7 @@ def _process_single_question(
                 last_error=err_msg[:380],
                 last_run_at=now_iso,
                 next_retry_at=retry_iso,
+                now_iso=now_iso,
             )
             return {"question_id": qid, "status": "failed", "discovery": discovery_code, "error": err_msg}
 
@@ -745,15 +1028,17 @@ def _process_single_question(
         if fetch_errors:
             parts.append(f"Chi tiết: {'; '.join(fetch_errors)}")
         status_note = " ".join(parts)[:380]
+        # KHÔNG đốt `attempts` khi đang chờ người dùng duyệt nguồn Tab 3
         qstore.update_status(
             qid,
             status="awaiting_source_approval",
-            increment_attempts=True,
+            increment_attempts=False,
             approved_urls_fetched=len(synth_inputs),
             new_domains_queued=new_domains_queued,
             last_error=status_note,
             last_run_at=now_iso,
             next_retry_at=retry_iso,
+            now_iso=now_iso,
         )
         return {
             "question_id": qid,
@@ -774,6 +1059,7 @@ def _process_single_question(
         last_error=note,
         last_run_at=now_iso,
         next_retry_at=retry_iso,
+        now_iso=now_iso,
     )
     return {
         "question_id": qid,
@@ -793,13 +1079,25 @@ def _run_due_refresh_batch(
     dns_resolver: Callable[[str, int], list[str]] | None,
     now_dt: datetime,
     limit: int = 5,
+    robots_cache: dict[str, dict[str, Any]] | None = None,
+    blocked_hosts: set[str] | None = None,
+    last_host_fetch_at: dict[str, float] | None = None,
+    cooldown_days: int = RESTRICTED_COOLDOWN_DAYS,
 ) -> dict[str, int]:
-    """Chạy conditional GET cho tối đa `limit` URL đến hạn; đổi hash -> tự xếp câu hỏi nghiên cứu lại."""
+    """Chạy conditional GET cho tối đa `limit` URL đến hạn; đổi hash -> tự xếp câu hỏi nghiên cứu lại kèm `target_url`."""
     summary = {"checked": 0, "not_modified_304": 0, "superseded_requeued": 0, "restricted_stopped": 0, "errors": 0}
     if not rt_cfg.get("enabled", False):
         return summary
+    cycle_blocked = blocked_hosts if blocked_hosts is not None else set()
+    reg_store = WebCrawlRegistryStore(adapter=db)
+    now_iso = now_dt.isoformat(timespec="seconds")
     due = scan_due_periodic_refreshes(db=db, now=now_dt, limit=max(1, min(10, int(limit))))
     for item in due.get("items") or []:
+        ihost = normalize_hostname(urlparse(str(item.get("canonical_url") or "")).hostname or "")
+        if ihost in cycle_blocked or reg_store.is_host_in_restricted_cooldown(ihost, now_dt=now_dt, cooldown_days=cooldown_days):
+            cycle_blocked.add(ihost)
+            summary["restricted_stopped"] += 1
+            continue
         summary["checked"] += 1
         try:
             fres = fetch_authorized_url_fail_closed(
@@ -811,6 +1109,9 @@ def _run_due_refresh_batch(
                 db=db,
                 http_client=http_client,
                 dns_resolver=dns_resolver,
+                robots_cache=robots_cache,
+                last_host_fetch_at=last_host_fetch_at,
+                now_iso=now_iso,
             )
             if fres.get("not_modified"):
                 apply_conditional_refresh_result(
@@ -835,22 +1136,34 @@ def _run_due_refresh_batch(
                     url_hash=item["url_hash"],
                     http_status=200,
                     new_content_hash=new_h,
+                    new_etag=str(fres.get("etag") or ""),
+                    new_last_modified=str(fres.get("last_modified") or ""),
+                    sk18_blocked=bool(san.get("quarantined")),
                     db=db,
                     now=now_dt,
                 )
                 if act.get("action") == "marked_superseded_resynthesis_required":
                     summary["superseded_requeued"] += 1
                     tb = item["target_bucket"] if item["target_bucket"] in VALID_RAG_BUCKETS else "kb_vietnam_laws"
+                    c_url = str(item["canonical_url"])
+                    label = str(item.get("title") or "").strip()
+                    q_txt = f"Cập nhật nội dung mới thay đổi tại {label} ({c_url})" if label else f"Cập nhật nội dung mới thay đổi tại {c_url}"
                     qstore.enqueue_question(
-                        question_text=f"Cập nhật nội dung mới thay đổi tại {item['title'] or item['canonical_url']}",
+                        question_text=q_txt,
                         target_bucket=tb,
                         origin="refresh_superseded",
                         priority=85,
+                        target_url=c_url,
+                        now_iso=now_iso,
                     )
                 elif act.get("action") == "extended_not_modified":
                     summary["not_modified_304"] += 1
+                elif act.get("action") == "quarantined_sk18":
+                    summary["errors"] += 1
         except DeepResearchError as exc:
             if exc.error_code == "AccessRestrictedError":
+                if ihost:
+                    cycle_blocked.add(ihost)
                 summary["restricted_stopped"] += 1
             else:
                 summary["errors"] += 1
@@ -924,16 +1237,7 @@ def run_daily_autonomous_research_cycle(
 
     qstore = ResearchQuestionQueueStore(adapter=adapter)
     src_queue = WebSourceApprovalQueueStore(adapter=adapter)
-
-    # Tự bổ sung câu hỏi nếu hàng chờ `queued` còn mỏng
-    cur_counts = qstore.summary_counts()
-    replenished = {"added_count": 0, "added": []}
-    if int(cur_counts.get("queued", 0)) < daily_cap * 2:
-        replenished = replenish_research_question_queue(db=adapter, max_new_questions=max(4, daily_cap * 2))
-
-    ran_today = qstore.count_runs_on_date(day_prefix)
-    remaining = max(0, daily_cap - ran_today)
-    picked = qstore.pick_next_questions(limit=remaining, now_iso=ref_dt.isoformat(timespec="seconds")) if remaining > 0 else []
+    ref_iso = ref_dt.isoformat(timespec="seconds")
 
     rt_cfg = src_queue.build_runtime_allowlist(base_cfg=base_allowlist_cfg, enable_approved_db_sources=True)
     approved_sources_count = sum(1 for s in (rt_cfg.get("sources") or []) if s.get("enabled", False))
@@ -941,6 +1245,11 @@ def run_daily_autonomous_research_cycle(
     search_api_configured = bool(configured_providers)
 
     if dry_run:
+        # Strict read-only: KHÔNG ghi/replenish `research_question_queue` khi `dry_run=True`
+        cur_counts = qstore.summary_counts()
+        ran_today = qstore.count_runs_on_date(day_prefix)
+        remaining = max(0, daily_cap - ran_today)
+        picked_preview = qstore.pick_next_questions(limit=remaining, now_iso=ref_iso) if remaining > 0 else []
         return {
             "ok": True,
             "dry_run": True,
@@ -954,49 +1263,81 @@ def run_daily_autonomous_research_cycle(
             "approved_sources_count": approved_sources_count,
             "search_api_configured": search_api_configured,
             "configured_search_providers": configured_providers,
-            "replenished_count": int(replenished.get("added_count", 0)),
-            "planned_questions": picked,
-            "queue_counts": qstore.summary_counts(),
+            "replenished_count": 0,
+            "would_replenish": int(cur_counts.get("queued", 0)) < daily_cap * 2,
+            "planned_questions": picked_preview,
+            "queue_counts": cur_counts,
             "hardware_fit": hw_fit,
         }
+
+    # Giải phóng bản ghi `running` treo quá 30 phút & tự bổ sung câu hỏi nếu `queued` mỏng (CHỈ khi live run)
+    stale_released = qstore.release_stale_running(now_iso=ref_iso, stale_minutes=STALE_RUNNING_MINUTES)
+    cur_counts = qstore.summary_counts()
+    replenished = {"added_count": 0, "added": []}
+    if int(cur_counts.get("queued", 0)) < daily_cap * 2:
+        replenished = replenish_research_question_queue(db=adapter, max_new_questions=max(4, daily_cap * 2))
+
+    ran_today = qstore.count_runs_on_date(day_prefix)
+    remaining = max(0, daily_cap - ran_today)
+    picked = qstore.pick_next_questions(limit=remaining, now_iso=ref_iso) if remaining > 0 else []
+
+    owns_client = http_client is None
+    shared_client = http_client or httpx.Client(
+        timeout=20.0,
+        headers={"User-Agent": DEFAULT_USER_AGENT},
+        verify=_build_strict_ssl_context(),
+    )
+    robots_cache: dict[str, dict[str, Any]] = {}
+    blocked_hosts: set[str] = set()
+    last_host_fetch_at: dict[str, float] = {}
 
     processed: list[dict[str, Any]] = []
     staged_ids: list[str] = []
     total_new_domains = 0
-    for q_item in picked:
-        if (time.perf_counter() - t0) >= time_cap:
-            break
-        res = _process_single_question(
-            q_item=q_item,
-            qstore=qstore,
-            src_queue=src_queue,
-            rt_cfg=rt_cfg,
-            db=adapter,
-            max_pages=page_cap,
-            use_open_search_api=use_open_search_api,
-            search_provider=search_provider,
-            http_client=http_client,
-            dns_resolver=dns_resolver,
-            now_dt=ref_dt,
-        )
-        processed.append(res)
-        if res.get("staged_candidate_id"):
-            staged_ids.append(str(res["staged_candidate_id"]))
-        total_new_domains += int(res.get("new_domains_queued", 0))
+    try:
+        for q_item in picked:
+            if (time.perf_counter() - t0) >= time_cap:
+                break
+            res = _process_single_question(
+                q_item=q_item,
+                qstore=qstore,
+                src_queue=src_queue,
+                rt_cfg=rt_cfg,
+                db=adapter,
+                max_pages=page_cap,
+                use_open_search_api=use_open_search_api,
+                search_provider=search_provider,
+                http_client=shared_client,
+                dns_resolver=dns_resolver,
+                now_dt=ref_dt,
+                robots_cache=robots_cache,
+                blocked_hosts=blocked_hosts,
+                last_host_fetch_at=last_host_fetch_at,
+            )
+            processed.append(res)
+            if res.get("staged_candidate_id"):
+                staged_ids.append(str(res["staged_candidate_id"]))
+            total_new_domains += int(res.get("new_domains_queued", 0))
 
-    refresh_summary = (
-        _run_due_refresh_batch(
-            db=adapter,
-            qstore=qstore,
-            rt_cfg=rt_cfg,
-            http_client=http_client,
-            dns_resolver=dns_resolver,
-            now_dt=ref_dt,
-            limit=5,
+        refresh_summary = (
+            _run_due_refresh_batch(
+                db=adapter,
+                qstore=qstore,
+                rt_cfg=rt_cfg,
+                http_client=shared_client,
+                dns_resolver=dns_resolver,
+                now_dt=ref_dt,
+                limit=5,
+                robots_cache=robots_cache,
+                blocked_hosts=blocked_hosts,
+                last_host_fetch_at=last_host_fetch_at,
+            )
+            if run_due_refreshes and (time.perf_counter() - t0) < time_cap
+            else {"checked": 0, "not_modified_304": 0, "superseded_requeued": 0, "restricted_stopped": 0, "errors": 0}
         )
-        if run_due_refreshes and (time.perf_counter() - t0) < time_cap
-        else {"checked": 0, "not_modified_304": 0, "superseded_requeued": 0, "restricted_stopped": 0, "errors": 0}
-    )
+    finally:
+        if owns_client:
+            shared_client.close()
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     status_label = "quota_reached" if (remaining == 0 and not processed) else "completed"
@@ -1012,6 +1353,7 @@ def run_daily_autonomous_research_cycle(
         "search_api_configured": search_api_configured,
         "configured_search_providers": configured_providers,
         "replenished_count": int(replenished.get("added_count", 0)),
+        "stale_running_released": stale_released,
         "processed_count": len(processed),
         "staged_count": len(staged_ids),
         "staged_candidate_ids": staged_ids,

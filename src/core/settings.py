@@ -49,6 +49,10 @@ class PlatformSettings(BaseSettings):
         alias="GEMINI_FALLBACK_MODELS",
     )
     gemini_model_embedding: str = Field(default="gemini-embedding-001", alias="GEMINI_MODEL_EMBEDDING")
+    # Tùy chọn hạ cánh tự động sang Ollama Local khi mọi model Gemini Cloud đều gặp 429/503 (mặc định tắt)
+    enable_ollama_fallback_on_429: bool = Field(default=False, alias="ENABLE_OLLAMA_FALLBACK_ON_429")
+    # Tách riêng nhà cung cấp vector embedding ("auto" | "ollama" | "gemini") để giữ đồng nhất chiều 1024d `ollama:bge-m3`
+    embedding_provider: str = Field(default="auto", alias="EMBEDDING_PROVIDER")
     dry_run: bool = Field(default=False, alias="ISO_AGENT_DRY_RUN")
 
     # Local LLM via Ollama hoặc llama-server (chạy trực tiếp bằng RAM + GPU NVIDIA/AMD trên máy cá nhân, 0 đồng API)
@@ -260,6 +264,16 @@ class PlatformSettings(BaseSettings):
         if raw in ("ollama", "local", "local_ollama", "llama_cpp", "llama-server"):
             return "ollama"
         return self.effective_llm_provider
+
+    @property
+    def effective_embedding_provider(self) -> str:
+        """Trả về 'ollama', 'gemini', hoặc 'auto' (mặc định theo LLM_PROVIDER / tự khớp chiều vector DB)."""
+        raw = (self.embedding_provider or "auto").strip().lower()
+        if raw in ("ollama", "local", "local_ollama", "llama_cpp", "llama-server"):
+            return "ollama"
+        if raw in ("gemini", "cloud", "google"):
+            return "gemini"
+        return "auto"
 
     @property
     def effective_chat_memory_mode(self) -> str:

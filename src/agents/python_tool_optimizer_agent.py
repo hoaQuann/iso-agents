@@ -294,6 +294,8 @@ def _emit_handoff_and_trace(
     t0: float,
     emit_trace: bool,
     token_delta: dict[str, int] | None = None,
+    provider: str = "",
+    model: str = "",
 ) -> ToolEvolutionReport:
     tok = token_delta or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     handoff = HandoffMessage(
@@ -311,30 +313,32 @@ def _emit_handoff_and_trace(
     )
     report.handoff_message = handoff.model_dump(mode="json")
     if emit_trace:
-        record_trace_event(
-            "tool_evolution",
-            payload={
-                "report_id": report.report_id,
-                "mode": report.mode,
-                "tool_name": report.tool_name,
-                "champion_version": report.champion_version,
-                "candidate_version": report.candidate_version,
-                "decision": report.decision,
-                "winning_criteria": report.winning_criteria,
-                "champion_p50_ms": report.champion_bench.p50_ms,
-                "challenger_p50_ms": report.challenger_bench.p50_ms,
-                "champion_complexity": report.champion_bench.ast_complexity,
-                "challenger_complexity": report.challenger_bench.ast_complexity,
-                "staged_candidate_id": report.staged_candidate_id,
-                "governor_verdict": report.governor_verdict,
-                "llm_rounds_used": report.llm_rounds_used,
-                "ok": report.decision in ("staged_for_approval", "healthy_no_action"),
-                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                "prompt_tokens": int(tok.get("prompt_tokens", 0) or 0),
-                "completion_tokens": int(tok.get("completion_tokens", 0) or 0),
-                "total_tokens": int(tok.get("total_tokens", 0) or 0),
-            },
-        )
+        trace_payload: dict[str, Any] = {
+            "report_id": report.report_id,
+            "mode": report.mode,
+            "tool_name": report.tool_name,
+            "champion_version": report.champion_version,
+            "candidate_version": report.candidate_version,
+            "decision": report.decision,
+            "winning_criteria": report.winning_criteria,
+            "champion_p50_ms": report.champion_bench.p50_ms,
+            "challenger_p50_ms": report.challenger_bench.p50_ms,
+            "champion_complexity": report.champion_bench.ast_complexity,
+            "challenger_complexity": report.challenger_bench.ast_complexity,
+            "staged_candidate_id": report.staged_candidate_id,
+            "governor_verdict": report.governor_verdict,
+            "llm_rounds_used": report.llm_rounds_used,
+            "ok": report.decision in ("staged_for_approval", "healthy_no_action"),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+            "prompt_tokens": int(tok.get("prompt_tokens", 0) or 0),
+            "completion_tokens": int(tok.get("completion_tokens", 0) or 0),
+            "total_tokens": int(tok.get("total_tokens", 0) or 0),
+        }
+        if provider:
+            trace_payload["provider"] = provider
+        if model:
+            trace_payload["model"] = model
+        record_trace_event("tool_evolution", payload=trace_payload)
     return report
 
 
@@ -356,6 +360,8 @@ def evaluate_champion_vs_challenger(
     now: datetime | None = None,
     llm_rounds_used: int = 0,
     token_delta: dict[str, int] | None = None,
+    llm_provider: str = "",
+    llm_model: str = "",
 ) -> ToolEvolutionReport:
     """So sánh Champion vs Challenger trong Sandbox cô lập; CHỈ đẩy `tool_upgrade` qua `SK-18` khi thắng rõ rệt & 0 regression."""
     t0 = time.perf_counter()
@@ -374,7 +380,7 @@ def evaluate_champion_vs_challenger(
             decision="not_found",
             summary_vi=normalize_tcvn6909(f"[SK-19] Không tìm thấy Python tool '{name}' trong `python_tool_vault`."),
         )
-        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta)
+        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta, provider=llm_provider, model=llm_model)
 
     cur_ver = int(champ["version"])
     cur_status = str(champ["status"])
@@ -393,7 +399,7 @@ def evaluate_champion_vs_challenger(
                 f"trong ngày {day_iso} cho tool `{name}` — dừng tự động để tránh vòng lặp."
             ),
         )
-        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta)
+        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta, provider=llm_provider, model=llm_model)
 
     src_new = _strip_code_fence(candidate_code)
     ast_violations = validate_code_ast_safety(src_new)
@@ -421,7 +427,7 @@ def evaluate_champion_vs_challenger(
             llm_rounds_used=llm_rounds_used,
             summary_vi=normalize_tcvn6909(f"[SK-19] Từ chối ứng viên cho `{name}` v{cur_ver}: {err_msg}"),
         )
-        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta)
+        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta, provider=llm_provider, model=llm_model)
 
     base_tests = list(champ.get("test_cases") or [])
     combined_tests, added_cnt = _merge_unique_test_cases(base_tests, extra_test_cases)
@@ -481,7 +487,7 @@ def evaluate_champion_vs_challenger(
                 f"{chall_comb.tests_passed}/{chall_comb.tests_total} pass — {chall_comb.error}). Giữ nguyên Champion v{cur_ver}."
             ),
         )
-        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta)
+        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta, provider=llm_provider, model=llm_model)
 
     same_code = src_new.strip() == str(champ["code"] or "").strip()
     wins = _evaluate_winning_criteria(
@@ -512,7 +518,7 @@ def evaluate_champion_vs_challenger(
                 f"AST: C={champ_base.ast_complexity}→{chall_base.ast_complexity}, LOC={champ_base.ast_loc}→{chall_base.ast_loc})."
             ),
         )
-        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta)
+        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta, provider=llm_provider, model=llm_model)
 
     # Cổng cứng SK-18 Learning Governor trước khi lưu ứng viên & staging!
     from src.agents.learning_governor_agent import evaluate_learning_candidate_policy
@@ -553,7 +559,7 @@ def evaluate_champion_vs_challenger(
                 f"{', '.join(pcheck.violation_codes)} — {'; '.join(pcheck.reasons_vi[:2])}"
             ),
         )
-        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta)
+        return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta, provider=llm_provider, model=llm_model)
 
     role_val = "candidate_repair" if mode == "repair_on_failure" else "challenger"
     created_by = "sk19_repair" if mode == "repair_on_failure" else "sk19_challenger"
@@ -644,7 +650,7 @@ def evaluate_champion_vs_challenger(
         llm_rounds_used=llm_rounds_used,
         summary_vi=summary_vi,
     )
-    return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta)
+    return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=token_delta, provider=llm_provider, model=llm_model)
 
 
 def repair_tool_on_failure(
@@ -751,10 +757,15 @@ def repair_tool_on_failure(
     # Nhánh 2: Dùng LLM (tối đa 2 vòng phản hồi Sandbox) khi `enable_llm=True` và không dry_run
     tok_delta = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     rounds_used = 0
+    used_provider = ""
+    used_model = ""
     if enable_llm:
         llm = router or get_chat_router()
         if llm is not None and not llm.is_dry_run:
             u_before = llm.usage_snapshot()
+            used_tier = "gemini_flash" if llm.is_ollama else "gemini_pro"
+            used_provider = llm.provider
+            used_model = llm.resolve_model_name(used_tier)
             try:
                 sk19_sys = get_skill_registry().get("SK-19").build_system_prompt()
             except Exception as exc:
@@ -791,7 +802,7 @@ def repair_tool_on_failure(
                     + (f"\nPhản hồi lỗi từ vòng thử trước (bắt buộc khắc phục):\n{prior_feedback}\n" if prior_feedback else "")
                     + "\nQuy tắc bắt buộc:\n"
                     "- Giữ chữ ký `def run(data):` ở cấp ngoài cùng, trả về JSON-serializable (`dict`).\n"
-                    "- Chỉ import các module stdlib cho phép (`json, math, statistics, datetime, re, csv, collections, itertools, decimal, fractions, io`).\n"
+                    "- Chỉ import các module stdlib cho phép (`json, math, statistics, datetime, re, csv, collections, itertools, decimal, fractions`).\n"
                     "- Không dùng `open/eval/exec/__import__/dunder`, không dùng lũy thừa mũ > 10.000.\n"
                     "- Không làm hỏng bất kỳ test case lịch sử nào."
                 )
@@ -819,6 +830,8 @@ def repair_tool_on_failure(
                 probe = v.benchmark_code(tool_name=name, code=cand_src, test_cases=combined_tests, iterations=1)
                 if probe["ok"]:
                     tok_delta = llm.usage_delta(u_before)
+                    used_provider = str(getattr(llm, "last_provider_used", "") or used_provider)
+                    used_model = str(getattr(llm, "last_model_used", "") or used_model)
                     rep = evaluate_champion_vs_challenger(
                         tool_name=name,
                         candidate_code=cand_src,
@@ -836,12 +849,16 @@ def repair_tool_on_failure(
                         now=ts_now,
                         llm_rounds_used=rounds_used,
                         token_delta=tok_delta,
+                        llm_provider=used_provider,
+                        llm_model=used_model,
                     )
                     rep.generated_regression_tests = gen_tests
                     return rep
                 prior_feedback = f"Fail test ({probe['tests_passed']}/{probe['tests_total']}): {probe['error']} | {probe['test_results'][:3]}"
 
             tok_delta = llm.usage_delta(u_before)
+            used_provider = str(getattr(llm, "last_provider_used", "") or used_provider)
+            used_model = str(getattr(llm, "last_model_used", "") or used_model)
             if last_proposal_code:
                 rep = evaluate_champion_vs_challenger(
                     tool_name=name,
@@ -860,6 +877,8 @@ def repair_tool_on_failure(
                     now=ts_now,
                     llm_rounds_used=rounds_used,
                     token_delta=tok_delta,
+                    llm_provider=used_provider,
+                    llm_model=used_model,
                 )
                 rep.generated_regression_tests = gen_tests
                 return rep
@@ -891,7 +910,14 @@ def repair_tool_on_failure(
             "Cần truyền `candidate_code` hoặc bật `enable_llm=true` để sinh bản vá kiểm chứng trong Sandbox."
         ),
     )
-    return _emit_handoff_and_trace(rep, t0=t0, emit_trace=emit_trace, token_delta=tok_delta)
+    return _emit_handoff_and_trace(
+        rep,
+        t0=t0,
+        emit_trace=emit_trace,
+        token_delta=tok_delta,
+        provider=used_provider,
+        model=used_model,
+    )
 
 
 def run_python_tool_optimizer_sweep(

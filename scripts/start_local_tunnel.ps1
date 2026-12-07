@@ -523,6 +523,8 @@ try {
     if ($Background -or ($attachedOrphan -and $LocalOnly)) {
         $pollSec = [Math]::Max(3, $WatchdogIntervalSeconds)
         $maxRestarts = [Math]::Max(1, $MaxBackendRestarts)
+        $maxHealthFailures = 3
+        $consecutiveHealthFailures = 0
         $crashTimestamps = New-Object System.Collections.Generic.List[datetime]
         $tunnelCrashCount = 0
 
@@ -547,8 +549,47 @@ try {
         while ($true) {
             Start-Sleep -Seconds $pollSec
 
-            # 1. Canh tiến trình FastAPI Backend (cả chế độ Local lẫn Tunnel, gồm cả phiên attach mồ côi)
+            # 1. Canh tiến trình FastAPI Backend + probe /health định kỳ (kill & restart sau 3 lần fail liên tiếp)
             $exitState = Get-BackendExitState -Proc $backendProc -TargetPid $watchedBackendPid
+            if (-not $exitState.Exited) {
+                $probeOk = $false
+                $probeErr = ""
+                try {
+                    $ph = Invoke-RestMethod -Uri "http://${ProbeHost}:$Port/health" -TimeoutSec 4
+                    $probeOk = ($ph.status -eq "ok")
+                    if (-not $probeOk) { $probeErr = "status=$($ph.status)" }
+                } catch {
+                    $probeErr = $_.Exception.Message
+                }
+                if ($probeOk) {
+                    if ($consecutiveHealthFailures -gt 0) {
+                        Write-BootLog "Watchdog /health probe phục hồi tại http://${ProbeHost}:$Port/health sau $consecutiveHealthFailures lần lỗi." "Green"
+                    }
+                    $consecutiveHealthFailures = 0
+                } else {
+                    $consecutiveHealthFailures++
+                    Write-BootLog "WARNING: Watchdog /health probe thất bại ($consecutiveHealthFailures/$maxHealthFailures) tại http://${ProbeHost}:$Port/health: $probeErr" "Yellow"
+                    if ($consecutiveHealthFailures -ge $maxHealthFailures) {
+                        Write-BootLog "ERROR: Backend treo /health $consecutiveHealthFailures lần liên tiếp (PID=$watchedBackendPid) -> kill sạch để khởi động lại." "Red"
+                        if ($backendProc) {
+                            try {
+                                $backendProc.Refresh()
+                                if (-not $backendProc.HasExited) {
+                                    & taskkill /PID $backendProc.Id /T /F 2>$null | Out-Null
+                                }
+                            } catch {}
+                        }
+                        if ($watchedBackendPid -gt 0 -and (-not $backendProc -or $watchedBackendPid -ne $backendProc.Id)) {
+                            & taskkill /PID $watchedBackendPid /T /F 2>$null | Out-Null
+                        }
+                        $global:LASTEXITCODE = 0
+                        $consecutiveHealthFailures = 0
+                        $exitState = @{ Exited = $true; ExitCode = "health_probe_failed_${maxHealthFailures}x" }
+                    }
+                }
+            } else {
+                $consecutiveHealthFailures = 0
+            }
             if ($exitState.Exited) {
                 $exitCode = $exitState.ExitCode
                 $nowDt = Get-Date
@@ -572,9 +613,11 @@ try {
                 $watchedBackendPid = $backendProc.Id
                 $reHealth = Wait-BackendHealthy -Proc $backendProc -MaxAttempts 60
                 if ($reHealth) {
+                    $consecutiveHealthFailures = 0
                     Write-BootLog "Watchdog đã khôi phục Backend thành công (PID=$($backendProc.Id), http://${BindHost}:$Port)." "Green"
                 } else {
-                    Write-BootLog "WARNING: Backend khởi động lại chưa phản hồi /health, sẽ kiểm tra lại ở chu kỳ sau." "Yellow"
+                    $consecutiveHealthFailures = 1
+                    Write-BootLog "WARNING: Backend khởi động lại chưa phản hồi /health (1/$maxHealthFailures), sẽ tiếp tục probe ở chu kỳ sau." "Yellow"
                 }
             }
 

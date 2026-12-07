@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from src.core.guardrails import sanitize_prompt_input
@@ -15,6 +16,8 @@ from src.core.state import (
 )
 from src.tools.multimodal_parsers import extract_production_flowchart, parse_org_chart_pdf
 
+logger = logging.getLogger("iso_agent.intake_agent")
+
 
 def run_intake_agent(state: ISOAgentGraphState) -> dict[str, Any]:
     """Tiếp nhận CompanyProfile hoặc văn bản tự do, scan PDF cây tổ chức & ảnh lưu đồ SX, kiểm tra tính hợp lệ."""
@@ -26,20 +29,33 @@ def run_intake_agent(state: ISOAgentGraphState) -> dict[str, Any]:
     raw_text = state.get("raw_input_text")
 
     # Nếu chỉ có danh sách văn bản tự do -> dùng Gemini Structured Output bóc tách vào CompanyProfile
+    parse_error_note = ""
     if profile is None and raw_text:
         clean_raw = sanitize_prompt_input(raw_text)
-        parsed = router.generate_structured(
-            f"Hãy bóc tách danh sách thông tin sau thành cấu trúc CompanyProfile chính xác:\n{clean_raw}",
-            CompanyProfile,
-            system_instruction=skill.build_system_prompt(),
-            tier=skill.model_tier,
-        )
-        if parsed is not None:
-            profile = parsed
+        try:
+            parsed = router.generate_structured(
+                f"Hãy bóc tách danh sách thông tin sau thành cấu trúc CompanyProfile chính xác:\n{clean_raw}",
+                CompanyProfile,
+                system_instruction=skill.build_system_prompt(),
+                tier=skill.model_tier,
+            )
+            if parsed is not None:
+                profile = parsed
+        except Exception as exc:
+            logger.warning(
+                "Intake Agent lỗi bóc tách CompanyProfile từ văn bản tự do (task=%s): %s",
+                task_id,
+                exc,
+            )
+            parse_error_note = (
+                "Không thể bóc tách tự động văn bản đầu vào do LLM tạm gián đoạn; "
+                "vui lòng gửi lại hoặc điền trực tiếp biểu mẫu CompanyProfile."
+            )
 
     if profile is None:
+        val_errors = [parse_error_note] if parse_error_note else ["Thiếu thông tin đầu vào CompanyProfile."]
         return {
-            "validation_errors": ["Thiếu thông tin đầu vào CompanyProfile."],
+            "validation_errors": val_errors,
             "status": "input-required",
             "handoff_log": [
                 HandoffMessage(
@@ -48,7 +64,7 @@ def run_intake_agent(state: ISOAgentGraphState) -> dict[str, Any]:
                     to_agent="user",
                     skill_used=skill.skill_id,
                     status="input-required",
-                    summary_vi="Chưa nhận được thông tin doanh nghiệp hợp lệ để khởi tạo hồ sơ.",
+                    summary_vi=parse_error_note or "Chưa nhận được thông tin doanh nghiệp hợp lệ để khởi tạo hồ sơ.",
                 )
             ],
         }

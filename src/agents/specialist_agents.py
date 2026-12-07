@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import contextvars
 from datetime import datetime
 import logging
 from typing import Any
@@ -724,7 +725,12 @@ def run_specialist_agents(state: ISOAgentGraphState) -> dict[str, Any]:
             existing_asts[code] = ast
     else:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            for code, ast in pool.map(_worker, docs_to_process):
+            futures = [
+                pool.submit(contextvars.copy_context().run, _worker, doc_item)
+                for doc_item in docs_to_process
+            ]
+            for fut in futures:
+                code, ast = fut.result()
                 existing_asts[code] = ast
 
     llm_count = sum(1 for d in docs_to_process if existing_asts[d.doc_code].drafted_by == "llm")

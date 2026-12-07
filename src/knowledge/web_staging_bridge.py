@@ -13,7 +13,7 @@ Mọi tài liệu thu từ `services/crawler-worker/` (chỉ website/RSS/Sitemap
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import ipaddress
 import logging
@@ -27,7 +27,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse
 from pydantic import BaseModel, Field
 import yaml
 
-from src.core.settings import PROJECT_ROOT
+from src.core.settings import PROJECT_ROOT, get_settings
 from src.core.telemetry import record_trace_event
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.db_adapter import DualDatabaseAdapter
@@ -389,6 +389,36 @@ def load_authorized_web_sources(config_path: Path | None = None) -> dict[str, An
     }
 
 
+_OFFICIAL_GOV_APEX_DOMAINS: frozenset[str] = frozenset({"chinhphu.vn", "quochoi.vn"})
+
+
+def is_official_gov_parent_domain(hostname: str) -> bool:
+    """Trả True nếu hostname là tên miền cơ quan nhà nước VN chính thức được phép khớp subdomain."""
+    nh = normalize_hostname(hostname)
+    if not nh or nh == "gov.vn" or "." not in nh:
+        return False
+    return nh.endswith(".gov.vn") or nh in _OFFICIAL_GOV_APEX_DOMAINS
+
+
+def is_hostname_allowed(
+    hostname: str,
+    allowed_hostnames: list[str] | tuple[str, ...] | set[str] | frozenset[str],
+) -> bool:
+    """Kiểm định hostname fail-closed: khớp chính xác, hoặc subdomain chính thức của host `.gov.vn`/`chinhphu.vn`/`quochoi.vn` đã duyệt."""
+    host = normalize_hostname(hostname)
+    if not host:
+        return False
+    for raw_allowed in allowed_hostnames:
+        ah = normalize_hostname(str(raw_allowed or ""))
+        if not ah:
+            continue
+        if host == ah:
+            return True
+        if is_official_gov_parent_domain(ah) and host.endswith(f".{ah}"):
+            return True
+    return False
+
+
 def _matches_pattern(url: str, pattern: str) -> bool:
     pat = (pattern or "").strip()
     if not pat:
@@ -435,7 +465,7 @@ def validate_url_against_allowlist(
 
     for src in candidates:
         allowed_hosts = src.get("allowed_hostnames") or []
-        if host not in allowed_hosts:
+        if not is_hostname_allowed(host, allowed_hosts):
             continue
         inc = src.get("include_patterns") or []
         exc = src.get("exclude_patterns") or []
@@ -753,8 +783,57 @@ class WebCrawlRegistryStore:
                 ),
             )
 
+    def is_url_in_restricted_cooldown(
+        self,
+        url_hash: str,
+        *,
+        now_dt: datetime | None = None,
+        cooldown_days: int = 7,
+    ) -> bool:
+        """Trả True nếu URL đang ở trạng thái `restricted_stopped` trong cửa sổ cooldown `cooldown_days` ngày."""
+        row = self.db.fetchone(
+            "SELECT status, updated_at FROM web_crawl_registry WHERE url_hash = ?",
+            (url_hash,),
+        )
+        if row is None or str(row[0] or "") != "restricted_stopped":
+            return False
+        raw_ts = str(row[1] or "").strip()
+        if not raw_ts:
+            return False
+        try:
+            updated = datetime.fromisoformat(raw_ts[:19])
+        except ValueError:
+            return False
+        ref = now_dt or datetime.now()
+        return (ref - updated) < timedelta(days=max(1, int(cooldown_days)))
+
+    def is_host_in_restricted_cooldown(
+        self,
+        hostname: str,
+        *,
+        now_dt: datetime | None = None,
+        cooldown_days: int = 7,
+    ) -> bool:
+        """Trả True nếu hostname từng trả `401/403/407/451` (`restricted_stopped`) trong `cooldown_days` ngày qua."""
+        nh = normalize_hostname(hostname)
+        if not nh:
+            return False
+        row = self.db.fetchone(
+            "SELECT MAX(updated_at) FROM web_crawl_registry WHERE hostname = ? AND status = 'restricted_stopped'",
+            (nh,),
+        )
+        raw_ts = str(row[0] or "").strip() if row else ""
+        if not raw_ts:
+            return False
+        try:
+            updated = datetime.fromisoformat(raw_ts[:19])
+        except ValueError:
+            return False
+        ref = now_dt or datetime.now()
+        return (ref - updated) < timedelta(days=max(1, int(cooldown_days)))
+
     def list_due_refreshes(self, *, now_iso: str = "", limit: int = 50) -> list[dict[str, Any]]:
-        """Trả về các bản ghi `web_crawl_registry` đến hạn làm mới (`next_refresh_at <= now_iso`)."""
+        """Trả về các bản ghi `web_crawl_registry` đến hạn làm mới (`next_refresh_at <= now_iso`, bỏ `superseded`)."""
         ref = now_iso or datetime.now().isoformat(timespec="seconds")
         lim = max(1, min(int(limit), 200))
         rows = self.db.fetchall(
@@ -765,6 +844,7 @@ class WebCrawlRegistryStore:
             FROM web_crawl_registry
             WHERE next_refresh_at <> '' AND next_refresh_at <= ?
               AND status NOT IN ('restricted_stopped', 'blocked_ssrf', 'blocked_policy')
+              AND effective_status <> 'superseded'
             ORDER BY next_refresh_at ASC
             LIMIT ?
             """,
@@ -850,9 +930,11 @@ def ingest_web_candidates_to_staging(
     allowlist_cfg: dict[str, Any] | None = None,
     db: DualDatabaseAdapter | None = None,
     emit_trace: bool = True,
+    verify_dns: bool | None = None,
+    dns_resolver: Callable[[str, int], list[str]] | None = None,
     _skip_include_patterns: bool = False,
 ) -> dict[str, Any]:
-    """Xác thực Allowlist (fail-closed) + lọc nhiễu + khử trùng + cổng cứng `SK-18` → đưa vào `knowledge_staging_buffer`."""
+    """Xác thực Allowlist (fail-closed) + DNS-SSRF (khi bật `WEB_INGEST_VERIFY_DNS`) + lọc nhiễu + khử trùng + `SK-18` → Staging."""
     t0 = time.perf_counter()
     from src.agents.learning_governor_agent import (
         evaluate_learning_candidate_policy,
@@ -860,6 +942,7 @@ def ingest_web_candidates_to_staging(
     )
 
     cfg = allowlist_cfg if allowlist_cfg is not None else load_authorized_web_sources(config_path=config_path)
+    eff_verify_dns = bool(get_settings().web_ingest_verify_dns) if verify_dns is None else bool(verify_dns)
     adapter = db or DualDatabaseAdapter()
     registry = WebCrawlRegistryStore(adapter=adapter)
     staging = KnowledgeStagingStore(adapter=adapter)
@@ -895,6 +978,9 @@ def ingest_web_candidates_to_staging(
             cfg,
             source_id=doc.source_id,
             skip_include_patterns=_skip_include_patterns,
+            resolve_dns=eff_verify_dns,
+            fail_closed_on_dns_error=True,
+            dns_resolver=dns_resolver,
         )
         if not ok_allow or src_cfg is None:
             blocked_allowlist_count += 1
@@ -1074,6 +1160,8 @@ def ingest_web_candidates_to_staging(
 
         cid = str(staged_item["candidate_id"])
         staged_count += 1
+        ref_days = max(1, min(365, int(src_cfg.get("refresh_interval_days") or 30)))
+        next_ref_iso = (now_dt + timedelta(days=ref_days)).isoformat(timespec="seconds")
         registry.upsert_record(
             url_hash=url_h,
             source_id=doc.source_id,
@@ -1089,6 +1177,10 @@ def ingest_web_candidates_to_staging(
             crawler_mode=doc.crawler_mode,
             note="Đã qua allowlist + SK-18, chờ duyệt tại Tab 3 / Telegram 08:30.",
             now_iso=now_iso,
+            next_refresh_at=next_ref_iso,
+            refresh_interval_days=ref_days,
+            effective_status="in_force",
+            last_http_status=200,
         )
         results.append(
             {
@@ -1150,6 +1242,8 @@ def ingest_web_attachment_to_staging(
     db: DualDatabaseAdapter | None = None,
     router: Any = None,
     emit_trace: bool = True,
+    verify_dns: bool | None = None,
+    dns_resolver: Callable[[str, int], list[str]] | None = None,
 ) -> dict[str, Any]:
     """Chuyển tệp đính kèm `.pdf`/`.docx`/`.xlsx`/`.md`/`.txt` từ nguồn web được cấp phép sang Markdown (SK-14/SK-13)
     và đẩy qua cổng kiểm duyệt `SK-18` vào `knowledge_staging_buffer` (KHÔNG ghi thẳng `rag_chunks`)."""
@@ -1157,6 +1251,7 @@ def ingest_web_attachment_to_staging(
     from src.tools.markdown_converter import convert_file_to_structured_markdown
 
     cfg = allowlist_cfg if allowlist_cfg is not None else load_authorized_web_sources(config_path=config_path)
+    eff_verify_dns = bool(get_settings().web_ingest_verify_dns) if verify_dns is None else bool(verify_dns)
     if not robots_checked:
         return {
             "ok": False,
@@ -1168,6 +1263,9 @@ def ingest_web_attachment_to_staging(
         cfg,
         source_id=source_id,
         skip_include_patterns=True,
+        resolve_dns=eff_verify_dns,
+        fail_closed_on_dns_error=True,
+        dns_resolver=dns_resolver,
     )
     if not ok_allow or src_cfg is None:
         return {"ok": False, "status": "rejected_allowlist", "reason": allow_err}
@@ -1253,6 +1351,8 @@ def ingest_web_attachment_to_staging(
         allowlist_cfg=cfg,
         db=adapter,
         emit_trace=emit_trace,
+        verify_dns=eff_verify_dns,
+        dns_resolver=dns_resolver,
         _skip_include_patterns=True,
     )
     first = (batch_res.get("results") or [{}])[0]

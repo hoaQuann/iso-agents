@@ -15,11 +15,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 from datetime import datetime
 import json
 import logging
 import os
 from pathlib import Path
+import threading
 import time
 from typing import Any, Iterator, Literal
 from uuid import uuid4
@@ -180,9 +182,9 @@ class LibrarianGateway:
             top_k_per_bucket=kq.top_k,
         )
 
-        items: list[KnowledgePacketItem] = []
+        scored_items: list[tuple[float, int, KnowledgePacketItem]] = []
         filtered_superseded = 0
-        for h in raw_hits or []:
+        for idx, h in enumerate(raw_hits or []):
             meta = h.get("metadata") if isinstance(h, dict) else getattr(h, "metadata", {}) or {}
             if not isinstance(meta, dict):
                 meta = {}
@@ -199,20 +201,25 @@ class LibrarianGateway:
             source_file = str((h.get("source_file") or "") if isinstance(h, dict) else (getattr(h, "source_file", "") or ""))
             score = float((h.get("score") or 0.0) if isinstance(h, dict) else (getattr(h, "score", 0.0) or 0.0))
             content = str((h.get("content") or "") if isinstance(h, dict) else (getattr(h, "content", "") or ""))
-            items.append(
-                KnowledgePacketItem(
-                    chunk_id=chunk_id,
-                    bucket=bucket,
-                    source_file=source_file,
-                    doc_code=str(meta.get("doc_code") or ""),
-                    effective_status=eff_status,
-                    provenance_url=str(meta.get("provenance_url") or meta.get("url") or ""),
-                    confidence=round(max(0.0, min(1.0, score)), 4),
-                    content_excerpt=content[:900],
+            scored_items.append(
+                (
+                    score,
+                    idx,
+                    KnowledgePacketItem(
+                        chunk_id=chunk_id,
+                        bucket=bucket,
+                        source_file=source_file,
+                        doc_code=str(meta.get("doc_code") or ""),
+                        effective_status=eff_status,
+                        provenance_url=str(meta.get("provenance_url") or meta.get("url") or ""),
+                        confidence=round(max(0.0, min(1.0, score)), 4),
+                        content_excerpt=content[:900],
+                    ),
                 )
             )
-            if len(items) >= kq.top_k:
-                break
+
+        scored_items.sort(key=lambda entry: (-entry[0], entry[1]))
+        items = [entry[2] for entry in scored_items[: kq.top_k]]
 
         return KnowledgePacket(
             query_id=kq.query_id,
@@ -294,30 +301,145 @@ def classify_qa_director_gates(
 
 
 # ==============================================================================
-# KHÓA LOẠI TRỪ TÀI NGUYÊN (`Playwright` vs `Ollama`) XUYÊN TIẾN TRÌNH
+# KHÓA LOẠI TRỪ TÀI NGUYÊN (`Playwright` vs `Ollama`) XUYÊN TIẾN TRÌNH (ATOMIC)
 # ==============================================================================
-def get_resource_mutex_status(mutex_path: Path | None = None) -> dict[str, Any]:
-    """Đọc trạng thái hiện tại của `data/.resource_mutex.json` (tự nhận diện lock hết hạn)."""
-    path = mutex_path or DEFAULT_MUTEX_PATH
-    if not path.is_file():
-        return {"locked": False, "holder": "idle", "path": str(path)}
+_MUTEX_THREAD_LOCK = threading.Lock()
+_MUTEX_REFCOUNTS: dict[tuple[str, str], int] = {}
+_CORRUPT_GRACE_SECONDS = 0.5
+_WIN_PROCESS_QUERY_LIMITED_INFO = 0x1000
+_WIN_STILL_ACTIVE = 259
+_WIN_ERROR_ACCESS_DENIED = 5
+_WIN_ERROR_INVALID_PARAMETER = 87
+
+
+def _mutex_key(path: Path) -> str:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return str(path.resolve()).lower() if os.name == "nt" else str(path.resolve())
+    except OSError:
+        return str(path)
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Kiểm tra tiến trình `pid` còn sống (hỗ trợ Windows & POSIX; fail-safe nếu không đủ quyền)."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFO, False, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == _WIN_ERROR_ACCESS_DENIED:
+                    return True
+                if err == _WIN_ERROR_INVALID_PARAMETER:
+                    return False
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == _WIN_STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception as exc:
+            logger.debug("Không kiểm tra được PID=%s trên Windows: %s", pid, exc)
+            return True
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        logger.debug("Không kiểm tra được PID=%s trên POSIX: %s", pid, exc)
+        return True
+
+
+def _read_mutex_payload(path: Path) -> tuple[str, dict[str, Any] | None]:
+    """Đọc payload mutex an toàn (phân biệt `missing` / `busy` / `corrupt` / `ok`)."""
+    for attempt in range(3):
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return "missing", None
+        except OSError as exc:
+            logger.debug("Mutex file %s đang bận (lần %d/3): %s", path, attempt + 1, exc)
+            if attempt < 2:
+                time.sleep(0.01)
+                continue
+            return "busy", None
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return "ok", parsed
+            return "corrupt", None
+        except (ValueError, TypeError):
+            return "corrupt", None
+    return "busy", None
+
+
+def _reclaim_stale_mutex_file(path: Path) -> bool:
+    """Thu hồi lockfile hết hạn/PID chết bằng rename nguyên tử để tránh xóa nhầm lock vừa tạo (ABA)."""
+    stale_tmp = path.with_name(f"{path.name}.stale.{os.getpid()}.{uuid4().hex[:8]}")
+    try:
+        os.rename(path, stale_tmp)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        logger.debug("Không thể rename mutex cũ %s: %s", path, exc)
+        return False
+    try:
+        stale_tmp.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.debug("Không thể xóa tệp mutex stale tạm %s: %s", stale_tmp, exc)
+    return True
+
+
+def get_resource_mutex_status(mutex_path: Path | None = None) -> dict[str, Any]:
+    """Đọc trạng thái hiện tại của `data/.resource_mutex.json` (tự nhận diện lock hết TTL hoặc PID đã chết)."""
+    path = mutex_path or DEFAULT_MUTEX_PATH
+    state, data = _read_mutex_payload(path)
+    if state == "missing":
+        return {"locked": False, "holder": "idle", "path": str(path)}
+    if state == "busy":
+        return {"locked": True, "holder": "busy", "path": str(path)}
+    if state == "corrupt" or data is None:
+        return {"locked": False, "holder": "idle", "stale_reason": "corrupt", "path": str(path)}
+    try:
         exp = float(data.get("expires_at") or 0.0)
-        now = time.time()
-        if exp <= now:
-            return {"locked": False, "holder": "idle", "expired_holder": data.get("holder"), "path": str(path)}
+        pid = int(data.get("pid") or 0)
+    except (ValueError, TypeError) as exc:
+        logger.debug("Dữ liệu mutex %s không hợp lệ: %s", path, exc)
+        return {"locked": False, "holder": "idle", "stale_reason": "corrupt", "path": str(path)}
+    now = time.time()
+    if exp <= now:
         return {
-            "locked": True,
-            "holder": str(data.get("holder") or "unknown"),
-            "pid": int(data.get("pid") or 0),
-            "acquired_at": str(data.get("acquired_at") or ""),
-            "ttl_remaining_secs": round(exp - now, 1),
+            "locked": False,
+            "holder": "idle",
+            "expired_holder": data.get("holder"),
+            "stale_reason": "expired_ttl",
             "path": str(path),
         }
-    except (OSError, ValueError, TypeError) as exc:
-        logger.debug("Không đọc được mutex file %s: %s", path, exc)
-        return {"locked": False, "holder": "idle", "path": str(path)}
+    if pid > 0 and not _is_pid_alive(pid):
+        return {
+            "locked": False,
+            "holder": "idle",
+            "expired_holder": data.get("holder"),
+            "stale_pid": pid,
+            "stale_reason": "dead_pid",
+            "path": str(path),
+        }
+    return {
+        "locked": True,
+        "holder": str(data.get("holder") or "unknown"),
+        "pid": pid,
+        "acquired_at": str(data.get("acquired_at") or ""),
+        "ttl_remaining_secs": round(exp - now, 1),
+        "path": str(path),
+    }
 
 
 def acquire_resource_mutex(
@@ -326,27 +448,125 @@ def acquire_resource_mutex(
     ttl_secs: int = 900,
     mutex_path: Path | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Chiếm khóa loại trừ RAM/VRAM (trả `False` nếu bên kia đang giữ khóa còn hạn)."""
+    """Chiếm khóa loại trừ RAM/VRAM nguyên tử (`O_CREAT | O_EXCL`), tự thu hồi lock hết TTL hoặc PID chết."""
     path = mutex_path or DEFAULT_MUTEX_PATH
-    cur = get_resource_mutex_status(path)
-    if cur.get("locked") and cur.get("holder") != holder:
-        return False, {
-            "ok": False,
-            "reason": f"Không thể khởi chạy '{holder}' vì '{cur['holder']}' (PID {cur.get('pid')}) đang giữ khóa RAM/VRAM (còn {cur.get('ttl_remaining_secs')}s).",
-            "current": cur,
-        }
-    now = time.time()
-    payload = {
-        "holder": holder,
-        "pid": os.getpid(),
-        "acquired_at": datetime.now().isoformat(timespec="seconds"),
-        "expires_at": now + max(30, int(ttl_secs)),
+    eff_ttl = max(30, int(ttl_secs))
+    my_pid = os.getpid()
+    mkey = (_mutex_key(path), holder)
+
+    with _MUTEX_THREAD_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for _attempt in range(6):
+            now = time.time()
+            payload = {
+                "holder": holder,
+                "pid": my_pid,
+                "acquired_at": datetime.now().isoformat(timespec="seconds"),
+                "expires_at": now + eff_ttl,
+            }
+            encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            try:
+                fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                state, data = _read_mutex_payload(path)
+                if state == "missing":
+                    continue
+                if state == "busy":
+                    time.sleep(0.015)
+                    continue
+                if state == "corrupt" or data is None:
+                    # Tránh thu hồi nhầm file 0 byte vừa được tiến trình khác tạo bằng O_EXCL chưa kịp write
+                    try:
+                        age = time.time() - path.stat().st_mtime
+                    except OSError:
+                        continue
+                    if age < _CORRUPT_GRACE_SECONDS:
+                        time.sleep(0.02)
+                        continue
+                    _reclaim_stale_mutex_file(path)
+                    continue
+
+                cur_holder = str(data.get("holder") or "unknown")
+                try:
+                    cur_pid = int(data.get("pid") or 0)
+                    cur_exp = float(data.get("expires_at") or 0.0)
+                except (ValueError, TypeError):
+                    _reclaim_stale_mutex_file(path)
+                    continue
+
+                is_expired = cur_exp <= now
+                is_dead = cur_pid > 0 and not _is_pid_alive(cur_pid)
+                if is_expired or is_dead:
+                    logger.info(
+                        "Thu hồi resource mutex cũ tại %s (holder=%s, pid=%s, reason=%s).",
+                        path.name,
+                        cur_holder,
+                        cur_pid,
+                        "expired_ttl" if is_expired else "dead_pid",
+                    )
+                    _reclaim_stale_mutex_file(path)
+                    continue
+
+                # Cho phép re-entrant an toàn khi cùng holder trong cùng tiến trình (kèm refcount)
+                if cur_holder == holder and cur_pid == my_pid:
+                    tmp = path.with_name(f"{path.name}.{my_pid}.{uuid4().hex[:8]}.tmp")
+                    try:
+                        tmp.write_bytes(encoded)
+                        os.replace(tmp, path)
+                    except OSError as exc:
+                        logger.debug("Không thể gia hạn mutex %s: %s", path, exc)
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except OSError as clean_exc:
+                            logger.debug("Không thể dọn tệp tạm %s: %s", tmp, clean_exc)
+                        time.sleep(0.015)
+                        continue
+                    ref = _MUTEX_REFCOUNTS.get(mkey, 1) + 1
+                    _MUTEX_REFCOUNTS[mkey] = ref
+                    return True, {"ok": True, "holder": holder, "pid": my_pid, "ttl_secs": eff_ttl, "refcount": ref}
+
+                ttl_rem = round(max(0.0, cur_exp - now), 1)
+                cur_info = {
+                    "locked": True,
+                    "holder": cur_holder,
+                    "pid": cur_pid,
+                    "acquired_at": str(data.get("acquired_at") or ""),
+                    "ttl_remaining_secs": ttl_rem,
+                    "path": str(path),
+                }
+                return False, {
+                    "ok": False,
+                    "reason": (
+                        f"Không thể khởi chạy '{holder}' vì '{cur_holder}' (PID {cur_pid}) "
+                        f"đang giữ khóa RAM/VRAM (còn {ttl_rem}s)."
+                    ),
+                    "current": cur_info,
+                }
+            except OSError as exc:
+                logger.debug("Lỗi tạo khóa mutex nguyên tử %s: %s", path, exc)
+                time.sleep(0.015)
+                continue
+
+            # Đã chiếm thành công file mới bằng O_CREAT | O_EXCL -> ghi payload JSON
+            wrote_ok = False
+            try:
+                os.write(fd, encoded)
+                wrote_ok = True
+            finally:
+                os.close(fd)
+                if not wrote_ok:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as unlink_exc:
+                        logger.debug("Không thể dọn mutex ghi dở %s: %s", path, unlink_exc)
+            _MUTEX_REFCOUNTS[mkey] = 1
+            return True, {"ok": True, "holder": holder, "pid": my_pid, "ttl_secs": eff_ttl, "refcount": 1}
+
+    return False, {
+        "ok": False,
+        "reason": f"Tranh chấp khóa tài nguyên '{holder}' tại {path.name}; vui lòng thử lại.",
+        "current": get_resource_mutex_status(path),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".json.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
-    return True, {"ok": True, "holder": holder, "pid": os.getpid(), "ttl_secs": max(30, int(ttl_secs))}
 
 
 def release_resource_mutex(
@@ -355,18 +575,46 @@ def release_resource_mutex(
     force: bool = False,
     mutex_path: Path | None = None,
 ) -> bool:
-    """Giải phóng khóa khi đúng `holder` (hoặc `force=True`)."""
+    """Giải phóng khóa khi đúng `holder` + `pid` (tôn trọng refcount re-entrant, hoặc `force=True`)."""
     path = mutex_path or DEFAULT_MUTEX_PATH
-    if not path.is_file():
-        return False
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if force or str(data.get("holder") or "") == holder:
+    mkey = (_mutex_key(path), holder)
+    my_pid = os.getpid()
+
+    with _MUTEX_THREAD_LOCK:
+        state, data = _read_mutex_payload(path)
+        if state == "missing":
+            _MUTEX_REFCOUNTS.pop(mkey, None)
+            return False
+        if state == "busy":
+            return False
+        if state == "corrupt" or data is None:
+            if force:
+                _MUTEX_REFCOUNTS.pop(mkey, None)
+                return _reclaim_stale_mutex_file(path)
+            return False
+
+        cur_holder = str(data.get("holder") or "")
+        try:
+            cur_pid = int(data.get("pid") or 0)
+        except (ValueError, TypeError):
+            cur_pid = 0
+
+        same_owner = cur_holder == holder and (cur_pid in (0, my_pid) or not _is_pid_alive(cur_pid))
+        if not force and not same_owner:
+            return False
+
+        if not force:
+            rem = _MUTEX_REFCOUNTS.get(mkey, 1) - 1
+            if rem > 0:
+                _MUTEX_REFCOUNTS[mkey] = rem
+                return True
+        _MUTEX_REFCOUNTS.pop(mkey, None)
+        try:
             path.unlink(missing_ok=True)
             return True
-    except (OSError, ValueError) as exc:
-        logger.debug("Lỗi giải phóng mutex %s: %s", path, exc)
-    return False
+        except OSError as exc:
+            logger.debug("Lỗi giải phóng mutex %s: %s", path, exc)
+            return False
 
 
 @contextmanager
@@ -378,7 +626,7 @@ def resource_mutex_context(
 ) -> Iterator[dict[str, Any]]:
     ok, info = acquire_resource_mutex(holder, ttl_secs=ttl_secs, mutex_path=mutex_path)
     if not ok:
-        raise RuntimeError(str(info.get("reason") or f"Resource mutex đang bị giữ bởi tiến trình khác."))
+        raise RuntimeError(str(info.get("reason") or "Resource mutex đang bị giữ bởi tiến trình khác."))
     try:
         yield info
     finally:

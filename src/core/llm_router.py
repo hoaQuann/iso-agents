@@ -56,17 +56,48 @@ _CIRCUIT_BREAKER_LOCK = threading.Lock()
 _MODEL_FAILURE_STREAKS: dict[str, int] = {}
 _MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
 
+_OLLAMA_PROBE_TTL_SECONDS = 30.0
+_OLLAMA_PROBE_LOCK = threading.Lock()
+_OLLAMA_PROBE_CACHE: dict[str, tuple[float, bool]] = {}
+
+_AUTH_ERROR_SIGNALS: tuple[str, ...] = (
+    "401", "403", "api_key_invalid", "permission_denied", "invalid api key",
+)
+_QUOTA_OVERLOAD_SIGNALS: tuple[str, ...] = (
+    "resource_exhausted", "quota", "rate limit", "rate_limit",
+    "too many requests", "unavailable", "high demand", "overloaded",
+)
+_MODEL_NOT_FOUND_SIGNALS: tuple[str, ...] = (
+    "not_found", "model not found", "is not found",
+)
+
+
+def _is_quota_or_overload_error(exc: Exception) -> bool:
+    """Nhận diện lỗi quota/quá tải tạm thời (`429`/`503`, loại trừ `401/403`)."""
+    msg = str(exc or "").lower()
+    if any(auth in msg for auth in _AUTH_ERROR_SIGNALS):
+        return False
+    return bool(re.search(r"(?<!\d)(?:429|503)(?!\d)", msg)) or any(sig in msg for sig in _QUOTA_OVERLOAD_SIGNALS)
+
+
+def _is_model_not_found_error(exc: Exception) -> bool:
+    """Nhận diện lỗi model không tồn tại (`404`/`not_found`, loại trừ `401/403`)."""
+    msg = str(exc or "").lower()
+    if any(auth in msg for auth in _AUTH_ERROR_SIGNALS):
+        return False
+    return bool(re.search(r"(?<!\d)404(?!\d)", msg)) or any(sig in msg for sig in _MODEL_NOT_FOUND_SIGNALS)
+
 
 def _is_circuit_breaker_error(exc: Exception) -> bool:
-    """Nhận diện lỗi quá tải/quota (`429`/`503`) kích hoạt cooldown circuit breaker theo từng model."""
+    """Nhận diện lỗi quá tải/quota/model không tồn tại (`404`/`429`/`503`, loại trừ `401/403`) kích hoạt cooldown circuit breaker."""
     msg = str(exc or "").lower()
-    if any(auth in msg for auth in ("401", "403", "api_key_invalid", "permission_denied", "invalid api key")):
+    if any(auth in msg for auth in _AUTH_ERROR_SIGNALS):
         return False
-    breaker_signals = (
-        "resource_exhausted", "quota", "rate limit", "rate_limit",
-        "too many requests", "unavailable", "high demand", "overloaded",
+    return (
+        bool(re.search(r"(?<!\d)(?:404|429|503)(?!\d)", msg))
+        or any(sig in msg for sig in _QUOTA_OVERLOAD_SIGNALS)
+        or any(sig in msg for sig in _MODEL_NOT_FOUND_SIGNALS)
     )
-    return bool(re.search(r"(?<!\d)(?:429|503)(?!\d)", msg)) or any(sig in msg for sig in breaker_signals)
 
 
 def _select_gemini_models_with_breaker(chain: list[str], *, now: float | None = None) -> list[str]:
@@ -205,7 +236,7 @@ class GeminiRouter:
         self.model_config = load_yaml_config("models.yaml")
         self._provider_override = provider_override.strip().lower() if provider_override else None
         self._client: Any | None = None
-        self._usage_lock = threading.Lock()
+        self._usage_lock = threading.RLock()
         self.prompt_tokens_used: int = 0
         self.completion_tokens_used: int = 0
         self.total_tokens_used: int = 0
@@ -222,6 +253,7 @@ class GeminiRouter:
             int(getattr(self.settings, "daily_token_budget", 4_000_000) or 4_000_000),
         )
         self.last_embedding_model_used: str = ""
+        self.last_provider_used: str = ""
         self.last_model_used: str = ""
         self.last_model_fallback_used: bool = False
         self.last_ocr_report: dict[str, Any] = {}
@@ -261,11 +293,14 @@ class GeminiRouter:
             return "vertex_express"
         return "ai_studio"
 
-    def effective_num_ctx(self) -> int:
-        """Lấy cửa sổ ngữ cảnh động tối ưu từ HardwareProfiler (tránh tràn VRAM 4-8 GB)."""
-        from src.core.hardware_profiler import get_cached_hardware_profile
+    @property
+    def hardware_profile(self) -> Any:
+        """Hồ sơ phần cứng RAM/VRAM động (TTL-cached) dùng cho guard chống swap VRAM & co giãn `num_ctx`."""
+        from src.core.hardware_profiler import get_cached_hardware_profile, get_current_hardware_profile
 
-        prof = get_cached_hardware_profile(
+        if self._provider_override is None:
+            return get_current_hardware_profile()
+        return get_cached_hardware_profile(
             provider=self.provider,
             dry_run=self.is_dry_run,
             local_backend=self.settings.effective_local_backend,
@@ -273,7 +308,65 @@ class GeminiRouter:
             configured_num_ctx=int(self.settings.ollama_num_ctx),
             keep_alive=self.settings.effective_keep_alive,
         )
-        return int(prof.effective_num_ctx)
+
+    def effective_num_ctx(self) -> int:
+        """Lấy cửa sổ ngữ cảnh động tối ưu từ HardwareProfiler (tránh tràn VRAM 4-8 GB)."""
+        return int(self.hardware_profile.effective_num_ctx)
+
+    def effective_embedding_provider(self) -> str:
+        """Nhà cung cấp vector embedding ('ollama' | 'gemini'), ưu tiên `EMBEDDING_PROVIDER` nếu đặt rõ."""
+        override = str(getattr(self.settings, "effective_embedding_provider", "auto") or "auto").strip().lower()
+        if override in ("ollama", "gemini"):
+            return override
+        return self.provider
+
+    def _resolve_local_model_name(self, tier: str) -> str:
+        if tier == "gemini_pro":
+            return self.settings.ollama_model_pro
+        if tier == "gemini_flash":
+            return self.settings.ollama_model_flash
+        if tier == "gemini_vision":
+            return self.settings.ollama_model_vision.strip() or self.settings.ollama_model_pro
+        if tier == "gemini_embedding":
+            return self.settings.ollama_model_embedding
+        return self.settings.ollama_model_flash
+
+    def _local_backend_is_llama_cpp(self) -> bool:
+        return self.settings.effective_local_backend == "llama_cpp"
+
+    def _is_local_ollama_reachable(self, *, timeout_seconds: float = 1.5, now: float | None = None) -> bool:
+        """Kiểm tra nhanh (cache 30s) xem Ollama / llama-server cục bộ có đang sẵn sàng hay không."""
+        is_lc = self._local_backend_is_llama_cpp()
+        base = (self.settings.llama_cpp_base_url if is_lc else self.settings.ollama_base_url or "").strip().rstrip("/")
+        if not base:
+            return False
+        probe_url = f"{base}/health" if is_lc else f"{base}/api/tags"
+        cur = time.monotonic() if now is None else float(now)
+        with _OLLAMA_PROBE_LOCK:
+            cached = _OLLAMA_PROBE_CACHE.get(probe_url)
+            if cached is not None and (cur - cached[0]) < _OLLAMA_PROBE_TTL_SECONDS:
+                return cached[1]
+        ok = False
+        try:
+            with httpx.Client(timeout=timeout_seconds) as client:
+                resp = client.get(probe_url)
+                ok = 200 <= resp.status_code < 300
+        except Exception as exc:
+            logger.debug("Probe local LLM '%s' chưa sẵn sàng: %s", probe_url, exc)
+            ok = False
+        with _OLLAMA_PROBE_LOCK:
+            _OLLAMA_PROBE_CACHE[probe_url] = (cur, ok)
+        return ok
+
+    def _should_fallback_to_ollama_on_error(self, exc: Exception) -> bool:
+        """Trả True khi được phép hạ cánh sang Ollama Local sau khi toàn bộ model Gemini Cloud lỗi `429/503`."""
+        if self.is_ollama or self.is_dry_run:
+            return False
+        if not bool(getattr(self.settings, "enable_ollama_fallback_on_429", False)):
+            return False
+        if not _is_quota_or_overload_error(exc):
+            return False
+        return self._is_local_ollama_reachable()
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -289,16 +382,12 @@ class GeminiRouter:
 
     def resolve_model_name(self, tier: str) -> str:
         """Ánh xạ tier ('gemini_pro', 'gemini_flash', 'gemini_vision', 'gemini_embedding') sang tên model của provider hiện hành."""
-        if self.is_ollama:
-            if tier == "gemini_pro":
-                return self.settings.ollama_model_pro
-            if tier == "gemini_flash":
-                return self.settings.ollama_model_flash
-            if tier == "gemini_vision":
-                return self.settings.ollama_model_vision.strip() or self.settings.ollama_model_pro
-            if tier == "gemini_embedding":
+        if tier == "gemini_embedding":
+            if self.effective_embedding_provider() == "ollama":
                 return self.settings.ollama_model_embedding
-            return self.settings.ollama_model_flash
+            return normalize_gemini_model_id(self.settings.gemini_model_embedding)
+        if self.is_ollama:
+            return self._resolve_local_model_name(tier)
 
         tier_cfg = self.model_config.get("tiers", {}).get(tier, {})
         env_key = tier_cfg.get("model_env", "")
@@ -306,8 +395,6 @@ class GeminiRouter:
             return normalize_gemini_model_id(self.settings.gemini_model_pro)
         if env_key == "GEMINI_MODEL_FLASH":
             return normalize_gemini_model_id(self.settings.gemini_model_flash)
-        if env_key == "GEMINI_MODEL_EMBEDDING":
-            return normalize_gemini_model_id(self.settings.gemini_model_embedding)
         return normalize_gemini_model_id(str(tier_cfg.get("default_model", self.settings.gemini_model_flash)))
 
     def gemini_fallback_models_for_tier(self, tier: str) -> list[str]:
@@ -346,6 +433,7 @@ class GeminiRouter:
             try:
                 resp = client.models.generate_content(model=mname, contents=contents, config=config)
                 _record_gemini_model_success(mname)
+                self.last_provider_used = "gemini"
                 self.last_model_used = mname
                 self.last_model_fallback_used = bool(primary and mname != primary)
                 return resp
@@ -368,21 +456,23 @@ class GeminiRouter:
     def _maybe_roll_daily_budget(self, today: date | None = None) -> None:
         """Tự động reset bộ đếm token hàng ngày khi sang ngày mới (chống treo server chạy dài ngày)."""
         cur = today or date.today()
-        if cur != self._budget_date:
-            self._budget_date = cur
-            self.daily_tokens_used = 0
-            self.prompt_tokens_used = 0
-            self.completion_tokens_used = 0
-            self.total_tokens_used = 0
+        with self._usage_lock:
+            if cur != self._budget_date:
+                self._budget_date = cur
+                self.daily_tokens_used = 0
+                self.prompt_tokens_used = 0
+                self.completion_tokens_used = 0
+                self.total_tokens_used = 0
 
     def reset_run_budget(self) -> None:
         """Đặt lại bộ đếm token của phiên chạy hiện tại."""
-        self.prompt_tokens_used = 0
-        self.completion_tokens_used = 0
-        self.total_tokens_used = 0
-        scope = _RUN_BUDGET_CTX.get()
-        if scope is not None:
-            scope["used"] = 0
+        with self._usage_lock:
+            self.prompt_tokens_used = 0
+            self.completion_tokens_used = 0
+            self.total_tokens_used = 0
+            scope = _RUN_BUDGET_CTX.get()
+            if scope is not None:
+                scope["used"] = 0
 
     def usage_snapshot(self) -> dict[str, int]:
         """Ảnh chụp bộ đếm token cộng dồn đơn điệu (không bị reset theo ngày/run) phục vụ Telemetry v2."""
@@ -435,30 +525,30 @@ class GeminiRouter:
 
     def remaining_budget_ratio(self) -> float:
         """Tỷ lệ ngân sách token còn lại (0.0..1.0): ưu tiên `token_budget_scope` per-run nếu đang chạy trong workflow."""
-        self._maybe_roll_daily_budget()
-        scope = _RUN_BUDGET_CTX.get()
-        if scope is not None:
-            max_b = max(1, int(scope["max"]))
-            used = max(0, int(scope["used"]))
+        with self._usage_lock:
+            self._maybe_roll_daily_budget()
+            scope = _RUN_BUDGET_CTX.get()
+            if scope is not None:
+                max_b = max(1, int(scope["max"]))
+                used = max(0, int(scope["used"]))
+                return max(0.0, (max_b - used) / float(max_b))
+            max_b = max(1, int(self.max_budget_tokens))
+            used = max(0, int(self.total_tokens_used))
             return max(0.0, (max_b - used) / float(max_b))
-        max_b = max(1, int(self.max_budget_tokens))
-        used = max(0, int(self.total_tokens_used))
-        return max(0.0, (max_b - used) / float(max_b))
 
     def _check_budget(self) -> None:
-        self._maybe_roll_daily_budget()
-        scope = _RUN_BUDGET_CTX.get()
-        if scope is not None:
-            if scope["used"] > scope["max"]:
+        with self._usage_lock:
+            self._maybe_roll_daily_budget()
+            scope = _RUN_BUDGET_CTX.get()
+            if scope is not None and scope["used"] > scope["max"]:
                 raise RuntimeError(
                     f"Đã vượt ngân sách token tối đa cho lượt workflow này ({scope['used']}/{scope['max']})."
                 )
-            return
-        if self.daily_tokens_used > self.daily_budget_tokens:
-            raise RuntimeError(
-                f"Đã vượt ngân sách token tối đa trong ngày {self._budget_date.isoformat()} "
-                f"({self.daily_tokens_used}/{self.daily_budget_tokens})."
-            )
+            if self.daily_tokens_used > self.daily_budget_tokens:
+                raise RuntimeError(
+                    f"Đã vượt ngân sách token tối đa trong ngày {self._budget_date.isoformat()} "
+                    f"({self.daily_tokens_used}/{self.daily_budget_tokens})."
+                )
 
     def _record_usage(self, response: Any) -> None:
         usage = getattr(response, "usage_metadata", None)
@@ -528,6 +618,8 @@ class GeminiRouter:
         c_tok = int(usage.get("completion_tokens", 0) or 0)
         t_tok = int(usage.get("total_tokens", 0) or (p_tok + c_tok))
         self._add_token_usage(t_tok, prompt_tokens=p_tok, completion_tokens=c_tok)
+        self.last_provider_used = "ollama"
+        self.last_model_used = model_name
         choices = data.get("choices") or []
         if not choices:
             return ""
@@ -545,7 +637,7 @@ class GeminiRouter:
         images_b64: list[str] | None = None,
     ) -> str:
         """Gọi trực tiếp Ollama REST API (/api/chat) hoặc llama-server (/v1/chat/completions) với HardwareProfiler num_ctx động."""
-        if self.is_llama_cpp:
+        if self._local_backend_is_llama_cpp():
             return self._llama_cpp_chat(
                 model_name=model_name,
                 prompt=prompt,
@@ -588,6 +680,70 @@ class GeminiRouter:
         p_tok = int(data.get("prompt_eval_count", 0) or 0)
         c_tok = int(data.get("eval_count", 0) or 0)
         self._add_token_usage(p_tok + c_tok, prompt_tokens=p_tok, completion_tokens=c_tok)
+        self.last_provider_used = "ollama"
+        self.last_model_used = model_name
+        return str((data.get("message") or {}).get("content", "")).strip()
+
+    def _local_multi_turn_chat(
+        self,
+        *,
+        model_name: str,
+        cleaned_turns: list[dict[str, str]],
+        system_instruction: str = "",
+        temperature: float = 0.55,
+        max_tokens: int = 2048,
+    ) -> str:
+        """Gọi hội thoại nhiều lượt trên Ollama (/api/chat) hoặc llama-server (/v1/chat/completions)."""
+        api_msgs: list[dict[str, str]] = []
+        if system_instruction.strip():
+            api_msgs.append({"role": "system", "content": system_instruction.strip()})
+        api_msgs.extend(cleaned_turns)
+        timeout = float(self.settings.ollama_timeout_seconds)
+
+        if self._local_backend_is_llama_cpp():
+            base_url = self.settings.llama_cpp_base_url.rstrip("/")
+            payload: dict[str, Any] = {
+                "model": model_name,
+                "messages": api_msgs,
+                "temperature": temperature,
+                "max_tokens": int(max_tokens),
+                "stream": False,
+            }
+            with httpx.Client(timeout=timeout) as client:
+                resp = client.post(f"{base_url}/v1/chat/completions", json=payload)
+                resp.raise_for_status()
+                data = resp.json()
+            usage = data.get("usage") or {}
+            p_tok = int(usage.get("prompt_tokens", 0) or 0)
+            c_tok = int(usage.get("completion_tokens", 0) or 0)
+            t_tok = int(usage.get("total_tokens", 0) or (p_tok + c_tok))
+            self._add_token_usage(t_tok, prompt_tokens=p_tok, completion_tokens=c_tok)
+            self.last_provider_used = "ollama"
+            self.last_model_used = model_name
+            choices = data.get("choices") or []
+            return str(((choices[0].get("message") or {}).get("content", "")) if choices else "").strip()
+
+        base_url = self.settings.ollama_base_url.rstrip("/")
+        payload = {
+            "model": model_name,
+            "messages": api_msgs,
+            "stream": False,
+            "keep_alive": self.settings.effective_keep_alive,
+            "options": {
+                "temperature": temperature,
+                "num_ctx": self.effective_num_ctx(),
+                "num_predict": int(max_tokens),
+            },
+        }
+        with httpx.Client(timeout=timeout) as client:
+            resp = client.post(f"{base_url}/api/chat", json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        p_tok = int(data.get("prompt_eval_count", 0) or 0)
+        c_tok = int(data.get("eval_count", 0) or 0)
+        self._add_token_usage(p_tok + c_tok, prompt_tokens=p_tok, completion_tokens=c_tok)
+        self.last_provider_used = "ollama"
+        self.last_model_used = model_name
         return str((data.get("message") or {}).get("content", "")).strip()
 
     def generate_text(
@@ -610,6 +766,7 @@ class GeminiRouter:
         resolved_max_tokens = int(max_tokens) if max_tokens is not None else int(tier_cfg.get("max_output_tokens", 4096))
 
         if self.is_ollama:
+            self.last_model_fallback_used = False
             return self._ollama_chat(
                 model_name=model_name,
                 prompt=prompt,
@@ -625,7 +782,26 @@ class GeminiRouter:
             temperature=temp,
             max_output_tokens=resolved_max_tokens,
         )
-        response = self._call_gemini_generate_content(tier=tier, contents=prompt, config=config)
+        try:
+            response = self._call_gemini_generate_content(tier=tier, contents=prompt, config=config)
+        except Exception as exc:
+            if self._should_fallback_to_ollama_on_error(exc):
+                local_model = self._resolve_local_model_name(tier)
+                logger.warning(
+                    "Toàn bộ Gemini Cloud lỗi 429/503 (%s) — failover `generate_text` sang Ollama local '%s'.",
+                    str(exc)[:120],
+                    local_model,
+                )
+                out_txt = self._ollama_chat(
+                    model_name=local_model,
+                    prompt=prompt,
+                    system_instruction=system_instruction,
+                    temperature=temp,
+                    max_tokens=min(resolved_max_tokens, 2048),
+                )
+                self.last_model_fallback_used = True
+                return out_txt
+            raise
         self._record_usage(response)
         return (response.text or "").strip()
 
@@ -665,53 +841,14 @@ class GeminiRouter:
         resolved_max_tokens = int(max_tokens) if max_tokens is not None else int(tier_cfg.get("max_output_tokens", 2048))
 
         if self.is_ollama:
-            api_msgs: list[dict[str, str]] = []
-            if system_instruction.strip():
-                api_msgs.append({"role": "system", "content": system_instruction.strip()})
-            api_msgs.extend(cleaned_turns)
-            timeout = float(self.settings.ollama_timeout_seconds)
-
-            if self.is_llama_cpp:
-                base_url = self.settings.llama_cpp_base_url.rstrip("/")
-                payload = {
-                    "model": model_name,
-                    "messages": api_msgs,
-                    "temperature": temp,
-                    "max_tokens": resolved_max_tokens,
-                    "stream": False,
-                }
-                with httpx.Client(timeout=timeout) as client:
-                    resp = client.post(f"{base_url}/v1/chat/completions", json=payload)
-                    resp.raise_for_status()
-                    data = resp.json()
-                usage = data.get("usage") or {}
-                p_tok = int(usage.get("prompt_tokens", 0) or 0)
-                c_tok = int(usage.get("completion_tokens", 0) or 0)
-                t_tok = int(usage.get("total_tokens", 0) or (p_tok + c_tok))
-                self._add_token_usage(t_tok, prompt_tokens=p_tok, completion_tokens=c_tok)
-                choices = data.get("choices") or []
-                return str(((choices[0].get("message") or {}).get("content", "")) if choices else "").strip()
-
-            base_url = self.settings.ollama_base_url.rstrip("/")
-            payload = {
-                "model": model_name,
-                "messages": api_msgs,
-                "stream": False,
-                "keep_alive": self.settings.effective_keep_alive,
-                "options": {
-                    "temperature": temp,
-                    "num_ctx": self.effective_num_ctx(),
-                    "num_predict": resolved_max_tokens,
-                },
-            }
-            with httpx.Client(timeout=timeout) as client:
-                resp = client.post(f"{base_url}/api/chat", json=payload)
-                resp.raise_for_status()
-                data = resp.json()
-            p_tok = int(data.get("prompt_eval_count", 0) or 0)
-            c_tok = int(data.get("eval_count", 0) or 0)
-            self._add_token_usage(p_tok + c_tok, prompt_tokens=p_tok, completion_tokens=c_tok)
-            return str((data.get("message") or {}).get("content", "")).strip()
+            self.last_model_fallback_used = False
+            return self._local_multi_turn_chat(
+                model_name=model_name,
+                cleaned_turns=cleaned_turns,
+                system_instruction=system_instruction,
+                temperature=temp,
+                max_tokens=resolved_max_tokens,
+            )
 
         from google.genai import types  # type: ignore
 
@@ -726,13 +863,31 @@ class GeminiRouter:
             )
             for t in cleaned_turns
         ]
-        client = self._get_client()
         config = types.GenerateContentConfig(
             system_instruction=system_instruction or None,
             temperature=temp,
             max_output_tokens=resolved_max_tokens,
         )
-        response = self._call_gemini_generate_content(tier=tier, contents=contents, config=config)
+        try:
+            response = self._call_gemini_generate_content(tier=tier, contents=contents, config=config)
+        except Exception as exc:
+            if self._should_fallback_to_ollama_on_error(exc):
+                local_model = self._resolve_local_model_name(tier)
+                logger.warning(
+                    "Toàn bộ Gemini Cloud lỗi 429/503 (%s) — failover `generate_chat` sang Ollama local '%s'.",
+                    str(exc)[:120],
+                    local_model,
+                )
+                out_chat = self._local_multi_turn_chat(
+                    model_name=local_model,
+                    cleaned_turns=cleaned_turns,
+                    system_instruction=system_instruction,
+                    temperature=temp,
+                    max_tokens=min(resolved_max_tokens, 1024),
+                )
+                self.last_model_fallback_used = True
+                return out_chat
+            raise
         self._record_usage(response)
         return (response.text or "").strip()
 
@@ -816,7 +971,26 @@ class GeminiRouter:
                 max_output_tokens=resolved_max_tokens,
                 tools=[tool_obj] if use_tools_this_round else None,
             )
-            response = self._call_gemini_generate_content(tier=tier, contents=contents, config=cfg)
+            try:
+                response = self._call_gemini_generate_content(tier=tier, contents=contents, config=cfg)
+            except Exception as exc:
+                if self._should_fallback_to_ollama_on_error(exc):
+                    local_model = self._resolve_local_model_name(tier)
+                    logger.warning(
+                        "Toàn bộ Gemini Cloud lỗi 429/503 (%s) — failover `generate_chat_with_tools` sang Ollama local '%s'.",
+                        str(exc)[:120],
+                        local_model,
+                    )
+                    out_fb = self._local_multi_turn_chat(
+                        model_name=local_model,
+                        cleaned_turns=cleaned_turns,
+                        system_instruction=system_instruction,
+                        temperature=temp,
+                        max_tokens=min(resolved_max_tokens, 1024),
+                    )
+                    self.last_model_fallback_used = True
+                    return out_fb, tool_trace
+                raise
             self._record_usage(response)
 
             fn_calls = list(getattr(response, "function_calls", None) or [])
@@ -850,15 +1024,34 @@ class GeminiRouter:
 
         # Chốt câu trả lời cuối cùng không kèm tool nếu đã chạm trần số vòng
         self._check_budget()
-        final_resp = self._call_gemini_generate_content(
-            tier=tier,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction or None,
-                temperature=temp,
-                max_output_tokens=resolved_max_tokens,
-            ),
-        )
+        try:
+            final_resp = self._call_gemini_generate_content(
+                tier=tier,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction or None,
+                    temperature=temp,
+                    max_output_tokens=resolved_max_tokens,
+                ),
+            )
+        except Exception as exc:
+            if self._should_fallback_to_ollama_on_error(exc):
+                local_model = self._resolve_local_model_name(tier)
+                logger.warning(
+                    "Toàn bộ Gemini Cloud lỗi 429/503 ở vòng chốt (%s) — failover sang Ollama local '%s'.",
+                    str(exc)[:120],
+                    local_model,
+                )
+                out_fb = self._local_multi_turn_chat(
+                    model_name=local_model,
+                    cleaned_turns=cleaned_turns,
+                    system_instruction=system_instruction,
+                    temperature=temp,
+                    max_tokens=min(resolved_max_tokens, 1024),
+                )
+                self.last_model_fallback_used = True
+                return out_fb, tool_trace
+            raise
         self._record_usage(final_resp)
         return (getattr(final_resp, "text", None) or "").strip(), tool_trace
 
@@ -881,14 +1074,14 @@ class GeminiRouter:
         temp = float(tier_cfg.get("temperature", 0.1))
         max_tokens = int(tier_cfg.get("max_output_tokens", 4096))
 
-        if self.is_ollama:
+        def _run_local_structured(target_model: str) -> T:
             images_b64: list[str] = []
             has_vision_model = bool(self.settings.ollama_model_vision.strip())
             for raw_bytes, mime_type in attachments or []:
                 if mime_type.startswith("image/") and has_vision_model:
                     images_b64.append(base64.b64encode(raw_bytes).decode("ascii"))
             chosen_model = self.settings.ollama_model_vision.strip() if images_b64 else (
-                self.settings.ollama_model_pro if tier == "gemini_vision" else model_name
+                self.settings.ollama_model_pro if tier == "gemini_vision" else target_model
             )
             schema_dict = response_schema.model_json_schema()
             json_prompt = (
@@ -908,9 +1101,12 @@ class GeminiRouter:
             cleaned = _extract_json_payload(raw)
             return response_schema.model_validate_json(cleaned)
 
+        if self.is_ollama:
+            self.last_model_fallback_used = False
+            return _run_local_structured(model_name)
+
         from google.genai import types  # type: ignore
 
-        client = self._get_client()
         contents: list[Any] = [prompt]
         for raw_bytes, mime_type in attachments or []:
             contents.append(types.Part.from_bytes(data=raw_bytes, mime_type=mime_type))
@@ -921,7 +1117,20 @@ class GeminiRouter:
             response_mime_type="application/json",
             response_schema=response_schema,
         )
-        response = self._call_gemini_generate_content(tier=tier, contents=contents, config=config)
+        try:
+            response = self._call_gemini_generate_content(tier=tier, contents=contents, config=config)
+        except Exception as exc:
+            if self._should_fallback_to_ollama_on_error(exc):
+                local_model = self._resolve_local_model_name(tier)
+                logger.warning(
+                    "Toàn bộ Gemini Cloud lỗi 429/503 (%s) — failover `generate_structured` sang Ollama local '%s'.",
+                    str(exc)[:120],
+                    local_model,
+                )
+                parsed_local = _run_local_structured(local_model)
+                self.last_model_fallback_used = True
+                return parsed_local
+            raise
         self._record_usage(response)
         if getattr(response, "parsed", None) is not None:
             return response.parsed  # type: ignore[return-value]
@@ -1104,6 +1313,8 @@ class GeminiRouter:
                     "pdf_ocr",
                     payload={
                         **self.last_ocr_report,
+                        "provider": "ollama",
+                        "model": vision_model,
                         "engine": "ollama_vision_pdf_ocr_md",
                         "latency_ms": round((time.perf_counter() - t_ocr_start) * 1000.0, 1),
                         **self.usage_delta(usage_before),
@@ -1194,6 +1405,7 @@ class GeminiRouter:
                         )
                         _record_gemini_model_success(model_name)
                         self._record_usage(resp)
+                        self.last_provider_used = "gemini"
                         self.last_model_used = model_name
                         self.last_model_fallback_used = bool(primary_model and model_name != primary_model)
                         models_used.add(model_name)
@@ -1207,13 +1419,10 @@ class GeminiRouter:
                     except Exception as exc:
                         last_err = f"{model_name}: {str(exc)[:160]}"
                         _record_gemini_model_failure(model_name, exc)
-                        if _is_circuit_breaker_error(exc):
+                        if _is_quota_or_overload_error(exc):
                             saw_quota_or_overload = True
-                        else:
-                            exc_low = str(exc or "").lower()
-                            is_model_404 = any(s in exc_low for s in ("404", "not_found", "is not found"))
-                            if not is_model_404:
-                                saw_non_quota_batch_err = True
+                        elif not _is_model_not_found_error(exc):
+                            saw_non_quota_batch_err = True
                         if not _is_retryable_gemini_model_error(exc):
                             # Lỗi xác thực 401/403, vượt ngân sách token hoặc 400 -> dừng retry lô hiện tại
                             return "", False, last_err, False
@@ -1352,10 +1561,13 @@ class GeminiRouter:
         }
         from src.core.telemetry import record_trace_event
 
+        sorted_models = sorted(models_used)
         record_trace_event(
             "pdf_ocr",
             payload={
                 "file_name": path.name,
+                "provider": "gemini",
+                "model": sorted_models[0] if sorted_models else self.resolve_model_name("gemini_vision"),
                 "engine": "gemini_native_pdf_ocr_md",
                 "total_pages": total_pages,
                 "covered_pages": len(covered_page_set),
@@ -1363,7 +1575,7 @@ class GeminiRouter:
                 "is_complete": is_complete,
                 "coverage_ratio": self.last_ocr_report["coverage_ratio"],
                 "subdivided_count": subdivided_count,
-                "models_used": sorted(models_used),
+                "models_used": sorted_models,
                 "latency_ms": round((time.perf_counter() - t_ocr_start) * 1000.0, 1),
                 **self.usage_delta(usage_before),
             },
@@ -1468,6 +1680,44 @@ class GeminiRouter:
                 return left + right
             raise
 
+    def _embed_texts_local(
+        self,
+        texts: list[str],
+        *,
+        batch_size: int | None = None,
+    ) -> list[list[float]] | None:
+        """Tạo vector embedding cục bộ qua Ollama (`bge-m3`, 1024d) hoặc llama.cpp; trả `None` nếu lỗi."""
+        bsize = max(1, int(batch_size or 16))
+        is_lc = self._local_backend_is_llama_cpp()
+        model_name = self.settings.ollama_model_embedding
+        try:
+            if is_lc:
+                endpoint = f"{self.settings.llama_cpp_base_url.rstrip('/')}/v1/embeddings"
+                tag = f"llama_cpp:{model_name}"
+            else:
+                endpoint = f"{self.settings.ollama_base_url.rstrip('/')}/api/embed"
+                tag = f"ollama:{model_name}"
+            all_vecs: list[list[float]] = []
+            with httpx.Client(timeout=120.0) as client:
+                for start in range(0, len(texts), bsize):
+                    sub = texts[start : start + bsize]
+                    all_vecs.extend(
+                        self._embed_local_batch_recursive(
+                            client,
+                            endpoint,
+                            model_name,
+                            sub,
+                            is_llama_cpp=is_lc,
+                            keep_alive=self.settings.effective_keep_alive,
+                        )
+                    )
+            if len(all_vecs) == len(texts):
+                self.last_embedding_model_used = tag
+                return all_vecs
+        except Exception as exc:
+            logger.warning("Local embedding (%s) thất bại: %s", model_name, exc)
+        return None
+
     def embed_texts(
         self,
         texts: list[str],
@@ -1477,8 +1727,9 @@ class GeminiRouter:
     ) -> list[list[float]]:
         """Tạo vector embedding bằng Ollama Local (`bge-m3`), llama.cpp, Gemini Embedding API, hoặc fallback hash.
 
-        Tự động chia sub-batch (`16` cho local GPU/RAM kèm tự chia đôi `16->8->4->2->1` khi timeout;
-        `64` cho Gemini Cloud API) để tránh timeout trên tài liệu dài (`> 200` chunks).
+        Hỗ trợ tách riêng `EMBEDDING_PROVIDER=ollama|gemini|auto` để giữ đồng nhất chiều `1024d` `ollama:bge-m3`
+        ngay cả khi `LLM_PROVIDER=gemini`. Tự động chia sub-batch (`16` local kèm tự chia đôi `16->8->4->2->1`;
+        `64` Gemini Cloud) để tránh timeout trên tài liệu dài (`> 200` chunks).
         """
         if not texts:
             return []
@@ -1487,43 +1738,20 @@ class GeminiRouter:
             self.last_embedding_model_used = f"hash_fallback_{dimensions}"
             return [self._deterministic_hash_embedding(t, dim=dimensions) for t in texts]
 
-        if self.is_ollama:
-            bsize = max(1, int(batch_size or 16))
-            try:
-                model_name = self.resolve_model_name("gemini_embedding")
-                if self.is_llama_cpp:
-                    endpoint = f"{self.settings.llama_cpp_base_url.rstrip('/')}/v1/embeddings"
-                    tag = f"llama_cpp:{model_name}"
-                else:
-                    endpoint = f"{self.settings.ollama_base_url.rstrip('/')}/api/embed"
-                    tag = f"ollama:{model_name}"
-                all_vecs: list[list[float]] = []
-                with httpx.Client(timeout=120.0) as client:
-                    for start in range(0, len(texts), bsize):
-                        sub = texts[start : start + bsize]
-                        all_vecs.extend(
-                            self._embed_local_batch_recursive(
-                                client,
-                                endpoint,
-                                model_name,
-                                sub,
-                                is_llama_cpp=self.is_llama_cpp,
-                                keep_alive=self.settings.effective_keep_alive,
-                            )
-                        )
-                if len(all_vecs) == len(texts):
-                    self.last_embedding_model_used = tag
-                    return all_vecs
-            except Exception as exc:
-                logger.warning("Local embedding thất bại (%s) — dùng hash_fallback_%d.", exc, dimensions)
+        emb_provider = self.effective_embedding_provider()
+        if emb_provider == "ollama":
+            local_vecs = self._embed_texts_local(texts, batch_size=batch_size)
+            if local_vecs is not None:
+                return local_vecs
+            logger.warning("Local embedding không khả dụng — dùng hash_fallback_%d.", dimensions)
             self.last_embedding_model_used = f"hash_fallback_{dimensions}"
             return [self._deterministic_hash_embedding(t, dim=dimensions) for t in texts]
 
         gbsize = max(1, min(100, int(batch_size or 64)))
         try:
             client = self._get_client()
-            model_name = self.resolve_model_name("gemini_embedding")
-            all_vecs = []
+            model_name = normalize_gemini_model_id(self.settings.gemini_model_embedding)
+            all_vecs: list[list[float]] = []
             for start in range(0, len(texts), gbsize):
                 sub = texts[start : start + gbsize]
                 result = client.models.embed_content(model=model_name, contents=sub)
@@ -1587,6 +1815,8 @@ def reset_gemini_router() -> None:
     _DEFAULT_ROUTER = None
     _CHAT_ROUTER = None
     reset_model_circuit_breaker()
+    with _OLLAMA_PROBE_LOCK:
+        _OLLAMA_PROBE_CACHE.clear()
     get_settings.cache_clear()
     from src.core.hardware_profiler import get_cached_hardware_profile
 

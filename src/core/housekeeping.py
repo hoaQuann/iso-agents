@@ -25,11 +25,13 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import time
 from typing import Any
+from uuid import uuid4
 
 from src.core.settings import PROJECT_ROOT, get_settings
 from src.core.telemetry import prune_old_traces, record_trace_event
@@ -288,20 +290,30 @@ def prune_runtime_logs(
         sz, mt = _safe_stat_size_mtime(p)
         if p.name.lower() == "autostart.log":
             if sz > max_auto_bytes:
-                truncated = True
                 delta = max(0, sz - _AUTOSTART_TAIL_BYTES)
-                freed += delta
-                samples.append("autostart.log(truncated)")
-                if not dry_run:
+                if dry_run:
+                    truncated = True
+                    freed += delta
+                    samples.append("autostart.log(truncated)")
+                else:
+                    tmp_auto = p.with_name(f"{p.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
                     try:
                         raw = p.read_bytes()
                         tail = raw[-_AUTOSTART_TAIL_BYTES:]
                         nl = tail.find(b"\n")
                         if nl != -1 and nl + 1 < len(tail):
                             tail = tail[nl + 1 :]
-                        p.write_bytes(tail)
+                        tmp_auto.write_bytes(tail)
+                        os.replace(tmp_auto, p)
+                        truncated = True
+                        freed += max(0, sz - len(tail))
+                        samples.append("autostart.log(truncated)")
                     except OSError as exc:
                         logger.debug("Không thể cắt gọn autostart.log: %s", exc)
+                        try:
+                            tmp_auto.unlink(missing_ok=True)
+                        except OSError as clean_exc:
+                            logger.debug("Không thể dọn tệp tạm autostart.log: %s", clean_exc)
             continue
         if mt > 0 and mt < cutoff_ts:
             got = _remove_file(p, log_dir, dry_run=dry_run)
@@ -378,28 +390,151 @@ def checkpoint_sqlite_wal(db: DualDatabaseAdapter, *, dry_run: bool = False) -> 
         return {"executed": False, "error": str(exc)[:180]}
 
 
+CRON_DAILY_STAGES: tuple[str, ...] = ("deep_research", "sk18", "secretary", "housekeeping")
+_CRON_STAGE_DONE_STATUSES = frozenset({"completed", "skipped"})
+
+
+def _ensure_cron_checkpoint_table(db: DualDatabaseAdapter) -> None:
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cron_stage_checkpoints (
+            slot_date TEXT NOT NULL,
+            stage TEXT NOT NULL,
+            status TEXT NOT NULL,
+            trigger_source TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (slot_date, stage)
+        )
+        """
+    )
+
+
+def mark_cron_stage_checkpoint(
+    db: DualDatabaseAdapter,
+    *,
+    slot_date: str,
+    stage: str,
+    status: str = "completed",
+    trigger_source: str = "",
+    detail: str = "",
+    now: datetime | None = None,
+) -> None:
+    """Lưu checkpoint nguyên tử cho từng `(slot_date, stage)` của chu kỳ cron hằng ngày."""
+    _ensure_cron_checkpoint_table(db)
+    ts = (now or datetime.now()).isoformat(timespec="seconds")
+    db.execute(
+        """
+        INSERT INTO cron_stage_checkpoints (slot_date, stage, status, trigger_source, updated_at, detail)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(slot_date, stage) DO UPDATE SET
+            status = excluded.status,
+            trigger_source = excluded.trigger_source,
+            updated_at = excluded.updated_at,
+            detail = excluded.detail
+        """,
+        (str(slot_date), str(stage), str(status), str(trigger_source), ts, str(detail)[:240]),
+    )
+
+
+def get_cron_slot_checkpoints(
+    db: DualDatabaseAdapter,
+    slot_date: str,
+) -> dict[str, dict[str, str]]:
+    """Đọc map `stage -> {status, trigger_source, updated_at, detail}` (an toàn trên DB chỉ-đọc/chưa có bảng)."""
+    try:
+        rows = db.fetchall(
+            """
+            SELECT stage, status, trigger_source, updated_at, detail
+            FROM cron_stage_checkpoints
+            WHERE slot_date = ?
+            """,
+            (str(slot_date),),
+        )
+    except Exception as exc:
+        logger.debug("Chưa đọc được cron_stage_checkpoints cho %s: %s", slot_date, exc)
+        return {}
+    return {
+        str(r[0]): {
+            "status": str(r[1] or ""),
+            "trigger_source": str(r[2] or ""),
+            "updated_at": str(r[3] or ""),
+            "detail": str(r[4] or ""),
+        }
+        for r in rows
+    }
+
+
+def compute_cron_expected_slot(
+    *,
+    digest_hour: int = 8,
+    digest_minute: int = 30,
+    now: datetime | None = None,
+) -> tuple[datetime, datetime, str]:
+    """Trả về `(today_slot, expected_slot, slot_date_iso)` cho mốc cron hằng ngày."""
+    cur = now or datetime.now()
+    today_slot = cur.replace(hour=int(digest_hour), minute=int(digest_minute), second=0, microsecond=0)
+    expected_slot = today_slot if cur >= today_slot else (today_slot - timedelta(days=1))
+    return today_slot, expected_slot, expected_slot.date().isoformat()
+
+
 def should_run_startup_catchup(
     db: DualDatabaseAdapter,
     *,
     digest_hour: int = 8,
     digest_minute: int = 30,
+    required_stages: tuple[str, ...] | list[str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Xác định có cần chạy bù cron hằng ngày ngay khi khởi động laptop hay không (chống chạy lặp)."""
+    """Xác định có cần chạy bù cron theo `(slot_date, stage)` khi khởi động laptop (chống chạy lặp & khôi phục dở dang)."""
     cur = now or datetime.now()
-    today_slot = cur.replace(hour=int(digest_hour), minute=int(digest_minute), second=0, microsecond=0)
-    expected_slot = today_slot if cur >= today_slot else (today_slot - timedelta(days=1))
+    today_slot, expected_slot, slot_date = compute_cron_expected_slot(
+        digest_hour=digest_hour,
+        digest_minute=digest_minute,
+        now=cur,
+    )
+    expected_iso = expected_slot.isoformat(timespec="seconds")
 
+    checkpoints = get_cron_slot_checkpoints(db, slot_date)
+    completed_stages = sorted(
+        st for st, info in checkpoints.items() if info.get("status") in _CRON_STAGE_DONE_STATUSES
+    )
+    incomplete_recorded = sorted(
+        st for st, info in checkpoints.items() if info.get("status") not in _CRON_STAGE_DONE_STATUSES
+    )
+    latest_cp_at = max((info.get("updated_at", "") for info in checkpoints.values()), default="")
+
+    if checkpoints:
+        if required_stages is not None:
+            req_list = [str(s) for s in required_stages]
+            pending = [s for s in req_list if s not in completed_stages]
+        else:
+            pending = incomplete_recorded
+        due = bool(pending)
+        return {
+            "due": due,
+            "reason": "incomplete_cron_stages" if due else "already_ran_for_slot",
+            "slot_date": slot_date,
+            "expected_slot": expected_iso,
+            "last_cron_run_at": latest_cp_at,
+            "completed_stages": completed_stages,
+            "pending_stages": pending,
+        }
+
+    # Tương thích ngược với DB cũ chưa ghi `cron_stage_checkpoints` (chỉ có `learning_audit_reports`)
     lstore = LearningGovernanceStore(adapter=db)
     last_iso = lstore.get_last_cron_run_at()
+    req_pending = [str(s) for s in required_stages] if required_stages is not None else list(CRON_DAILY_STAGES)
     if not last_iso:
-        # Lần đầu bật catch-up: chỉ chạy bù nếu đã quá giờ hẹn hôm nay
         due = cur >= today_slot
         return {
             "due": due,
             "reason": "no_prior_cron_record_past_slot" if due else "before_first_daily_slot",
-            "expected_slot": expected_slot.isoformat(timespec="seconds"),
+            "slot_date": slot_date,
+            "expected_slot": expected_iso,
             "last_cron_run_at": "",
+            "completed_stages": [],
+            "pending_stages": req_pending if due else [],
         }
     try:
         last_dt = datetime.fromisoformat(last_iso[:19])
@@ -407,16 +542,42 @@ def should_run_startup_catchup(
         return {
             "due": True,
             "reason": "unparseable_last_cron_timestamp",
-            "expected_slot": expected_slot.isoformat(timespec="seconds"),
+            "slot_date": slot_date,
+            "expected_slot": expected_iso,
             "last_cron_run_at": last_iso,
+            "completed_stages": [],
+            "pending_stages": req_pending,
         }
     due = last_dt < expected_slot
     return {
         "due": due,
         "reason": "missed_scheduled_slot" if due else "already_ran_for_slot",
-        "expected_slot": expected_slot.isoformat(timespec="seconds"),
+        "slot_date": slot_date,
+        "expected_slot": expected_iso,
         "last_cron_run_at": last_iso,
+        "completed_stages": [] if due else ["sk18"],
+        "pending_stages": req_pending if due else [],
     }
+
+
+def has_daily_slot_run_today(
+    db: DualDatabaseAdapter,
+    *,
+    digest_hour: int = 8,
+    digest_minute: int = 30,
+    required_stages: tuple[str, ...] | list[str] | None = None,
+    now: datetime | None = None,
+) -> bool:
+    """Helper tương thích gọn: trả `True` nếu slot cron gần nhất đã hoàn tất (không cần catch-up)."""
+    return not bool(
+        should_run_startup_catchup(
+            db,
+            digest_hour=digest_hour,
+            digest_minute=digest_minute,
+            required_stages=required_stages,
+            now=now,
+        ).get("due")
+    )
 
 
 _OPS_REPORT_FILE_RE = None

@@ -151,12 +151,25 @@ def classify_trace_token_status(record: dict[str, Any]) -> str:
     ev = str(record.get("event") or "").strip().lower()
     provider = str(record.get("provider") or "").strip().lower()
     model = str(record.get("model") or "").strip().lower()
+    engine = str(record.get("engine") or "").strip().lower()
+    models_used_raw = record.get("models_used")
+    models_used = (
+        [str(m or "").strip().lower() for m in models_used_raw if str(m or "").strip()]
+        if isinstance(models_used_raw, list)
+        else []
+    )
+    local_model_prefixes = ("ollama:", "llama_cpp:", "qwen", "llama", "bge-m3")
+    is_local_model = model.startswith(local_model_prefixes) or (
+        bool(models_used) and all(m.startswith(local_model_prefixes) for m in models_used)
+    )
     raw_tot = record.get("total_tokens")
     tot = _safe_int(raw_tot, default=-1)
 
-    if provider in LOCAL_PROVIDERS or model.startswith(("ollama:", "qwen", "llama", "bge-m3")):
-        if tot <= 0 or provider in LOCAL_PROVIDERS:
-            return "local_ollama_unmetered"
+    if provider in LOCAL_PROVIDERS or engine.startswith(("ollama", "llama_cpp")) or is_local_model:
+        # Luôn tách riêng Ollama/llama.cpp cục bộ (0 USD cloud), kể cả khi `eval_count`/`total_tokens` > 0!
+        return "local_ollama_unmetered"
+    if provider == "dry_run" and tot <= 0:
+        return "non_llm_event"
     if ev in NON_LLM_EVENT_TYPES and tot <= 0:
         return "non_llm_event"
     if raw_tot is not None and tot > 0:
@@ -166,6 +179,8 @@ def classify_trace_token_status(record: dict[str, Any]) -> str:
     if ev == "coherence_review" and not record.get("llm_synthesis"):
         return "non_llm_event"
     if ev == "code_advisor" and not record.get("llm_synthesis"):
+        return "non_llm_event"
+    if ev == "tool_evolution" and not _safe_int(record.get("llm_rounds_used"), 0):
         return "non_llm_event"
     return "legacy_missing"
 
@@ -226,6 +241,7 @@ def _compute_llm_and_latency_kpis(records: list[dict[str, Any]]) -> dict[str, An
     cloud_prompt = 0
     cloud_completion = 0
     cloud_total = 0
+    measured_leaf_n = 0
     cb_hits = 0
     last_hk: dict[str, Any] | None = None
 
@@ -240,13 +256,14 @@ def _compute_llm_and_latency_kpis(records: list[dict[str, Any]]) -> dict[str, An
             lat_all.append(lat)
             lat_by_event.setdefault(ev, []).append(lat)
 
-        if t_status == "measured":
+        if t_status == "measured" and not bool(rec.get("is_rollup_span")):
             pt = max(0, _safe_int(rec.get("prompt_tokens"), 0))
             ct = max(0, _safe_int(rec.get("completion_tokens"), 0))
             tt = max(pt + ct, _safe_int(rec.get("total_tokens"), 0))
             cloud_prompt += pt
             cloud_completion += ct
             cloud_total += tt
+            measured_leaf_n += 1
 
         err_txt = f"{rec.get('error', '')} {rec.get('note', '')} {rec.get('reason', '')}".lower()
         if rec.get("circuit_breaker_tripped") or "circuit" in err_txt or "429" in err_txt or "503" in err_txt:
@@ -266,7 +283,7 @@ def _compute_llm_and_latency_kpis(records: list[dict[str, Any]]) -> dict[str, An
     cloud_denom = measured_n + status_counts["legacy_missing"]
     coverage_pct = round((measured_n / cloud_denom) * 100.0, 2) if cloud_denom > 0 else 100.0
     raw_pos_pct = round((measured_n / len(records)) * 100.0, 2) if records else 0.0
-    avg_cloud_tokens = round(cloud_total / measured_n, 1) if measured_n > 0 else 0.0
+    avg_cloud_tokens = round(cloud_total / measured_leaf_n, 1) if measured_leaf_n > 0 else 0.0
     est_cost_usd = round(
         (cloud_prompt / 1_000_000.0) * DEFAULT_INPUT_USD_PER_1M
         + (cloud_completion / 1_000_000.0) * DEFAULT_OUTPUT_USD_PER_1M

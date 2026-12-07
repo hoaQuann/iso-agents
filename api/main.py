@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import json
 import re
+import secrets
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -107,6 +108,7 @@ app.add_middleware(
     allow_origins=_INITIAL_CORS_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 
@@ -145,18 +147,29 @@ async def _read_upload_bytes_limited(file: UploadFile, max_mb: int | None = None
     return data
 
 
+def _extract_bearer_token(auth_header: str | None) -> str:
+    """Trích token từ header `Authorization: Bearer <token>` (không phân biệt hoa/thường ở scheme)."""
+    raw = (auth_header or "").strip()
+    if len(raw) > 7 and raw[:7].lower() == "bearer ":
+        return raw[7:].strip()
+    return ""
+
+
+def _constant_time_secret_match(supplied: str, expected: str) -> bool:
+    """So sánh bí mật hằng thời gian trên UTF-8 bytes (tránh timing attack & hỗ trợ ký tự Unicode)."""
+    return secrets.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
+
+
 @app.middleware("http")
 async def optional_access_password_guard(request: Request, call_next: Any) -> Any:
-    """Bảo vệ nhẹ các endpoint /api/v1/* bằng mã truy cập chung khi chia sẻ qua Cloudflare Tunnel (chỉ bật nếu cấu hình ACCESS_PASSWORD)."""
+    """Bảo vệ nhẹ các endpoint /api/v1/* bằng mã truy cập chung khi chia sẻ qua Cloudflare Tunnel (chỉ nhận header X-Access-Password / Authorization: Bearer; không nhận `?pw=` trên URL)."""
     expected_pw = (get_settings().access_password or "").strip()
     if expected_pw and request.url.path.startswith("/api/v1/") and request.method != "OPTIONS":
         supplied = (
-            request.headers.get("X-Access-Password")
-            or request.query_params.get("pw")
-            or request.cookies.get("iso_access_pw")
-            or ""
-        ).strip()
-        if supplied != expected_pw:
+            (request.headers.get("X-Access-Password") or "").strip()
+            or _extract_bearer_token(request.headers.get("Authorization"))
+        )
+        if not supplied or not _constant_time_secret_match(supplied, expected_pw):
             return JSONResponse(
                 status_code=401,
                 content={"detail": "Cần nhập đúng mã truy cập (ACCESS_PASSWORD) để sử dụng hệ thống ISO AI."},
@@ -915,10 +928,11 @@ def download_zip_bundle(task_id: str) -> StreamingResponse:
                     zf.write(p, arcname=arc)
 
     buf.seek(0)
+    safe_task_id = re.sub(r"[^A-Za-z0-9_.-]", "_", str(task_id or "")).strip("._") or "task"
     return StreamingResponse(
         buf,
         media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{task_id}_Bo_Ho_So_ISO.zip"'},
+        headers={"Content-Disposition": f'attachment; filename="{safe_task_id}_Bo_Ho_So_ISO.zip"'},
     )
 
 
@@ -1363,8 +1377,6 @@ def list_web_crawl_registry(limit: int = 50, source_id: str = "", status: str = 
 @app.post("/api/v1/learning/web-ingest")
 def ingest_authorized_web_batch(req: dict[str, Any], request: Request) -> dict[str, Any]:
     """Cổng tiếp nhận tài liệu từ `services/crawler-worker/` (fail-closed allowlist + SSRF guard + SK-18 → Staging duyệt tay)."""
-    import hmac
-
     from pydantic import ValidationError as PydanticValidationError
     from src.knowledge.web_staging_bridge import (
         WebIngestBatchRequest,
@@ -1374,7 +1386,7 @@ def ingest_authorized_web_batch(req: dict[str, Any], request: Request) -> dict[s
     expected_tok = (get_settings().web_ingest_token or "").strip()
     if expected_tok:
         supplied = (request.headers.get("X-Worker-Token") or "").strip()
-        if not hmac.compare_digest(supplied, expected_tok):
+        if not supplied or not _constant_time_secret_match(supplied, expected_tok):
             raise HTTPException(status_code=401, detail="Thiếu hoặc sai header X-Worker-Token cho crawler worker.")
 
     try:
@@ -1405,7 +1417,6 @@ async def ingest_authorized_web_attachment(
     crawler_mode: str = Form("http_cheerio"),
 ) -> dict[str, Any]:
     """Tiếp nhận tệp đính kèm (`.pdf`/`.docx`/`.xlsx`/`.md`/`.txt`) từ sidecar worker -> SK-14/SK-13 Markdown -> SK-18 -> Staging duyệt tay."""
-    import hmac
     import tempfile
 
     from src.knowledge.web_staging_bridge import (
@@ -1417,7 +1428,7 @@ async def ingest_authorized_web_attachment(
     expected_tok = (get_settings().web_ingest_token or "").strip()
     if expected_tok:
         supplied = (request.headers.get("X-Worker-Token") or "").strip()
-        if not hmac.compare_digest(supplied, expected_tok):
+        if not supplied or not _constant_time_secret_match(supplied, expected_tok):
             raise HTTPException(status_code=401, detail="Thiếu hoặc sai header X-Worker-Token cho crawler worker.")
 
     fname = file.filename or "attachment.pdf"

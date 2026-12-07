@@ -24,6 +24,7 @@ import json
 import logging
 import re
 import ssl
+import time
 from typing import Any, Callable, Literal
 import unicodedata
 from urllib.parse import urljoin, urlparse
@@ -68,6 +69,18 @@ AUTHORITY_RANK: dict[str, int] = {
 STOP_AUTH_STATUSES: frozenset[int] = frozenset({401, 403, 407, 451})
 REDIRECT_STATUSES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 DEFAULT_USER_AGENT = "ISOAgentPlatform-ResearchBot/0.3 (+authorized-allowlist)"
+RESTRICTED_COOLDOWN_DAYS = 7
+MAX_CRAWL_DELAY_SLEEP_SECS = 5.0
+DEFAULT_EXCLUDED_SEARCH_DOMAINS: tuple[str, ...] = (
+    "facebook.com",
+    "tiktok.com",
+    "youtube.com",
+    "instagram.com",
+    "x.com",
+    "twitter.com",
+    "pinterest.com",
+    "reddit.com",
+)
 
 MAX_SOURCE_CHARS_ROUND1 = 24_000  # ~6,000 tokens/nguồn
 MAX_DECOMPRESSED_BYTES = 10 * 1024 * 1024
@@ -314,14 +327,34 @@ class WebSourceApprovalQueueStore:
         default_refresh = 30 if target_bucket in ("kb_vietnam_laws", "kb_conformity_regulations") else 90
         ref_days = max(1, min(365, int(refresh_interval_days or default_refresh)))
 
-        # Khử trùng pending cùng (domain, target_bucket)
-        existing = self.db.fetchone(
+        # Chặn re-submit domain đã bị từ chối (`rejected`) để không spam lại `pending_approval`
+        rejected = self.db.fetchone(
             """
-            SELECT candidate_id, seed_urls_json FROM web_source_approval_queue
-            WHERE domain = ? AND target_bucket = ? AND status = 'pending_approval'
+            SELECT candidate_id, reviewed_at FROM web_source_approval_queue
+            WHERE domain = ? AND status = 'rejected'
             LIMIT 1
             """,
-            (dom, target_bucket),
+            (dom,),
+        )
+        if rejected is not None:
+            return {
+                "candidate_id": str(rejected[0]),
+                "status": "rejected",
+                "deduplicated": True,
+                "skipped_rejected": True,
+                "domain": dom,
+                "seed_urls": clean_urls[:20],
+                "reason": f"Domain '{dom}' đã bị từ chối trước đó ({rejected[1] or 'rejected'}) — không đưa lại vào pending_approval.",
+            }
+
+        # Khử trùng `pending_approval` theo `domain` (tránh lặp cùng 1 domain qua nhiều bucket)
+        existing = self.db.fetchone(
+            """
+            SELECT candidate_id, seed_urls_json, target_bucket FROM web_source_approval_queue
+            WHERE domain = ? AND status = 'pending_approval'
+            LIMIT 1
+            """,
+            (dom,),
         )
         now_iso = datetime.now().isoformat(timespec="seconds")
         if existing is not None:
@@ -336,7 +369,14 @@ class WebSourceApprovalQueueStore:
                 """,
                 (json.dumps(merged, ensure_ascii=False), normalize_tcvn6909(snippet_preview)[:600], cid),
             )
-            return {"candidate_id": cid, "status": "pending_approval", "deduplicated": True, "domain": dom, "seed_urls": merged}
+            return {
+                "candidate_id": cid,
+                "status": "pending_approval",
+                "deduplicated": True,
+                "domain": dom,
+                "target_bucket": str(existing[2] or target_bucket),
+                "seed_urls": merged,
+            }
 
         cid = f"SRCQ-{datetime.now().strftime('%Y%m%d')}-{uuid4().hex[:6].upper()}"
         self.db.execute(
@@ -669,24 +709,59 @@ def _resolve_grounding_redirect_url(
     return ""
 
 
-def _search_via_tavily(client: httpx.Client, api_key: str, query: str, limit: int) -> list[dict[str, str]]:
+def _normalize_domain_filter_list(domains: list[str] | tuple[str, ...] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in domains or ():
+        d = normalize_hostname(str(raw or ""))
+        if d and "." in d and d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out[:50]
+
+
+def _is_url_in_excluded_domains(url: str, excluded_domains: list[str] | tuple[str, ...]) -> bool:
+    if not excluded_domains:
+        return False
+    host = normalize_hostname(urlparse(str(url or "")).hostname or "")
+    if not host:
+        return False
+    return any(host == d or host.endswith(f".{d}") for d in excluded_domains)
+
+
+def _search_via_tavily(
+    client: httpx.Client,
+    api_key: str,
+    query: str,
+    limit: int,
+    *,
+    include_domains: list[str] | None = None,
+    exclude_domains: list[str] | None = None,
+) -> list[dict[str, str]]:
+    payload: dict[str, Any] = {
+        "query": query,
+        "max_results": limit,
+        "search_depth": "basic",
+        "include_answer": False,
+        "include_raw_content": False,
+    }
+    clean_inc = _normalize_domain_filter_list(include_domains)
+    clean_exc = _normalize_domain_filter_list(exclude_domains)
+    if clean_inc:
+        payload["include_domains"] = clean_inc
+    if clean_exc:
+        payload["exclude_domains"] = clean_exc
     resp = client.post(
         "https://api.tavily.com/search",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        json={
-            "query": query,
-            "max_results": limit,
-            "search_depth": "basic",
-            "include_answer": False,
-            "include_raw_content": False,
-        },
+        json=payload,
         timeout=18.0,
     )
     resp.raise_for_status()
     hits: list[dict[str, str]] = []
     for item in (resp.json().get("results") or [])[:limit]:
         u = str(item.get("url") or "").strip()
-        if u and is_safe_public_url(u)[0]:
+        if u and is_safe_public_url(u)[0] and not _is_url_in_excluded_domains(u, clean_exc):
             hits.append(
                 {
                     "url": u,
@@ -808,6 +883,8 @@ def search_web_with_fallback(
     *,
     max_results: int = 6,
     provider: SearchProviderName = "auto",
+    include_domains: list[str] | tuple[str, ...] | None = None,
+    exclude_domains: list[str] | tuple[str, ...] | None = None,
     http_client: httpx.Client | None = None,
 ) -> dict[str, Any]:
     """Tìm kiếm web mở qua chuỗi tự động fallback: `tavily -> gemini_grounding -> searxng` (+ legacy `google_cse`).
@@ -861,6 +938,10 @@ def search_web_with_fallback(
         }
 
     lim = max(1, min(10, int(max_results)))
+    eff_include = _normalize_domain_filter_list(include_domains)
+    eff_exclude = _normalize_domain_filter_list(
+        DEFAULT_EXCLUDED_SEARCH_DOMAINS if exclude_domains is None else exclude_domains
+    )
     attempts: list[dict[str, str]] = []
     owns_client = http_client is None
     client = http_client or httpx.Client(
@@ -873,7 +954,14 @@ def search_web_with_fallback(
             try:
                 model_used = ""
                 if prov == "tavily":
-                    hits = _search_via_tavily(client, settings.tavily_api_key.strip(), query, lim)
+                    hits = _search_via_tavily(
+                        client,
+                        settings.tavily_api_key.strip(),
+                        query,
+                        lim,
+                        include_domains=eff_include or None,
+                        exclude_domains=eff_exclude or None,
+                    )
                 elif prov == "gemini_grounding":
                     g_models = list(
                         dict.fromkeys(
@@ -896,6 +984,8 @@ def search_web_with_fallback(
                         client, settings.google_cse_api_key.strip(), settings.google_cse_cx.strip(), query, lim
                     )
 
+                if eff_exclude and hits:
+                    hits = [h for h in hits if not _is_url_in_excluded_domains(str(h.get("url") or ""), eff_exclude)]
                 if hits:
                     attempts.append({"provider": prov, "status": "ok", "detail": f"{len(hits)} hits" + (f" ({model_used})" if model_used else "")})
                     return {
@@ -1068,31 +1158,63 @@ def parse_retry_after_seconds(header_value: str | None, *, max_secs: float = 300
         return None
 
 
+def _is_mock_http_client(client: httpx.Client) -> bool:
+    return isinstance(getattr(client, "_transport", None), httpx.MockTransport)
+
+
+def _eval_cached_robots_entry(
+    entry: dict[str, Any],
+    *,
+    origin: str,
+    url: str,
+    user_agent: str,
+) -> tuple[bool, float]:
+    kind = entry.get("kind")
+    if kind == "tls_error":
+        raise TLSVerificationError(str(entry.get("message") or f"Lỗi xác thực chứng chỉ TLS ({origin})"))
+    if kind == "allow_all":
+        return True, 0.0
+    if kind == "deny_all":
+        return False, 0.0
+    rp: RobotFileParser = entry["parser"]
+    if not rp.can_fetch(user_agent, url):
+        return False, 0.0
+    return True, float(entry.get("delay") or 0.0)
+
+
 def check_robots_txt_fail_closed(
     client: httpx.Client,
     url: str,
     *,
     user_agent: str = DEFAULT_USER_AGENT,
     dns_resolver: Callable[[str, int], list[str]] | None = None,
+    robots_cache: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[bool, float]:
-    """Đọc `robots.txt` BOM-safe + `Request-rate`/`Crawl-delay`; lỗi/timeout/401/403/>=500 -> từ chối."""
+    """Đọc `robots.txt` BOM-safe (có cache theo origin) + `Request-rate`/`Crawl-delay`; lỗi/timeout/401/403/>=500 -> từ chối."""
     parsed = urlparse(url)
     origin = f"{parsed.scheme}://{parsed.netloc}"
+    if robots_cache is not None and origin in robots_cache:
+        return _eval_cached_robots_entry(robots_cache[origin], origin=origin, url=url, user_agent=user_agent)
+
     robots_url = f"{origin}/robots.txt"
     ok_pub, _ = is_safe_public_url(robots_url, resolve_dns=True, fail_closed_on_dns_error=True, dns_resolver=dns_resolver)
     if not ok_pub:
+        if robots_cache is not None:
+            robots_cache[origin] = {"kind": "deny_all"}
         return False, 0.0
     try:
         r = client.get(robots_url, follow_redirects=False, timeout=10.0)
         if r.status_code in (404, 410):
+            if robots_cache is not None:
+                robots_cache[origin] = {"kind": "allow_all"}
             return True, 0.0
         if r.status_code in STOP_AUTH_STATUSES or r.status_code >= 500 or r.status_code in REDIRECT_STATUSES:
+            if robots_cache is not None:
+                robots_cache[origin] = {"kind": "deny_all"}
             return False, 0.0
         clean = (r.text or "").lstrip("\ufeff")[:250_000]
         rp = RobotFileParser()
         rp.parse(clean.splitlines())
-        if not rp.can_fetch(user_agent, url):
-            return False, 0.0
         delays: list[float] = []
         cd = rp.crawl_delay(user_agent)
         if cd is not None:
@@ -1100,13 +1222,21 @@ def check_robots_txt_fail_closed(
         rr = rp.request_rate(user_agent)
         if rr is not None and rr.requests > 0:
             delays.append(float(rr.seconds) / float(rr.requests))
-        return True, max(delays) if delays else 0.0
+        eff_delay = max(delays) if delays else 0.0
+        if robots_cache is not None:
+            robots_cache[origin] = {"kind": "parsed", "parser": rp, "delay": eff_delay}
+        if not rp.can_fetch(user_agent, url):
+            return False, 0.0
+        return True, eff_delay
     except Exception as exc:
         if _is_tls_verification_error(exc):
+            msg = f"Lỗi xác thực chứng chỉ TLS khi kiểm tra robots.txt ({origin}): {exc}"
+            if robots_cache is not None:
+                robots_cache[origin] = {"kind": "tls_error", "message": msg}
             logger.warning("robots.txt lỗi xác thực TLS cho %s: %s", origin, exc)
-            raise TLSVerificationError(
-                f"Lỗi xác thực chứng chỉ TLS khi kiểm tra robots.txt ({origin}): {exc}"
-            ) from exc
+            raise TLSVerificationError(msg) from exc
+        if robots_cache is not None:
+            robots_cache[origin] = {"kind": "deny_all"}
         logger.debug("robots.txt fail-closed deny cho %s: %s", origin, exc)
         return False, 0.0
 
@@ -1124,6 +1254,11 @@ def fetch_authorized_url_fail_closed(
     db: DualDatabaseAdapter | None = None,
     http_client: httpx.Client | None = None,
     dns_resolver: Callable[[str, int], list[str]] | None = None,
+    robots_cache: dict[str, dict[str, Any]] | None = None,
+    last_host_fetch_at: dict[str, float] | None = None,
+    respect_crawl_delay: bool = True,
+    sleep_fn: Callable[[float], None] | None = None,
+    now_iso: str = "",
 ) -> dict[str, Any]:
     """Tải 1 URL tuân thủ: `follow_redirects=False` + DNS-SSRF từng hop + `robots.txt` + dừng `401/403/407/451`."""
     owns_client = http_client is None
@@ -1173,10 +1308,31 @@ def fetch_authorized_url_fail_closed(
                 raise SSRFBlockedError(err)
             matched_src = src_cfg
 
+            crawl_delay = 0.0
             if check_robots and hop == 0:
-                allowed_rb, _delay = check_robots_txt_fail_closed(client, current_url, dns_resolver=dns_resolver)
+                allowed_rb, crawl_delay = check_robots_txt_fail_closed(
+                    client,
+                    current_url,
+                    dns_resolver=dns_resolver,
+                    robots_cache=robots_cache,
+                )
                 if not allowed_rb:
                     raise RobotsDisallowedError(f"robots.txt từ chối hoặc không tải được (fail-closed): {current_url}")
+
+            cur_host = normalize_hostname(urlparse(current_url).hostname or "")
+            clamped_delay = min(MAX_CRAWL_DELAY_SLEEP_SECS, max(0.0, float(crawl_delay or 0.0)))
+            should_sleep = respect_crawl_delay and clamped_delay > 0.0 and (sleep_fn is not None or not _is_mock_http_client(client))
+            if should_sleep and cur_host:
+                now_mono = time.monotonic()
+                if last_host_fetch_at is not None:
+                    prev_mono = last_host_fetch_at.get(cur_host)
+                    wait_s = (clamped_delay - (now_mono - prev_mono)) if prev_mono is not None else 0.0
+                else:
+                    wait_s = clamped_delay
+                if wait_s > 0.0:
+                    (sleep_fn or time.sleep)(wait_s)
+            if last_host_fetch_at is not None and cur_host:
+                last_host_fetch_at[cur_host] = time.monotonic()
 
             try:
                 with client.stream("GET", current_url, headers=req_headers, follow_redirects=False) as resp:
@@ -1207,6 +1363,7 @@ def fetch_authorized_url_fail_closed(
                                 status="restricted_stopped",
                                 crawler_mode=str(matched_src.get("mode") or "http_cheerio"),
                                 note=f"Dừng ngay theo chính sách tuân thủ: HTTP {code}",
+                                now_iso=now_iso,
                                 last_http_status=code,
                             )
                         raise AccessRestrictedError(f"Nguồn từ chối truy cập HTTP {code} (dừng fail-closed): {current_url}", http_status=code)
@@ -1301,7 +1458,10 @@ def is_hidden_inline_style_py(style_raw: str) -> bool:
     return _is_hidden_inline_style_py(style_raw, allow_display_none=False)
 
 
-_ASPNET_VIEWSTATE_RE = re.compile(r"\b__VIEWSTATE\b")
+_ASPNET_VIEWSTATE_RE = re.compile(
+    r"""<input\b[^>]*\b(?:name|id)\s*=\s*(?:"__VIEWSTATE"|'__VIEWSTATE')""",
+    re.IGNORECASE,
+)
 
 
 def _has_aspnet_viewstate_marker(html: str) -> bool:
@@ -1944,6 +2104,7 @@ def apply_conditional_refresh_result(
     new_content_hash: str = "",
     new_etag: str = "",
     new_last_modified: str = "",
+    sk18_blocked: bool = False,
     db: DualDatabaseAdapter | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -1984,16 +2145,47 @@ def apply_conditional_refresh_result(
         adapter.execute(
             """
             UPDATE web_crawl_registry
-            SET effective_status = 'superseded', last_http_status = 200, updated_at = ?,
+            SET effective_status = 'superseded', next_refresh_at = ?, last_http_status = 200,
+                etag = ?, last_modified = ?, updated_at = ?,
                 note = 'Phát hiện content_hash thay đổi — cần chạy lại Giai đoạn 3–5 Deep Research.'
             WHERE url_hash = ?
             """,
-            (now_iso, url_hash),
+            (
+                next_iso,
+                new_etag or str(row[2] or ""),
+                new_last_modified or str(row[3] or ""),
+                now_iso,
+                url_hash,
+            ),
         )
-        return {"ok": True, "action": "marked_superseded_resynthesis_required", "old_hash": old_hash, "new_hash": new_content_hash}
+        return {
+            "ok": True,
+            "action": "marked_superseded_resynthesis_required",
+            "old_hash": old_hash,
+            "new_hash": new_content_hash,
+            "next_refresh_at": next_iso,
+        }
+
+    if sk18_blocked:
+        adapter.execute(
+            """
+            UPDATE web_crawl_registry
+            SET status = 'blocked_policy', next_refresh_at = ?, last_http_status = ?, updated_at = ?,
+                note = 'SK-18 cách ly nội dung khi làm mới định kỳ — gia hạn next_refresh_at tránh lặp vô hạn.'
+            WHERE url_hash = ?
+            """,
+            (next_iso, int(http_status), now_iso, url_hash),
+        )
+        return {
+            "ok": False,
+            "action": "quarantined_sk18",
+            "error_code": "SK18InjectionHit",
+            "http_status": int(http_status),
+            "next_refresh_at": next_iso,
+        }
 
     adapter.execute(
-        "UPDATE web_crawl_registry SET last_http_status = ?, updated_at = ? WHERE url_hash = ?",
-        (int(http_status), now_iso, url_hash),
+        "UPDATE web_crawl_registry SET next_refresh_at = ?, last_http_status = ?, updated_at = ? WHERE url_hash = ?",
+        (next_iso, int(http_status), now_iso, url_hash),
     )
-    return {"ok": False, "action": "http_error_recorded", "http_status": int(http_status)}
+    return {"ok": False, "action": "http_error_recorded", "http_status": int(http_status), "next_refresh_at": next_iso}

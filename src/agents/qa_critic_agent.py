@@ -231,13 +231,21 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
         previews = render_docx_preview_images(docx_path, preview_dir, max_pages=3)
         visual_checked = False
         if previews and not router.is_dry_run:
-            visual_checked = True
-            vis_reply = router.inspect_images(
-                "Hãy kiểm tra Header Banner, Footer Banner và lề bảng trong các trang Word này: "
-                "có bị cắt mất trang, tràn viền hoặc lỗi hiển thị tiếng Việt không? Nếu đạt, trả lời bắt đầu bằng 'OK'.",
-                previews,
-                system_instruction=skill.build_system_prompt(),
-            )
+            vis_reply = ""
+            try:
+                vis_reply = router.inspect_images(
+                    "Hãy kiểm tra Header Banner, Footer Banner và lề bảng trong các trang Word này: "
+                    "có bị cắt mất trang, tràn viền hoặc lỗi hiển thị tiếng Việt không? Nếu đạt, trả lời bắt đầu bằng 'OK'.",
+                    previews,
+                    system_instruction=skill.build_system_prompt(),
+                )
+                visual_checked = True
+            except Exception as exc:
+                logger.warning(
+                    "Visual QA Critic lỗi cho '%s' (bỏ qua không chặn xuất bản, giữ kết quả XML/TCVN 6909): %s",
+                    doc_code,
+                    exc,
+                )
             if vis_reply and not vis_reply.upper().startswith("OK"):
                 issues.append(
                     QAIssue(
@@ -384,11 +392,33 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
         for iss in rep.issues
         if iss.layer == "semantic_compliance"
     )
+    qa_usage_delta = router.usage_delta(usage_before)
+    qa_used_llm = qa_usage_delta.get("total_tokens", 0) > 0
+    qa_provider = (
+        "dry_run"
+        if router.is_dry_run
+        else (
+            (str(getattr(router, "last_provider_used", "") or "").strip() or router.provider)
+            if qa_used_llm
+            else router.provider
+        )
+    )
+    qa_model = (
+        "offline"
+        if router.is_dry_run
+        else (
+            (str(getattr(router, "last_model_used", "") or "").strip() or router.resolve_model_name("gemini_flash"))
+            if qa_used_llm
+            else router.resolve_model_name("gemini_flash")
+        )
+    )
     record_trace_event(
         "qa_critic",
         payload={
             "task_id": task_id,
             "session_id": str(state.get("session_id") or ""),
+            "provider": qa_provider,
+            "model": qa_model,
             "doc_code": next(iter(qa_reports.keys())) if len(qa_reports) == 1 else "",
             "doc_codes": sorted(str(k) for k in qa_reports.keys())[:20],
             "doc_count": len(qa_reports),
@@ -401,7 +431,7 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
             "governor_report_id": gov_report_id,
             "governor_verdict": gov_verdict_label,
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-            **router.usage_delta(usage_before),
+            **qa_usage_delta,
         },
     )
 

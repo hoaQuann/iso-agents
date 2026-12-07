@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 
 from src.agents.sub_agent_runner import plan_bounded_subtasks
+
+logger = logging.getLogger("iso_agent.boss_agent")
 from src.core.llm_router import get_gemini_router
 from src.core.settings import load_yaml_config
 from src.core.skill_loader import get_skill_registry
@@ -401,6 +404,7 @@ def run_boss_agent(state: ISOAgentGraphState) -> dict[str, Any]:
 
     # 4. Nếu có Gemini API thật và có phản hồi điều chỉnh HITL #1 -> tinh chỉnh tóm tắt/kế hoạch bằng Gemini Pro
     feedback = state.get("hitl_1_feedback", "").strip()
+    feedback_fallback_note = ""
     if not router.is_dry_run and feedback:
         rules_text = "\n".join(c.content[:400] for c in ims_rules)
         prompt = (
@@ -409,14 +413,22 @@ def run_boss_agent(state: ISOAgentGraphState) -> dict[str, Any]:
             f"Quy tắc tích hợp IMS từ RAG:\n{rules_text}\n\n"
             f"Kế hoạch hiện tại (JSON):\n{plan.model_dump_json(indent=2)}"
         )
-        refined = router.generate_structured(
-            prompt,
-            MasterDocumentPlan,
-            system_instruction=skill.build_system_prompt(),
-            tier=skill.model_tier,
-        )
-        if refined is not None and refined.documents:
-            plan = refined
+        try:
+            refined = router.generate_structured(
+                prompt,
+                MasterDocumentPlan,
+                system_instruction=skill.build_system_prompt(),
+                tier=skill.model_tier,
+            )
+            if refined is not None and refined.documents:
+                plan = refined
+        except Exception as exc:
+            logger.warning(
+                "Boss Agent lỗi tinh chỉnh MasterDocumentPlan theo góp ý HITL #1 (task=%s, giữ kế hoạch tất định): %s",
+                task_id,
+                exc,
+            )
+            feedback_fallback_note = " (tạm giữ kế hoạch tất định do LLM gián đoạn khi xử lý góp ý HITL #1)"
 
     return {
         "drive_tree_text": ascii_tree,
@@ -431,7 +443,10 @@ def run_boss_agent(state: ISOAgentGraphState) -> dict[str, Any]:
                 to_agent="human_hitl_gate_1",
                 skill_used=skill.skill_id,
                 status="input-required",
-                summary_vi=f"Đã đọc sơ đồ cây Google Drive ({tree_info['total_nodes']} mục) và lập kế hoạch {len(plan.documents)} tài liệu (lược bỏ {len(plan.deduplicated_items)} mục trùng). Chờ duyệt HITL #1.",
+                summary_vi=(
+                    f"Đã đọc sơ đồ cây Google Drive ({tree_info['total_nodes']} mục) và lập kế hoạch {len(plan.documents)} tài liệu "
+                    f"(lược bỏ {len(plan.deduplicated_items)} mục trùng){feedback_fallback_note}. Chờ duyệt HITL #1."
+                ),
             )
         ],
     }
