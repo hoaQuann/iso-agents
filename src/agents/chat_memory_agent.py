@@ -1108,6 +1108,24 @@ def run_chat_with_memory(
         "completion_tokens": primary_usage_delta["completion_tokens"] + fallback_usage_delta["completion_tokens"],
         "total_tokens": primary_usage_delta["total_tokens"] + fallback_usage_delta["total_tokens"],
     }
+    # Tự bắt khoảng trống tri thức RAG từ câu hỏi chuyên môn trong Chat (ẩn PII, chỉ xếp vào hàng đợi — không crawl ngay)
+    try:
+        from src.core.settings import get_settings as _get_dr_cfg
+
+        _dr_cfg = _get_dr_cfg()
+        if _dr_cfg.enable_auto_deep_research:
+            from src.knowledge.autonomous_research_loop import record_chat_rag_gap_if_needed
+
+            record_chat_rag_gap_if_needed(
+                user_message=clean_msg,
+                rag_hits=rag_dicts,
+                routed_buckets=routed_buckets,
+                min_score_threshold=float(_dr_cfg.deep_research_chat_gap_score),
+                db=mem.db,
+            )
+    except Exception as exc:
+        logger.debug("Bỏ qua ghi nhận chat_rag_gap: %s", exc)
+
     # Ghi Structured JSONL Telemetry siêu nhẹ (outputs/traces/YYYY-MM-DD.jsonl — không ghi raw secrets/tin nhắn đầy đủ)
     record_trace_event(
         "chat_turn",

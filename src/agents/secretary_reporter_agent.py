@@ -51,6 +51,7 @@ NON_LLM_EVENT_TYPES: frozenset[str] = frozenset(
         "skill_scorecard",
         "skill_shadow_eval",
         "secretary_report",
+        "autonomous_research",
         "deep_research_discovery",
         "deep_research_refresh",
         "resource_mutex",

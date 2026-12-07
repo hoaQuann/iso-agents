@@ -9,9 +9,9 @@
   },
   "scripts": {
     "check:config": "node src/index.ts --check-config",
-    "crawl:dry": "node src/index.ts --once --dry-run",
-    "crawl:once": "node src/index.ts --once",
-    "start": "node src/index.ts --interval-hours 12",
+    "crawl:dry": "node --use-system-ca src/index.ts --once --dry-run",
+    "crawl:once": "node --use-system-ca src/index.ts --once",
+    "start": "node --use-system-ca src/index.ts --interval-hours 12",
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test test/worker.test.ts"

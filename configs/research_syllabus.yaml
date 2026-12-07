@@ -1,0 +1,71 @@
+# Khung câu hỏi nền tảng cho Vòng lặp Deep Research Tự động có ranh giới (`autonomous_research_loop.py`).
+# Hệ thống tự ưu tiên sinh câu hỏi cho các kho RAG mỏng (< 50 chunks) theo thứ tự ít chunk nhất trước.
+# Bạn có thể tự do thêm/sửa/xóa các câu hỏi tại đây mà không cần sửa code Python.
+
+version: "1.0"
+thin_bucket_threshold: 50
+
+buckets:
+  kb_vietnam_laws:
+    - priority: 70
+      question: "Nghĩa vụ báo cáo công tác bảo vệ môi trường định kỳ theo Luật 72/2020/QH14 và Nghị định 08/2022/NĐ-CP"
+    - priority: 68
+      question: "Quy định bảo vệ dữ liệu cá nhân cho doanh nghiệp theo Nghị định 13/2023/NĐ-CP"
+    - priority: 66
+      question: "Yêu cầu huấn luyện an toàn vệ sinh lao động và hồ sơ đánh giá rủi ro theo Luật 84/2015/QH13 và Nghị định 44/2016/NĐ-CP"
+    - priority: 64
+      question: "Quy định quản lý chất lượng sản phẩm hàng hóa và trách nhiệm doanh nghiệp theo Luật 05/2007/QH12 và Nghị định 132/2008/NĐ-CP"
+    - priority: 62
+      question: "Yêu cầu tự công bố sản phẩm và điều kiện an toàn thực phẩm theo Nghị định 15/2018/NĐ-CP"
+
+  kb_conformity_regulations:
+    - priority: 70
+      question: "8 phương thức đánh giá sự phù hợp (PT1 đến PT8) và trình tự công bố hợp chuẩn hợp quy theo Thông tư 28/2012/TT-BKHCN và Thông tư 02/2017/TT-BKHCN"
+    - priority: 68
+      question: "Yêu cầu về nhãn hàng hóa bắt buộc và ghi nhãn phụ tại Việt Nam theo Nghị định 43/2017/NĐ-CP và Nghị định 111/2021/NĐ-CP"
+    - priority: 66
+      question: "Điều kiện kinh doanh dịch vụ đánh giá sự phù hợp (chứng nhận, thử nghiệm, giám định) theo Nghị định 107/2016/NĐ-CP"
+    - priority: 64
+      question: "Phân biệt tiêu chuẩn quốc gia TCVN, tiêu chuẩn cơ sở TCCS và quy chuẩn kỹ thuật quốc gia QCVN theo Luật Tiêu chuẩn và Quy chuẩn kỹ thuật"
+
+  kb_productivity_tools:
+    - priority: 65
+      question: "Hướng dẫn triển khai 5S, tiêu chí chấm điểm đánh giá 5S định kỳ và duy trì Kaizen tại doanh nghiệp sản xuất"
+    - priority: 63
+      question: "Phương pháp tính và phân tích chỉ số OEE (Availability, Performance, Quality) và 6 tổn thất lớn trong TPM"
+    - priority: 61
+      question: "Hướng dẫn lập FMEA theo AIAG-VDA (chỉ số ưu tiên hành động AP) và 7 công cụ kiểm soát chất lượng QC Tools"
+    - priority: 59
+      question: "Ứng dụng Lean Manufacturing, nhận diện 7 lãng phí (TIMWOOD) và sơ đồ chuỗi giá trị VSM theo TCVN"
+
+  kb_training_audit:
+    - priority: 65
+      question: "Hướng dẫn lập chương trình, kế hoạch và thực hiện đánh giá nội bộ hệ thống quản lý theo TCVN ISO 19011:2018"
+    - priority: 63
+      question: "Cách viết báo cáo sự không phù hợp (NCR), phân tích nguyên nhân gốc rễ (5-Why, Ishikawa) và hành động khắc phục"
+    - priority: 61
+      question: "Tiêu chí đánh giá năng lực chuyên gia đánh giá nội bộ và phương pháp xác định số ngày công đánh giá"
+    - priority: 59
+      question: "Quy trình đánh giá hiệu lực đào tạo nhân sự theo yêu cầu điều khoản 7.2 của các tiêu chuẩn ISO"
+
+  kb_doc_control_and_ims:
+    - priority: 65
+      question: "Nguyên tắc tích hợp hệ thống quản lý IMS (ISO 9001, ISO 14001, ISO 45001) theo cấu trúc bậc cao HLS / Harmonized Structure"
+    - priority: 63
+      question: "Quy định kiểm soát thông tin dạng văn bản (tạo mới, phê duyệt, phân phối, sửa đổi, lưu trữ và hủy bỏ) theo điều khoản 7.5 ISO"
+    - priority: 61
+      question: "Hướng dẫn xây dựng danh mục tài liệu nội bộ, tài liệu bên ngoài và ma trận phân quyền kiểm soát hồ sơ"
+    - priority: 59
+      question: "Chuẩn hóa quy trình xem xét của lãnh đạo (điều khoản 9.3) cho hệ thống quản lý tích hợp IMS"
+
+  kb_formatting_tcvn6909:
+    - priority: 64
+      question: "Quy chuẩn bộ mã ký tự tiếng Việt Unicode NFC theo TCVN 6909:2001 và lỗi tổ hợp dấu thường gặp trong văn bản điện tử"
+    - priority: 62
+      question: "Thể thức và kỹ thuật trình bày văn bản hành chính (khổ A4, lề trang, phông chữ, đánh số trang, phụ lục) theo Nghị định 30/2020/NĐ-CP"
+    - priority: 60
+      question: "Quy tắc trình bày tiêu chuẩn, đánh số điều mục, bảng biểu và viện dẫn quy phạm trong tài liệu kỹ thuật TCVN"
+
+  kb_iso_standards:
+    - priority: 50
+      question: "Cập nhật bổ sung về biến đổi khí hậu (Climate Action Changes Amd 1:2024) cho điều khoản 4.1 và 4.2 của ISO 9001, 14001, 45001, 22000, 27001"

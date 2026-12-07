@@ -514,6 +514,20 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             </div>
             <div id="drStatus" class="hint-text" style="margin-top:6px;"></div>
             <div id="drQueueList" style="margin-top:8px;"></div>
+
+            <hr style="margin:14px 0; opacity:0.25;" />
+            <div id="autonomousResearchBox">
+              <h4 style="margin:0 0 4px;">Hàng Đợi Câu Hỏi Tự Động Học Hằng Ngày (<code>Bounded Autonomy</code> · 3 câu/ngày)</h4>
+              <p class="hint-text" style="margin:0 0 8px;">AI tự sinh câu hỏi từ 6 kho RAG mỏng (<code>configs/research_syllabus.yaml</code>), câu chat thiếu nguồn (ẩn PII) và cụm lỗi QA. Kết hợp API tìm kiếm web mở (domain mới vào hàng chờ duyệt bên trên; domain đã duyệt tự tải + lọc <strong>SK-18</strong> + tổng hợp đẩy <strong>Staging</strong> chờ bạn duyệt 1 chạm).</p>
+              <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <button type="button" id="btnRqReplenish" class="btn btn-secondary btn-sm">AI tự đặt câu hỏi</button>
+                <button type="button" id="btnRqDryRun" class="btn btn-secondary btn-sm">Xem trước (Dry-Run)</button>
+                <button type="button" id="btnRqRunNow" class="btn btn-primary btn-sm">Chạy Deep Research ngay</button>
+                <span id="rqQuotaBadge" class="hint-text"></span>
+              </div>
+              <div id="rqStatus" class="hint-text" style="margin-top:6px;"></div>
+              <div id="rqList" style="margin-top:8px;"></div>
+            </div>
           </div>
 
           <!-- CARD A3: HỌC TỪ FILE .DOCX NGƯỜI DÙNG ĐÃ CHỈNH TAY (EDIT-DELTA LEARNER — ẨN PII) -->

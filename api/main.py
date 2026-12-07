@@ -1658,12 +1658,121 @@ def api_deep_research_synthesize(req: DeepResearchSynthesizeRequest) -> dict[str
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class ResearchQuestionCreateRequest(BaseModel):
+    question_text: str = Field(default="", max_length=300)
+    target_bucket: str = Field(default="kb_vietnam_laws", max_length=64)
+    priority: int = Field(default=65, ge=1, le=100)
+    replenish: bool = False
+    max_new_questions: int = Field(default=6, ge=1, le=20)
+
+
+class ResearchQuestionStatusRequest(BaseModel):
+    status: str = Field(..., pattern="^(queued|skipped)$")
+    priority: int | None = Field(default=None, ge=1, le=100)
+
+
+class AutonomousResearchRunRequest(BaseModel):
+    dry_run: bool = True
+    max_questions: int | None = Field(default=None, ge=1, le=10)
+    max_pages_per_question: int | None = Field(default=None, ge=1, le=10)
+    use_open_search_api: bool = True
+    search_provider: str = Field(default="auto", max_length=24)
+    run_due_refreshes: bool = True
+
+
 @app.get("/api/v1/deep-research/refresh-due")
 def api_deep_research_refresh_due(limit: int = 50) -> dict[str, Any]:
     """Deep Research R2 Giai đoạn 6: Liệt kê các bản ghi `web_crawl_registry` đến hạn làm mới định kỳ."""
     from src.knowledge.deep_research_engine import scan_due_periodic_refreshes
 
     return scan_due_periodic_refreshes(limit=limit)
+
+
+@app.get("/api/v1/deep-research/questions")
+def api_deep_research_list_questions(status: str = "", target_bucket: str = "", limit: int = 50) -> dict[str, Any]:
+    """Hàng đợi câu hỏi tự động nghiên cứu (`research_question_queue`) + hạn mức ngày hiện tại."""
+    from datetime import datetime as _dt
+
+    from src.knowledge.autonomous_research_loop import ResearchQuestionQueueStore
+
+    cfg = get_settings()
+    store = ResearchQuestionQueueStore()
+    today_prefix = _dt.now().date().isoformat()
+    ran_today = store.count_runs_on_date(today_prefix)
+    daily_cap = max(1, min(10, int(cfg.deep_research_daily_questions)))
+    items = store.list_questions(status=status, target_bucket=target_bucket, limit=limit)
+    search_api_ready = bool(
+        (cfg.google_cse_api_key.strip() and cfg.google_cse_cx.strip())
+        or cfg.bing_search_api_key.strip()
+        or cfg.searxng_base_url.strip()
+    )
+    return {
+        "ok": True,
+        "count": len(items),
+        "daily_cap": daily_cap,
+        "ran_today": ran_today,
+        "remaining_today": max(0, daily_cap - ran_today),
+        "auto_enabled": bool(cfg.enable_auto_deep_research),
+        "search_api_configured": search_api_ready,
+        "summary_counts": store.summary_counts(),
+        "items": items,
+    }
+
+
+@app.post("/api/v1/deep-research/questions")
+def api_deep_research_create_or_replenish_questions(req: ResearchQuestionCreateRequest) -> dict[str, Any]:
+    """Thêm câu hỏi thủ công hoặc kích hoạt AI tự sinh câu hỏi từ syllabus kho mỏng & cụm lỗi QA."""
+    from src.knowledge.autonomous_research_loop import (
+        ResearchQuestionQueueStore,
+        replenish_research_question_queue,
+    )
+
+    try:
+        if req.replenish and not req.question_text.strip():
+            return replenish_research_question_queue(max_new_questions=req.max_new_questions)
+        if not req.question_text.strip():
+            raise ValueError("Cần nhập `question_text` hoặc đặt `replenish: true`.")
+        item = ResearchQuestionQueueStore().enqueue_question(
+            question_text=req.question_text,
+            target_bucket=req.target_bucket,
+            origin="manual",
+            priority=req.priority,
+        )
+        return {"ok": True, "item": item}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/deep-research/questions/{question_id}/status")
+def api_deep_research_update_question_status(question_id: str, req: ResearchQuestionStatusRequest) -> dict[str, Any]:
+    """Cập nhật trạng thái (`queued` / `skipped`) hoặc độ ưu tiên cho 1 câu hỏi nghiên cứu."""
+    from src.knowledge.autonomous_research_loop import ResearchQuestionQueueStore
+
+    try:
+        return ResearchQuestionQueueStore().update_status(
+            question_id,
+            status=req.status,  # type: ignore[arg-type]
+            priority=req.priority,
+            next_retry_at="" if req.status == "queued" else None,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/deep-research/autonomous/run")
+def api_deep_research_autonomous_run(req: AutonomousResearchRunRequest) -> dict[str, Any]:
+    """Chạy 1 chu kỳ Tự đặt câu hỏi + Deep Research (mặc định `dry_run=true`; mọi kết quả đều vào Staging duyệt tay)."""
+    from src.knowledge.autonomous_research_loop import run_daily_autonomous_research_cycle
+
+    prov = req.search_provider if req.search_provider in ("auto", "google_cse", "bing", "searxng") else "auto"
+    return run_daily_autonomous_research_cycle(
+        dry_run=bool(req.dry_run),
+        max_questions_per_day=req.max_questions,
+        max_pages_per_question=req.max_pages_per_question,
+        use_open_search_api=bool(req.use_open_search_api),
+        search_provider=prov,  # type: ignore[arg-type]
+        run_due_refreshes=bool(req.run_due_refreshes),
+    )
 
 
 @app.get("/api/v1/projects")

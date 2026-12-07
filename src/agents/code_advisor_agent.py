@@ -143,6 +143,7 @@ _EVENT_SOURCE_ANCHORS: dict[str, tuple[str, str]] = {
     "web_research": ("src/knowledge/web_staging_bridge.py", "def ingest_web_candidates_to_staging"),
     "rag_search": ("src/knowledge/rag_pipeline.py", "def search_bucket"),
     "secretary_report": ("src/agents/secretary_reporter_agent.py", "def generate_secretary_operations_report"),
+    "autonomous_research": ("src/knowledge/autonomous_research_loop.py", "def run_daily_autonomous_research_cycle"),
 }
 
 ProposalCategory = Literal["code_quality", "trace_hotspot", "config_doc_parity", "dependency_budget"]

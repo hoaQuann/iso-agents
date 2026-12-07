@@ -2033,8 +2033,107 @@ document.addEventListener("DOMContentLoaded", async () => {
   const btnDrRef = document.getElementById("btnDrRefreshQueue");
   if (btnDrRef) btnDrRef.onclick = loadDeepResearchQueue;
 
+  async function loadResearchQuestionsQueue() {
+    const listEl = document.getElementById("rqList");
+    const badgeEl = document.getElementById("rqQuotaBadge");
+    const statusEl = document.getElementById("rqStatus");
+    if (!listEl) return;
+    try {
+      const res = await api("/api/v1/deep-research/questions?limit=15");
+      if (badgeEl) {
+        const apiState = res.search_api_configured ? "Search API: Sẵn sàng" : "Search API: Chưa cài key (chỉ chạy nguồn đã duyệt)";
+        badgeEl.textContent = `Hôm nay: ${res.ran_today}/${res.daily_cap} câu · ${apiState}`;
+      }
+      const items = res.items || [];
+      if (!items.length) {
+        listEl.innerHTML = `<div class="hint-text">Chưa có câu hỏi nào. Bấm <strong>AI tự đặt câu hỏi</strong> để nạp từ 6 kho RAG mỏng.</div>`;
+        return;
+      }
+      listEl.innerHTML = items
+        .map((q) => {
+          const toggleAct = q.status === "skipped" ? "queued" : "skipped";
+          const toggleLbl = q.status === "skipped" ? "Xếp lại" : "Bỏ qua";
+          const btnHtml =
+            q.status !== "completed"
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-rq-id="${escapeHtml(q.question_id)}" data-rq-st="${toggleAct}" style="margin-top:4px;">${toggleLbl}</button>`
+              : `<span class="hint-text">Staged: <code>${escapeHtml(q.staged_candidate_id || "OK")}</code></span>`;
+          return `<div class="sub-box">
+            <div class="sub-box-title">[P${q.priority}] ${escapeHtml(q.question_text)}</div>
+            <div class="hint-text">Kho: <code>${escapeHtml(q.target_bucket)}</code> · Nguồn: <code>${escapeHtml(q.origin)}</code> · Trạng thái: <code>${escapeHtml(q.status)}</code> (${q.attempts}/${q.max_attempts})</div>
+            ${btnHtml}
+          </div>`;
+        })
+        .join("");
+      listEl.querySelectorAll("button[data-rq-id]").forEach((btn) => {
+        btn.onclick = async () => {
+          const qid = btn.getAttribute("data-rq-id");
+          const st = btn.getAttribute("data-rq-st");
+          await api(`/api/v1/deep-research/questions/${encodeURIComponent(qid)}/status`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ status: st }),
+          });
+          await loadResearchQuestionsQueue();
+        };
+      });
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Lỗi tải hàng đợi câu hỏi: ${err.message || err}`;
+    }
+  }
+
+  const btnRqRep = document.getElementById("btnRqReplenish");
+  if (btnRqRep) {
+    btnRqRep.onclick = async () => {
+      const statusEl = document.getElementById("rqStatus");
+      const res = await api("/api/v1/deep-research/questions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ replenish: true, max_new_questions: 6 }),
+      });
+      if (statusEl) statusEl.textContent = `AI đã tự bổ sung ${res.added_count || 0} câu hỏi mới vào hàng đợi.`;
+      await loadResearchQuestionsQueue();
+    };
+  }
+  const btnRqDry = document.getElementById("btnRqDryRun");
+  if (btnRqDry) {
+    btnRqDry.onclick = async () => {
+      const statusEl = document.getElementById("rqStatus");
+      const res = await api("/api/v1/deep-research/autonomous/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: true, use_open_search_api: true }),
+      });
+      if (statusEl) {
+        statusEl.textContent = `Dry-Run (${res.status}): dự kiến chạy ${(res.planned_questions || []).length} câu · Nguồn đã duyệt: ${res.approved_sources_count} · Search API: ${res.search_api_configured ? "có" : "chưa cài key"}.`;
+      }
+      await loadResearchQuestionsQueue();
+    };
+  }
+  const btnRqRun = document.getElementById("btnRqRunNow");
+  if (btnRqRun) {
+    btnRqRun.onclick = async () => {
+      const statusEl = document.getElementById("rqStatus");
+      if (statusEl) statusEl.textContent = "Đang chạy chu kỳ Deep Research tự động (giới hạn 3 câu/ngày)...";
+      const res = await api("/api/v1/deep-research/autonomous/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: false, use_open_search_api: true }),
+      });
+      if (statusEl) {
+        statusEl.textContent = `Hoàn tất (${res.status}): xử lý ${res.processed_count || 0} câu · Đẩy Staging: ${res.staged_count || 0} · Domain mới chờ duyệt: ${res.new_domains_queued || 0}.`;
+      }
+      await Promise.all([loadResearchQuestionsQueue(), loadDeepResearchQueue(), loadSecretaryOpsWidget()]);
+    };
+  }
+
   const healthy = await loadHealth();
   if (healthy) {
-    await Promise.all([loadKnowledgeTab(), refreshSessionList(), loadSecretaryOpsWidget(), loadDeepResearchQueue()]);
+    await Promise.all([
+      loadKnowledgeTab(),
+      refreshSessionList(),
+      loadSecretaryOpsWidget(),
+      loadDeepResearchQueue(),
+      loadResearchQuestionsQueue(),
+    ]);
   }
 });

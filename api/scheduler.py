@@ -180,6 +180,35 @@ async def run_daily_staging_digest_once(
         logger.warning("Cron Secretary report lỗi (bỏ qua không chặn digest): %s", exc)
         secretary_summary = {"error": str(exc)[:180]}
 
+    autonomous_research_summary: dict[str, Any] | None = None
+    try:
+        from src.core.settings import get_settings as _get_ar_cfg
+
+        _ar_cfg = _get_ar_cfg()
+        if _ar_cfg.enable_auto_deep_research and effective_run_housekeeping and trigger_source.startswith("cron_"):
+            from src.knowledge.autonomous_research_loop import run_daily_autonomous_research_cycle
+
+            ar_res = await asyncio.to_thread(
+                run_daily_autonomous_research_cycle,
+                db=store.db,
+                dry_run=False,
+                use_open_search_api=True,
+                run_due_refreshes=True,
+                emit_trace=emit_trace,
+                now=now,
+            )
+            autonomous_research_summary = {
+                "status": ar_res.get("status"),
+                "processed_count": int(ar_res.get("processed_count", 0)),
+                "staged_count": int(ar_res.get("staged_count", 0)),
+                "new_domains_queued": int(ar_res.get("new_domains_queued", 0)),
+                "replenished_count": int(ar_res.get("replenished_count", 0)),
+                "search_api_configured": bool(ar_res.get("search_api_configured", False)),
+            }
+    except Exception as exc:
+        logger.warning("Cron Autonomous Deep Research lỗi (bỏ qua không chặn digest): %s", exc)
+        autonomous_research_summary = {"error": str(exc)[:180]}
+
     try:
         from src.knowledge.deep_research_engine import scan_due_periodic_refreshes
 
@@ -205,6 +234,7 @@ async def run_daily_staging_digest_once(
         "scorecard_summary": scorecard_summary,
         "housekeeping_summary": housekeeping_summary,
         "secretary_summary": secretary_summary,
+        "autonomous_research_summary": autonomous_research_summary,
         "deep_research_refresh_due": refresh_due_count,
     }
 

@@ -108,11 +108,17 @@ class PlatformSettings(BaseSettings):
     # Token xác thực riêng (tùy chọn) cho Node.js Crawler Worker gọi POST /api/v1/learning/web-ingest (header X-Worker-Token)
     web_ingest_token: str = Field(default="", alias="WEB_INGEST_TOKEN")
     web_ingest_verify_dns: bool = Field(default=False, alias="WEB_INGEST_VERIFY_DNS")
-    # Deep Research R2 — API tìm kiếm công khai hợp pháp (KHÔNG scrape SERP)
+    # Deep Research R2 — API tìm kiếm công khai hợp pháp (KHÔNG scrape SERP) & Vòng lặp tự học có ranh giới
     google_cse_api_key: str = Field(default="", alias="GOOGLE_CSE_API_KEY")
     google_cse_cx: str = Field(default="", alias="GOOGLE_CSE_CX")
     bing_search_api_key: str = Field(default="", alias="BING_SEARCH_API_KEY")
     searxng_base_url: str = Field(default="", alias="SEARXNG_BASE_URL")
+    enable_auto_deep_research: bool = Field(default=True, alias="ENABLE_AUTO_DEEP_RESEARCH")
+    deep_research_daily_questions: int = Field(default=3, alias="DEEP_RESEARCH_DAILY_QUESTIONS")
+    deep_research_max_pages_per_question: int = Field(default=8, alias="DEEP_RESEARCH_MAX_PAGES_PER_QUESTION")
+    deep_research_max_run_seconds: int = Field(default=900, alias="DEEP_RESEARCH_MAX_RUN_SECONDS")
+    deep_research_max_daily_tokens: int = Field(default=50000, alias="DEEP_RESEARCH_MAX_DAILY_TOKENS")
+    deep_research_chat_gap_score: float = Field(default=0.42, alias="DEEP_RESEARCH_CHAT_GAP_SCORE")
 
     # Đề xuất 5 (v3.0 Hybrid): Sandboxed Programmatic Tool Calling (execute_code)
     sandbox_prefer_docker: bool = Field(default=False, alias="SANDBOX_PREFER_DOCKER")
