@@ -48,10 +48,10 @@ Hệ thống Multi-Agent AI xây dựng theo **Kiến trúc 6 Lớp (Blueprint v
 5. [Cấp Quyền Google Drive & Lấy Folder ID](#5-cấp-quyền-google-drive--lấy-folder-id)
 6. [Pipeline Agents & Tổ Hợp Skills: Drive → Markdown → 7 Kho RAG](#6-pipeline-agents--tổ-hợp-skills-drive--markdown--7-kho-rag)
 7. [Nạp Kho Tri Thức, Trí Nhớ Dài Hạn & Telegram Bot](#7-nạp-kho-tri-thức-trí-nhớ-dài-hạn--telegram-bot)
-8. [Bản Đồ 7 Kho RAG, 16 Agents, 20 Skills, 13 Chat Tools & Python Tool Vault](#8-bản-đồ-7-kho-rag-16-agents-20-skills-13-chat-tools--python-tool-vault)
+8. [Bản Đồ 7 Kho RAG, 17 Agents, 20 Skills, 13 Chat Tools & Python Tool Vault](#8-bản-đồ-7-kho-rag-17-agents-20-skills-13-chat-tools--python-tool-vault)
 9. [Hướng Dẫn Chỉnh Sửa, Tùy Biến & Mở Rộng Dự Án](#9-hướng-dẫn-chỉnh-sửa-tùy-biến--mở-rộng-dự-án)
 10. [Observability, Eval Harness, Hiệu Năng Live & Nhật Ký Nâng Cấp](#10-observability-eval-harness-hiệu-năng-live--nhật-ký-nâng-cấp)
-11. [Cấu Trúc Mã Nguồn & Cơ Sở Dữ Liệu (21 Bảng)](#11-cấu-trúc-mã-nguồn--cơ-sở-dữ-liệu-21-bảng)
+11. [Cấu Trúc Mã Nguồn & Cơ Sở Dữ Liệu (22 Bảng)](#11-cấu-trúc-mã-nguồn--cơ-sở-dữ-liệu-22-bảng)
 12. [Nguyên Tắc An Toàn, Bảo Mật & Vận Hành Dài Hạn](#12-nguyên-tắc-an-toàn-bảo-mật--vận-hành-dài-hạn)
 
 ---
@@ -329,9 +329,9 @@ flowchart LR
 
 ---
 
-## 8. Bản Đồ 7 Kho RAG, 16 Agents, 20 Skills, 13 Chat Tools & Python Tool Vault
+## 8. Bản Đồ 7 Kho RAG, 17 Agents, 20 Skills, 13 Chat Tools & Python Tool Vault
 
-> Xem tham số chi tiết, payload mẫu JSON và toàn bộ 61 REST endpoints trong [**`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`**](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md).
+> Xem tham số chi tiết, payload mẫu JSON và toàn bộ 71 REST endpoints trong [**`docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`**](docs/AGENT_TOOLS_AND_OPERATIONS_GUIDE.md) và thiết kế vận hành 3 tầng + Deep Research 6 giai đoạn tại [**`docs/ISO_AGENT_OPERATIONAL_DESIGN_REPORT.md`**](docs/ISO_AGENT_OPERATIONAL_DESIGN_REPORT.md).
 
 ### 8.1. 7 Kho Tri Thức Phân Luồng (`configs/knowledge_buckets.yaml`)
 
@@ -494,29 +494,29 @@ Invoke-RestMethod -Method POST "http://127.0.0.1:8000/api/v1/scheduler/housekeep
 
 ---
 
-## 11. Cấu Trúc Mã Nguồn & Cơ Sở Dữ Liệu (21 Bảng)
+## 11. Cấu Trúc Mã Nguồn & Cơ Sở Dữ Liệu (22 Bảng)
 
 - `ISO_ON.bat`, `ISO_OFF.bat`, `ISO_TOGGLE.bat`, `ISO_TUNNEL.bat` — Bộ 4 nút nhấn 1 chạm trên Windows (bật Local + mở Web, shut down sạch gồm cả Ollama, toggle, mở Cloudflare Tunnel).
 
-- `api/` — `main.py` (61 FastAPI endpoints, gồm nhóm `/api/v1/scheduler/housekeeping`, `/api/v1/tools/python-vault/*`, `/api/v1/learning/skills/*`, `/api/v1/learning/code-advisor/*`, `/api/v1/learning/web-*`), `index.py` (entry Vercel), `scheduler.py`, `gateways/` (`base_gateway.py`, `telegram_adapter.py`).
+- `api/` — `main.py` (71 FastAPI endpoints, gồm nhóm `/api/v1/observability/secretary-report*`, `/api/v1/observability/architecture-tiers`, `/api/v1/observability/proposals/triage`, `/api/v1/librarian/query`, `/api/v1/deep-research/*`, `/api/v1/scheduler/housekeeping`, `/api/v1/tools/python-vault/*`, `/api/v1/learning/skills/*`, `/api/v1/learning/code-advisor/*`, `/api/v1/learning/web-*`), `index.py` (entry Vercel), `scheduler.py`, `gateways/` (`base_gateway.py`, `telegram_adapter.py`).
 - `configs/` — `models.yaml`, `knowledge_buckets.yaml`, `formatting_tcvn6909.yaml`, `field_applicability.yaml`, `mcp_servers.yaml`, `learning_governance_rules.yaml`, `authorized_web_sources.yaml` *(allowlist fail-closed Giai đoạn 2)*.
 - `skills/` — 20 tệp Markdown Skills (`SK-01` → `SK-20`, `version: "1.0.0"`); bản sao lưu vá/nén/rollback skill nằm tại `skills/_history/` (gitignored).
-- `src/agents/` — 16 module agent: `intake_agent`, `drive_router_agent`, `boss_agent`, `sub_agent_runner`, `specialist_agents`, `formatter_agent`, `qa_critic_agent`, `chat_memory_agent`, `drive_markdown_agent`, `llm_modality_router_agent`, `skill_reflector`, `skill_evolution_engine`, `coherence_reviewer_agent`, `learning_governor_agent`, `python_tool_optimizer_agent`, `code_advisor_agent`.
-- `src/core/` — `settings.py`, `state.py`, `llm_router.py`, `hardware_profiler.py`, `skill_loader.py`, `guardrails.py`, `telemetry.py`, `housekeeping.py`.
+- `src/agents/` — 17 module agent ánh xạ 3 tầng (`Tầng 1 Thủ thư`, `Tầng 2 Chuyên gia Ngang/Dọc + Trưởng phòng QA`, `Tầng 3 Thư ký`): `intake_agent`, `drive_router_agent`, `boss_agent`, `sub_agent_runner`, `specialist_agents`, `formatter_agent`, `qa_critic_agent`, `chat_memory_agent`, `drive_markdown_agent`, `llm_modality_router_agent`, `skill_reflector`, `skill_evolution_engine`, `coherence_reviewer_agent`, `learning_governor_agent`, `python_tool_optimizer_agent`, `code_advisor_agent`, `secretary_reporter_agent`.
+- `src/core/` — `settings.py`, `state.py`, `llm_router.py`, `hardware_profiler.py`, `skill_loader.py`, `guardrails.py`, `telemetry.py`, `housekeeping.py` *(8 tác vụ gồm dọn `outputs/reports/`)*, `tier_architecture.py` *(hợp đồng `KnowledgeQuery`/`KnowledgePacket`, rubric QA 2 cấp & `ResourceMutex` `Playwright` ↔ `Ollama`)*.
 - `src/graphs/` — `main_workflow.py` (LangGraph `StateGraph`, HITL #1/#2, per-doc execution).
-- `src/knowledge/` — `db_adapter.py` (SQLite WAL / PostgreSQL Pooler — 21 bảng: 19 chính + 2 FTS5), `ingestion.py`, `rag_pipeline.py`, `persistent_store.py`, `session_compressor.py`, `staging_memory.py`, `learning_store.py` (`template_slot_maps`, `learning_audit_reports`, `skill_metrics_snapshots`, `skill_failure_clusters`, `code_improvement_proposals`), `web_staging_bridge.py` (`web_crawl_registry` + SSRF/allowlist/SK-18 gate), `memory.py`.
+- `src/knowledge/` — `db_adapter.py` (SQLite WAL / PostgreSQL Pooler — 22 bảng: 20 chính + 2 FTS5), `ingestion.py`, `rag_pipeline.py`, `persistent_store.py`, `session_compressor.py`, `staging_memory.py`, `learning_store.py` (`template_slot_maps`, `learning_audit_reports`, `skill_metrics_snapshots`, `skill_failure_clusters`, `code_improvement_proposals`), `web_staging_bridge.py` (`web_crawl_registry` + `web_source_approval_queue` + DNS-SSRF/allowlist/SK-18 full-text sliding scan), `deep_research_engine.py` *(Deep Research 6 giai đoạn fail-closed)*, `memory.py`.
 - `src/tools/` — `drive_tree_tools.py`, `markdown_converter.py`, `multimodal_parsers.py`, `office_tools.py`, `sandbox_executor.py`, `python_tool_vault.py`.
 - `src/formatting/` — `docx_template_tailor.py` *(clone & sửa `.docx` in-place giữ layout XML + TextBox + slot cache)*, `docx_edit_delta.py` *(học chênh lệch `.docx` đã duyệt, ẩn PII)*, `tcvn6909_validator.py`, `tcvn6909_docx_engine.py`, `org_chart_renderer.py`, `visual_preview.py`.
 - `src/protocols/` — `a2a_server.py` (`/.well-known/agent.json`), `mcp_client.py`, `gdrive_mcp_server.py`.
 - `scripts/` — `start_local_tunnel.ps1`, `install_autostart_task.ps1`, `import_curated_kb.py`, `reindex_embeddings.py`, `run_coherence_review.py`, `run_learning_governor.py`.
 - `evals/` — `test_suite.py`, `golden_qa.yaml`, `rag_eval.py`.
-- `public/` — Web SPA tĩnh 4 tab (`index.html`, `styles.css`, `app.js`, `config.js`).
+- `public/` — Web SPA tĩnh 4 tab (`index.html`, `styles.css`, `app.js`, `config.js`) kèm biểu đồ SVG Tầng 3 Thư ký & hàng đợi duyệt nguồn Deep Research R2.
 - `ui/` — Giao diện Streamlit cục bộ tùy chọn (`uv sync --extra local-ui && uv run streamlit run ui/app.py`).
-- `services/crawler-worker/` — Sidecar **Node.js / TypeScript (Crawlee)** Giai đoạn 2 tách biệt (loại khỏi Vercel/Python Docker), hỗ trợ `http_cheerio` / `sitemap` / `rss` / `json_api` / `playwright` chuẩn cho nguồn được cấp phép.
-- `docs/` — `AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`, `EXTERNAL_AI_KB_INGESTION_PROMPT.md`.
+- `services/crawler-worker/` — Sidecar **Node.js / TypeScript `v1.3`** tách biệt (`redirect: 'manual'`, DNS-SSRF, `clip-path`, `crawlee@^3.13.0` cho mode `playwright` tùy chọn, loại khỏi Vercel/Python Docker).
+- `docs/` — `AGENT_TOOLS_AND_OPERATIONS_GUIDE.md`, `EXTERNAL_AI_KB_INGESTION_PROMPT.md`, `ISO_AGENT_OPERATIONAL_DESIGN_REPORT.md`.
 
-**Cơ sở dữ liệu kép (`DualDatabaseAdapter` — 19 bảng chính + 2 bảng ảo SQLite FTS5 = 21 bảng):**
-`conversations`, `conversation_messages` (+ `conversation_messages_fts`), `session_summaries`, `client_long_term_memory`, `client_projects`, `generated_documents`, `rag_chunks` (+ `rag_chunks_fts`), `drive_sync_registry`, `knowledge_staging_buffer`, `python_tool_vault`, `python_tool_versions`, `tool_failure_events`, `gateway_kv_state`, `template_slot_maps`, `learning_audit_reports`, `skill_metrics_snapshots`, `skill_failure_clusters`, `code_improvement_proposals`, `web_crawl_registry`.
+**Cơ sở dữ liệu kép (`DualDatabaseAdapter` — 20 bảng chính + 2 bảng ảo SQLite FTS5 = 22 bảng):**
+`conversations`, `conversation_messages` (+ `conversation_messages_fts`), `session_summaries`, `client_long_term_memory`, `client_projects`, `generated_documents`, `rag_chunks` (+ `rag_chunks_fts`), `drive_sync_registry`, `knowledge_staging_buffer`, `python_tool_vault`, `python_tool_versions`, `tool_failure_events`, `gateway_kv_state`, `template_slot_maps`, `learning_audit_reports`, `skill_metrics_snapshots`, `skill_failure_clusters`, `code_improvement_proposals`, `web_crawl_registry`, `web_source_approval_queue`.
 
 ---
 

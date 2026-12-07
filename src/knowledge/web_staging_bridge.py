@@ -19,8 +19,9 @@ import ipaddress
 import logging
 from pathlib import Path
 import re
+import socket
 import time
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 from pydantic import BaseModel, Field
@@ -153,8 +154,69 @@ def compute_content_hash(text: str) -> str:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:32]
 
 
-def is_safe_public_url(url: str) -> tuple[bool, str]:
-    """Kiểm tra URL `http(s)` công khai an toàn, chặn SSRF tới localhost/IP nội bộ/cloud metadata."""
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+def is_public_ip_address(raw_ip: str) -> bool:
+    """Trả về True chỉ khi IP là public unicast (chặn loopback, RFC1918, link-local, CGNAT, IPv4-mapped nội bộ)."""
+    try:
+        ip = ipaddress.ip_address(str(raw_ip or "").strip().strip("[]"))
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
+        return False
+    return bool(
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_reserved
+        and not ip.is_unspecified
+    )
+
+
+def verify_dns_public_host(
+    hostname: str,
+    port: int = 443,
+    *,
+    fail_closed_on_error: bool = True,
+    resolver: Callable[[str, int], list[str]] | None = None,
+) -> tuple[bool, str, list[str]]:
+    """Phân giải DNS và chặn DNS-Rebinding nếu bất kỳ IP nào không phải public unicast."""
+    host = normalize_hostname(hostname)
+    if not host:
+        return False, "Thiếu hostname khi kiểm tra DNS SSRF.", []
+    try:
+        if resolver is not None:
+            ips = list(resolver(host, port))
+        else:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            ips = sorted({str(info[4][0]) for info in infos if info and info[4]})
+    except OSError as exc:
+        if fail_closed_on_error:
+            return False, f"Lỗi phân giải DNS cho '{host}' (fail-closed SSRF): {exc}", []
+        return True, "", []
+    if not ips:
+        if fail_closed_on_error:
+            return False, f"DNS không trả về IP cho '{host}' (fail-closed SSRF).", []
+        return True, "", []
+    for ip_str in ips:
+        if not is_public_ip_address(ip_str):
+            return False, f"Hostname '{host}' phân giải về IP không công khai '{ip_str}' (chặn DNS-Rebinding/SSRF).", ips
+    return True, "", ips
+
+
+def is_safe_public_url(
+    url: str,
+    *,
+    resolve_dns: bool = False,
+    fail_closed_on_dns_error: bool = True,
+    dns_resolver: Callable[[str, int], list[str]] | None = None,
+) -> tuple[bool, str]:
+    """Kiểm tra URL `http(s)` công khai an toàn, chặn SSRF & tùy chọn phân giải DNS chống DNS-Rebinding."""
     raw = (url or "").strip()
     if not raw or len(raw) > 2048:
         return False, "URL rỗng hoặc vượt quá 2,048 ký tự."
@@ -169,20 +231,23 @@ def is_safe_public_url(url: str) -> tuple[bool, str]:
     if host in _BLOCKED_EXACT_HOSTS or any(host.endswith(suf) for suf in _BLOCKED_HOST_SUFFIXES):
         return False, f"Hostname nội bộ '{host}' bị chặn (bảo vệ SSRF)."
     try:
-        ip = ipaddress.ip_address(host)
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
+        ipaddress.ip_address(host)
+        if not is_public_ip_address(host):
             return False, f"Địa chỉ IP không công khai '{host}' bị chặn (bảo vệ SSRF)."
     except ValueError:
         # Không phải IP literal -> kiểm tra có ít nhất 1 dấu chấm (tránh single-label intranet host)
         if "." not in host:
             return False, f"Hostname nội bộ '{host}' không phải tên miền công khai."
+        if resolve_dns:
+            port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+            ok_dns, dns_err, _ips = verify_dns_public_host(
+                host,
+                port,
+                fail_closed_on_error=fail_closed_on_dns_error,
+                resolver=dns_resolver,
+            )
+            if not ok_dns:
+                return False, dns_err
     return True, ""
 
 
@@ -342,9 +407,17 @@ def validate_url_against_allowlist(
     source_id: str = "",
     *,
     skip_include_patterns: bool = False,
+    resolve_dns: bool = False,
+    fail_closed_on_dns_error: bool = True,
+    dns_resolver: Callable[[str, int], list[str]] | None = None,
 ) -> tuple[bool, dict[str, Any] | None, str]:
-    """Kiểm định **Fail-Closed**: URL bắt buộc công khai + allowlist đang bật + thuộc `allowed_hostnames` của nguồn đang bật."""
-    ok_pub, pub_err = is_safe_public_url(url)
+    """Kiểm định **Fail-Closed**: URL bắt buộc công khai (+ DNS SSRF khi bật) + allowlist đang bật + thuộc `allowed_hostnames`."""
+    ok_pub, pub_err = is_safe_public_url(
+        url,
+        resolve_dns=resolve_dns,
+        fail_closed_on_dns_error=fail_closed_on_dns_error,
+        dns_resolver=dns_resolver,
+    )
     if not ok_pub:
         return False, None, pub_err
 
@@ -373,6 +446,71 @@ def validate_url_against_allowlist(
         return True, src, ""
 
     return False, None, f"Hostname '{host}' không nằm trong `allowed_hostnames` được cấp phép."
+
+
+def scan_full_text_with_sk18(
+    *,
+    text: str,
+    title: str,
+    trigger_error: str,
+    target_bucket: str,
+    confidence_score: float,
+    gov_rules: dict[str, Any],
+    evaluator: Callable[..., Any] | None = None,
+    window_chars: int = 10_000,
+    overlap_chars: int = 1_000,
+    origin: str = "authorized_web_worker",
+) -> tuple[bool, list[str]]:
+    """Quét trượt toàn văn qua cổng cứng `SK-18` (cửa sổ 10,000 chars, gối đầu 1,000 chars).
+
+    Đảm bảo không bỏ sót Prompt Injection, Secret, PII hay Poisoning nằm sau ký tự 12,000
+    (tài liệu web tối đa 120,000 ký tự). Trả về `(passed_all_windows, unique_violation_codes)`.
+    """
+    if evaluator is None:
+        from src.agents.learning_governor_agent import evaluate_learning_candidate_policy
+
+        evaluator = evaluate_learning_candidate_policy
+
+    raw = str(text or "")
+    win = max(1_000, int(window_chars))
+    ov = max(0, min(win // 2, int(overlap_chars)))
+    step = max(500, win - ov)
+
+    if len(raw) <= win:
+        slices = [raw]
+    else:
+        slices = []
+        pos = 0
+        while pos < len(raw):
+            chunk = raw[pos : pos + win]
+            if chunk:
+                slices.append(chunk)
+            if pos + win >= len(raw):
+                break
+            pos += step
+
+    violations: list[str] = []
+    seen_v: set[str] = set()
+    passed_all = True
+    for idx, slc in enumerate(slices):
+        chk = evaluator(
+            content=slc,
+            title=title if idx == 0 else "",
+            trigger_error=trigger_error if idx == 0 else "",
+            entry_type="rag_fact",
+            target_skill_id=target_bucket,
+            confidence_score=confidence_score,
+            occurrence_count=1,
+            origin=origin,
+            rules=gov_rules,
+        )
+        if not chk.passed_hard_gates:
+            passed_all = False
+            for code in chk.violation_codes:
+                if code not in seen_v:
+                    seen_v.add(code)
+                    violations.append(str(code))
+    return passed_all, violations
 
 
 class WebIngestDocument(BaseModel):
@@ -428,7 +566,11 @@ class WebCrawlRegistryStore:
                     crawler_mode TEXT NOT NULL DEFAULT 'http_cheerio',
                     note TEXT NOT NULL DEFAULT '',
                     fetched_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    next_refresh_at TEXT NOT NULL DEFAULT '',
+                    refresh_interval_days INTEGER NOT NULL DEFAULT 30,
+                    effective_status TEXT NOT NULL DEFAULT 'in_force',
+                    last_http_status INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -438,6 +580,59 @@ class WebCrawlRegistryStore:
                 ON web_crawl_registry(source_id, status, updated_at)
                 """
             )
+            # Di trú an toàn không phá hủy 4 cột vòng đời Deep Research R2 cho DB cũ
+            self._ensure_registry_columns(cur)
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS web_source_approval_queue (
+                    candidate_id TEXT PRIMARY KEY,
+                    topic_query TEXT NOT NULL,
+                    target_bucket TEXT NOT NULL,
+                    proposed_source_id TEXT NOT NULL,
+                    domain TEXT NOT NULL,
+                    seed_urls_json TEXT NOT NULL,
+                    snippet_preview TEXT NOT NULL DEFAULT '',
+                    authority_tier TEXT NOT NULL CHECK (authority_tier IN ('gov_official','standards_body','academic_vendor','community')),
+                    discovery_provider TEXT NOT NULL,
+                    rationale TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL CHECK (status IN ('pending_approval','approved','rejected','expired')),
+                    approved_mode TEXT DEFAULT 'http_cheerio',
+                    allowed_hostnames_json TEXT DEFAULT '[]',
+                    include_patterns_json TEXT DEFAULT '[]',
+                    exclude_patterns_json TEXT DEFAULT '[]',
+                    max_depth INTEGER DEFAULT 2,
+                    max_pages INTEGER DEFAULT 25,
+                    refresh_interval_days INTEGER DEFAULT 30,
+                    effective_until TEXT DEFAULT '',
+                    approved_by TEXT DEFAULT '',
+                    discovered_at TEXT NOT NULL,
+                    reviewed_at TEXT DEFAULT ''
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_web_source_queue_status_bucket
+                ON web_source_approval_queue(status, target_bucket, discovered_at)
+                """
+            )
+
+    def _ensure_registry_columns(self, cur: Any) -> None:
+        extra_cols = (
+            ("next_refresh_at", "TEXT NOT NULL DEFAULT ''"),
+            ("refresh_interval_days", "INTEGER NOT NULL DEFAULT 30"),
+            ("effective_status", "TEXT NOT NULL DEFAULT 'in_force'"),
+            ("last_http_status", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        if getattr(self.db, "is_postgres", False):
+            for col_name, col_ddl in extra_cols:
+                cur.execute(f"ALTER TABLE web_crawl_registry ADD COLUMN IF NOT EXISTS {col_name} {col_ddl}")
+            return
+        cur.execute("PRAGMA table_info(web_crawl_registry)")
+        existing = {str(r[1]) for r in cur.fetchall()}
+        for col_name, col_ddl in extra_cols:
+            if col_name not in existing:
+                cur.execute(f"ALTER TABLE web_crawl_registry ADD COLUMN {col_name} {col_ddl}")
 
     def get_by_url_hash(self, url_hash: str) -> dict[str, Any] | None:
         row = self.db.fetchone(
@@ -485,8 +680,15 @@ class WebCrawlRegistryStore:
         crawler_mode: str,
         note: str = "",
         now_iso: str = "",
+        next_refresh_at: str = "",
+        refresh_interval_days: int = 30,
+        effective_status: str = "in_force",
+        last_http_status: int = 0,
     ) -> None:
         ts = now_iso or datetime.now().isoformat(timespec="seconds")
+        eff_days = max(1, min(365, int(refresh_interval_days or 30)))
+        eff_status = effective_status if effective_status in ("in_force", "amended", "superseded", "unknown") else "in_force"
+        http_code = max(0, int(last_http_status or 0))
         existing = self.db.fetchone("SELECT fetched_at FROM web_crawl_registry WHERE url_hash = ?", (url_hash,))
         if existing is not None:
             self.db.execute(
@@ -494,7 +696,8 @@ class WebCrawlRegistryStore:
                 UPDATE web_crawl_registry
                 SET source_id = ?, canonical_url = ?, hostname = ?, title = ?, content_hash = ?,
                     etag = ?, last_modified = ?, target_bucket = ?, candidate_id = ?, status = ?,
-                    crawler_mode = ?, note = ?, updated_at = ?
+                    crawler_mode = ?, note = ?, updated_at = ?,
+                    next_refresh_at = ?, refresh_interval_days = ?, effective_status = ?, last_http_status = ?
                 WHERE url_hash = ?
                 """,
                 (
@@ -511,6 +714,10 @@ class WebCrawlRegistryStore:
                     crawler_mode[:32],
                     note[:400],
                     ts,
+                    next_refresh_at[:64],
+                    eff_days,
+                    eff_status,
+                    http_code,
                     url_hash,
                 ),
             )
@@ -519,8 +726,9 @@ class WebCrawlRegistryStore:
                 """
                 INSERT INTO web_crawl_registry
                 (url_hash, source_id, canonical_url, hostname, title, content_hash, etag,
-                 last_modified, target_bucket, candidate_id, status, crawler_mode, note, fetched_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 last_modified, target_bucket, candidate_id, status, crawler_mode, note, fetched_at, updated_at,
+                 next_refresh_at, refresh_interval_days, effective_status, last_http_status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     url_hash,
@@ -538,8 +746,50 @@ class WebCrawlRegistryStore:
                     note[:400],
                     ts,
                     ts,
+                    next_refresh_at[:64],
+                    eff_days,
+                    eff_status,
+                    http_code,
                 ),
             )
+
+    def list_due_refreshes(self, *, now_iso: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        """Trả về các bản ghi `web_crawl_registry` đến hạn làm mới (`next_refresh_at <= now_iso`)."""
+        ref = now_iso or datetime.now().isoformat(timespec="seconds")
+        lim = max(1, min(int(limit), 200))
+        rows = self.db.fetchall(
+            """
+            SELECT url_hash, source_id, canonical_url, hostname, title, content_hash, etag,
+                   last_modified, target_bucket, status, next_refresh_at, refresh_interval_days,
+                   effective_status, last_http_status, updated_at
+            FROM web_crawl_registry
+            WHERE next_refresh_at <> '' AND next_refresh_at <= ?
+              AND status NOT IN ('restricted_stopped', 'blocked_ssrf', 'blocked_policy')
+            ORDER BY next_refresh_at ASC
+            LIMIT ?
+            """,
+            (ref, lim),
+        )
+        return [
+            {
+                "url_hash": r[0],
+                "source_id": r[1],
+                "canonical_url": r[2],
+                "hostname": r[3],
+                "title": r[4],
+                "content_hash": r[5],
+                "etag": r[6],
+                "last_modified": r[7],
+                "target_bucket": r[8],
+                "status": r[9],
+                "next_refresh_at": r[10],
+                "refresh_interval_days": int(r[11] or 30),
+                "effective_status": r[12] or "in_force",
+                "last_http_status": int(r[13] or 0),
+                "updated_at": r[14],
+            }
+            for r in rows
+        ]
 
     def list_records(
         self,
@@ -728,21 +978,20 @@ def ingest_web_candidates_to_staging(
             )
             continue
 
-        # Cổng cứng SK-18: chặn Poisoning / Prompt Injection / Secret / PII trước khi vào hàng chờ
-        policy_chk = evaluate_learning_candidate_policy(
-            content=filtered_md[:12000],
+        # Cổng cứng SK-18: quét trượt toàn văn (10,000 chars/cửa sổ, gối đầu 1,000 chars) trên TỐI ĐA 120,000 ký tự
+        # Vá lỗ hổng cắt ngắn `filtered_md[:12000]` trước đây (bảo vệ vùng 12,001..120,000 trước Injection/Secret/PII).
+        policy_passed, policy_violations = scan_full_text_with_sk18(
+            text=filtered_md,
             title=clean_title,
             trigger_error=doc.summary_vi[:300],
-            entry_type="rag_fact",
-            target_skill_id=target_bucket,
+            target_bucket=target_bucket,
             confidence_score=doc.confidence_score,
-            occurrence_count=1,
-            origin="authorized_web_worker",
-            rules=gov_rules,
+            gov_rules=gov_rules,
+            evaluator=evaluate_learning_candidate_policy,
         )
-        if not policy_chk.passed_hard_gates:
+        if not policy_passed:
             blocked_policy_count += 1
-            v_str = ", ".join(policy_chk.violation_codes)
+            v_str = ", ".join(policy_violations)
             registry.upsert_record(
                 url_hash=url_h,
                 source_id=doc.source_id,
@@ -756,7 +1005,7 @@ def ingest_web_candidates_to_staging(
                 candidate_id="",
                 status="blocked_policy",
                 crawler_mode=doc.crawler_mode,
-                note=f"SK-18 chặn: {v_str}",
+                note=f"SK-18 chặn (full-scan): {v_str}",
                 now_iso=now_iso,
             )
             results.append(
@@ -764,7 +1013,7 @@ def ingest_web_candidates_to_staging(
                     "url": canon_url,
                     "source_id": doc.source_id,
                     "status": "blocked_policy",
-                    "violations": list(policy_chk.violation_codes),
+                    "violations": list(policy_violations),
                     "reason": f"SK-18 từ chối tự động: {v_str}",
                 }
             )

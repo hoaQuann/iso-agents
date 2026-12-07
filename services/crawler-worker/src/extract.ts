@@ -55,6 +55,9 @@ const STYLE_TOKEN_RE = /(\\.)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|(?<![\w-
 const ZERO_VALUE_RE = /^[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?[0-9]+)?[a-z%]*$/;
 const IMPORTANT_SUFFIX_RE = /![ \t\n]*important$/;
 const INVISIBLE_AI_CHARS_RE = /[\u200b\u200c\u200d\ufeff\u2060\u180e\x00-\x08\x0b\x0c\x0e-\x1f]/g;
+const RAW_NOISE_TAGS: ReadonlySet<string> = new Set(['script', 'style', 'noscript']);
+const CLIP_PATH_HIDE_RE = /^(?:inset\(\s*(?:5[0-9]|[6-9]\d|\d{3,})(?:\.\d+)?%(?:\s|$|\))|circle\(\s*(?:0+(?:\.0+)?|\.0+)[a-z%]*(?:\s+at\b|\s*\))|ellipse\(\s*(?:(?:0+(?:\.0+)?|\.0+)[a-z%]*\s+[\d.a-z%+-]+|[\d.a-z%+-]+\s+(?:0+(?:\.0+)?|\.0+)[a-z%]*)(?:\s+at\b|\s*\))|polygon\(\s*(?:(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+){2,}(?:0+(?:\.0+)?|\.0+)[a-z%]*\s*\)|rect\(\s*(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*\s*\))$/;
+const LEGACY_CLIP_ZERO_RE = /^rect\(\s*(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*[\s,]+(?:0+(?:\.0+)?|\.0+)[a-z%]*\s*\)$/;
 
 /** Đuôi tệp tĩnh bỏ qua khi khám phá link HTML (học từ `scrapling/spiders/links.py` `IGNORED_EXTENSIONS`). */
 export const STATIC_ASSET_DENY_EXTS: ReadonlySet<string> = new Set([
@@ -106,6 +109,12 @@ export function isHiddenInlineStyle(styleValue: string): boolean {
         if (ZERO_HIDING_PROPERTIES.has(prop) && ZERO_VALUE_RE.test(val)) {
             return true;
         }
+        if ((prop === 'clip-path' || prop === '-webkit-clip-path') && CLIP_PATH_HIDE_RE.test(val.replace(/\s+/g, ' '))) {
+            return true;
+        }
+        if (prop === 'clip' && LEGACY_CLIP_ZERO_RE.test(val.replace(/\s+/g, ' '))) {
+            return true;
+        }
     }
     return false;
 }
@@ -119,6 +128,7 @@ export function isHiddenInlineStyle(styleValue: string): boolean {
 export function sanitizeHtmlForAi(html: string): {
     html: string;
     removedHiddenCount: number;
+    removedNoiseCount: number;
     removedInvisibleChars: number;
 } {
     const src = String(html || '');
@@ -126,6 +136,7 @@ export function sanitizeHtmlForAi(html: string): {
     const len = src.length;
     let i = 0;
     let removedHiddenCount = 0;
+    let removedNoiseCount = 0;
     let skipTag = '';
     let skipDepth = 0;
 
@@ -190,6 +201,20 @@ export function sanitizeHtmlForAi(html: string): {
             continue;
         }
 
+        if (RAW_NOISE_TAGS.has(tag)) {
+            removedNoiseCount += 1;
+            if (!selfClosing) {
+                const closeRe = new RegExp(`</${tag}\\b[^>]*>`, 'i');
+                const rest = src.slice(gt + 1);
+                const cm = closeRe.exec(rest);
+                i = cm ? gt + 1 + cm.index + cm[0].length : len;
+            } else {
+                i = gt + 1;
+            }
+            out.push(' ');
+            continue;
+        }
+
         const attrSlice = inside.slice(tagM[0].length, selfClosing ? inside.length - 1 : inside.length);
         const attrs = parseTagAttributes(attrSlice);
         const hiddenByTag = tag === 'template';
@@ -216,8 +241,9 @@ export function sanitizeHtmlForAi(html: string): {
     const joined = out.join('');
     const stripped = stripZeroWidthAndControlChars(joined);
     return {
-        html: stripped.text,
+        html: stripped.text.normalize('NFC'),
         removedHiddenCount,
+        removedNoiseCount,
         removedInvisibleChars: stripped.removed,
     };
 }

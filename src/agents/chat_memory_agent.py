@@ -98,7 +98,7 @@ def _build_chat_tools(
     hitl1_acc: dict[str, Any] | None = None,
     vault: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Khai báo 11 công cụ tự chủ an toàn (RAG, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1) cho Gemini Native Function Calling."""
+    """Khai báo 13 công cụ tự chủ an toàn (RAG, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19) cho Gemini Native Function Calling."""
     valid_buckets = list(rag_engine.list_buckets().keys())
     mem_company_name = company_name.strip() or f"Phiên {session_id or client_key}"
 

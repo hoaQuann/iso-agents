@@ -14,6 +14,7 @@
  * - Tuyệt đối KHÔNG đăng nhập, KHÔNG đẩy phiên, KHÔNG stealth (`useFingerprints: false`), KHÔNG vượt CAPTCHA.
  */
 
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
@@ -22,11 +23,13 @@ import {
     isDomainInSuffixSet,
     isRestrictedHttpStatus,
     isSafePublicUrl,
+    isSafePublicUrlWithDns,
     isUrlAllowedForSource,
     normalizeHostname,
     sha256Short,
     type AuthorizedSourcesConfig,
     type AuthorizedWebSource,
+    type DnsLookupFn,
 } from './policy.ts';
 import { RobotsCache } from './robots.ts';
 import {
@@ -351,6 +354,126 @@ function isLastmodUnchanged(lastmod: string, prevUpdatedOrLastmod: string | unde
     return tNew <= tOld;
 }
 
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+
+export interface SafeRedirectFetchOptions {
+    headers: Record<string, string>;
+    signal?: AbortSignal;
+    maxHops?: number;
+    allowLoopbackForTest?: boolean;
+    maxUrlLength?: number;
+    dnsLookup?: DnsLookupFn;
+    fetchImpl?: typeof fetch;
+    validateHop?: (hopUrl: string) => { ok: boolean; reason: string };
+}
+
+export type SafeRedirectFetchResult =
+    | { ok: true; response: Response; finalUrl: string; hops: number }
+    | { ok: false; reason: string; blockedUrl: string; hops: number };
+
+/**
+ * Tải HTTP `redirect: 'manual'` từng hop (tối đa `maxHops = 4`).
+ * Trước mỗi request và tại mọi header `Location`, cưỡng chế kiểm tra `isSafePublicUrlWithDns`
+ * (chặn DNS-Rebinding / SSRF tới IP nội bộ) và `validateHop` (allowlist).
+ */
+export async function fetchWithSafeRedirects(
+    initialUrl: string,
+    opts: SafeRedirectFetchOptions,
+): Promise<SafeRedirectFetchResult> {
+    const maxHops = Math.max(0, Math.min(8, opts.maxHops ?? 4));
+    const doFetch = opts.fetchImpl ?? fetch;
+    let currentUrl = initialUrl;
+
+    for (let hop = 0; hop <= maxHops; hop += 1) {
+        const dnsChk = await isSafePublicUrlWithDns(currentUrl, {
+            allowLoopbackForTest: opts.allowLoopbackForTest,
+            maxUrlLength: opts.maxUrlLength,
+            dnsLookup: opts.dnsLookup,
+        });
+        if (!dnsChk.ok) {
+            return { ok: false, reason: dnsChk.reason, blockedUrl: currentUrl, hops: hop };
+        }
+        if (opts.validateHop) {
+            const hopChk = opts.validateHop(currentUrl);
+            if (!hopChk.ok) {
+                return { ok: false, reason: hopChk.reason, blockedUrl: currentUrl, hops: hop };
+            }
+        }
+        const res = await doFetch(currentUrl, {
+            headers: opts.headers,
+            redirect: 'manual',
+            signal: opts.signal,
+        });
+        if (REDIRECT_STATUSES.has(res.status)) {
+            const loc = res.headers.get('location');
+            await res.body?.cancel().catch(() => undefined);
+            if (!loc) {
+                return { ok: false, reason: `HTTP ${res.status} thiếu header Location.`, blockedUrl: currentUrl, hops: hop };
+            }
+            if (hop >= maxHops) {
+                return { ok: false, reason: `Vượt quá ${maxHops} bước redirect cho phép.`, blockedUrl: currentUrl, hops: hop };
+            }
+            try {
+                currentUrl = new URL(loc, currentUrl).toString();
+            } catch {
+                return { ok: false, reason: `Header Location không hợp lệ: ${loc.slice(0, 120)}`, blockedUrl: currentUrl, hops: hop };
+            }
+            continue;
+        }
+        return { ok: true, response: res, finalUrl: currentUrl, hops: hop };
+    }
+    return { ok: false, reason: `Vượt quá ${maxHops} bước redirect cho phép.`, blockedUrl: currentUrl, hops: maxHops };
+}
+
+/**
+ * Khóa loại trừ lẫn nhau xuyên tiến trình (`data/.resource_mutex.json`) giữa `playwright` và `ollama`
+ * để bảo vệ ngân sách RAM/VRAM trên laptop ~16 GB (tương thích 1:1 với `src/core/tier_architecture.py`).
+ */
+export async function tryAcquirePlaywrightMutex(
+    mutexPath: string,
+    ttlSecs = 900,
+): Promise<(() => Promise<void>) | null> {
+    const now = Date.now() / 1000;
+    try {
+        const raw = await fs.readFile(mutexPath, 'utf8');
+        const data = JSON.parse(raw) as { holder?: string; pid?: number; expires_at?: number };
+        if (data && data.holder && data.holder !== 'playwright' && Number(data.expires_at || 0) > now) {
+            return null;
+        }
+    } catch {
+        // Chưa có lock file hoặc file cũ hỏng -> được phép lấy khóa mới
+    }
+    try {
+        await fs.mkdir(path.dirname(mutexPath), { recursive: true });
+        const payload = JSON.stringify(
+            {
+                holder: 'playwright',
+                pid: process.pid,
+                acquired_at: new Date().toISOString(),
+                expires_at: now + Math.max(60, ttlSecs),
+            },
+            null,
+            2,
+        );
+        const tmp = `${mutexPath}.${process.pid}.tmp`;
+        await fs.writeFile(tmp, payload, 'utf8');
+        await fs.rename(tmp, mutexPath);
+    } catch {
+        return null;
+    }
+    return async () => {
+        try {
+            const raw = await fs.readFile(mutexPath, 'utf8');
+            const data = JSON.parse(raw) as { holder?: string; pid?: number };
+            if (data.holder === 'playwright' && data.pid === process.pid) {
+                await fs.unlink(mutexPath);
+            }
+        } catch {
+            // Đã được giải phóng
+        }
+    };
+}
+
 async function fetchPolite(
     url: string,
     cfg: AuthorizedSourcesConfig,
@@ -427,23 +550,25 @@ async function fetchPolite(
     }
 
     const t0 = performance.now();
-    const res = await fetch(url, {
+    const safeFetch = await fetchWithSafeRedirects(url, {
         headers,
-        redirect: 'follow',
         signal: buildFetchSignal(cfg.defaults.request_timeout_secs, opts.pauseController),
+        maxHops: 4,
+        allowLoopbackForTest: opts.allowLoopbackForTest,
+        maxUrlLength: source.max_url_length,
+        validateHop: (hopUrl) =>
+            isUrlAllowedForSource(hopUrl, cfg, source, {
+                allowLoopbackForTest: opts.allowLoopbackForTest,
+                skipIncludePatternForAttachment: opts.skipIncludePattern,
+            }),
     });
     const latencySecs = (performance.now() - t0) / 1000;
-
-    const finalUrl = res.url || url;
-    const postAllow = isUrlAllowedForSource(finalUrl, cfg, source, {
-        allowLoopbackForTest: opts.allowLoopbackForTest,
-        skipIncludePatternForAttachment: opts.skipIncludePattern,
-    });
-    if (!postAllow.ok) {
-        await res.body?.cancel().catch(() => undefined);
+    if (!safeFetch.ok) {
         stats.skippedAllowlist += 1;
         return null;
     }
+    const res = safeFetch.response;
+    const finalUrl = safeFetch.finalUrl;
 
     if (res.status === 304) {
         await res.body?.cancel().catch(() => undefined);
@@ -659,16 +784,29 @@ async function runHttpStyleSource(
                     continue;
                 }
                 await throttler.acquire(smHost, opts._testMinDelaySecs ?? source.min_crawl_delay_secs);
-                const r = await fetch(smUrl, {
+                const smFetch = await fetchWithSafeRedirects(smUrl, {
                     headers: { 'User-Agent': cfg.defaults.user_agent, Accept: 'application/xml,text/xml,application/gzip,*/*;q=0.5' },
-                    redirect: 'follow',
                     signal: AbortSignal.timeout(cfg.defaults.request_timeout_secs * 1000),
+                    maxHops: 4,
+                    allowLoopbackForTest: opts._allowLoopbackForTest,
+                    maxUrlLength: source.max_url_length,
+                    validateHop: (hopUrl) => {
+                        const hHost = normalizeHostname(new URL(hopUrl).hostname);
+                        return source.allowed_hostnames.includes(hHost)
+                            ? { ok: true, reason: '' }
+                            : { ok: false, reason: `Sitemap redirect ngoài allowlist: ${hHost}` };
+                    },
                 });
-                const finalSmHost = normalizeHostname(new URL(r.url || smUrl).hostname);
-                if (!source.allowed_hostnames.includes(finalSmHost)) {
-                    await r.body?.cancel().catch(() => undefined);
+                if (!smFetch.ok) {
                     stats.skippedAllowlist += 1;
                     continue;
+                }
+                const r = smFetch.response;
+                if (isRestrictedHttpStatus(r.status, cfg.defaults)) {
+                    await r.body?.cancel().catch(() => undefined);
+                    stats.skippedRestrictedHttp += 1;
+                    recordStatusAndBytes(stats, smHost, r.status, 0);
+                    throw new AccessRestrictedError(smFetch.finalUrl, r.status);
                 }
                 if (!r.ok) {
                     await r.body?.cancel().catch(() => undefined);
@@ -724,11 +862,30 @@ async function runHttpStyleSource(
                     continue;
                 }
                 await throttler.acquire(fHost, opts._testMinDelaySecs ?? source.min_crawl_delay_secs);
-                const r = await fetch(feedUrl, {
+                const rssFetch = await fetchWithSafeRedirects(feedUrl, {
                     headers: { 'User-Agent': cfg.defaults.user_agent, Accept: 'application/rss+xml,application/atom+xml,application/xml,text/xml' },
-                    redirect: 'follow',
                     signal: AbortSignal.timeout(cfg.defaults.request_timeout_secs * 1000),
+                    maxHops: 4,
+                    allowLoopbackForTest: opts._allowLoopbackForTest,
+                    maxUrlLength: source.max_url_length,
+                    validateHop: (hopUrl) => {
+                        const hHost = normalizeHostname(new URL(hopUrl).hostname);
+                        return source.allowed_hostnames.includes(hHost)
+                            ? { ok: true, reason: '' }
+                            : { ok: false, reason: `RSS redirect ngoài allowlist: ${hHost}` };
+                    },
                 });
+                if (!rssFetch.ok) {
+                    stats.skippedAllowlist += 1;
+                    continue;
+                }
+                const r = rssFetch.response;
+                if (isRestrictedHttpStatus(r.status, cfg.defaults)) {
+                    await r.body?.cancel().catch(() => undefined);
+                    stats.skippedRestrictedHttp += 1;
+                    recordStatusAndBytes(stats, fHost, r.status, 0);
+                    throw new AccessRestrictedError(rssFetch.finalUrl, r.status);
+                }
                 if (!r.ok) {
                     await r.body?.cancel().catch(() => undefined);
                     stats.errors += 1;
@@ -1227,6 +1384,14 @@ async function runPlaywrightCrawleeSource(
         return { docs, attachments, stats };
     }
 
+    const mutexPath = path.resolve(opts.storageDir, '..', '..', '..', 'data', '.resource_mutex.json');
+    const releaseMutex = await tryAcquirePlaywrightMutex(mutexPath);
+    if (!releaseMutex) {
+        stats.note =
+            'Tạm hoãn mode `playwright` do khóa loại trừ RAM/VRAM (`ollama` đang giữ `.resource_mutex.json` — bảo vệ laptop 16 GB RAM).';
+        return { docs, attachments, stats };
+    }
+
     let PlaywrightCrawlerCtor: new (options: Record<string, unknown>) => { run: (urls: string[]) => Promise<void> };
     try {
         const modName = 'crawlee';
@@ -1234,6 +1399,7 @@ async function runPlaywrightCrawleeSource(
         if (!mod.PlaywrightCrawler) throw new Error('PlaywrightCrawler missing');
         PlaywrightCrawlerCtor = mod.PlaywrightCrawler;
     } catch {
+        await releaseMutex();
         stats.note =
             'Chưa cài gói `crawlee` + `playwright`. Chạy `cd services/crawler-worker && npm install && npx playwright install chromium` để kích hoạt mode `playwright`.';
         return { docs, attachments, stats };
@@ -1410,7 +1576,11 @@ async function runPlaywrightCrawleeSource(
         },
     });
 
-    await crawler.run(allowedSeeds);
+    try {
+        await crawler.run(allowedSeeds);
+    } finally {
+        await releaseMutex();
+    }
     evaluateHealthContract(source, stats);
     return { docs, attachments, stats };
 }
@@ -1445,7 +1615,9 @@ export async function runAuthorizedCrawlerOnce(opts: RunWorkerOptions): Promise<
     await selectorStore.load();
     const replayCache = opts.devCache ? new ResponseReplayCache(opts.storageDir) : null;
 
-    const robotsCache = new RobotsCache(cfg.defaults.user_agent, cfg.defaults.request_timeout_secs * 1000);
+    const robotsCache = new RobotsCache(cfg.defaults.user_agent, cfg.defaults.request_timeout_secs * 1000, {
+        allowLoopbackForTest: opts._allowLoopbackForTest,
+    });
     // Pre-warm robots.txt song song cho tất cả origin hợp lệ (chỉ khi không chạy thuần từ dev-cache)
     if (!replayCache) {
         const safeSeeds = activeSources

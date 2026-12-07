@@ -152,6 +152,42 @@ async def run_daily_staging_digest_once(
             logger.warning("Cron Housekeeping lỗi (bỏ qua không chặn digest): %s", exc)
             housekeeping_summary = {"error": str(exc)[:180]}
 
+    secretary_summary: dict[str, Any] | None = None
+    refresh_due_count = 0
+    try:
+        from src.core.settings import get_settings as _get_cfg
+
+        if _get_cfg().enable_auto_secretary_report and effective_run_housekeeping:
+            from src.agents.secretary_reporter_agent import generate_secretary_operations_report
+
+            sec_rep = await asyncio.to_thread(
+                generate_secretary_operations_report,
+                db=store.db,
+                window_days=30,
+                write_files=True,
+                emit_trace=emit_trace,
+                now=now,
+            )
+            secretary_summary = {
+                "report_date": sec_rep["report_date"],
+                "first_pass_qa_rate_pct": sec_rep["kpi_1_2_quality"]["first_pass_qa_rate_pct"],
+                "rag_total_chunks": sec_rep["kpi_4_rag_health"]["total_chunks"],
+                "thin_buckets_count": sec_rep["kpi_4_rag_health"]["thin_buckets_count"],
+                "proposals_open_total": sec_rep["kpi_5_evolution_tools"]["proposals_open_total"],
+                "exported_files": sec_rep.get("exported_files") or {},
+            }
+    except Exception as exc:
+        logger.warning("Cron Secretary report lỗi (bỏ qua không chặn digest): %s", exc)
+        secretary_summary = {"error": str(exc)[:180]}
+
+    try:
+        from src.knowledge.deep_research_engine import scan_due_periodic_refreshes
+
+        due_res = await asyncio.to_thread(scan_due_periodic_refreshes, db=store.db, now=now, limit=50)
+        refresh_due_count = int(due_res.get("due_count", 0))
+    except Exception as exc:
+        logger.debug("Cron kiểm tra refresh-due Deep Research lỗi: %s", exc)
+
     notified = 0
     if send_notifications and gateway is not None and digest["expiring_soon_count"] > 0:
         notified = await gateway.notify_staging_digest(digest)
@@ -168,6 +204,8 @@ async def run_daily_staging_digest_once(
         "governor_report": governor_summary,
         "scorecard_summary": scorecard_summary,
         "housekeeping_summary": housekeeping_summary,
+        "secretary_summary": secretary_summary,
+        "deep_research_refresh_due": refresh_due_count,
     }
 
 

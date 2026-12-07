@@ -1453,6 +1453,219 @@ async def ingest_authorized_web_attachment(
         return res
 
 
+# ==============================================================================
+# TẦNG 3 (THƯ KÝ), DEEP RESEARCH R2 (6 GIAI ĐOẠN FAIL-CLOSED) & KIẾN TRÚC 3 TẦNG
+# ==============================================================================
+
+
+class ProposalTriageRequest(BaseModel):
+    dry_run: bool = True
+    defer_p2_code_quality: bool = False
+
+
+class DeepResearchDiscoverRequest(BaseModel):
+    topic_query: str = Field(..., min_length=3, max_length=300)
+    target_bucket: str = Field(default="kb_vietnam_laws", max_length=64)
+    seed_urls: list[str] = Field(default_factory=list, max_length=20)
+    max_results: int = Field(default=6, ge=1, le=10)
+    provider: str = Field(default="auto", max_length=24)
+    rationale: str = Field(default="", max_length=500)
+
+
+class SourceQueueReviewRequest(BaseModel):
+    action: str = Field(..., pattern="^(approve|reject)$")
+    reviewer: str = Field(default="admin_ui", min_length=1, max_length=80)
+    target_bucket: str = Field(default="", max_length=64)
+    approved_mode: str = Field(default="http_cheerio", max_length=32)
+    allowed_hostnames: list[str] | None = None
+    include_patterns: list[str] | None = None
+    exclude_patterns: list[str] | None = None
+    max_depth: int = Field(default=2, ge=0, le=2)
+    max_pages: int = Field(default=25, ge=1, le=30)
+    refresh_interval_days: int = Field(default=30, ge=1, le=365)
+    effective_until: str = Field(default="", max_length=32)
+    reason: str = Field(default="", max_length=300)
+
+
+class DeepResearchSynthesizeRequest(BaseModel):
+    topic_query: str = Field(..., min_length=3, max_length=300)
+    target_bucket: str = Field(default="kb_vietnam_laws", max_length=64)
+    doc_code: str = Field(default="", max_length=80)
+    stage_to_buffer: bool = False
+    sources: list[dict[str, Any]] = Field(default_factory=list, max_length=15)
+
+
+@app.get("/api/v1/observability/secretary-report")
+def get_secretary_report(
+    window_days: int = 30,
+    write_files: bool = False,
+    include_markdown: bool = False,
+) -> dict[str, Any]:
+    """Tầng 3 (Thư ký): Tổng hợp 6 nhóm KPI (kèm 4 nhãn `token_status`) ở chế độ chỉ đọc hoặc tùy chọn xuất tệp."""
+    from src.agents.secretary_reporter_agent import generate_secretary_operations_report
+
+    rep = generate_secretary_operations_report(
+        window_days=max(1, min(365, int(window_days))),
+        write_files=bool(write_files),
+        emit_trace=bool(write_files),
+    )
+    if not include_markdown:
+        rep.pop("markdown_preview", None)
+    return rep
+
+
+@app.post("/api/v1/observability/secretary-report/export")
+def export_secretary_report(window_days: int = 30) -> dict[str, Any]:
+    """Tầng 3 (Thư ký): Xuất báo cáo `.md`, `.json`, `.csv` vào `outputs/reports/` và trả tóm tắt Telegram."""
+    from src.agents.secretary_reporter_agent import (
+        format_secretary_telegram_brief,
+        generate_secretary_operations_report,
+    )
+
+    rep = generate_secretary_operations_report(
+        window_days=max(1, min(365, int(window_days))),
+        write_files=True,
+        emit_trace=True,
+    )
+    return {
+        "ok": True,
+        "report_date": rep["report_date"],
+        "exported_files": rep.get("exported_files") or {},
+        "telegram_brief": format_secretary_telegram_brief(rep),
+        "recommendations_vi": rep.get("recommendations_vi") or [],
+    }
+
+
+@app.post("/api/v1/observability/proposals/triage")
+def api_triage_proposals(req: ProposalTriageRequest) -> dict[str, Any]:
+    """Gom nhóm & phân loại backlog `code_improvement_proposals` (`open`) theo `P0/P1/P2` (mặc định `dry_run=true`)."""
+    from src.agents.secretary_reporter_agent import triage_code_improvement_proposals
+
+    return triage_code_improvement_proposals(
+        dry_run=bool(req.dry_run),
+        defer_p2_code_quality=bool(req.defer_p2_code_quality),
+    )
+
+
+@app.get("/api/v1/observability/architecture-tiers")
+def api_architecture_tiers() -> dict[str, Any]:
+    """Trả về bản đồ 17 agent theo 3 tầng (Thủ thư, Chuyên gia + QA, Thư ký), ngân sách 16 GB RAM & Resource Mutex."""
+    from src.core.tier_architecture import get_three_tier_architecture_summary
+
+    return get_three_tier_architecture_summary()
+
+
+@app.post("/api/v1/librarian/query")
+def api_librarian_query(payload: dict[str, Any]) -> dict[str, Any]:
+    """Tầng 1 (Thủ thư): Cấp phát `KnowledgePacket` chỉ đọc theo hợp đồng `KnowledgeQuery`."""
+    from src.core.tier_architecture import KnowledgeQuery, LibrarianGateway
+
+    try:
+        kq = KnowledgeQuery(**payload)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    pkt = LibrarianGateway().query(kq)
+    return pkt.model_dump()
+
+
+@app.post("/api/v1/deep-research/discover")
+def api_deep_research_discover(req: DeepResearchDiscoverRequest) -> dict[str, Any]:
+    """Deep Research R2 Giai đoạn 1: Khám phá nguồn qua API hợp pháp hoặc nạp tay `seed_urls` vào hàng chờ duyệt."""
+    from src.knowledge.deep_research_engine import (
+        SSRFBlockedError,
+        WebSourceApprovalQueueStore,
+        discover_candidate_sources,
+    )
+
+    try:
+        if req.seed_urls:
+            store = WebSourceApprovalQueueStore()
+            item = store.submit_candidate(
+                topic_query=req.topic_query,
+                target_bucket=req.target_bucket,
+                seed_urls=req.seed_urls,
+                discovery_provider="manual_seed",
+                rationale=req.rationale or "Người dùng đề xuất thủ công chờ duyệt.",
+            )
+            return {"ok": True, "mode": "manual_seed", "queued_count": 1, "queued": [item]}
+        prov = req.provider if req.provider in ("auto", "google_cse", "bing", "searxng") else "auto"
+        return discover_candidate_sources(
+            topic_query=req.topic_query,
+            target_bucket=req.target_bucket,
+            max_results=req.max_results,
+            provider=prov,  # type: ignore[arg-type]
+        )
+    except SSRFBlockedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/deep-research/source-queue")
+def api_deep_research_list_queue(status: str = "", target_bucket: str = "", limit: int = 50) -> dict[str, Any]:
+    """Deep Research R2 Giai đoạn 2: Danh sách nguồn ứng viên trong `web_source_approval_queue`."""
+    from src.knowledge.deep_research_engine import WebSourceApprovalQueueStore
+
+    items = WebSourceApprovalQueueStore().list_candidates(status=status, target_bucket=target_bucket, limit=limit)
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.post("/api/v1/deep-research/source-queue/{candidate_id}/review")
+def api_deep_research_review_source(candidate_id: str, req: SourceQueueReviewRequest) -> dict[str, Any]:
+    """Deep Research R2 Giai đoạn 2: Phê duyệt (khóa `max_depth <= 2`, `max_pages <= 30`) hoặc từ chối nguồn."""
+    from src.knowledge.deep_research_engine import SSRFBlockedError, WebSourceApprovalQueueStore
+
+    store = WebSourceApprovalQueueStore()
+    try:
+        if req.action == "approve":
+            return store.approve_candidate(
+                candidate_id,
+                approved_by=req.reviewer,
+                target_bucket=req.target_bucket,
+                allowed_hostnames=req.allowed_hostnames,
+                include_patterns=req.include_patterns,
+                exclude_patterns=req.exclude_patterns,
+                approved_mode=req.approved_mode,
+                max_depth=req.max_depth,
+                max_pages=req.max_pages,
+                refresh_interval_days=req.refresh_interval_days,
+                effective_until=req.effective_until,
+            )
+        return store.reject_candidate(candidate_id, reviewed_by=req.reviewer, reason=req.reason)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SSRFBlockedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/v1/deep-research/synthesize")
+def api_deep_research_synthesize(req: DeepResearchSynthesizeRequest) -> dict[str, Any]:
+    """Deep Research R2 Giai đoạn 5: Tổng hợp 3 vòng thành Evergreen Markdown (tùy chọn đẩy `knowledge_staging_buffer`)."""
+    from src.knowledge.deep_research_engine import SynthesisSourceInput, synthesize_evergreen_markdown_bundle
+
+    try:
+        parsed_sources = [SynthesisSourceInput(**s) for s in req.sources]
+        return synthesize_evergreen_markdown_bundle(
+            topic_query=req.topic_query,
+            target_bucket=req.target_bucket,
+            sources=parsed_sources,
+            doc_code=req.doc_code,
+            stage_to_buffer=bool(req.stage_to_buffer),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/v1/deep-research/refresh-due")
+def api_deep_research_refresh_due(limit: int = 50) -> dict[str, Any]:
+    """Deep Research R2 Giai đoạn 6: Liệt kê các bản ghi `web_crawl_registry` đến hạn làm mới định kỳ."""
+    from src.knowledge.deep_research_engine import scan_due_periodic_refreshes
+
+    return scan_due_periodic_refreshes(limit=limit)
+
+
 @app.get("/api/v1/projects")
 def list_recent_projects() -> list[dict[str, Any]]:
     return ClientMemoryStore().list_recent_projects(limit=20)

@@ -249,11 +249,21 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
                     )
                 )
 
+        from src.core.tier_architecture import classify_qa_director_gates
+
+        gate_eval = classify_qa_director_gates(
+            issues,
+            retry_count=retry_count,
+            max_retries=max_retries,
+        )
         hard_errors = [i for i in issues if i.severity == "error"]
-        passed = len(hard_errors) == 0
+        passed = len(hard_errors) == 0 and gate_eval["blocking_count"] == 0
         if not passed:
             all_passed = False
-            all_error_messages.extend(f"[{doc_code}] {e.message}" for e in hard_errors)
+            if hard_errors:
+                all_error_messages.extend(f"[{doc_code}] {e.message}" for e in hard_errors)
+            else:
+                all_error_messages.extend(f"[{doc_code}] {b}" for b in gate_eval["blocking_issues"])
 
         qa_reports[doc_code] = QAReport(
             doc_code=doc_code,
@@ -265,6 +275,9 @@ def run_qa_critic_agent(state: ISOAgentGraphState) -> dict[str, Any]:
             visual_checked=visual_checked,
             preview_images=previews,
             issues=issues,
+            gate_decision=gate_eval["gate_decision"],
+            blocking_count=gate_eval["blocking_count"],
+            non_blocking_count=gate_eval["non_blocking_count"],
         )
 
     next_retry = retry_count if all_passed else retry_count + 1

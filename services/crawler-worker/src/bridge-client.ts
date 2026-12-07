@@ -379,7 +379,7 @@ export async function submitDocumentsToStaging(
     const fileEndpoint = `${base}/api/v1/learning/web-ingest-file`;
     for (const att of attachments) {
         const fd = new FormData();
-        const blob = new Blob([Buffer.from(att.bytes.buffer, att.bytes.byteOffset, att.bytes.byteLength)], {
+        const blob = new Blob([new Uint8Array(att.bytes)], {
             type: att.contentType || 'application/octet-stream',
         });
         fd.append('file', blob, att.filename);

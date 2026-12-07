@@ -1,8 +1,9 @@
 """Structured JSONL Telemetry siêu nhẹ + tùy chọn HTTP Langfuse exporter (0 dependency ngoài).
 
-- Ghi 1 dòng JSON gọn vào `outputs/traces/YYYY-MM-DD.jsonl` cho các sự kiện vận hành:
-  `chat_turn`, `workflow_plan`, `workflow_execute`, `workflow_doc`, `qa_critic`,
-  `pdf_ocr`, `python_tool_run`, `coherence_review`.
+- Ghi 1 dòng JSON gọn vào `outputs/traces/YYYY-MM-DD.jsonl` cho 19 loại sự kiện vận hành
+  (`chat_turn`, `workflow_plan`, `workflow_execute`, `workflow_doc`, `qa_critic`,
+  `pdf_ocr`, `python_tool_run`, `coherence_review`, `learning_governor`, `web_research`,
+  `housekeeping`, `secretary_report`, v.v.).
 - Tự động xoay & xóa file JSONL quá `TRACE_RETENTION_DAYS` (mặc định 30 ngày), tối đa 1 lần/ngày/thư mục.
 - Nếu đặt `LANGFUSE_ENABLED=true` kèm `LANGFUSE_PUBLIC_KEY` & `LANGFUSE_SECRET_KEY`, tự đẩy
   span OpenTelemetry **OTLP/HTTP JSON** bất đồng bộ (daemon thread, timeout 5s) tới

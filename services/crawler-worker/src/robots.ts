@@ -161,15 +161,25 @@ export function parseRobotsTxt(
     };
 }
 
+import { isSafePublicUrlWithDns, type DnsLookupFn } from './policy.ts';
+
 export class RobotsCache {
     #cache = new Map<string, ParsedRobotsTxt>();
     #inflight = new Map<string, Promise<ParsedRobotsTxt>>();
     readonly #userAgent: string;
     readonly #timeoutMs: number;
+    readonly #allowLoopbackForTest: boolean;
+    readonly #dnsLookup?: DnsLookupFn;
 
-    constructor(userAgent: string, timeoutMs = 10_000) {
+    constructor(
+        userAgent: string,
+        timeoutMs = 10_000,
+        options?: { allowLoopbackForTest?: boolean; dnsLookup?: DnsLookupFn },
+    ) {
         this.#userAgent = userAgent;
         this.#timeoutMs = timeoutMs;
+        this.#allowLoopbackForTest = Boolean(options?.allowLoopbackForTest);
+        this.#dnsLookup = options?.dnsLookup;
     }
 
     async prefetch(urls: string[]): Promise<void> {
@@ -204,12 +214,40 @@ export class RobotsCache {
 
     async #fetchOrigin(origin: string): Promise<ParsedRobotsTxt> {
         const robotsUrl = `${origin}/robots.txt`;
+        const initialHost = normalizeHostname(new URL(origin).hostname);
+        const allowLoopback = this.#allowLoopbackForTest || initialHost === '127.0.0.1' || initialHost === '::1';
         try {
-            const res = await fetch(robotsUrl, {
-                headers: { 'User-Agent': this.#userAgent, Accept: 'text/plain,*/*;q=0.5' },
-                redirect: 'follow',
-                signal: AbortSignal.timeout(this.#timeoutMs),
-            });
+            let currentUrl = robotsUrl;
+            let res: Response | null = null;
+            for (let hop = 0; hop <= 4; hop += 1) {
+                const safe = await isSafePublicUrlWithDns(currentUrl, {
+                    allowLoopbackForTest: allowLoopback,
+                    dnsLookup: this.#dnsLookup,
+                });
+                if (!safe.ok) {
+                    const denyAll = parseRobotsTxt('User-agent: *\nDisallow: /\n', origin, this.#userAgent, 0);
+                    this.#cache.set(origin, denyAll);
+                    return denyAll;
+                }
+                const r = await fetch(currentUrl, {
+                    headers: { 'User-Agent': this.#userAgent, Accept: 'text/plain,*/*;q=0.5' },
+                    redirect: 'manual',
+                    signal: AbortSignal.timeout(this.#timeoutMs),
+                });
+                if (r.status >= 300 && r.status < 400 && r.headers.get('location')) {
+                    const nextUrl = new URL(r.headers.get('location')!, currentUrl).toString();
+                    await r.body?.cancel().catch(() => undefined);
+                    currentUrl = nextUrl;
+                    continue;
+                }
+                res = r;
+                break;
+            }
+            if (!res) {
+                const denyAll = parseRobotsTxt('User-agent: *\nDisallow: /\n', origin, this.#userAgent, 0);
+                this.#cache.set(origin, denyAll);
+                return denyAll;
+            }
             if (res.status === 404 || res.status === 410) {
                 const open = parseRobotsTxt('', origin, this.#userAgent, res.status);
                 this.#cache.set(origin, open);

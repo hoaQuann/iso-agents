@@ -419,6 +419,140 @@ def should_run_startup_catchup(
     }
 
 
+_OPS_REPORT_FILE_RE = None
+
+
+def prune_old_reports(
+    output_dir: Path,
+    *,
+    report_retention_days: int = 90,
+    csv_window_days: int = 365,
+    dry_run: bool = False,
+    today: datetime | None = None,
+) -> dict[str, Any]:
+    """Tác vụ Housekeeping #8: xoay vòng `outputs/reports/ops_report_YYYY-MM-DD.{md,json}` & cắt cuộn CSV KPI.
+
+    - Luôn giữ tối thiểu **1 bộ báo cáo mới nhất** ngay cả khi toàn bộ đã quá `report_retention_days` (mặc định 90 ngày).
+    - Cắt cuộn `ops_kpis_timeseries.csv` theo cửa sổ `csv_window_days` (mặc định 365 ngày); các dòng cũ hơn
+      được tách lưu sang `outputs/reports/archive/ops_kpis_<YYYY>.csv` thay vì xóa mất.
+    """
+    import csv
+    import os
+    import re
+
+    reports_dir = output_dir / "reports"
+    if not reports_dir.is_dir():
+        return {
+            "files_removed": 0,
+            "files_kept": 0,
+            "bytes_freed": 0,
+            "csv_rows_archived": 0,
+            "csv_rows_kept": 0,
+            "samples": [],
+        }
+
+    ref_date = (today or datetime.now()).date()
+    cutoff_rep = ref_date - timedelta(days=max(1, int(report_retention_days)))
+    cutoff_csv = ref_date - timedelta(days=max(7, int(csv_window_days)))
+    pat = re.compile(r"^ops_report_(\d{4}-\d{2}-\d{2})\.(md|json)$")
+
+    dated_files: list[tuple[Any, Path]] = []
+    for fp in sorted(reports_dir.iterdir()):
+        if not fp.is_file():
+            continue
+        m = pat.match(fp.name)
+        if not m:
+            continue
+        try:
+            fdate = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        dated_files.append((fdate, fp))
+
+    latest_date = max((d for d, _ in dated_files), default=None)
+    files_removed = 0
+    files_kept = 0
+    bytes_freed = 0
+    samples: list[str] = []
+
+    for fdate, fp in dated_files:
+        if fdate < cutoff_rep and fdate != latest_date:
+            try:
+                sz = fp.stat().st_size
+                if not dry_run:
+                    fp.unlink(missing_ok=True)
+                files_removed += 1
+                bytes_freed += sz
+                if len(samples) < 10:
+                    samples.append(fp.name)
+            except OSError as exc:
+                logger.debug("Không xóa được báo cáo cũ '%s': %s", fp.name, exc)
+        else:
+            files_kept += 1
+
+    csv_path = reports_dir / "ops_kpis_timeseries.csv"
+    csv_archived = 0
+    csv_kept = 0
+    if csv_path.is_file():
+        try:
+            with csv_path.open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh)
+                fieldnames = list(reader.fieldnames or [])
+                all_rows = list(reader)
+            keep_rows: list[dict[str, Any]] = []
+            archive_by_year: dict[str, list[dict[str, Any]]] = {}
+            for r in all_rows:
+                rd_str = str(r.get("report_date") or "").strip()
+                try:
+                    rd = datetime.strptime(rd_str, "%Y-%m-%d").date()
+                except ValueError:
+                    keep_rows.append(r)
+                    continue
+                if rd < cutoff_csv:
+                    archive_by_year.setdefault(str(rd.year), []).append(r)
+                    csv_archived += 1
+                else:
+                    keep_rows.append(r)
+            csv_kept = len(keep_rows)
+            if csv_archived > 0 and not dry_run and fieldnames:
+                arch_dir = reports_dir / "archive"
+                arch_dir.mkdir(parents=True, exist_ok=True)
+                for yr, yr_rows in archive_by_year.items():
+                    arch_fp = arch_dir / f"ops_kpis_{yr}.csv"
+                    existing_map: dict[str, dict[str, Any]] = {}
+                    if arch_fp.is_file():
+                        with arch_fp.open("r", encoding="utf-8", newline="") as af:
+                            for er in csv.DictReader(af):
+                                existing_map[str(er.get("report_date") or "")] = er
+                    for nr in yr_rows:
+                        existing_map[str(nr.get("report_date") or "")] = nr
+                    tmp_a = arch_fp.with_suffix(f".csv.{os.getpid()}.tmp")
+                    with tmp_a.open("w", encoding="utf-8", newline="") as af:
+                        w = csv.DictWriter(af, fieldnames=fieldnames)
+                        w.writeheader()
+                        for dk in sorted(existing_map.keys()):
+                            w.writerow({k: existing_map[dk].get(k, "") for k in fieldnames})
+                    os.replace(tmp_a, arch_fp)
+                tmp_c = csv_path.with_suffix(f".csv.{os.getpid()}.tmp")
+                with tmp_c.open("w", encoding="utf-8", newline="") as cf:
+                    w = csv.DictWriter(cf, fieldnames=fieldnames)
+                    w.writeheader()
+                    for kr in keep_rows:
+                        w.writerow({k: kr.get(k, "") for k in fieldnames})
+                os.replace(tmp_c, csv_path)
+        except OSError as exc:
+            logger.debug("Không xoay vòng được ops_kpis_timeseries.csv: %s", exc)
+
+    return {
+        "files_removed": files_removed,
+        "files_kept": files_kept,
+        "bytes_freed": bytes_freed,
+        "csv_rows_archived": csv_archived,
+        "csv_rows_kept": csv_kept,
+        "samples": samples,
+    }
+
+
 def run_housekeeping(
     *,
     db: DualDatabaseAdapter | None = None,
@@ -435,6 +569,8 @@ def run_housekeeping(
     staging_archive_days: int | None = None,
     keep_skill_backups: int | None = None,
     trace_retention_days: int | None = None,
+    report_retention_days: int | None = None,
+    report_csv_window_days: int | None = None,
     run_wal_checkpoint: bool = True,
     emit_trace: bool = True,
     trigger_source: str = "manual",
@@ -482,6 +618,17 @@ def run_housekeeping(
         keep_per_skill=settings.housekeeping_keep_skill_backups if keep_skill_backups is None else keep_skill_backups,
         dry_run=dry_run,
     )
+    rep_res = prune_old_reports(
+        out_dir,
+        report_retention_days=(
+            settings.housekeeping_report_retention_days if report_retention_days is None else report_retention_days
+        ),
+        csv_window_days=(
+            settings.housekeeping_report_csv_window_days if report_csv_window_days is None else report_csv_window_days
+        ),
+        dry_run=dry_run,
+        today=ref_dt,
+    )
 
     tr_days = settings.trace_retention_days if trace_retention_days is None else int(trace_retention_days)
     trace_dir = out_dir / "traces"
@@ -514,6 +661,7 @@ def run_housekeeping(
         + bak_res["files_removed"]
         + log_res["files_removed"]
         + sk_hist_res["files_removed"]
+        + rep_res["files_removed"]
         + traces_removed
     )
     total_bytes = (
@@ -522,6 +670,7 @@ def run_housekeeping(
         + bak_res["bytes_freed"]
         + log_res["bytes_freed"]
         + sk_hist_res["bytes_freed"]
+        + rep_res["bytes_freed"]
     )
     total_db_rows = int(db_res.get("total_rows_pruned", 0))
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -542,6 +691,7 @@ def run_housekeeping(
         "db_backups": bak_res,
         "runtime_logs": log_res,
         "skill_history": sk_hist_res,
+        "reports_retention": rep_res,
         "traces_removed": traces_removed,
         "db_retention": db_res,
         "wal_checkpoint": wal_res,

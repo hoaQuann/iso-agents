@@ -415,6 +415,9 @@ class QAReport(BaseModel):
     visual_checked: bool = False
     preview_images: list[str] = Field(default_factory=list)
     issues: list[QAIssue] = Field(default_factory=list)
+    gate_decision: Literal["pass", "retry_required", "escalate_hitl"] = "pass"
+    blocking_count: int = 0
+    non_blocking_count: int = 0
 
 
 class HandoffMessage(BaseModel):

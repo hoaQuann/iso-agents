@@ -468,6 +468,54 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             <div id="codeAdvisorList" style="margin-top: 8px;"></div>
           </div>
 
+          <!-- CARD A4: TẦNG 3 — THƯ KÝ VẬN HÀNH & BIỂU ĐỒ SVG NHẸ -->
+          <div class="card" id="secretaryOpsCard">
+            <h3>Tầng 3: Thư Ký Vận Hành &amp; Biểu Đồ KPI (<code>.md</code> / <code>.json</code> / <code>.csv</code>)</h3>
+            <p class="hint-text">Tổng hợp 6 nhóm KPI kèm 4 nhãn <code>token_status</code> (tách trace thiếu token khỏi mẫu số Cloud LLM), cân bằng 7 kho RAG và trạng thái khóa tài nguyên <strong>Playwright ↔ Ollama</strong> (16 GB RAM).</p>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin:8px 0;">
+              <button type="button" id="btnLoadSecretaryReport" class="btn btn-secondary btn-sm">Tải KPI (30 ngày)</button>
+              <button type="button" id="btnExportSecretaryReport" class="btn btn-primary btn-sm">Xuất báo cáo (.md/.json/.csv)</button>
+              <button type="button" id="btnTriageProposalsDry" class="btn btn-secondary btn-sm">Phân loại Backlog SK-20</button>
+            </div>
+            <div id="secretaryStatus" class="hint-text" style="margin-top:4px;"></div>
+            <div id="secretaryKpiGrid" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:8px; margin-top:8px;"></div>
+            <div id="secretaryRagSvgChart" style="margin-top:10px; overflow-x:auto;"></div>
+          </div>
+
+          <!-- CARD A5: DEEP RESEARCH R2 — HÀNG ĐỢI DUYỆT NGUỒN WEB (FAIL-CLOSED) -->
+          <div class="card" id="deepResearchQueueCard">
+            <h3>Deep Research R2: Hàng Đợi Duyệt Nguồn Web (Fail-Closed)</h3>
+            <p class="hint-text">Khám phá nguồn ứng viên qua API hợp pháp (hoặc nhập tay <code>seed_urls</code>). Mọi tên miền mới bắt buộc duyệt tay trước khi thu thập với <code>robots.txt</code>, <code>redirect: manual</code> và DNS-SSRF.</p>
+            <div class="grid-2" style="gap:8px; margin-top:8px;">
+              <div class="field">
+                <label>Chuyên đề nghiên cứu *</label>
+                <input id="drTopicInput" type="text" placeholder="VD: Nghĩa vụ báo cáo BVMT NĐ 08/2022" />
+              </div>
+              <div class="field">
+                <label>Kho RAG đích</label>
+                <select id="drBucketSelect" class="studio-select">
+                  <option value="kb_vietnam_laws">kb_vietnam_laws (Pháp luật VN)</option>
+                  <option value="kb_conformity_regulations">kb_conformity_regulations (TCVN/QCVN)</option>
+                  <option value="kb_productivity_tools">kb_productivity_tools (NSCL/5S/Lean)</option>
+                  <option value="kb_training_audit">kb_training_audit (ISO 19011/Đào tạo)</option>
+                  <option value="kb_doc_control_and_ims">kb_doc_control_and_ims (IMS/Kiểm soát TL)</option>
+                  <option value="kb_formatting_tcvn6909">kb_formatting_tcvn6909 (TCVN 6909)</option>
+                  <option value="kb_iso_standards">kb_iso_standards (Tiêu chuẩn ISO)</option>
+                </select>
+              </div>
+            </div>
+            <div class="field" style="margin-top:6px;">
+              <label>Seed URL thủ công <em>(để trống nếu dùng API tìm kiếm hợp pháp)</em></label>
+              <input id="drSeedUrlInput" type="url" placeholder="https://vbpl.vn/..." />
+            </div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:8px;">
+              <button type="button" id="btnDrDiscover" class="btn btn-primary btn-sm">Gửi vào hàng chờ duyệt</button>
+              <button type="button" id="btnDrRefreshQueue" class="btn btn-secondary btn-sm">Làm mới hàng chờ</button>
+            </div>
+            <div id="drStatus" class="hint-text" style="margin-top:6px;"></div>
+            <div id="drQueueList" style="margin-top:8px;"></div>
+          </div>
+
           <!-- CARD A3: HỌC TỪ FILE .DOCX NGƯỜI DÙNG ĐÃ CHỈNH TAY (EDIT-DELTA LEARNER — ẨN PII) -->
           <div class="card" id="editDeltaCard">
             <h3>Học Từ File <code>.docx</code> Bạn Đã Chỉnh Tay (Edit-Delta Learner — Tự Ẩn PII)</h3>

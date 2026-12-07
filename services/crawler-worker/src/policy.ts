@@ -9,6 +9,7 @@
  * - Cưỡng chế `respect_robots_txt = true` và `min_crawl_delay_secs >= 1.0`.
  */
 
+import dns from 'node:dns/promises';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
@@ -348,6 +349,75 @@ export function isSafePublicUrl(
         return { ok: false, reason: `Hostname '${host}' không phải tên miền công khai.` };
     }
     return { ok: true, reason: '' };
+}
+
+export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family?: number }>>;
+
+const defaultDnsLookup: DnsLookupFn = async (hostname: string) => {
+    const records = await dns.lookup(hostname, { all: true, verbatim: true });
+    return records.map((r) => ({ address: r.address, family: r.family }));
+};
+
+/** Kiểm tra 1 địa chỉ IP đã phân giải có phải public unicast hay không (chặn loopback/RFC1918/link-local/CGNAT/metadata). */
+export function isPublicIpAddress(rawIp: string): boolean {
+    const ip = String(rawIp || '').trim().replace(/^\[|\]$/g, '');
+    const ver = net.isIP(ip);
+    if (ver === 4) return !isNonPublicIpv4(ip);
+    if (ver === 6) return !isNonPublicIpv6(ip);
+    return false;
+}
+
+/**
+ * Kiểm tra SSRF đầy đủ KÈM phân giải DNS (chống DNS-Rebinding & CNAME trỏ về IP nội bộ).
+ * Fail-closed: mọi lỗi phân giải DNS hoặc bất kỳ IP nào không công khai đều bị từ chối.
+ */
+export async function isSafePublicUrlWithDns(
+    rawUrl: string,
+    options?: {
+        allowLoopbackForTest?: boolean;
+        maxUrlLength?: number;
+        dnsLookup?: DnsLookupFn;
+    },
+): Promise<SafetyCheckResult & { resolvedIps?: string[] }> {
+    const base = isSafePublicUrl(rawUrl, options);
+    if (!base.ok) return base;
+
+    const parsed = new URL(String(rawUrl).trim());
+    const host = normalizeHostname(parsed.hostname);
+    if (options?.allowLoopbackForTest && (host === '127.0.0.1' || host === '::1')) {
+        return { ok: true, reason: '', resolvedIps: [host] };
+    }
+    if (net.isIP(host) !== 0) {
+        return isPublicIpAddress(host)
+            ? { ok: true, reason: '', resolvedIps: [host] }
+            : { ok: false, reason: `IP không công khai '${host}' bị chặn (SSRF/DNS).` };
+    }
+
+    const lookup = options?.dnsLookup ?? defaultDnsLookup;
+    try {
+        const records = await lookup(host);
+        if (!records || records.length === 0) {
+            return { ok: false, reason: `DNS không trả về IP nào cho '${host}' (fail-closed SSRF).` };
+        }
+        const ips: string[] = [];
+        for (const rec of records) {
+            const addr = String(rec.address || '').trim();
+            if (!isPublicIpAddress(addr)) {
+                return {
+                    ok: false,
+                    reason: `Hostname '${host}' phân giải về IP không công khai '${addr}' (chặn DNS-Rebinding/SSRF).`,
+                };
+            }
+            ips.push(addr);
+        }
+        return { ok: true, reason: '', resolvedIps: ips };
+    } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+            ok: false,
+            reason: `Lỗi phân giải DNS cho '${host}' (fail-closed SSRF): ${msg.slice(0, 140)}`,
+        };
+    }
 }
 
 function matchesPattern(url: string, pattern: string): boolean {

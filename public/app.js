@@ -1874,8 +1874,167 @@ document.addEventListener("DOMContentLoaded", async () => {
     };
   }
 
+  // Tầng 3: Thư ký Vận hành (biểu đồ SVG nhẹ, 0 thư viện ngoài)
+  function renderRagSvgBars(buckets, totalChunks) {
+    const host = document.getElementById("secretaryRagSvgChart");
+    if (!host || !Array.isArray(buckets) || buckets.length === 0) return;
+    const maxVal = Math.max(1, ...buckets.map((b) => Number(b.chunks || 0)));
+    const rowH = 26;
+    const width = 580;
+    const labelW = 210;
+    const barMaxW = 270;
+    const height = buckets.length * rowH + 28;
+    const rowsSvg = buckets
+      .map((b, idx) => {
+        const y = 20 + idx * rowH;
+        const cnt = Number(b.chunks || 0);
+        const w = Math.max(cnt > 0 ? 4 : 0, Math.round((cnt / maxVal) * barMaxW));
+        const fill = b.is_thin ? "#f59e0b" : "#2563eb";
+        const tag = b.is_thin ? " (mỏng)" : "";
+        return `
+          <text x="4" y="${y + 15}" font-size="11" fill="currentColor">${escapeHtml(b.bucket_id)}</text>
+          <rect x="${labelW}" y="${y + 4}" width="${barMaxW}" height="14" rx="3" fill="rgba(148,163,184,0.2)" />
+          <rect x="${labelW}" y="${y + 4}" width="${w}" height="14" rx="3" fill="${fill}" />
+          <text x="${labelW + barMaxW + 8}" y="${y + 15}" font-size="11" fill="currentColor">${cnt} (${b.share_pct}%)${tag}</text>
+        `;
+      })
+      .join("");
+    host.innerHTML = `<svg width="100%" viewBox="0 0 ${width} ${height}" role="img" aria-label="Phân bố ${totalChunks} chunks RAG">${rowsSvg}</svg>`;
+  }
+
+  async function loadSecretaryOpsWidget() {
+    const statusEl = document.getElementById("secretaryStatus");
+    const gridEl = document.getElementById("secretaryKpiGrid");
+    if (!statusEl || !gridEl) return;
+    try {
+      statusEl.textContent = "Đang tải KPI từ Tầng 3 Thư ký...";
+      const rep = await api("/api/v1/observability/secretary-report?window_days=30");
+      const qa = rep.kpi_1_2_quality || {};
+      const llm = rep.kpi_3_llm_performance || {};
+      const rag = rep.kpi_4_rag_health || {};
+      const evo = rep.kpi_5_evolution_tools || {};
+      const infra = rep.kpi_6_infrastructure || {};
+      const mutexHolder = (infra.resource_mutex || {}).holder || "idle";
+      gridEl.innerHTML = [
+        ["QA vòng 1", `${qa.first_pass_qa_rate_pct ?? 0}%`, `${qa.qa_docs_checked ?? 0} docs · Final ${qa.final_pass_qa_rate_pct ?? 0}%`],
+        ["Độ trễ p50/p95", `${llm.latency_p50_ms ?? 0} / ${llm.latency_p95_ms ?? 0} ms`, `${llm.traces_total ?? 0} traces`],
+        ["Token coverage", `${llm.token_telemetry_coverage_pct ?? 0}%`, `measured: ${(llm.token_status_counts || {}).measured ?? 0}`],
+        ["RAG bge-m3", `${rag.total_chunks ?? 0} chunks`, `${rag.thin_buckets_count ?? 0}/7 kho mỏng (<50)`],
+        ["Backlog SK-20", `${evo.proposals_open_total ?? 0} open`, `P1=${(evo.proposals_open_by_severity || {}).P1 ?? 0} · P2=${(evo.proposals_open_by_severity || {}).P2 ?? 0}`],
+        ["RAM / Mutex", `${infra.hardware_tier || "?"}`, `${infra.ram_available_mb ?? 0} MB trống · lock=${mutexHolder}`],
+      ]
+        .map(
+          ([k, v, sub]) =>
+            `<div class="sub-box"><div class="hint-text">${escapeHtml(k)}</div><div class="sub-box-title">${escapeHtml(v)}</div><div class="hint-text">${escapeHtml(sub)}</div></div>`
+        )
+        .join("");
+      renderRagSvgBars(rag.buckets || [], rag.total_chunks || 0);
+      statusEl.textContent = `Cập nhật lúc ${rep.generated_at || ""} · Nguồn web chờ duyệt: ${rag.source_approval_queue_pending ?? 0}.`;
+    } catch (err) {
+      statusEl.textContent = `Lỗi tải báo cáo Thư ký: ${err.message || err}`;
+    }
+  }
+
+  async function loadDeepResearchQueue() {
+    const listEl = document.getElementById("drQueueList");
+    const statusEl = document.getElementById("drStatus");
+    if (!listEl) return;
+    try {
+      const res = await api("/api/v1/deep-research/source-queue?limit=30");
+      const items = res.items || [];
+      if (!items.length) {
+        listEl.innerHTML = `<div class="hint-text">Chưa có nguồn ứng viên nào trong <code>web_source_approval_queue</code>.</div>`;
+        return;
+      }
+      listEl.innerHTML = items
+        .map((it) => {
+          const btns =
+            it.status === "pending_approval"
+              ? `<div style="display:flex;gap:6px;margin-top:6px;">
+                   <button type="button" class="btn btn-primary btn-sm" data-dr-act="approve" data-dr-id="${escapeHtml(it.candidate_id)}">Duyệt nguồn</button>
+                   <button type="button" class="btn btn-secondary btn-sm" data-dr-act="reject" data-dr-id="${escapeHtml(it.candidate_id)}">Từ chối</button>
+                 </div>`
+              : "";
+          return `<div class="sub-box">
+            <div class="sub-box-title">${escapeHtml(it.domain)} · [${escapeHtml(it.authority_tier)}] · <code>${escapeHtml(it.status)}</code></div>
+            <div class="hint-text">Kho: <code>${escapeHtml(it.target_bucket)}</code> · Chủ đề: ${escapeHtml(it.topic_query)} · URLs: ${(it.seed_urls || []).length}</div>
+            ${btns}
+          </div>`;
+        })
+        .join("");
+      listEl.querySelectorAll("button[data-dr-act]").forEach((btn) => {
+        btn.onclick = async () => {
+          const cid = btn.getAttribute("data-dr-id");
+          const act = btn.getAttribute("data-dr-act");
+          await api(`/api/v1/deep-research/source-queue/${encodeURIComponent(cid)}/review`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: act, reviewer: "tab3_admin" }),
+          });
+          if (statusEl) statusEl.textContent = `Đã ${act === "approve" ? "phê duyệt" : "từ chối"} nguồn ${cid}.`;
+          await loadDeepResearchQueue();
+        };
+      });
+    } catch (err) {
+      if (statusEl) statusEl.textContent = `Lỗi tải hàng chờ nguồn: ${err.message || err}`;
+    }
+  }
+
+  const btnSecLoad = document.getElementById("btnLoadSecretaryReport");
+  if (btnSecLoad) btnSecLoad.onclick = loadSecretaryOpsWidget;
+  const btnSecExp = document.getElementById("btnExportSecretaryReport");
+  if (btnSecExp) {
+    btnSecExp.onclick = async () => {
+      const statusEl = document.getElementById("secretaryStatus");
+      const res = await api("/api/v1/observability/secretary-report/export?window_days=30", { method: "POST" });
+      if (statusEl) statusEl.textContent = `Đã xuất báo cáo ${res.report_date} vào outputs/reports/ (.md, .json, .csv).`;
+      await loadSecretaryOpsWidget();
+    };
+  }
+  const btnTriage = document.getElementById("btnTriageProposalsDry");
+  if (btnTriage) {
+    btnTriage.onclick = async () => {
+      const statusEl = document.getElementById("secretaryStatus");
+      const res = await api("/api/v1/observability/proposals/triage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: true }),
+      });
+      const c = res.counts || {};
+      if (statusEl) {
+        statusEl.textContent = `Triage (dry-run): ${res.open_total} open — P0=${c.P0_critical || 0}, P1 hotspot=${c.P1_hotspot || 0}, P1 refactor=${c.P1_refactor || 0}, P2 backlog=${c.P2_backlog || 0}.`;
+      }
+    };
+  }
+  const btnDrDiscover = document.getElementById("btnDrDiscover");
+  if (btnDrDiscover) {
+    btnDrDiscover.onclick = async () => {
+      const topic = (document.getElementById("drTopicInput")?.value || "").trim();
+      const bucket = document.getElementById("drBucketSelect")?.value || "kb_vietnam_laws";
+      const seed = (document.getElementById("drSeedUrlInput")?.value || "").trim();
+      const statusEl = document.getElementById("drStatus");
+      if (topic.length < 3) {
+        if (statusEl) statusEl.textContent = "Vui lòng nhập chuyên đề tối thiểu 3 ký tự.";
+        return;
+      }
+      const res = await api("/api/v1/deep-research/discover", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ topic_query: topic, target_bucket: bucket, seed_urls: seed ? [seed] : [] }),
+      });
+      if (statusEl) {
+        statusEl.textContent = res.ok
+          ? `Đã đưa ${res.queued_count} nguồn vào hàng chờ duyệt.`
+          : `${res.error_code || "Notice"}: ${res.message || "Chưa cấu hình search API — hãy nhập Seed URL thủ công."}`;
+      }
+      await loadDeepResearchQueue();
+    };
+  }
+  const btnDrRef = document.getElementById("btnDrRefreshQueue");
+  if (btnDrRef) btnDrRef.onclick = loadDeepResearchQueue;
+
   const healthy = await loadHealth();
   if (healthy) {
-    await Promise.all([loadKnowledgeTab(), refreshSessionList()]);
+    await Promise.all([loadKnowledgeTab(), refreshSessionList(), loadSecretaryOpsWidget(), loadDeepResearchQueue()]);
   }
 });

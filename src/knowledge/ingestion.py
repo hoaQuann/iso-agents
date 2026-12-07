@@ -241,8 +241,12 @@ def ingest_text_to_bucket(
     extra_metadata: dict[str, Any] | None = None,
     db: DualDatabaseAdapter | None = None,
     router: GeminiRouter | None = None,
+    caller_agent: str = "librarian",
 ) -> int:
-    """Chuẩn hóa TCVN 6909:2001, cắt chunk, tạo embedding và nạp trực tiếp 1 chuỗi văn bản vào kho RAG đích."""
+    """Chuẩn hóa TCVN 6909:2001, cắt chunk, tạo embedding và nạp 1 chuỗi văn bản vào kho RAG đích (độc quyền Tầng 1 Thủ thư)."""
+    from src.core.tier_architecture import assert_librarian_rag_write_access
+
+    assert_librarian_rag_write_access(caller_agent)
     kb_cfg = load_yaml_config("knowledge_buckets.yaml")
     if bucket_id not in kb_cfg.get("buckets", {}):
         raise ValueError(f"Kho tri thức '{bucket_id}' không hợp lệ.")

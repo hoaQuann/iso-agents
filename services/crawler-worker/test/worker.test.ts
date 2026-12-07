@@ -14,8 +14,10 @@ import {
     canonicalizeUrl,
     getAttachmentExtension,
     isDomainInSuffixSet,
+    isPublicIpAddress,
     isRestrictedHttpStatus,
     isSafePublicUrl,
+    isSafePublicUrlWithDns,
     isUrlAllowedForSource,
     loadAllowlistFromFile,
     normalizeConfig,
@@ -55,9 +57,11 @@ import { SelectorSignatureStore, selectWithAdaptiveFallback } from '../src/adapt
 import { RecoverableCheckpoint, ResponseReplayCache } from '../src/bridge-client.ts';
 import {
     PauseController,
+    fetchWithSafeRedirects,
     getPageContentWithShadow,
     readResponseBytesWithLimit,
     runAuthorizedCrawlerOnce,
+    tryAcquirePlaywrightMutex,
 } from '../src/engine.ts';
 
 test('SSRF guard blocks localhost, RFC1918, metadata, embedded creds and non-http schemes', () => {
@@ -1059,6 +1063,91 @@ test('E2E v1.2: double-gunzip fix, csv_feed mode, --dev-cache replay, graceful p
         }
     } finally {
         await new Promise<void>((r) => server.close(() => r()));
+        await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('v1.3 security: DNS-rebinding SSRF guard blocks private resolved IPs & CGNAT', async () => {
+    assert.equal(isPublicIpAddress('93.184.216.34'), true);
+    assert.equal(isPublicIpAddress('100.64.10.2'), false);
+    assert.equal(isPublicIpAddress('::ffff:127.0.0.1'), false);
+
+    const rebind = await isSafePublicUrlWithDns('https://rebind.example.org/doc', {
+        dnsLookup: async () => [{ address: '127.0.0.1', family: 4 }],
+    });
+    assert.equal(rebind.ok, false);
+    assert.match(rebind.reason, /DNS-Rebinding|SSRF/);
+
+    const pub = await isSafePublicUrlWithDns('https://public.example.org/doc', {
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    });
+    assert.equal(pub.ok, true);
+
+    const nx = await isSafePublicUrlWithDns('https://missing.example.org/doc', {
+        dnsLookup: async () => {
+            throw new Error('ENOTFOUND');
+        },
+    });
+    assert.equal(nx.ok, false);
+});
+
+test('v1.3 security: fetchWithSafeRedirects enforces manual hop-by-hop SSRF & maxHops', async () => {
+    const blockedHop = await fetchWithSafeRedirects('https://portal.example.org/start', {
+        headers: {},
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        fetchImpl: async () => new Response(null, { status: 302, headers: { location: 'http://169.254.169.254/latest/meta-data/' } }),
+    });
+    assert.equal(blockedHop.ok, false);
+    if (!blockedHop.ok) assert.equal(blockedHop.hops, 1);
+
+    const okHop = await fetchWithSafeRedirects('https://portal.example.org/old', {
+        headers: {},
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        validateHop: (u) => ({ ok: new URL(u).hostname === 'portal.example.org', reason: 'offsite' }),
+        fetchImpl: async (u) =>
+            String(u).endsWith('/old')
+                ? new Response(null, { status: 301, headers: { location: '/new' } })
+                : new Response('OK', { status: 200 }),
+    });
+    assert.equal(okHop.ok, true);
+    if (okHop.ok) {
+        assert.equal(okHop.finalUrl, 'https://portal.example.org/new');
+        assert.equal(okHop.hops, 1);
+    }
+});
+
+test('v1.3 security & mutex: clip-path + script stripping + Playwright/Ollama lock', async () => {
+    assert.equal(isHiddenInlineStyle('clip-path: inset(100%)'), true);
+    assert.equal(isHiddenInlineStyle('clip-path: inset(50%)'), true);
+    assert.equal(isHiddenInlineStyle('clip-path: circle(0px)'), true);
+    assert.equal(isHiddenInlineStyle('clip: rect(0, 0, 0, 0)'), true);
+    assert.equal(isHiddenInlineStyle('clip-path: inset(10px)'), false);
+
+    const san = sanitizeHtmlForAi(
+        '<p>Chuan\u0020TCVN</p><span style="clip-path: inset(100%)">SECRET_CLIP</span><script>if (a < b) { evil(); }</script><style>.x{display:none}</style>',
+    );
+    assert.ok(!san.html.includes('SECRET_CLIP'));
+    assert.ok(!san.html.includes('evil()'));
+    assert.equal(san.removedNoiseCount, 2);
+    assert.equal(san.removedHiddenCount, 1);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'iso-mutex-'));
+    try {
+        const mPath = path.join(tmpDir, '.resource_mutex.json');
+        await fs.writeFile(
+            mPath,
+            JSON.stringify({ holder: 'ollama', pid: 99999, expires_at: Date.now() / 1000 + 300 }),
+            'utf8',
+        );
+        const denied = await tryAcquirePlaywrightMutex(mPath);
+        assert.equal(denied, null);
+
+        await fs.unlink(mPath);
+        const release = await tryAcquirePlaywrightMutex(mPath);
+        assert.ok(release !== null);
+        await release!();
+        await assert.rejects(() => fs.stat(mPath));
+    } finally {
         await fs.rm(tmpDir, { recursive: true, force: true });
     }
 });
