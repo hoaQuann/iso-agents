@@ -1176,8 +1176,9 @@ def compute_skill_scorecards(
 
         lats = lat_by_skill.get(sid, [])
         toks = tok_by_skill.get(sid, [])
+        nz_toks = [t for t in toks if float(t or 0) > 0]
         avg_lat = round(sum(lats) / float(len(lats)), 1) if lats else 0.0
-        avg_tok = round(sum(toks) / float(len(toks)), 1) if toks else 0.0
+        avg_tok = round(sum(nz_toks) / float(len(nz_toks)), 1) if nz_toks else 0.0
         is_qa_skill = sid in ("SK-05", "SK-06", "SK-07", "SK-08", "SK-09", "SK-10")
         fp_rate = global_first_pass_rate if (is_qa_skill and qa_total > 0) else 1.0
         fp_rate_doc = global_first_pass_rate_per_doc if (is_qa_skill and qa_docs_count > 0) else 1.0
@@ -1192,13 +1193,16 @@ def compute_skill_scorecards(
             compaction_due_ids.append(sid)
 
         samples = ev_cnt_by_skill.get(sid, 0) + decided + pend_c
+        # Đánh giá sức khỏe QA ưu tiên tỷ lệ đạt lần đầu theo tài liệu (`per_doc`) tránh báo giả `needs_tuning` từ `per_round`
+        fp_rate_for_grade = fp_rate_doc if qa_d_n >= 3 else fp_rate
+        qa_sample_for_grade = qa_d_n if qa_d_n >= 3 else qa_n
         if needs_comp:
             grade = "compaction_due"
         elif samples == 0:
             grade = "insufficient_data"
-        elif (qa_n >= 3 and fp_rate < 0.70) or (decided >= 3 and acc_rate < 0.25) or ed_sev >= 0.65:
+        elif (qa_sample_for_grade >= 3 and fp_rate_for_grade < 0.70) or (decided >= 3 and acc_rate < 0.25) or ed_sev >= 0.65:
             grade = "needs_tuning"
-        elif (qa_n >= 3 and fp_rate < 0.85) or (decided >= 2 and acc_rate < 0.50) or collecting_by_skill.get(sid, 0) >= 2:
+        elif (qa_sample_for_grade >= 3 and fp_rate_for_grade < 0.85) or (decided >= 2 and acc_rate < 0.50) or collecting_by_skill.get(sid, 0) >= 2:
             grade = "watch"
         else:
             grade = "healthy"

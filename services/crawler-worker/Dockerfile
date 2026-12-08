@@ -3,19 +3,20 @@
 # - Nếu cần chạy mode `playwright` cho SPA render JS được cấp phép, build với:
 #   docker build --build-arg BASE_IMAGE=apify/actor-node-playwright-chrome:22 --build-arg INSTALL_PLAYWRIGHT=true .
 
-ARG BASE_IMAGE=node:22-slim
+ARG BASE_IMAGE=node:22.14-slim
 FROM ${BASE_IMAGE}
 
 WORKDIR /app/services/crawler-worker
 
 COPY services/crawler-worker/package.json ./
+COPY services/crawler-worker/package-lock.json ./
 COPY services/crawler-worker/tsconfig.json ./
 
 ARG INSTALL_PLAYWRIGHT=false
 RUN if [ "$INSTALL_PLAYWRIGHT" = "true" ]; then \
-      npm install --omit=dev; \
+      npm ci --omit=dev; \
     else \
-      npm install --omit=dev --omit=optional; \
+      npm ci --omit=dev --omit=optional; \
     fi
 
 COPY services/crawler-worker/src ./src

@@ -23,6 +23,7 @@ from html.parser import HTMLParser
 import json
 import logging
 import re
+import socket
 import ssl
 import time
 from typing import Any, Callable, Literal
@@ -839,6 +840,16 @@ def _search_via_gemini_grounding(
 
 def _search_via_searxng(client: httpx.Client, base_url: str, query: str, limit: int) -> list[dict[str, str]]:
     base = base_url.strip().rstrip("/")
+    parsed = urlparse(base)
+    host = (parsed.hostname or "").strip().lower()
+    is_mock = isinstance(getattr(client, "_transport", None), httpx.MockTransport)
+    if not is_mock and host in ("127.0.0.1", "localhost", "::1"):
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            with socket.create_connection((host, port), timeout=0.3):
+                pass
+        except OSError as exc:
+            raise httpx.ConnectError(f"SearXNG localhost {host}:{port} không phản hồi (fast probe 0.3s): {exc}") from exc
     resp = client.get(f"{base}/search", params={"q": query, "format": "json", "language": "vi"}, timeout=15.0)
     resp.raise_for_status()
     hits: list[dict[str, str]] = []

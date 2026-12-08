@@ -11,6 +11,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -1227,6 +1228,7 @@ class GeminiRouter:
         min_batch_pages: int = 1,
         inter_batch_delay_seconds: float = 0.0,
         fail_on_incomplete: bool = False,
+        use_checkpoint: bool = True,
     ) -> tuple[str, str]:
         """OCR PDF scan ảnh/dấu đỏ sang Markdown sạch chuẩn TCVN 6909:2001 (chống rớt batch im lặng).
 
@@ -1448,13 +1450,62 @@ class GeminiRouter:
         failed_ranges: list[tuple[int, int]] = []
         failed_details: list[dict[str, str]] = []
         subdivided_count = 0
+        checkpoint_hits = 0
+        checkpoint_file: Path | None = None
+        cached_batches: dict[str, str] = {}
+        if use_checkpoint and not self.is_dry_run:
+            try:
+                pdf_sha = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+                cp_dir = self.settings.resolved_output_dir / "_ocr_checkpoints"
+                cp_dir.mkdir(parents=True, exist_ok=True)
+                checkpoint_file = cp_dir / f"{pdf_sha}.json"
+                if checkpoint_file.exists():
+                    cp_obj = json.loads(checkpoint_file.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(cp_obj, dict)
+                        and int(cp_obj.get("total_pages", -1)) == total_pages
+                        and int(cp_obj.get("batch_pages", -1)) == int(batch_pages)
+                        and isinstance(cp_obj.get("batches"), dict)
+                    ):
+                        cached_batches = {
+                            str(k): str(v)
+                            for k, v in cp_obj["batches"].items()
+                            if isinstance(k, str) and isinstance(v, str) and v.strip()
+                        }
+            except Exception as cp_exc:
+                logger.debug("Bỏ qua đọc checkpoint OCR '%s': %s", path.name, cp_exc)
+                checkpoint_file = None
+                cached_batches = {}
+
+        def _persist_ocr_checkpoint() -> None:
+            if checkpoint_file is None:
+                return
+            try:
+                payload_cp = {
+                    "file_name": path.name,
+                    "total_pages": total_pages,
+                    "batch_pages": int(batch_pages),
+                    "batches": cached_batches,
+                }
+                tmp_cp = checkpoint_file.with_suffix(".tmp")
+                tmp_cp.write_text(json.dumps(payload_cp, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp_cp, checkpoint_file)
+            except Exception as cp_w_exc:
+                logger.debug("Bỏ qua lưu checkpoint OCR '%s': %s", path.name, cp_w_exc)
 
         def _ocr_page_range(start_idx: int, end_idx: int) -> None:
-            nonlocal subdivided_count
+            nonlocal subdivided_count, checkpoint_hits
             span = end_idx - start_idx
             if span <= 0:
                 return
             p_start, p_end = start_idx + 1, end_idx
+            range_key = f"{p_start}-{p_end}"
+            if range_key in cached_batches:
+                tag = f"<!-- Trang {p_start}-{p_end} -->"
+                collected.append(f"{tag}\n{cached_batches[range_key]}")
+                covered_page_set.update(range(p_start, p_end + 1))
+                checkpoint_hits += 1
+                return
             label = f"Trang {p_start}–{p_end}/{total_pages}"
             try:
                 slice_bytes = _slice_pdf_bytes(start_idx, end_idx)
@@ -1485,6 +1536,9 @@ class GeminiRouter:
                 tag = f"<!-- Trang {p_start}-{p_end} -->"
                 collected.append(f"{tag}\n{md}")
                 covered_page_set.update(range(p_start, p_end + 1))
+                if use_checkpoint and not was_truncated:
+                    cached_batches[range_key] = md
+                    _persist_ocr_checkpoint()
                 if was_truncated:
                     logger.warning("OCR PDF '%s' (%s) chạm giới hạn MAX_TOKENS ở mức nhỏ nhất (%d trang).", path.name, label, span)
                 return
@@ -1546,6 +1600,11 @@ class GeminiRouter:
 
         missing_merged = self._merge_page_ranges(failed_ranges)
         is_complete = len(missing_merged) == 0
+        if is_complete and checkpoint_file is not None and checkpoint_file.exists():
+            try:
+                checkpoint_file.unlink()
+            except Exception as rm_cp_exc:
+                logger.debug("Bỏ qua xóa checkpoint OCR '%s': %s", path.name, rm_cp_exc)
         self.last_ocr_report = {
             "file_name": path.name,
             "total_pages": total_pages,
@@ -1557,6 +1616,7 @@ class GeminiRouter:
             "is_complete": is_complete,
             "coverage_ratio": round(len(covered_page_set) / max(1, total_pages), 4),
             "subdivided_count": subdivided_count,
+            "checkpoint_hits": checkpoint_hits,
             "models_used": sorted(models_used),
         }
         from src.core.telemetry import record_trace_event
@@ -1575,6 +1635,7 @@ class GeminiRouter:
                 "is_complete": is_complete,
                 "coverage_ratio": self.last_ocr_report["coverage_ratio"],
                 "subdivided_count": subdivided_count,
+                "checkpoint_hits": checkpoint_hits,
                 "models_used": sorted_models,
                 "latency_ms": round((time.perf_counter() - t_ocr_start) * 1000.0, 1),
                 **self.usage_delta(usage_before),

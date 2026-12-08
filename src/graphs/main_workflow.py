@@ -242,11 +242,14 @@ class ISOAgentOrchestrator:
                 ),
                 metadata={"event": "hitl_1_plan", "task_id": tid},
             )
+        _wf_router = get_gemini_router()
         record_trace_event(
             "workflow_plan",
             payload={
                 "task_id": tid,
                 "session_id": sid,
+                "provider": _wf_router.provider,
+                "model": _wf_router.resolve_model_name("gemini_pro"),
                 "status": str(result.get("status", "")),
                 "is_integrated_ims": bool(plan.is_integrated_ims) if plan is not None else False,
                 "doc_count": len(plan.documents) if plan is not None else 0,
@@ -304,11 +307,15 @@ class ISOAgentOrchestrator:
             ),
             metadata={"event": "hitl_2_complete", "task_id": task_id},
         )
+        _wf_router = get_gemini_router()
         record_trace_event(
             "workflow_execute",
             payload={
                 "task_id": task_id,
                 "session_id": sid,
+                "provider": _wf_router.provider,
+                "model": _wf_router.resolve_model_name("gemini_pro"),
+                "is_rollup_span": True,
                 "status": str(result.get("status", "")),
                 "rendered_count": len(result.get("rendered_files") or {}),
                 "qa_passed_all": bool(result.get("qa_passed_all", False)),
@@ -413,11 +420,15 @@ class ISOAgentOrchestrator:
             logger.warning("Không thể lưu lịch sử dự án '%s' vào client_projects: %s", task_id, exc)
 
         qa_rep = sub_state["qa_reports"][doc_code]
+        _wf_router = get_gemini_router()
         record_trace_event(
             "workflow_doc",
             payload={
                 "task_id": task_id,
                 "session_id": sid,
+                "provider": _wf_router.provider,
+                "model": _wf_router.resolve_model_name("gemini_flash"),
+                "is_rollup_span": True,
                 "doc_code": doc_code,
                 "qa_passed": bool(qa_rep.passed),
                 "issues_count": len(qa_rep.issues),

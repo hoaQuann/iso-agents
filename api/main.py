@@ -162,9 +162,11 @@ def _constant_time_secret_match(supplied: str, expected: str) -> bool:
 
 @app.middleware("http")
 async def optional_access_password_guard(request: Request, call_next: Any) -> Any:
-    """Bảo vệ nhẹ các endpoint /api/v1/* bằng mã truy cập chung khi chia sẻ qua Cloudflare Tunnel (chỉ nhận header X-Access-Password / Authorization: Bearer; không nhận `?pw=` trên URL)."""
+    """Bảo vệ nhẹ `/api/v1/*` và `/docs`, `/redoc`, `/openapi.json` bằng mã truy cập chung khi chia sẻ qua Cloudflare Tunnel (chỉ nhận header `X-Access-Password` / `Authorization: Bearer`; không nhận `?pw=` trên URL)."""
     expected_pw = (get_settings().access_password or "").strip()
-    if expected_pw and request.url.path.startswith("/api/v1/") and request.method != "OPTIONS":
+    path = request.url.path
+    is_protected = path.startswith("/api/v1/") or path in ("/docs", "/redoc", "/openapi.json")
+    if expected_pw and is_protected and request.method != "OPTIONS":
         supplied = (
             (request.headers.get("X-Access-Password") or "").strip()
             or _extract_bearer_token(request.headers.get("Authorization"))
@@ -248,8 +250,24 @@ class RunPythonToolRequest(BaseModel):
 # ==============================================================================
 
 
+def _is_health_request_authenticated_or_local(request: Request, expected_pw: str) -> bool:
+    if not expected_pw:
+        return True
+    supplied = (
+        (request.headers.get("X-Access-Password") or "").strip()
+        or _extract_bearer_token(request.headers.get("Authorization"))
+    )
+    if supplied and _constant_time_secret_match(supplied, expected_pw):
+        return True
+    proxied = bool(request.headers.get("CF-Connecting-IP") or request.headers.get("X-Forwarded-For"))
+    if proxied:
+        return False
+    client_host = (request.client.host if request.client else "").strip().lower()
+    return client_host in ("127.0.0.1", "::1", "localhost", "testclient")
+
+
 @app.get("/health")
-def health() -> dict[str, Any]:
+def health(request: Request) -> dict[str, Any]:
     import importlib.util
 
     from src.core.hardware_profiler import get_current_hardware_profile
@@ -258,6 +276,14 @@ def health() -> dict[str, Any]:
     from src.tools.sandbox_executor import is_docker_available
 
     settings = get_settings()
+    expected_pw = (settings.access_password or "").strip()
+    if not _is_health_request_authenticated_or_local(request, expected_pw):
+        return {
+            "version": __version__,
+            "status": "ok",
+            "auth_required": True,
+        }
+
     router = get_gemini_router()
     chat_router = get_chat_router()
     hw = get_current_hardware_profile()

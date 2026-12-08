@@ -71,11 +71,34 @@ def _polling_backoff_seconds(consecutive_errors: int, *, base: float = 3.0, cap:
     return float(min(cap, base * (2 ** min(n - 1, 5))))
 
 
+class _TelegramTokenRedactingFilter(logging.Filter):
+    """Che mọi `bot<id>:<token>` trong log mức thấp của thư viện `httpx`/`httpcore` (kể cả DEBUG)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+            redacted = redact_telegram_token(rendered)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = ()
+        except Exception:
+            return True
+        return True
+
+
+def _ensure_http_client_log_redaction() -> None:
+    for lname in ("httpx", "httpcore"):
+        lg = logging.getLogger(lname)
+        if not any(isinstance(flt, _TelegramTokenRedactingFilter) for flt in lg.filters):
+            lg.addFilter(_TelegramTokenRedactingFilter())
+
+
 class TelegramGatewayAdapter(BaseMessagingGateway):
     """Adapter Telegram gọi trực tiếp Bot API bằng `httpx.AsyncClient` hỗ trợ Text, Voice, Document (/import) & Inline HMAC Buttons."""
 
     def __init__(self, config: GatewayRuntimeConfig, **kwargs: Any) -> None:
         super().__init__(config, **kwargs)
+        _ensure_http_client_log_redaction()
         self._poll_task: asyncio.Task[Any] | None = None
         self._stop_event = asyncio.Event()
         self._chat_locks: dict[str, asyncio.Lock] = {}

@@ -29,6 +29,7 @@ param(
     [switch]$LocalOnly,
     [switch]$BindAllInterfaces,
     [switch]$Background,
+    [switch]$SkipOllama,
     [string]$LogDir = "",
     [int]$WatchdogIntervalSeconds = 10,
     [int]$MaxBackendRestarts = 5
@@ -108,10 +109,30 @@ $UvExe = Resolve-Binary "uv" @(
     "$env:LOCALAPPDATA\Programs\uv\uv.exe"
 )
 
-if (-not $OllamaExe) {
+$LlmProvCfg = (if ($env:LLM_PROVIDER) { $env:LLM_PROVIDER } else { Read-DotEnvValue "LLM_PROVIDER" }).Trim().ToLower()
+$ChatProvCfg = (if ($env:CHAT_LLM_PROVIDER) { $env:CHAT_LLM_PROVIDER } else { Read-DotEnvValue "CHAT_LLM_PROVIDER" }).Trim().ToLower()
+$EmbedProvCfg = (if ($env:EMBEDDING_PROVIDER) { $env:EMBEDDING_PROVIDER } else { Read-DotEnvValue "EMBEDDING_PROVIDER" }).Trim().ToLower()
+$AutoOllamaCfg = (if ($env:AUTO_START_OLLAMA) { $env:AUTO_START_OLLAMA } else { Read-DotEnvValue "AUTO_START_OLLAMA" }).Trim().ToLower()
+
+$NeedsOllama = $true
+$OllamaFatal = $false
+if ($SkipOllama -or ($AutoOllamaCfg -in @("0", "false", "no", "off"))) {
+    $NeedsOllama = $false
+} elseif ($LlmProvCfg -eq "gemini" -and ($ChatProvCfg -in @("gemini", "auto", "")) -and $EmbedProvCfg -eq "gemini") {
+    $NeedsOllama = $false
+} elseif (($LlmProvCfg -in @("ollama", "local", "local_ollama")) -or ($ChatProvCfg -in @("ollama", "local", "local_ollama")) -or ($EmbedProvCfg -eq "ollama")) {
+    $OllamaFatal = $true
+}
+
+if ($NeedsOllama -and -not $OllamaExe) {
     $msg = "Chưa tìm thấy ollama.exe. Hãy cài bằng: winget install Ollama.Ollama"
-    Write-BootLog "ERROR: $msg" "Red"
-    Write-Error $msg
+    if ($OllamaFatal) {
+        Write-BootLog "ERROR: $msg" "Red"
+        Write-Error $msg
+    } else {
+        Write-BootLog "WARNING: $msg (tiếp tục chạy chế độ Cloud)." "Yellow"
+        $NeedsOllama = $false
+    }
 }
 if (-not $LocalOnly -and -not $CloudflaredExe) {
     $msg = "Chưa tìm thấy cloudflared.exe. Hãy cài bằng: winget install Cloudflare.cloudflared"
@@ -398,6 +419,9 @@ Write-BootLog "=================================================================
 $script:startedOllamaProc = $null
 function Ensure-OllamaReady {
     param([switch]$Fatal)
+    if (-not $NeedsOllama -or -not $OllamaExe) {
+        return $false
+    }
     $ollamaReady = $false
     try {
         $null = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2
@@ -430,7 +454,13 @@ function Ensure-OllamaReady {
 }
 
 if (-not $attachedOrphan) {
-    $null = Ensure-OllamaReady -Fatal
+    if (-not $NeedsOllama) {
+        Write-BootLog "[1/3] Bỏ qua khởi động Ollama (tiết kiệm ~92 MB RAM ở chế độ 100% Cloud / -SkipOllama)." "DarkCyan"
+    } elseif ($OllamaFatal) {
+        $null = Ensure-OllamaReady -Fatal
+    } else {
+        $null = Ensure-OllamaReady
+    }
 }
 
 # 2. Chuẩn bị lệnh khởi chạy FastAPI Backend + Web UI trên ${BindHost}:$Port

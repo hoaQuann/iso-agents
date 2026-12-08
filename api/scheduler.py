@@ -17,6 +17,7 @@ import asyncio
 from datetime import datetime, timedelta
 import logging
 from pathlib import Path
+import socket
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -702,12 +703,43 @@ class ProactiveCronEngine:
         self._task: asyncio.Task[Any] | None = None
         self._stop_event = asyncio.Event()
 
-    def _seconds_until_next_run(self, now: datetime | None = None) -> float:
+    def _next_run_datetime(self, now: datetime | None = None) -> datetime:
         cur = now or datetime.now()
         target = cur.replace(hour=self.digest_hour, minute=self.digest_minute, second=0, microsecond=0)
         if target <= cur:
             target = target + timedelta(days=1)
+        return target
+
+    def _seconds_until_next_run(self, now: datetime | None = None) -> float:
+        cur = now or datetime.now()
+        target = self._next_run_datetime(cur)
         return max(1.0, (target - cur).total_seconds())
+
+    @staticmethod
+    def _probe_tcp_reachable(host: str = "1.1.1.1", port: int = 443, timeout: float = 2.0) -> bool:
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    async def _wait_for_network_ready(self, max_wait_seconds: float = 25.0) -> bool:
+        """Đợi nhẹ kết nối mạng ổn định sau boot/sleep (chỉ khi không dry_run và có delay khởi động)."""
+        deadline = datetime.now() + timedelta(seconds=max(0.0, float(max_wait_seconds)))
+        while not self._stop_event.is_set():
+            ok = await asyncio.to_thread(self._probe_tcp_reachable)
+            if ok:
+                return True
+            remaining = (deadline - datetime.now()).total_seconds()
+            if remaining <= 0:
+                logger.debug("Hết %.0fs chờ mạng sau khởi động — tiếp tục chạy catch-up.", max_wait_seconds)
+                return False
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=min(5.0, remaining))
+                return False
+            except asyncio.TimeoutError:
+                continue
+        return False
 
     async def _maybe_run_startup_catchup(self) -> None:
         if not self.catchup_on_boot:
@@ -718,6 +750,8 @@ class ProactiveCronEngine:
                 return
             except asyncio.TimeoutError:
                 logger.debug("Hết độ trễ khởi động %.1fs, bắt đầu kiểm tra catch-up cron.", self.catchup_delay_seconds)
+            if not get_settings().effective_dry_run:
+                await self._wait_for_network_ready(max_wait_seconds=25.0)
         if self._stop_event.is_set():
             return
         try:
@@ -775,12 +809,10 @@ class ProactiveCronEngine:
             self.send_gateway_notifications,
         )
         await self._maybe_run_startup_catchup()
+        next_target = self._next_run_datetime()
         while not self._stop_event.is_set():
-            wait_sec = self._seconds_until_next_run()
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_sec)
-                break
-            except asyncio.TimeoutError:
+            now_dt = datetime.now()
+            if now_dt >= next_target:
                 try:
                     self.last_run_report = await run_daily_staging_digest_once(
                         gateway=self.gateway,
@@ -793,6 +825,16 @@ class ProactiveCronEngine:
                     )
                 except Exception as exc:
                     logger.warning("Daily staging digest error: %s", exc)
+                next_target = self._next_run_datetime()
+                continue
+
+            # Tick tối đa 60s để so trực tiếp datetime.now(), tránh lệch đồng hồ khi Windows Sleep/Hibernate
+            tick_sec = min(60.0, max(1.0, (next_target - now_dt).total_seconds()))
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=tick_sec)
+                break
+            except asyncio.TimeoutError:
+                continue
 
     def start(self) -> None:
         if self._task is None or self._task.done():

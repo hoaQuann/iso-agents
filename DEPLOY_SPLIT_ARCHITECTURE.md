@@ -18,7 +18,7 @@ Kiến trúc này dùng **chung 1 repository GitHub duy nhất**, giải quyết
         │
         ▼ (Proxy qua vercel.json hoặc public/config.js)
 [Backend Docker Container] (Google Cloud Run / Railway / Render)
-  ├── FastAPI (38 endpoints) + 12-Agent LangGraph + 17 Skills Markdown + 7 Kho RAG
+  ├── FastAPI (75 REST endpoints / 79 APIRoute gồm 4 static) + 17 Agent Modules (3 Tầng) + 20 Skills Markdown + 7 Kho RAG
   ├── 11 Autonomous Chat Tools + Python Tool Vault (4 built-in + AST Sandbox)
   ├── LibreOffice + Font tiếng Việt + PyMuPDF + (Tùy chọn Docling)
   ├── Gemini API (gemini-4-hydrogen + fallback chain + Vision OCR PDF chịu lỗi)

@@ -6888,3 +6888,236 @@ def test_wave2_p1_autonomy_and_hardening_regressions(tmp_path: Path, monkeypatch
     assert "?pw=" not in non_comment_js and not _re.search(r"pw=\$\{", non_comment_js)
 
 
+def test_wave3_p2_polish_and_hardening_regressions(tmp_path: Path, monkeypatch) -> None:
+    """Kiểm chứng đầy đủ các bản sửa Wave 3 (P2-1..P2-9 + workflow rollup + httpx log redaction)."""
+    from datetime import datetime
+    import json
+    import logging
+    import socket
+    import subprocess
+    import time
+    from types import SimpleNamespace
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from api.main import app
+    from api.scheduler import ProactiveCronEngine
+    from api.gateways.telegram_adapter import _TelegramTokenRedactingFilter, redact_telegram_token
+    from src.agents.skill_evolution_engine import compute_skill_scorecards
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.core.settings import get_settings
+    from src.core.state import CompanyProfile, DocumentPlanItem, MasterDocumentPlan, QAReport, ScopeInfo
+    from src.graphs.main_workflow import ISOAgentOrchestrator
+    from src.knowledge.autonomous_research_loop import _redact_question_pii
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.deep_research_engine import _search_via_searxng
+    from src.knowledge.rag_pipeline import init_rag_schema
+    from src.tools.sandbox_executor import _run_via_docker_hardened
+
+    # 1) P2-1: Scheduler _next_run_datetime + 60s tick helpers
+    eng = ProactiveCronEngine(digest_hour=8, digest_minute=30)
+    t_before = eng._next_run_datetime(now=datetime(2026, 12, 8, 8, 29, 0))
+    t_after = eng._next_run_datetime(now=datetime(2026, 12, 8, 8, 31, 0))
+    assert t_before == datetime(2026, 12, 8, 8, 30, 0)
+    assert t_after == datetime(2026, 12, 9, 8, 30, 0)
+
+    # 2) P2-3: SearXNG fast 0.3s localhost probe (fails fast < 1.0s on unused port)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_free:
+        s_free.bind(("127.0.0.1", 0))
+        unused_port = s_free.getsockname()[1]
+    t0 = time.perf_counter()
+    with httpx.Client() as real_cli:
+        with pytest.raises(httpx.ConnectError):
+            _search_via_searxng(real_cli, f"http://127.0.0.1:{unused_port}", "ISO 9001", 3)
+    assert (time.perf_counter() - t0) < 1.0
+
+    # 3) P2-4: Mở rộng ẩn PII (CCCD, MST trần, token, tên cty, địa chỉ) nhưng giữ nguyên Nghị định/ISO
+    fake_tok = "AIza" + "A" * 24
+    fake_tvly = "tvly-" + "B" * 16
+    raw_q = (
+        f"Nghị định 08/2022/NĐ-CP và ISO 9001:2015 cho Công ty TNHH ABC Tech tại Số 12 đường Láng, "
+        f"CCCD 012345678901 MST trần 0312345678 key {fake_tok} {fake_tvly}"
+    )
+    red_q = _redact_question_pii(raw_q)
+    assert "08/2022" in red_q and "ISO 9001:2015" in red_q
+    assert "012345678901" not in red_q and "0312345678" not in red_q
+    assert fake_tok not in red_q and fake_tvly not in red_q
+    assert "ABC Tech" not in red_q and "12 đường Láng" not in red_q
+    assert "[TOKEN]" in red_q and "[SỐ_ĐỊNH_DANH]" in red_q
+
+    # 4) P2-5: Docker sandbox --user 65534:65534, --name iso-sb- và dọn container rm -f khi timeout
+    docker_cmds: list[list[str]] = []
+
+    def _fake_docker_run(cmd, **_kwargs):
+        docker_cmds.append(list(cmd))
+        if len(docker_cmds) == 1:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("src.tools.sandbox_executor.shutil.which", lambda _name: "/usr/bin/docker")
+    monkeypatch.setattr("src.tools.sandbox_executor.subprocess.run", _fake_docker_run)
+    dres = _run_via_docker_hardened("print(1)", input_data={}, session_input_dir=None, timeout_seconds=1.0)
+    assert dres.timed_out is True and len(docker_cmds) == 2
+    assert "--user" in docker_cmds[0] and "65534:65534" in docker_cmds[0]
+    name_idx = docker_cmds[0].index("--name")
+    cname = docker_cmds[0][name_idx + 1]
+    assert cname.startswith("iso-sb-")
+    assert docker_cmds[1][:3] == ["/usr/bin/docker", "rm", "-f"] and docker_cmds[1][3] == cname
+
+    dockerfile_txt = Path("services/crawler-worker/Dockerfile").read_text(encoding="utf-8")
+    assert "package-lock.json" in dockerfile_txt and "npm ci --omit=dev" in dockerfile_txt
+    compose_txt = Path("services/searxng/docker-compose.yml").read_text(encoding="utf-8")
+    assert "no-new-privileges:true" in compose_txt
+
+    # 5) P2-6 + rollup telemetry: Scorecard per_doc grading & main_workflow provider/model/is_rollup_span
+    sc_db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "sc_w3.db")
+    init_rag_schema(sc_db)
+    trace_dir_w3 = tmp_path / "traces_w3"
+    trace_dir_w3.mkdir()
+    today_str = datetime.now().date().isoformat()
+    # 4 docs: 3 pass lần đầu (75% per_doc >= 70% -> watch) và 1 doc 4 vòng (3/7 = 42.9% per_round < 70%)
+    rows = []
+    for d in ("QT-01", "QT-02", "QT-03"):
+        rows.append({"ts": f"{today_str}T09:00:00", "event": "qa_critic", "task_id": "T-W3", "doc_code": d, "qa_passed_all": True, "retry_count": 0, "latency_ms": 100, "total_tokens": 200})
+    for r_i in range(3):
+        rows.append({"ts": f"{today_str}T09:01:0{r_i}", "event": "qa_critic", "task_id": "T-W3", "doc_code": "QT-04", "qa_passed_all": False, "retry_count": r_i, "latency_ms": 100, "total_tokens": 0})
+    rows.append({"ts": f"{today_str}T09:01:05", "event": "qa_critic", "task_id": "T-W3", "doc_code": "QT-04", "qa_passed_all": True, "retry_count": 3, "latency_ms": 100, "total_tokens": 400})
+    (trace_dir_w3 / f"{today_str}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    sc_res = compute_skill_scorecards(db=sc_db, trace_dir=trace_dir_w3, save_snapshot=False, emit_trace=False)
+    sk05 = next(c for c in sc_res["skills"] if c["skill_id"] == "SK-05")
+    assert sk05["first_pass_qa_rate_per_doc"] == 0.75
+    assert sk05["first_pass_qa_rate_per_round"] < 0.70
+    assert sk05["health_grade"] == "watch"
+
+    # main_workflow execute_single_document emits provider, model, is_rollup_span=True
+    emitted_traces: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr("src.graphs.main_workflow.record_trace_event", lambda et, payload=None: emitted_traces.append((et, dict(payload or {}))))
+    orch = ISOAgentOrchestrator.__new__(ISOAgentOrchestrator)
+    prof = CompanyProfile(
+        company_full_name="Công ty Kiểm Thử W3",
+        tax_code="0101234567",
+        hq_address="Hà Nội",
+        scopes=ScopeInfo(assessment_scope="Sản xuất phần mềm"),
+        management_systems=["ISO 9001:2015"],
+    )
+    dspec = DocumentPlanItem(
+        doc_code="QT-W3",
+        doc_title="Quy trình kiểm thử W3",
+        doc_type="procedure",
+        owner_specialist="specialist_iso",
+    )
+    plan = MasterDocumentPlan(summary_vi="Kế hoạch W3", documents=[dspec])
+    fake_state = {
+        "session_id": "SES-W3",
+        "company_profile": prof,
+        "master_plan": plan,
+        "rendered_files": {},
+        "qa_reports": {},
+    }
+    monkeypatch.setattr(orch, "_resolve_task_state", lambda _tid: ("SES-W3", dict(fake_state)))
+    monkeypatch.setattr(orch, "_persist_artifacts_to_db", lambda _sid, _st: None)
+    orch.store = SimpleNamespace(db=sc_db, save_workflow_state=lambda _sid, _st: None)
+    orch._sessions = {}
+    monkeypatch.setattr("src.graphs.main_workflow.run_drive_rag_router_agent", lambda _st: {"rag_contexts": {}})
+    monkeypatch.setattr("src.graphs.main_workflow.run_specialist_agents", lambda _st: {"drafted_asts": {}})
+    monkeypatch.setattr("src.graphs.main_workflow.run_formatter_agent", lambda _st: {"rendered_files": {"QT-W3": "out.docx"}})
+    monkeypatch.setattr(
+        "src.graphs.main_workflow.run_qa_critic_agent",
+        lambda _st: {
+            "qa_reports": {"QT-W3": QAReport(doc_code="QT-W3", docx_path="out.docx", passed=True, issues=[])},
+            "qa_passed_all": True,
+        },
+    )
+    orch.execute_single_document("TASK-W3", "QT-W3")
+    wf_doc_traces = [p for et, p in emitted_traces if et == "workflow_doc"]
+    assert len(wf_doc_traces) == 1
+    assert wf_doc_traces[0].get("is_rollup_span") is True
+    assert wf_doc_traces[0].get("provider") and wf_doc_traces[0].get("model")
+
+    # 6) P2-7: OCR PDF checkpoint cache resume & cleanup when complete
+    from pypdf import PdfWriter
+    pdf_w3 = tmp_path / "scan_w3.pdf"
+    wr = PdfWriter()
+    wr.add_blank_page(width=200, height=200)
+    wr.add_blank_page(width=200, height=200)
+    with pdf_w3.open("wb") as fp:
+        wr.write(fp)
+
+    monkeypatch.setenv("OUTPUT_DIR", str(tmp_path / "out_w3"))
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-w3-ocr-key")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    get_settings.cache_clear()
+    reset_gemini_router()
+    call_counter = {"n": 0}
+    ocr_phase = {"step": 1}
+
+    class _FakeGenModels:
+        def generate_content(self, **_kwargs):
+            call_counter["n"] += 1
+            if ocr_phase["step"] == 1 and call_counter["n"] >= 2:
+                raise RuntimeError("429 RESOURCE_EXHAUSTED")
+            return SimpleNamespace(
+                text=f"Nội dung trang batch {call_counter['n']}",
+                candidates=[SimpleNamespace(finish_reason="STOP")],
+                usage_metadata=SimpleNamespace(prompt_token_count=10, candidates_token_count=10, total_token_count=20),
+            )
+
+    try:
+        r_ocr = GeminiRouter()
+        r_ocr._client = SimpleNamespace(models=_FakeGenModels())
+        monkeypatch.setattr("src.core.telemetry.record_trace_event", lambda *_a, **_kw: None)
+
+        md1, _ = r_ocr.ocr_pdf_to_markdown(pdf_w3, batch_pages=1, max_retries_per_batch=0, inter_batch_delay_seconds=0.0)
+        assert r_ocr.last_ocr_report["is_complete"] is False
+        assert r_ocr.last_ocr_report["missing_page_ranges"] == ["2"]
+        cp_files = list((tmp_path / "out_w3" / "_ocr_checkpoints").glob("*.json"))
+        assert len(cp_files) == 1
+
+        ocr_phase["step"] = 2
+        call_counter["n"] = 0
+        md2, _ = r_ocr.ocr_pdf_to_markdown(pdf_w3, batch_pages=1, max_retries_per_batch=0, inter_batch_delay_seconds=0.0)
+        assert r_ocr.last_ocr_report["is_complete"] is True
+        assert r_ocr.last_ocr_report["checkpoint_hits"] == 1
+        assert call_counter["n"] == 1  # Chỉ gọi batch trang 2; batch 1 đọc từ checkpoint
+        assert not cp_files[0].exists()  # Tự dọn sau khi hoàn tất
+        assert "Trang 1-1" in md2 and "Trang 2-2" in md2
+    finally:
+        reset_gemini_router()
+        get_settings.cache_clear()
+
+    # 7) P2-9 + httpx filter: /docs & /openapi.json chặn 401, /health external ẩn metadata, httpx filter che token
+    monkeypatch.setenv("ACCESS_PASSWORD", "wave3-secret")
+    get_settings.cache_clear()
+    try:
+        cli_w3 = TestClient(app)
+        assert cli_w3.get("/docs").status_code == 401
+        assert cli_w3.get("/openapi.json").status_code == 401
+        assert cli_w3.get("/docs", headers={"X-Access-Password": "wave3-secret"}).status_code == 200
+
+        ext_health = cli_w3.get("/health", headers={"CF-Connecting-IP": "203.0.113.10"}).json()
+        assert ext_health["status"] == "ok" and ext_health["auth_required"] is True
+        assert "ram_total_mb" not in ext_health and "storage_label" not in ext_health
+
+        loc_health = cli_w3.get("/health").json()
+        assert "ram_total_mb" in loc_health and "storage_label" in loc_health
+    finally:
+        monkeypatch.setenv("ACCESS_PASSWORD", "")
+        get_settings.cache_clear()
+
+    flt = _TelegramTokenRedactingFilter()
+    rec = logging.LogRecord(
+        "httpx",
+        logging.DEBUG,
+        __file__,
+        1,
+        "HTTP Request: POST https://api.telegram.org/bot%s/getUpdates",
+        ("123456:FAKE_TOKEN_ABCDEF987654",),
+        None,
+    )
+    assert flt.filter(rec) is True
+    assert "FAKE_TOKEN_ABCDEF987654" not in rec.getMessage()
+    assert "bot[REDACTED]" in redact_telegram_token("https://api.telegram.org/bot998877:XYZ_abc123/sendMessage")
+
+
+

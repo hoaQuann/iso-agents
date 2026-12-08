@@ -83,10 +83,23 @@ DEFAULT_RETRY_DELAY_HOURS = 20
 STALE_RUNNING_MINUTES = 30
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
 
-# Biểu thức ẩn PII cơ bản trước khi lưu câu hỏi từ Chat vào `research_question_queue`
+# Biểu thức ẩn PII trước khi lưu câu hỏi từ Chat vào `research_question_queue`
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_API_TOKEN_RE = re.compile(
+    r"(?:\bAIza[0-9A-Za-z_-]{20,}|\btvly-[0-9A-Za-z_-]{12,}|\bsk-[0-9A-Za-z_-]{16,}|\bghp_[0-9A-Za-z]{20,}|\bbot\d+:[A-Za-z0-9_-]{20,})",
+    re.IGNORECASE,
+)
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+84|0)(?:[\s.-]?\d){8,10}(?!\d)")
 _MST_RE = re.compile(r"\b(?:MST|mã số thuế)\s*[:#]?\s*\d{10}(?:-\d{3})?\b", re.IGNORECASE)
+_ID_NUMBER_RE = re.compile(r"(?<![/\d.-])\d{9,14}(?![/\d.-])")
+_COMPANY_NAME_RE = re.compile(
+    r"\b(?:Công ty|Cty)\s+(?:TNHH|CP|Cổ phần|MTV|TNHH MTV)\s+[^,;?.!\n]{2,60}",
+    re.IGNORECASE,
+)
+_ADDRESS_RE = re.compile(
+    r"\b(?:Số|SN)\s+\d+[A-Za-z0-9/-]*\s+(?:đường|phố|ngõ|hẻm|tổ|khu phố)\s+[^,;?.!\n]{2,60}",
+    re.IGNORECASE,
+)
 _DOMAIN_HINT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("kb_vietnam_laws", ("luật", "nghị định", "thông tư", "nđ-cp", "qh14", "qh15", "pháp luật", "môi trường", "atvsld", "bảo vệ dữ liệu")),
     ("kb_conformity_regulations", ("tcvn", "qcvn", "hợp quy", "hợp chuẩn", "pt1", "pt5", "pt7", "nhãn hàng hóa", "thông tư 28", "chứng nhận")),
@@ -100,9 +113,13 @@ _DOMAIN_HINT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 def _redact_question_pii(text: str) -> str:
     s = normalize_tcvn6909(str(text or "")).strip()
+    s = _API_TOKEN_RE.sub("[TOKEN]", s)
     s = _EMAIL_RE.sub("[EMAIL]", s)
     s = _MST_RE.sub("MST [ẨN]", s)
     s = _PHONE_RE.sub("[SĐT]", s)
+    s = _ID_NUMBER_RE.sub("[SỐ_ĐỊNH_DANH]", s)
+    s = _COMPANY_NAME_RE.sub("[DOANH_NGHIỆP]", s)
+    s = _ADDRESS_RE.sub("[ĐỊA_CHỈ]", s)
     return " ".join(s.split())[:300]
 
 

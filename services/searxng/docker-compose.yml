@@ -25,6 +25,8 @@ services:
       - CHOWN
       - SETGID
       - SETUID
+    security_opt:
+      - no-new-privileges:true
     logging:
       driver: json-file
       options:

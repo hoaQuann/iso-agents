@@ -81,3 +81,4 @@ entrypoint = "api.index:app"
 [tool.pytest.ini_options]
 testpaths = ["evals"]
 pythonpath = ["."]
+asyncio_default_fixture_loop_scope = "function"

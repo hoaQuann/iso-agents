@@ -22,6 +22,7 @@ import tempfile
 import textwrap
 from pathlib import Path
 from typing import Any, Literal
+import uuid
 
 from pydantic import BaseModel, Field
 
@@ -652,8 +653,11 @@ def _run_via_docker_hardened(
         )
         script_file.write_text(wrapper, encoding="utf-8")
 
+        cname = f"iso-sb-{uuid.uuid4().hex[:12]}"
         cmd = [
             exe, "run", "--rm", "-i",
+            "--name", cname,
+            "--user", "65534:65534",
             "--network", "none",
             "--read-only",
             "--cap-drop", "ALL",
@@ -679,6 +683,10 @@ def _run_via_docker_hardened(
                 timeout=timeout_seconds,
             )
         except subprocess.TimeoutExpired:
+            try:
+                subprocess.run([exe, "rm", "-f", cname], capture_output=True, timeout=5)
+            except Exception as rm_exc:
+                logger.debug("Không dọn được container Docker Sandbox '%s' sau timeout: %s", cname, rm_exc)
             return SandboxExecutionResult(
                 success=False,
                 mode="docker_hardened",
