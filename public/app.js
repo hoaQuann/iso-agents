@@ -24,6 +24,7 @@ const state = {
   activeSessionId: null,
   activeTaskId: null,
   activePlan: null,
+  operationalForms: [],
   storageMode: "local_sqlite",
   storageLabel: "SQLite cục bộ (data/iso_agent.db)",
   selectedChatBuckets: new Set(),
@@ -217,15 +218,15 @@ function addConformityRow(data = {}) {
   const tr = document.createElement("tr");
   tr.innerHTML = `
     <td>
-      <select class="conf-type">
+      <select class="conf-type" aria-label="Loại tiêu chuẩn">
         <option value="Hợp quy (QCVN)" ${data.type === "Hợp quy (QCVN)" ? "selected" : ""}>Hợp quy (QCVN)</option>
         <option value="Hợp chuẩn (TCVN / TCCS)" ${data.type === "Hợp chuẩn (TCVN / TCCS)" ? "selected" : ""}>Hợp chuẩn (TCVN / TCCS)</option>
       </select>
     </td>
-    <td><input class="conf-code" type="text" value="${escapeHtml(data.code || "")}" placeholder="VD: QCVN 16:2023/BXD" /></td>
-    <td><input class="conf-prod" type="text" value="${escapeHtml(data.product || "")}" placeholder="Tên sản phẩm áp dụng" /></td>
-    <td><input class="conf-method" type="text" value="${escapeHtml(data.method || "Phương thức 5 (PT5)")}" /></td>
-    <td><button type="button" class="btn btn-secondary btn-sm btn-rm-row">×</button></td>
+    <td><input class="conf-code" type="text" value="${escapeHtml(data.code || "")}" placeholder="VD: QCVN 16:2023/BXD" aria-label="Mã TCVN hoặc QCVN" /></td>
+    <td><input class="conf-prod" type="text" value="${escapeHtml(data.product || "")}" placeholder="Tên sản phẩm áp dụng" aria-label="Sản phẩm hoặc hàng hóa áp dụng" /></td>
+    <td><input class="conf-method" type="text" value="${escapeHtml(data.method || "Phương thức 5 (PT5)")}" aria-label="Phương thức đánh giá" /></td>
+    <td><button type="button" class="btn btn-secondary btn-sm btn-rm-row" aria-label="Xóa dòng tiêu chuẩn">×</button></td>
   `;
   tr.querySelector(".btn-rm-row").onclick = () => tr.remove();
   tbody.appendChild(tr);
@@ -235,11 +236,11 @@ function addTraineeRow(data = {}) {
   const tbody = document.getElementById("traineeTableBody");
   const tr = document.createElement("tr");
   tr.innerHTML = `
-    <td><input class="tr-name" type="text" value="${escapeHtml(data.full_name || "")}" placeholder="Họ và tên" /></td>
-    <td><input class="tr-pos" type="text" value="${escapeHtml(data.position || "")}" placeholder="Chức vụ" /></td>
-    <td><input class="tr-dept" type="text" value="${escapeHtml(data.department || "")}" placeholder="Phòng ban" /></td>
-    <td><input class="tr-note" type="text" value="${escapeHtml(data.note || "")}" placeholder="Ghi chú" /></td>
-    <td><button type="button" class="btn btn-secondary btn-sm btn-rm-row">×</button></td>
+    <td><input class="tr-name" type="text" value="${escapeHtml(data.full_name || "")}" placeholder="Họ và tên" aria-label="Họ và tên học viên" /></td>
+    <td><input class="tr-pos" type="text" value="${escapeHtml(data.position || "")}" placeholder="Chức vụ" aria-label="Chức vụ học viên" /></td>
+    <td><input class="tr-dept" type="text" value="${escapeHtml(data.department || "")}" placeholder="Phòng ban" aria-label="Phòng ban học viên" /></td>
+    <td><input class="tr-note" type="text" value="${escapeHtml(data.note || "")}" placeholder="Ghi chú" aria-label="Ghi chú học viên" /></td>
+    <td><button type="button" class="btn btn-secondary btn-sm btn-rm-row" aria-label="Xóa học viên">×</button></td>
   `;
   tr.querySelector(".btn-rm-row").onclick = () => tr.remove();
   tbody.appendChild(tr);
@@ -350,15 +351,15 @@ async function refreshSessionList(selectSessionId = null) {
   for (const s of sessions) {
     const div = document.createElement("div");
     div.className = `session-item ${s.session_id === validTarget ? "active" : ""}`;
+    div.setAttribute("role", "listitem");
     div.innerHTML = `
-      <div style="flex:1; min-width:0;">
+      <button type="button" class="session-open" ${s.session_id === validTarget ? 'aria-current="page"' : ""} aria-label="Mở phiên ${escapeHtml(s.title)}">
         <div class="session-title">${escapeHtml(s.title)}</div>
         <div class="session-sub">${escapeHtml(s.status)} • ${(s.updated_at || "").replace("T", " ").slice(0, 16)}</div>
-      </div>
-      <button class="session-del" title="Xóa phiên">×</button>
+      </button>
+      <button type="button" class="session-del" title="Xóa phiên" aria-label="Xóa phiên ${escapeHtml(s.title)}">×</button>
     `;
-    div.onclick = (e) => {
-      if (e.target.classList.contains("session-del")) return;
+    div.querySelector(".session-open").onclick = () => {
       openSession(s.session_id).catch((err) => alert(`Lỗi mở phiên: ${err?.message || err}`));
     };
     const delBtn = div.querySelector(".session-del");
@@ -407,10 +408,17 @@ async function openSession(sessionId, refreshSidebar = true) {
   if (wf.master_plan) {
     state.activeTaskId = ses.active_task_id || wf.task_id;
     state.activePlan = wf.master_plan;
-    renderHitlPlan(state.activeTaskId, wf.master_plan, detail.generated_documents || []);
+    state.operationalForms = detail.operational_forms || [];
+    renderHitlPlan(
+      state.activeTaskId,
+      wf.master_plan,
+      detail.generated_documents || [],
+      state.operationalForms
+    );
   } else {
     state.activeTaskId = null;
     state.activePlan = null;
+    state.operationalForms = [];
     document.getElementById("hitlPanel").classList.add("hidden");
   }
 
@@ -731,6 +739,9 @@ async function hydrateChatVisuals(wrap) {
 
     try {
       if (canvas._chartInst) canvas._chartInst.destroy();
+      const chartStyles = getComputedStyle(document.documentElement);
+      window.Chart.defaults.color = chartStyles.getPropertyValue("--text").trim();
+      window.Chart.defaults.borderColor = chartStyles.getPropertyValue("--border").trim();
       canvas._chartInst = new window.Chart(canvas.getContext("2d"), chartCfg);
       if (dlBtn) {
         dlBtn.classList.remove("hidden");
@@ -753,7 +764,11 @@ async function hydrateChatVisuals(wrap) {
   if (mermaidCards.length && window.mermaid) {
     if (!_mermaidInited) {
       try {
-        window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "default" });
+        window.mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          theme: document.documentElement.dataset.theme === "dark" ? "dark" : "default",
+        });
         _mermaidInited = true;
       } catch (_) {}
     }
@@ -1046,7 +1061,7 @@ function collectProfileFromForm() {
   };
 }
 
-function renderHitlPlan(taskId, plan, generatedDocs = []) {
+function renderHitlPlan(taskId, plan, generatedDocs = [], operationalForms = []) {
   const panel = document.getElementById("hitlPanel");
   panel.classList.remove("hidden");
   document.getElementById("hitlTaskBadge").textContent = `Task: ${taskId}`;
@@ -1067,13 +1082,13 @@ function renderHitlPlan(taskId, plan, generatedDocs = []) {
       const actionBadge = d.action === "CLONE_TEMPLATE" ? "CLONE MẪU GỐC" : d.action;
       return `
         <tr>
-          <td style="text-align:center;"><input type="checkbox" class="plan-doc-check" value="${escapeHtml(d.doc_code)}" checked /></td>
-          <td><strong>${escapeHtml(d.doc_code)}</strong></td>
-          <td>${escapeHtml(d.doc_title)}${tplHint}</td>
-          <td><span class="pill pill-info">${escapeHtml(actionBadge)}</span></td>
-          <td>${escapeHtml(d.owner_specialist)}</td>
-          <td>${escapeHtml((d.rag_buckets || []).join(", "))}</td>
-          <td>${statusCell}</td>
+          <td data-label=""><input type="checkbox" class="plan-doc-check" value="${escapeHtml(d.doc_code)}" checked aria-label="Chọn tài liệu ${escapeHtml(d.doc_code)}" /></td>
+          <td data-label="Mã tài liệu"><strong>${escapeHtml(d.doc_code)}</strong></td>
+          <td data-label="Tên tài liệu & file mẫu">${escapeHtml(d.doc_title)}${tplHint}</td>
+          <td data-label="Hành động"><span class="pill pill-info">${escapeHtml(actionBadge)}</span></td>
+          <td data-label="Agent">${escapeHtml(d.owner_specialist)}</td>
+          <td data-label="Kho RAG">${escapeHtml((d.rag_buckets || []).join(", "))}</td>
+          <td data-label="Trạng thái / Tải về">${statusCell}</td>
         </tr>`;
     })
     .join("");
@@ -1108,6 +1123,56 @@ function renderHitlPlan(taskId, plan, generatedDocs = []) {
   } else {
     zipBtn.classList.add("hidden");
   }
+
+  const qaReady = generatedDocs.some((doc) => doc.qa_passed);
+  const hitl3Button = document.getElementById("btnGenerateOperationalForms");
+  hitl3Button.disabled = !qaReady;
+  document.getElementById("hitl3Status").textContent = qaReady
+    ? "Có tài liệu QA đạt. Bạn có thể tạo và duyệt các biểu mẫu được liệt kê trong tài liệu nguồn."
+    : "Hoàn tất ít nhất một tài liệu QA đạt ở Bước 2 để bắt đầu.";
+  renderOperationalForms(operationalForms);
+}
+
+function renderOperationalForms(forms) {
+  state.operationalForms = forms || [];
+  const list = document.getElementById("hitl3FormList");
+  if (!list) return;
+  if (!state.operationalForms.length) {
+    list.innerHTML = "";
+    return;
+  }
+  list.innerHTML = state.operationalForms.map((form) => {
+    const editable = form.status === "pending_review";
+    const fieldLines = (form.fields || []).map((field) => field.field_name).join("\n");
+    const downloadButtons = form.status === "approved"
+      ? ["docx", "xlsx"].map((format) => {
+          const path = `/api/v1/forms/${encodeURIComponent(form.task_id)}/${encodeURIComponent(form.form_id)}/download/${format}`;
+          return `<button type="button" class="btn btn-success btn-sm" data-download-path="${escapeHtml(path)}" data-download-name="${escapeHtml(`${form.form_code}.${format}`)}">Tải ${format.toUpperCase()}</button>`;
+        }).join(" ")
+      : "";
+    const reviewActions = editable
+      ? `<div class="inline-checks" style="margin-top:8px;"><button type="button" class="btn btn-success btn-sm" data-form-action="approve" data-form-id="${escapeHtml(form.form_id)}">Duyệt &amp; tạo DOCX/XLSX</button><button type="button" class="btn btn-secondary btn-sm" data-form-action="reject" data-form-id="${escapeHtml(form.form_id)}">Từ chối</button></div>`
+      : downloadButtons;
+    return `
+      <article class="sub-box" data-operational-form="${escapeHtml(form.form_id)}">
+        <div class="sub-box-header">
+          <strong>${escapeHtml(form.form_code)} — ${escapeHtml(form.form_title)}</strong>
+          <span class="pill ${form.status === "approved" ? "pill-ok" : form.status === "rejected" ? "pill-danger" : "pill-info"}">${escapeHtml(form.status === "approved" ? "Đã duyệt" : form.status === "rejected" ? "Từ chối" : "Chờ duyệt")}</span>
+        </div>
+        <div class="hint-text">Nguồn: ${escapeHtml(form.source_doc_code)} — ${escapeHtml(form.source_doc_title)} · ${escapeHtml(form.source_section || "Danh mục biểu mẫu")}</div>
+        <div class="hint-text">${escapeHtml(form.source_excerpt || "")}</div>
+        <div class="grid-2" style="margin-top:8px;">
+          <label class="field">Mã biểu mẫu<input type="text" data-form-code value="${escapeHtml(form.form_code)}" ${editable ? "" : "disabled"} /></label>
+          <label class="field">Tên biểu mẫu<input type="text" data-form-title value="${escapeHtml(form.form_title)}" ${editable ? "" : "disabled"} /></label>
+          <label class="field">Bộ phận lưu<input type="text" data-form-department value="${escapeHtml(form.responsible_department || "")}" ${editable ? "" : "disabled"} /></label>
+          <label class="field">Thời hạn lưu<input type="text" data-form-retention value="${escapeHtml(form.retention_period || "")}" ${editable ? "" : "disabled"} /></label>
+        </div>
+        <label class="field" style="margin-top:8px;">Các trường dữ liệu — mỗi dòng là một trường<textarea rows="5" data-form-fields ${editable ? "" : "disabled"}>${escapeHtml(fieldLines)}</textarea></label>
+        ${editable ? '<div class="hint-text">Các trường mặc định là gợi ý chung, không được trích nguyên văn từ quy trình; hãy chỉnh/xác nhận trước khi duyệt.</div>' : ""}
+        ${form.reviewer_note ? `<div class="hint-text">Ghi chú duyệt: ${escapeHtml(form.reviewer_note)}</div>` : ""}
+        ${reviewActions}
+      </article>`;
+  }).join("");
 }
 
 async function runStep1Plan() {
@@ -1193,6 +1258,73 @@ async function runStep2PerDocExecution() {
     alert("Lỗi khi xuất tài liệu: " + err.message);
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function generateOperationalForms() {
+  if (!state.activeTaskId) return;
+  const button = document.getElementById("btnGenerateOperationalForms");
+  const status = document.getElementById("hitl3Status");
+  button.disabled = true;
+  status.textContent = "Đang lấy danh mục biểu mẫu từ tài liệu QA đạt...";
+  try {
+    const result = await api(`/api/v1/forms/${encodeURIComponent(state.activeTaskId)}/drafts`, {
+      method: "POST",
+    });
+    renderOperationalForms(result.forms || []);
+    status.textContent = `Đã nạp ${result.forms.length} bản nháp. Hãy rà soát nguồn và trường dữ liệu trước khi duyệt.`;
+  } catch (err) {
+    status.textContent = `Không thể tạo bản nháp: ${err.message}`;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function submitOperationalFormReview(button) {
+  const card = button.closest("[data-operational-form]");
+  const formId = card && card.dataset.operationalForm;
+  if (!formId || !state.activeTaskId) return;
+  const decision = button.dataset.formAction;
+  const original = state.operationalForms.find((form) => form.form_id === formId);
+  const originalFields = original ? original.fields || [] : [];
+  const fields = card.querySelector("[data-form-fields]").value
+    .split(/\r?\n/)
+    .map((field_name) => field_name.trim())
+    .filter(Boolean)
+    .map((field_name, index) => {
+      const prior = originalFields.find((field) => field.field_name === field_name) || originalFields[index];
+      return {
+        ...(prior || {}),
+        field_name,
+        field_type: (prior && prior.field_type) || "text",
+        needs_confirmation: true,
+      };
+    });
+  const payload = {
+    decision,
+    form_code: card.querySelector("[data-form-code]").value.trim(),
+    form_title: card.querySelector("[data-form-title]").value.trim(),
+    responsible_department: card.querySelector("[data-form-department]").value.trim(),
+    retention_period: card.querySelector("[data-form-retention]").value.trim(),
+    fields,
+  };
+  button.disabled = true;
+  try {
+    const result = await api(
+      `/api/v1/forms/${encodeURIComponent(state.activeTaskId)}/${encodeURIComponent(formId)}/review`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }
+    );
+    state.operationalForms = state.operationalForms.map((form) =>
+      form.form_id === formId ? result.form : form
+    );
+    renderOperationalForms(state.operationalForms);
+  } catch (err) {
+    alert(`Không thể cập nhật HITL #3: ${err.message}`);
+    button.disabled = false;
   }
 }
 
@@ -1699,9 +1831,9 @@ async function loadStagingDigest() {
             ${_renderStagingStructuredPreview(it)}
             <div class="staging-item-controls">
               <label class="label-small">${lockBucket ? "Đích áp dụng:" : "Kho RAG đích:"}</label>
-              <select class="stg-bucket" ${lockBucket ? "disabled" : ""}>${bSelHtml}</select>
+              <select class="stg-bucket" aria-label="${lockBucket ? "Đích áp dụng" : "Kho RAG đích"}" ${lockBucket ? "disabled" : ""}>${bSelHtml}</select>
               <label class="label-small">Quyết định:</label>
-              <select class="stg-decision">
+              <select class="stg-decision" aria-label="Quyết định duyệt">
                 <option value="skip">Để lại xem sau</option>
                 <option value="approve">${approveLabel}</option>
                 <option value="reject">Không lưu (Loại bỏ)</option>
@@ -2283,6 +2415,46 @@ async function loadSkillsAndMemory() {
  * ============================================================================ */
 
 document.addEventListener("DOMContentLoaded", async () => {
+  const themeToggle = document.getElementById("themeToggle");
+  const initialTheme = localStorage.getItem("iso_ui_theme");
+  document.documentElement.dataset.theme = initialTheme === "light" ? "light" : "dark";
+  const updateThemeToggle = () => {
+    const isDark = document.documentElement.dataset.theme === "dark";
+    themeToggle.setAttribute("aria-label", isDark ? "Chuyển sang giao diện sáng" : "Chuyển sang giao diện tối");
+    themeToggle.title = isDark ? "Chuyển sang giao diện sáng" : "Chuyển sang giao diện tối";
+    themeToggle.setAttribute("aria-pressed", String(isDark));
+  };
+  updateThemeToggle();
+  themeToggle.addEventListener("click", () => {
+    const nextTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = nextTheme;
+    localStorage.setItem("iso_ui_theme", nextTheme);
+    updateThemeToggle();
+    if (window.Chart?.instances) {
+      const styles = getComputedStyle(document.documentElement);
+      const textColor = styles.getPropertyValue("--text").trim();
+      const borderColor = styles.getPropertyValue("--border").trim();
+      Object.values(window.Chart.instances).forEach((chart) => {
+        chart.options.color = textColor;
+        Object.values(chart.options.scales || {}).forEach((scale) => {
+          if (scale.ticks) scale.ticks.color = textColor;
+          if (scale.grid) scale.grid.color = borderColor;
+        });
+        chart.update("none");
+      });
+    }
+    const mermaidCards = document.querySelectorAll(".chat-mermaid-card[data-mermaid-code]");
+    if (mermaidCards.length && window.mermaid) {
+      _mermaidInited = false;
+      mermaidCards.forEach((card) => {
+        delete card.dataset.hydrated;
+        const svg = card.querySelector(".chat-mermaid-svg");
+        if (svg) svg.innerHTML = "";
+      });
+      hydrateChatVisuals(document.getElementById("chatMessages"));
+    }
+  });
+
   initCheckGrids();
   addConformityRow({ type: "Hợp quy (QCVN)", code: "QCVN 16:2023/BXD", product: "Cấu kiện kim loại xây dựng", method: "Phương thức 5 (PT5)" });
   addConformityRow({ type: "Hợp chuẩn (TCVN / TCCS)", code: "TCVN 7570:2006", product: "Cốt liệu cho bê tông và vữa", method: "Phương thức 5 (PT5)" });
@@ -2290,14 +2462,31 @@ document.addEventListener("DOMContentLoaded", async () => {
   addTraineeRow({ full_name: "Trần Thị Bình", position: "Quản đốc phân xưởng", department: "Phân xưởng Sản xuất", note: "" });
 
   // Tab switching
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
-      if (btn.dataset.tab === "knowledge") loadKnowledgeTab();
-      if (btn.dataset.tab === "skills") loadSkillsAndMemory();
+  const tabs = Array.from(document.querySelectorAll(".tab-btn[role='tab']"));
+  const activateTab = (btn, moveFocus = false) => {
+    tabs.forEach((tab) => {
+      const selected = tab === btn;
+      tab.classList.toggle("active", selected);
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    });
+    document.querySelectorAll(".tab-panel").forEach((panel) => panel.classList.remove("active"));
+    document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
+    if (btn.dataset.tab === "knowledge") loadKnowledgeTab();
+    if (btn.dataset.tab === "skills") loadSkillsAndMemory();
+    if (moveFocus) btn.focus();
+  };
+  tabs.forEach((btn, index) => {
+    btn.onclick = () => activateTab(btn);
+    btn.onkeydown = (event) => {
+      let nextIndex = index;
+      if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+      else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+      else if (event.key === "Home") nextIndex = 0;
+      else if (event.key === "End") nextIndex = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      activateTab(tabs[nextIndex], true);
     };
   });
 
@@ -2311,6 +2500,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnAddTraineeRow").onclick = () => addTraineeRow();
   document.getElementById("btnRunPlan").onclick = runStep1Plan;
   document.getElementById("btnApproveExecute").onclick = runStep2PerDocExecution;
+  document.getElementById("btnGenerateOperationalForms").onclick = generateOperationalForms;
+  document.getElementById("hitl3FormList").addEventListener("click", (e) => {
+    const button = e.target.closest("button[data-form-action]");
+    if (button) submitOperationalFormReview(button);
+  });
   document.getElementById("chatForm").onsubmit = sendChatMessage;
   document.getElementById("btnRefreshDrive").onclick = loadKnowledgeTab;
   document.getElementById("btnSyncDriveToRag").onclick = runSyncDriveToRag;

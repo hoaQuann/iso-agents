@@ -44,7 +44,9 @@ flowchart TB
         FMT --> QA["qa_critic_agent (SK-10)\n3 Tầng + Semantic Critic"]
         QA -->|"Lỗi (<= 3 vòng)"| SPEC
         QA -->|"Sửa đạt (retry >= 1)"| REFL["skill_reflector (SK-15)\nĐề xuất skill_patch"]
-        QA -->|Đạt| HITL2{{"HITL #2\nTải .docx / .zip"}}
+        QA -->|Đạt| HITL2{{"HITL #2\nTải bộ tài liệu .docx"}}
+        HITL2 -->|"Tạo form từ tài liệu QA đạt"| HITL3{{"HITL #3\nDuyệt biểu mẫu vận hành"}}
+        HITL3 -->|Duyệt| FORMS["Lưu & tải DOCX / XLSX"]
     end
 
     subgraph L3["Lớp 3 — Hybrid LLM Router & 20 Skills"]
@@ -282,6 +284,10 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | **Workflow HITL & Tải file** | `POST /api/v1/plan` | Pha 1: `intake → boss` → dừng tại **HITL #1** |
 | | `POST /api/v1/execute/{task_id}` | Pha 2 (Batch): Duyệt HITL #1 & xuất toàn bộ bộ hồ sơ `.docx` |
 | | `POST /api/v1/execute/{task_id}/doc/{doc_code}` | Pha 2 (Chống timeout Vercel): Xuất từng tài liệu lẻ & lưu bytes vào DB |
+| | `POST /api/v1/forms/{task_id}/drafts` | HITL #3: đề xuất form từ danh mục trong tài liệu QA đạt |
+| | `GET /api/v1/forms/{task_id}` | Khôi phục danh sách form và trạng thái review |
+| | `PATCH /api/v1/forms/{task_id}/{form_id}/review` | Sửa, duyệt hoặc từ chối từng biểu mẫu |
+| | `GET /api/v1/forms/{task_id}/{form_id}/download/{file_format}` | Tải DOCX/XLSX chỉ sau khi duyệt |
 | | `GET /api/v1/stream/{task_id}` | SSE stream `handoff_log` của task |
 | | `GET /api/v1/download/{task_id}/doc/{doc_code}` | Tải 1 file `.docx` trực tiếp từ DB bền vững |
 | | `GET /api/v1/download/{task_id}/bundle.zip` | Tải trọn bộ hồ sơ dạng `.zip` từ DB bền vững |

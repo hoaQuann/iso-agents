@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="vi">
+<html lang="vi" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ISO Agent Platform — Multi-Agent Hồ Sơ ISO & Trí Nhớ Bền Vững (TCVN 6909:2001)</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=enterprise-dark-4" />
   <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
 </head>
@@ -23,7 +23,7 @@
       <button id="btnNewSession" class="btn btn-primary full-width">+ Phiên tư vấn mới</button>
 
       <div class="sidebar-section-label">Lịch sử hội thoại & dự án đã lưu</div>
-      <div id="sessionList" class="session-list">
+      <div id="sessionList" class="session-list" role="list" aria-label="Các phiên hội thoại đã lưu">
         <div class="empty-hint">Đang tải bộ nhớ phiên...</div>
       </div>
 
@@ -48,12 +48,18 @@
           <h2 id="activeSessionTitle">Phiên tư vấn ISO</h2>
           <span id="activeSessionMeta" class="meta-text">Bộ nhớ đồng bộ tự động</span>
         </div>
-        <nav class="tabs" role="tablist">
-          <button class="tab-btn active" data-tab="chat">1. Trò chuyện (Có trí nhớ)</button>
-          <button class="tab-btn" data-tab="builder">2. Biểu mẫu 3 Khối & HITL</button>
-          <button class="tab-btn" data-tab="knowledge" id="tabBtnKnowledge">3. Drive, RAG & Vá Skill</button>
-          <button class="tab-btn" data-tab="skills">4. 20 Skills &amp; Trí nhớ dài hạn</button>
-        </nav>
+        <div class="topbar-tools">
+          <nav class="tabs" role="tablist" aria-label="Khu vực làm việc">
+            <button id="tabBtnChat" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-chat" tabindex="0" data-tab="chat">1. Trò chuyện (Có trí nhớ)</button>
+            <button id="tabBtnBuilder" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-builder" tabindex="-1" data-tab="builder">2. Biểu mẫu 3 Khối & HITL</button>
+            <button class="tab-btn" data-tab="knowledge" id="tabBtnKnowledge" role="tab" aria-selected="false" aria-controls="tab-knowledge" tabindex="-1">3. Drive, RAG & Vá Skill</button>
+            <button id="tabBtnSkills" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-skills" tabindex="-1" data-tab="skills">4. 20 Skills &amp; Trí nhớ dài hạn</button>
+          </nav>
+          <button id="themeToggle" class="theme-toggle" type="button" aria-label="Chuyển sang giao diện sáng" title="Chuyển sang giao diện sáng" aria-pressed="true">
+            <svg class="theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"></path></svg>
+            <svg class="theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 15.4A8.5 8.5 0 0 1 8.6 3.8 8.5 8.5 0 1 0 20.2 15.4Z"></path></svg>
+          </button>
+        </div>
       </header>
 
       <!-- THANH CẢNH BÁO BỘ NHỚ TẠM 7 NGÀY SẮP HẾT HẠN -->
@@ -63,7 +69,7 @@
       </div>
 
       <!-- TAB 1: CHAT CÓ TRÍ NHỚ BỀN VỮNG -->
-      <section id="tab-chat" class="tab-panel active">
+      <section id="tab-chat" class="tab-panel active" role="tabpanel" aria-labelledby="tabBtnChat" tabindex="0">
         <div class="chat-layout">
           <div class="chat-toolbar">
             <div class="chat-bucket-bar">
@@ -91,26 +97,26 @@
       </section>
 
       <!-- TAB 2: BIỂU MẪU 3 KHỐI + HITL #1 + XUẤT FILE TCVN 6909:2001 -->
-      <section id="tab-builder" class="tab-panel">
+      <section id="tab-builder" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnBuilder" tabindex="0">
         <div class="builder-scroll">
           <!-- KHỐI A -->
           <div class="card">
             <h3>Khối A — Thông tin định danh & địa điểm doanh nghiệp</h3>
             <div class="grid-2">
               <div class="field">
-                <label>Tên đầy đủ công ty *</label>
+                <label for="fCompanyName">Tên đầy đủ công ty *</label>
                 <input id="fCompanyName" type="text" value="Công ty Cổ phần Sản xuất Công nghiệp Minh Phát" />
               </div>
               <div class="field">
-                <label>Mã số thuế *</label>
+                <label for="fTaxCode">Mã số thuế *</label>
                 <input id="fTaxCode" type="text" value="0109876543" />
               </div>
               <div class="field">
-                <label>Địa chỉ trụ sở chính *</label>
+                <label for="fHqAddr">Địa chỉ trụ sở chính *</label>
                 <input id="fHqAddr" type="text" value="Số 25 Đường Nguyễn Trãi, Quận Thanh Xuân, Thành phố Hà Nội" />
               </div>
               <div class="field">
-                <label>Địa chỉ nhà xưởng (nhiều xưởng cách nhau bằng dấu `;`)</label>
+                <label for="fFactoryAddr">Địa chỉ nhà xưởng (nhiều xưởng cách nhau bằng dấu `;`)</label>
                 <input id="fFactoryAddr" type="text" value="Lô CN-04, Khu công nghiệp Quang Minh, Huyện Mê Linh, Thành phố Hà Nội" />
               </div>
             </div>
@@ -126,11 +132,11 @@
 
             <div class="grid-2">
               <div class="field">
-                <label>Phạm vi đánh giá – tư vấn – đào tạo *</label>
+                <label for="fScopeAssess">Phạm vi đánh giá – tư vấn – đào tạo *</label>
                 <textarea id="fScopeAssess" rows="2">Sản xuất và kinh doanh cấu kiện kim loại, vật liệu xây dựng và gia công cơ khí chính xác</textarea>
               </div>
               <div class="field">
-                <label>Phạm vi chứng nhận / áp dụng (bỏ trống sẽ đồng bộ tự động)</label>
+                <label for="fScopeCert">Phạm vi chứng nhận / áp dụng (bỏ trống sẽ đồng bộ tự động)</label>
                 <textarea id="fScopeCert" rows="2" placeholder="Để trống để đồng bộ theo phạm vi đánh giá"></textarea>
               </div>
             </div>
@@ -141,18 +147,18 @@
             <h3>Khối B — Hệ thống quản lý, Công cụ cải tiến NSCL & Đa Hợp chuẩn / Hợp quy</h3>
             <div class="grid-2">
               <div class="field">
-                <label>Hệ thống quản lý tiên tiến triển khai</label>
-                <div id="mgmtSystemsGroup" class="multi-check-grid"></div>
+                <label id="mgmtSystemsLabel">Hệ thống quản lý tiên tiến triển khai</label>
+                <div id="mgmtSystemsGroup" class="multi-check-grid" role="group" aria-labelledby="mgmtSystemsLabel"></div>
                 <div class="field" style="margin-top: 10px;">
                   <label for="fMgmtCustom">Tiêu chuẩn / phiên bản khác (tùy chọn, ngăn cách bằng dấu phẩy)</label>
                   <input type="text" id="fMgmtCustom" placeholder="VD: IATF 16949:2016, ISO 37001:2025, FSC-STD-40-004" />
                 </div>
               </div>
               <div class="field">
-                <label>Công cụ cải tiến năng suất chất lượng (NSCL)</label>
-                <div id="prodToolsGroup" class="multi-check-grid"></div>
+                <label id="prodToolsLabel">Công cụ cải tiến năng suất chất lượng (NSCL)</label>
+                <div id="prodToolsGroup" class="multi-check-grid" role="group" aria-labelledby="prodToolsLabel"></div>
                 <div class="field" style="margin-top: 12px;">
-                  <label>Chế độ xử lý khi có nhiều hệ thống</label>
+                  <label for="fIntegrationPref">Chế độ xử lý khi có nhiều hệ thống</label>
                   <select id="fIntegrationPref">
                     <option value="auto_integrate" selected>Tích hợp IMS & lược bỏ tài liệu trùng lặp (Khuyên dùng)</option>
                     <option value="separate">Tách riêng từng hệ thống độc lập</option>
@@ -177,18 +183,20 @@
                 <span class="sub-box-title">Danh mục Hợp chuẩn (TCVN) / Hợp quy (QCVN) áp dụng (hỗ trợ nhiều dòng)</span>
                 <button type="button" id="btnAddConfRow" class="btn btn-secondary btn-sm">+ Thêm tiêu chuẩn</button>
               </div>
-              <table class="data-table" id="confTable">
-                <thead>
-                  <tr>
-                    <th>Loại</th>
-                    <th>Mã TCVN / QCVN</th>
-                    <th>Sản phẩm / Hàng hóa áp dụng</th>
-                    <th>Phương thức</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody id="confTableBody"></tbody>
-              </table>
+              <div class="table-scroll data-table-scroll">
+                <table class="data-table" id="confTable">
+                  <thead>
+                    <tr>
+                      <th>Loại</th>
+                      <th>Mã TCVN / QCVN</th>
+                      <th>Sản phẩm / Hàng hóa áp dụng</th>
+                      <th>Phương thức</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="confTableBody"></tbody>
+                </table>
+              </div>
             </div>
           </div>
 
@@ -203,13 +211,13 @@
             <div id="consultingSection" class="sub-box">
               <div class="sub-box-title">Thông tin Nhánh 1 — Tư vấn & Xây dựng bộ tài liệu</div>
               <div class="grid-3">
-                <div class="field"><label>Số lượng nhân sự</label><input id="fEmpCount" type="number" min="1" value="85" /></div>
-                <div class="field"><label>Số lượng phòng ban</label><input id="fDeptCount" type="number" min="1" value="6" /></div>
-                <div class="field"><label>Diện tích nhà xưởng (m²)</label><input id="fFactoryArea" type="number" min="0" value="3200" /></div>
+                <div class="field"><label for="fEmpCount">Số lượng nhân sự</label><input id="fEmpCount" type="number" min="1" value="85" /></div>
+                <div class="field"><label for="fDeptCount">Số lượng phòng ban</label><input id="fDeptCount" type="number" min="1" value="6" /></div>
+                <div class="field"><label for="fFactoryArea">Diện tích nhà xưởng (m²)</label><input id="fFactoryArea" type="number" min="0" value="3200" /></div>
               </div>
               <div class="grid-2">
                 <div class="field">
-                  <label>Danh mục phòng ban (mỗi dòng 1 phòng ban)</label>
+                  <label for="fDeptList">Danh mục phòng ban (mỗi dòng 1 phòng ban)</label>
                   <textarea id="fDeptList" rows="5">Phòng Hành chính - Nhân sự
 Phòng Kế hoạch - Kinh doanh
 Phòng Mua hàng - Kho vận
@@ -218,10 +226,10 @@ Phân xưởng Sản xuất
 Phòng Quản lý Chất lượng (QA/QC)</textarea>
                 </div>
                 <div class="field">
-                  <label>Hoặc Scan file PDF cơ cấu tổ chức (tự dựng biểu đồ cây nhánh)</label>
+                  <label for="fOrgPdf">Hoặc Scan file PDF cơ cấu tổ chức (tự dựng biểu đồ cây nhánh)</label>
                   <input id="fOrgPdf" type="file" accept=".pdf" />
                   <pre id="orgTreePreview" class="code-preview hidden"></pre>
-                  <label style="margin-top: 10px;">Lưu đồ sản xuất dạng hình ảnh (PNG / JPG / PDF)</label>
+                  <label for="fFlowImg" style="margin-top: 10px;">Lưu đồ sản xuất dạng hình ảnh (PNG / JPG / PDF)</label>
                   <input id="fFlowImg" type="file" accept=".png,.jpg,.jpeg,.pdf" />
                   <div id="flowStatus" class="hint-text"></div>
                 </div>
@@ -232,14 +240,14 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
               <div class="sub-box-title">Thông tin Nhánh 2 — Đào tạo & Đánh giá nội bộ</div>
               <div class="grid-2">
                 <div class="field">
-                  <label>Nội dung đào tạo (mỗi dòng 1 chuyên đề)</label>
+                  <label for="fTrainingTopics">Nội dung đào tạo (mỗi dòng 1 chuyên đề)</label>
                   <textarea id="fTrainingTopics" rows="3">Đào tạo nhận thức chung tiêu chuẩn ISO 9001 & 14001
 Đào tạo Đánh giá viên nội bộ theo ISO 19011:2018</textarea>
                 </div>
                 <div class="field">
-                  <label>Ngày thực hiện đào tạo (có thể bỏ trống để bổ sung sau)</label>
+                  <label for="fTrainingDates">Ngày thực hiện đào tạo (có thể bỏ trống để bổ sung sau)</label>
                   <input id="fTrainingDates" type="text" placeholder="Để trống -> tự điền 'Ngày .... tháng .... năm 20....'" />
-                  <label style="margin-top: 8px;">Hoặc nhập nhanh học viên từ Excel / CSV</label>
+                  <label for="fTraineeFile" style="margin-top: 8px;">Hoặc nhập nhanh học viên từ Excel / CSV</label>
                   <input id="fTraineeFile" type="file" accept=".xlsx,.csv" />
                 </div>
               </div>
@@ -248,18 +256,20 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
                 <span class="label-small">Danh mục học viên</span>
                 <button type="button" id="btnAddTraineeRow" class="btn btn-secondary btn-sm">+ Thêm học viên</button>
               </div>
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Họ và tên</th>
-                    <th>Chức vụ</th>
-                    <th>Phòng ban</th>
-                    <th>Ghi chú</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody id="traineeTableBody"></tbody>
-              </table>
+              <div class="table-scroll data-table-scroll">
+                <table class="data-table trainee-table">
+                  <thead>
+                    <tr>
+                      <th>Họ và tên</th>
+                      <th>Chức vụ</th>
+                      <th>Phòng ban</th>
+                      <th>Ghi chú</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody id="traineeTableBody"></tbody>
+                </table>
+              </div>
             </div>
 
             <div class="action-bar">
@@ -267,7 +277,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             </div>
           </div>
 
-          <!-- HITL #1 & HITL #2 RESULTS -->
+          <!-- HITL #1, #2 & #3 RESULTS -->
           <div id="hitlPanel" class="card hidden">
             <div class="sub-box-header">
               <h3 id="hitlHeading">Cổng kiểm duyệt HITL #1</h3>
@@ -275,20 +285,22 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             </div>
             <p id="hitlSummary" class="summary-banner"></p>
 
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th style="width: 36px; text-align: center;"><input type="checkbox" id="chkPlanSelectAll" checked title="Chọn / bỏ chọn tất cả" /></th>
-                  <th>Mã tài liệu</th>
-                  <th>Tên tài liệu &amp; file mẫu Drive</th>
-                  <th>Hành động</th>
-                  <th>Agent</th>
-                  <th>Kho RAG</th>
-                  <th>Trạng thái / Tải về</th>
-                </tr>
-              </thead>
-              <tbody id="planTableBody"></tbody>
-            </table>
+            <div class="table-scroll data-table-scroll plan-table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th><input type="checkbox" id="chkPlanSelectAll" checked title="Chọn / bỏ chọn tất cả" /></th>
+                    <th>Mã tài liệu</th>
+                    <th>Tên tài liệu &amp; file mẫu Drive</th>
+                    <th>Hành động</th>
+                    <th>Agent</th>
+                    <th>Kho RAG</th>
+                    <th>Trạng thái / Tải về</th>
+                  </tr>
+                </thead>
+                <tbody id="planTableBody"></tbody>
+              </table>
+            </div>
 
             <div id="dedupBox" class="sub-box hidden">
               <div class="sub-box-title">Các tài liệu trùng lặp đã được tự động lược bỏ nhờ tích hợp IMS</div>
@@ -304,12 +316,23 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
               <button type="button" id="btnApproveExecute" class="btn btn-primary">Bước 2 — Phê duyệt HITL #1 & Xuất từng tài liệu chuẩn TCVN 6909:2001</button>
               <button type="button" id="btnDownloadZip" class="btn btn-success hidden">Tải trọn bộ hồ sơ Word (.zip)</button>
             </div>
+            <div id="hitl3Panel" class="sub-box">
+              <div class="sub-box-header">
+                <div>
+                  <div class="sub-box-title">HITL #3 — Biểu mẫu vận hành từ tài liệu QA đạt</div>
+                  <div class="hint-text">Chỉ dùng danh mục biểu mẫu trong tài liệu QA đạt. Các trường gợi ý chung cần được bạn kiểm tra trước khi duyệt.</div>
+                </div>
+                <button type="button" id="btnGenerateOperationalForms" class="btn btn-primary btn-sm" disabled>Đề xuất biểu mẫu</button>
+              </div>
+              <div id="hitl3Status" class="hint-text">Hoàn tất ít nhất một tài liệu QA đạt ở Bước 2 để bắt đầu.</div>
+              <div id="hitl3FormList"></div>
+            </div>
           </div>
         </div>
       </section>
 
       <!-- TAB 3: GOOGLE DRIVE TREE -> 7 KHO RAG & BỘ NHỚ TẠM 7 NGÀY -->
-      <section id="tab-knowledge" class="tab-panel">
+      <section id="tab-knowledge" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnKnowledge" tabindex="0">
         <div class="builder-scroll">
           <!-- CARD A: DUYỆT TAY THẦM LẶNG ĐỀ XUẤT VÁ SKILL (TRÍ NHỚ CHAT TỰ LƯU DÀI HẠN) -->
           <div class="card" id="stagingReviewCard">
@@ -498,11 +521,11 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             <p class="hint-text">Khám phá nguồn ứng viên qua chuỗi 3 API hợp pháp tự động fallback (<strong>Tavily &rarr; Gemini Grounding &rarr; SearXNG</strong>) hoặc nhập tay <code>seed_urls</code>. Mọi tên miền mới bắt buộc duyệt tay trước khi thu thập với <code>robots.txt</code>, <code>redirect: manual</code> và DNS-SSRF.</p>
             <div class="grid-2" style="gap:8px; margin-top:8px;">
               <div class="field">
-                <label>Chuyên đề nghiên cứu *</label>
+                <label for="drTopicInput">Chuyên đề nghiên cứu *</label>
                 <input id="drTopicInput" type="text" placeholder="VD: Nghĩa vụ báo cáo BVMT NĐ 08/2022" />
               </div>
               <div class="field">
-                <label>Kho RAG đích</label>
+                <label for="drBucketSelect">Kho RAG đích</label>
                 <select id="drBucketSelect" class="studio-select">
                   <option value="kb_vietnam_laws">kb_vietnam_laws (Pháp luật VN)</option>
                   <option value="kb_conformity_regulations">kb_conformity_regulations (TCVN/QCVN)</option>
@@ -516,11 +539,11 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             </div>
             <div class="grid-2" style="gap:8px; margin-top:6px;">
               <div class="field">
-                <label>Seed URL thủ công <em>(để trống để tự tìm qua API)</em></label>
+                <label for="drSeedUrlInput">Seed URL thủ công <em>(để trống để tự tìm qua API)</em></label>
                 <input id="drSeedUrlInput" type="url" placeholder="https://vbpl.vn/..." />
               </div>
               <div class="field">
-                <label>API tìm kiếm web mở</label>
+                <label for="drProviderSelect">API tìm kiếm web mở</label>
                 <select id="drProviderSelect" class="studio-select">
                   <option value="auto">Tự động fallback (Tavily &rarr; Gemini &rarr; SearXNG)</option>
                   <option value="tavily">Tavily Search API (1.000 free/tháng)</option>
@@ -559,25 +582,25 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             <form id="editDeltaForm">
               <div class="grid-2">
                 <div class="field">
-                  <label>File <code>.docx</code> bạn đã chỉnh tay &amp; duyệt *</label>
+                  <label for="edApprovedFile">File <code>.docx</code> bạn đã chỉnh tay &amp; duyệt *</label>
                   <input id="edApprovedFile" type="file" accept=".docx" required />
                 </div>
                 <div class="field">
-                  <label>File <code>.docx</code> AI đã xuất <em>(để trống nếu nhập Task ID + Mã tài liệu bên dưới)</em></label>
+                  <label for="edAiFile">File <code>.docx</code> AI đã xuất <em>(để trống nếu nhập Task ID + Mã tài liệu bên dưới)</em></label>
                   <input id="edAiFile" type="file" accept=".docx" />
                 </div>
               </div>
               <div class="grid-3" style="margin-top: 8px;">
                 <div class="field">
-                  <label>Task ID (tự lấy bản AI từ DB)</label>
+                  <label for="edTaskId">Task ID (tự lấy bản AI từ DB)</label>
                   <input id="edTaskId" type="text" placeholder="VD: ISO-0786B300" />
                 </div>
                 <div class="field">
-                  <label>Mã tài liệu (<code>doc_code</code>)</label>
+                  <label for="edDocCode">Mã tài liệu (<code>doc_code</code>)</label>
                   <input id="edDocCode" type="text" placeholder="VD: QD-01" />
                 </div>
                 <div class="field">
-                  <label>Skill đích đề xuất</label>
+                  <label for="edTargetSkill">Skill đích đề xuất</label>
                   <select id="edTargetSkill">
                     <option value="SK-05" selected>SK-05 — Soạn/may đo ISO &amp; IMS</option>
                     <option value="SK-06">SK-06 — Công cụ NSCL (5S/Lean/KPI)</option>
@@ -591,15 +614,15 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
                 <summary>Tùy chọn nâng cao (ẩn PII theo tên/MST &amp; gắn file mẫu gốc Drive)</summary>
                 <div class="grid-3" style="margin-top: 8px;">
                   <div class="field">
-                    <label>File mẫu gốc Drive <code>.docx</code> (để khóa đúng SHA-256)</label>
+                    <label for="edSourceTplFile">File mẫu gốc Drive <code>.docx</code> (để khóa đúng SHA-256)</label>
                     <input id="edSourceTplFile" type="file" accept=".docx" />
                   </div>
                   <div class="field">
-                    <label>Tên công ty cần ẩn PII</label>
+                    <label for="edCompanyName">Tên công ty cần ẩn PII</label>
                     <input id="edCompanyName" type="text" placeholder="Tự lấy từ DB nếu có Task ID" />
                   </div>
                   <div class="field">
-                    <label>Mã số thuế cần ẩn PII</label>
+                    <label for="edTaxCode">Mã số thuế cần ẩn PII</label>
                     <input id="edTaxCode" type="text" placeholder="VD: 0312345678" />
                   </div>
                 </div>
@@ -618,11 +641,11 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             <p class="hint-text">Dán link thư mục Google Drive (gồm 3 trụ cột: <code>01_TAI_LIEU_MAU</code>, <code>02_TIEU_CHUAN_VA_PHUONG_PHAP</code>, <code>03_VAN_BAN_PHAP_LUAT_VIET_NAM</code>). <strong>Agent 9 (SK-14)</strong> tự gắn tag nhận diện: tệp DOCX/XLSX/MD/PDF có chữ chạy bằng <strong>Ollama Local (0đ)</strong>, còn <strong>PDF scan dạng ảnh</strong> sẽ tự động chuyển sang <strong>Gemini Native PDF OCR (chia lô trang)</strong> rồi <strong>Agent 8 (SK-13)</strong> chuyển sang Markdown nạp vào đúng 7 kho RAG.</p>
             <div class="grid-3">
               <div class="field">
-                <label>Link thư mục Google Drive hoặc Folder ID (trống = mặc định)</label>
+                <label for="driveSyncLinkInput">Link thư mục Google Drive hoặc Folder ID (trống = mặc định)</label>
                 <input id="driveSyncLinkInput" type="text" placeholder="https://drive.google.com/drive/folders/1AbCdEf... hoặc để trống" />
               </div>
               <div class="field">
-                <label>Phạm vi 3 Trụ cột khi nạp RAG</label>
+                <label for="driveSyncScope">Phạm vi 3 Trụ cột khi nạp RAG</label>
                 <select id="driveSyncScope">
                   <option value="auto" selected>Tự động: Nạp Trụ cột 02 & 03, giữ 01 làm Mẫu (Khuyên dùng)</option>
                   <option value="standards_and_laws">Chỉ nạp Trụ cột 02 (Tiêu chuẩn/PP) & 03 (Pháp luật VN)</option>
@@ -630,7 +653,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
                 </select>
               </div>
               <div class="field">
-                <label>Chế độ phân loại kho đích</label>
+                <label for="driveSyncBucketOverride">Chế độ phân loại kho đích</label>
                 <select id="driveSyncBucketOverride">
                   <option value="">Tự động phân loại khoa học vào 7 kho (Khuyên dùng)</option>
                 </select>
@@ -658,9 +681,9 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
               <h3>Nạp lẻ từng tệp vào 7 Kho Tri Thức RAG</h3>
               <p id="ragUploadHint" class="hint-text">Tải tệp `.md`, `.txt`, `.docx`, `.pdf` (cả chữ &amp; scan ảnh) hoặc `.xlsx` trực tiếp lên trình duyệt — dữ liệu được lưu bền vững vào Database hiện hành.</p>
               <form id="ragUploadForm" class="field">
-                <label>Chọn kho tri thức phân luồng đích</label>
+                <label for="ragUploadBucket">Chọn kho tri thức phân luồng đích</label>
                 <select id="ragUploadBucket"></select>
-                <label style="margin-top: 8px;">Chọn tệp khung tài liệu nguồn</label>
+                <label for="ragUploadFile" style="margin-top: 8px;">Chọn tệp khung tài liệu nguồn</label>
                 <input id="ragUploadFile" type="file" accept=".md,.txt,.docx,.pdf,.xlsx" required />
                 <div class="action-bar">
                   <button type="submit" class="btn btn-primary">Nạp vào kho RAG</button>
@@ -683,7 +706,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
       </section>
 
       <!-- TAB 4: 20 SKILLS MARKDOWN & TRÍ NHỚ DÀI HẠN -->
-      <section id="tab-skills" class="tab-panel">
+      <section id="tab-skills" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnSkills" tabindex="0">
         <div class="builder-scroll">
           <div class="card">
             <h3>Trí nhớ Khách hàng Dài hạn (Long-Term Memory trên DB)</h3>
@@ -701,6 +724,6 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
   </div>
 
   <script src="/config.js"></script>
-  <script src="/app.js"></script>
+  <script src="/app.js?v=enterprise-dark-4"></script>
 </body>
 </html>

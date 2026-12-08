@@ -15,6 +15,7 @@ from src.core.state import (
     DocumentAST,
     HandoffMessage,
     MasterDocumentPlan,
+    OperationalFormDraft,
     QAReport,
     SubAgentFinding,
     SubTaskSpec,
@@ -100,6 +101,28 @@ class PersistentWebMemoryStore:
                 """
                 CREATE INDEX IF NOT EXISTS idx_gen_docs_task
                 ON generated_documents(task_id, doc_code)
+                """
+            )
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS operational_forms (
+                    form_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    task_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    form_json TEXT NOT NULL,
+                    docx_bytes {blob_col},
+                    xlsx_bytes {blob_col},
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    reviewed_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_operational_forms_task
+                ON operational_forms(task_id, created_at)
                 """
             )
             cur.execute(
@@ -964,6 +987,104 @@ class PersistentWebMemoryStore:
             (task_id,),
         )
         return [(str(r[0]), str(r[1]), bytes(r[2])) for r in rows]
+
+    def create_operational_form_draft(self, form: OperationalFormDraft) -> OperationalFormDraft:
+        payload = json.dumps(form.model_dump(mode="json"), ensure_ascii=False)
+        self.db.execute(
+            """
+            INSERT INTO operational_forms
+            (form_id, session_id, task_id, status, form_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(form_id) DO NOTHING
+            """,
+            (
+                form.form_id,
+                form.session_id,
+                form.task_id,
+                form.status,
+                payload,
+                form.created_at,
+                form.updated_at,
+            ),
+        )
+        stored = self.get_operational_form(form.task_id, form.form_id)
+        if stored is None:
+            raise RuntimeError(f"Không thể lưu bản nháp biểu mẫu '{form.form_id}'.")
+        return stored
+
+    def list_operational_forms(self, task_id: str) -> list[OperationalFormDraft]:
+        rows = self.db.fetchall(
+            """
+            SELECT form_json FROM operational_forms
+            WHERE task_id = ?
+            ORDER BY created_at ASC, form_id ASC
+            """,
+            (task_id,),
+        )
+        return [OperationalFormDraft.model_validate(json.loads(row[0])) for row in rows]
+
+    def get_operational_form(self, task_id: str, form_id: str) -> OperationalFormDraft | None:
+        row = self.db.fetchone(
+            """
+            SELECT form_json FROM operational_forms
+            WHERE task_id = ? AND form_id = ?
+            """,
+            (task_id, form_id),
+        )
+        return OperationalFormDraft.model_validate(json.loads(row[0])) if row else None
+
+    def save_operational_form_review(
+        self,
+        form: OperationalFormDraft,
+        *,
+        docx_bytes: bytes | None = None,
+        xlsx_bytes: bytes | None = None,
+    ) -> bool:
+        now = form.updated_at
+        reviewed_at = now if form.status in {"approved", "rejected"} else ""
+        self.db.execute(
+            """
+            UPDATE operational_forms
+            SET status = ?, form_json = ?, docx_bytes = ?, xlsx_bytes = ?,
+                updated_at = ?, reviewed_at = ?
+            WHERE task_id = ? AND form_id = ? AND status = 'pending_review'
+            """,
+            (
+                form.status,
+                json.dumps(form.model_dump(mode="json"), ensure_ascii=False),
+                self.db.wrap_bytes(docx_bytes) if docx_bytes is not None else None,
+                self.db.wrap_bytes(xlsx_bytes) if xlsx_bytes is not None else None,
+                now,
+                reviewed_at,
+                form.task_id,
+                form.form_id,
+            ),
+        )
+        stored = self.get_operational_form(form.task_id, form.form_id)
+        return (
+            stored is not None
+            and stored.model_dump(mode="json") == form.model_dump(mode="json")
+        )
+
+    def get_approved_operational_form_file(
+        self,
+        task_id: str,
+        form_id: str,
+        file_format: str,
+    ) -> tuple[OperationalFormDraft, bytes] | None:
+        if file_format not in {"docx", "xlsx"}:
+            raise ValueError(f"Định dạng biểu mẫu không được hỗ trợ: {file_format}")
+        column = "docx_bytes" if file_format == "docx" else "xlsx_bytes"
+        row = self.db.fetchone(
+            f"""
+            SELECT form_json, {column} FROM operational_forms
+            WHERE task_id = ? AND form_id = ? AND status = 'approved'
+            """,
+            (task_id, form_id),
+        )
+        if row is None or row[1] is None:
+            return None
+        return OperationalFormDraft.model_validate(json.loads(row[0])), bytes(row[1])
 
     # ==========================================================================
     # 7. CHAT ARTIFACTS (BIỂU ĐỒ PNG & FILE WORD .DOCX TẠO TRỰC TIẾP TRONG CHAT)

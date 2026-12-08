@@ -388,6 +388,40 @@ class DocumentAST(BaseModel):
     template_tailored_summary: str = Field(default="", description="Tóm tắt ngắn gọn số vị trí đã thay thế & điều chỉnh.")
 
 
+class OperationalFormField(BaseModel):
+    """Một trường nhập liệu trong biểu mẫu vận hành."""
+
+    field_name: str = Field(..., min_length=1, max_length=160)
+    field_type: Literal["text", "date", "number", "checkbox", "paragraph"] = "text"
+    required: bool = False
+    source_excerpt: str = ""
+    needs_confirmation: bool = True
+
+
+class OperationalFormDraft(BaseModel):
+    """Bản nháp biểu mẫu tạo từ danh mục hồ sơ trong tài liệu đã QA đạt."""
+
+    form_id: str
+    task_id: str
+    session_id: str
+    form_code: str = Field(..., min_length=1, max_length=80)
+    form_title: str = Field(..., min_length=1, max_length=240)
+    company_name: str = ""
+    source_doc_code: str
+    source_doc_title: str
+    source_doc_type: str
+    source_ast_sha256: str
+    source_section: str = ""
+    source_excerpt: str
+    responsible_department: str = ""
+    retention_period: str = ""
+    fields: list[OperationalFormField] = Field(default_factory=list)
+    status: Literal["pending_review", "approved", "rejected"] = "pending_review"
+    reviewer_note: str = ""
+    created_at: str
+    updated_at: str
+
+
 # ==============================================================================
 # 4. QA, HANDOFF & LANGGRAPH SHARED STATE
 # ==============================================================================

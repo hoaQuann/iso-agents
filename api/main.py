@@ -7,10 +7,12 @@ import asyncio
 import json
 import re
 import secrets
+import tempfile
 import zipfile
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Literal
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -23,9 +25,14 @@ from sse_starlette.sse import EventSourceResponse
 
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
+from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
 from src.core.settings import PROJECT_ROOT, get_settings
 from src.core.skill_loader import get_skill_registry
-from src.core.state import CompanyProfile
+from src.core.state import CompanyProfile, OperationalFormDraft, OperationalFormField
+from src.formatting.operational_form_renderer import (
+    render_operational_form_docx,
+    render_operational_form_xlsx,
+)
 from src.graphs.main_workflow import get_orchestrator
 from src.knowledge.ingestion import (
     ingest_all_knowledge_buckets,
@@ -190,6 +197,16 @@ class PlanRequest(BaseModel):
     profile: CompanyProfile
     session_id: str | None = None
     hitl_1_feedback: str = ""
+
+
+class OperationalFormReviewRequest(BaseModel):
+    decision: Literal["approve", "reject"]
+    form_code: str | None = Field(default=None, max_length=80)
+    form_title: str | None = Field(default=None, max_length=240)
+    responsible_department: str | None = Field(default=None, max_length=240)
+    retention_period: str | None = Field(default=None, max_length=160)
+    fields: list[OperationalFormField] | None = Field(default=None, max_length=40)
+    reviewer_note: str = Field(default="", max_length=2000)
 
 
 class CreateConversationRequest(BaseModel):
@@ -400,10 +417,12 @@ def get_conversation_detail(session_id: str) -> dict[str, Any]:
     messages = store.get_messages(session_id, limit=150)
     active_task = ses.get("active_task_id", "")
     docs = store.list_generated_docs(active_task) if active_task else []
+    forms = store.list_operational_forms(active_task) if active_task else []
     return {
         "session": ses,
         "messages": messages,
         "generated_documents": docs,
+        "operational_forms": [form.model_dump(mode="json") for form in forms],
     }
 
 
@@ -960,6 +979,155 @@ def execute_single_doc_vercel_safe(task_id: str, doc_code: str) -> dict[str, Any
         return orch.execute_single_document(task_id, doc_code)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _load_task_workflow(task_id: str) -> dict[str, Any]:
+    loaded = get_web_memory_store().load_workflow_state_by_task(task_id)
+    if loaded is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy task_id='{task_id}'.")
+    return loaded[1]
+
+
+@app.get("/api/v1/forms/{task_id}")
+def list_operational_forms(task_id: str) -> dict[str, Any]:
+    _load_task_workflow(task_id)
+    forms = get_web_memory_store().list_operational_forms(task_id)
+    return {"task_id": task_id, "forms": [form.model_dump(mode="json") for form in forms]}
+
+
+@app.post("/api/v1/forms/{task_id}/drafts")
+def create_operational_form_drafts(task_id: str) -> dict[str, Any]:
+    workflow_state = _load_task_workflow(task_id)
+    store = get_web_memory_store()
+    session_id = str(workflow_state.get("session_id") or f"SES-{task_id}")
+    drafts = extract_operational_form_drafts(task_id, session_id, workflow_state)
+    if not drafts:
+        qa_reports = workflow_state.get("qa_reports") or {}
+        if not any(
+            report.passed if hasattr(report, "passed") else bool((report or {}).get("passed", False))
+            for report in qa_reports.values()
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Chưa có tài liệu HITL #2 nào QA đạt; không thể tạo bản nháp biểu mẫu.",
+            )
+        raise HTTPException(
+            status_code=422,
+            detail="Không tìm thấy danh mục biểu mẫu có mã và tên rõ ràng trong các tài liệu QA đạt.",
+        )
+    saved = [store.create_operational_form_draft(form) for form in drafts]
+    return {"task_id": task_id, "forms": [form.model_dump(mode="json") for form in saved]}
+
+
+@app.patch("/api/v1/forms/{task_id}/{form_id}/review")
+def review_operational_form(
+    task_id: str,
+    form_id: str,
+    req: OperationalFormReviewRequest,
+) -> dict[str, Any]:
+    store = get_web_memory_store()
+    form = store.get_operational_form(task_id, form_id)
+    if form is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy biểu mẫu '{form_id}' trong task '{task_id}'.")
+    if form.status != "pending_review":
+        raise HTTPException(status_code=409, detail=f"Biểu mẫu đã ở trạng thái '{form.status}' và không thể duyệt lại.")
+
+    workflow_state = _load_task_workflow(task_id)
+    source_qa = (workflow_state.get("qa_reports") or {}).get(form.source_doc_code)
+    source_ast = (workflow_state.get("drafted_asts") or {}).get(form.source_doc_code)
+    source_passed = source_qa.passed if hasattr(source_qa, "passed") else bool((source_qa or {}).get("passed", False))
+    if not source_passed or source_ast is None:
+        raise HTTPException(status_code=409, detail="Tài liệu nguồn không còn QA đạt hoặc không còn khả dụng.")
+    if document_ast_sha256(source_ast) != form.source_ast_sha256:
+        raise HTTPException(
+            status_code=409,
+            detail="Tài liệu nguồn đã thay đổi sau khi tạo bản nháp; hãy tạo lại biểu mẫu để cập nhật truy vết.",
+        )
+
+    if req.decision == "approve" and not req.fields:
+        raise HTTPException(status_code=422, detail="Hãy xác nhận hoặc bổ sung ít nhất một trường trước khi duyệt.")
+    if req.decision == "approve":
+        reviewed_code = (req.form_code or form.form_code).strip().casefold()
+        duplicate = next(
+            (
+                other
+                for other in store.list_operational_forms(task_id)
+                if other.form_id != form_id
+                and other.status != "rejected"
+                and other.form_code.strip().casefold() == reviewed_code
+            ),
+            None,
+        )
+        if duplicate is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Mã biểu mẫu '{req.form_code or form.form_code}' đã được dùng trong task này.",
+            )
+
+    now = datetime.now().isoformat(timespec="seconds")
+    update_data = form.model_dump(mode="python")
+    update_data.update(
+        {
+            "form_code": req.form_code.strip() if req.form_code is not None else form.form_code,
+            "form_title": req.form_title.strip() if req.form_title is not None else form.form_title,
+            "responsible_department": (
+                req.responsible_department.strip()
+                if req.responsible_department is not None
+                else form.responsible_department
+            ),
+            "retention_period": req.retention_period.strip() if req.retention_period is not None else form.retention_period,
+            "fields": req.fields if req.fields is not None else form.fields,
+            "status": "approved" if req.decision == "approve" else "rejected",
+            "reviewer_note": req.reviewer_note.strip(),
+            "updated_at": now,
+        }
+    )
+    if req.decision == "approve":
+        update_data["fields"] = [
+            field.model_copy(update={"needs_confirmation": False})
+            for field in update_data["fields"]
+        ]
+    reviewed = OperationalFormDraft.model_validate(update_data)
+
+    docx_bytes: bytes | None = None
+    xlsx_bytes: bytes | None = None
+    if req.decision == "approve":
+        output_root = get_settings().resolved_output_dir
+        output_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="hitl3_", dir=output_root) as tmp_dir:
+            docx_path = Path(tmp_dir) / "operational_form.docx"
+            render_operational_form_docx(reviewed, docx_path)
+            docx_bytes = docx_path.read_bytes()
+        xlsx_bytes = render_operational_form_xlsx(reviewed)
+
+    if not store.save_operational_form_review(reviewed, docx_bytes=docx_bytes, xlsx_bytes=xlsx_bytes):
+        raise HTTPException(status_code=409, detail="Biểu mẫu đã được xử lý bởi một yêu cầu khác; hãy tải lại danh sách.")
+    return {"form": reviewed.model_dump(mode="json")}
+
+
+@app.get("/api/v1/forms/{task_id}/{form_id}/download/{file_format}")
+def download_operational_form(task_id: str, form_id: str, file_format: Literal["docx", "xlsx"]) -> Response:
+    store = get_web_memory_store()
+    form = store.get_operational_form(task_id, form_id)
+    if form is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy biểu mẫu '{form_id}'.")
+    if form.status != "approved":
+        raise HTTPException(status_code=409, detail="Chỉ có thể tải biểu mẫu đã được duyệt tại HITL #3.")
+    item = store.get_approved_operational_form_file(task_id, form_id, file_format)
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy tệp {file_format.upper()} cho biểu mẫu đã duyệt.")
+    approved_form, data = item
+    mime_type = (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        if file_format == "docx"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    filename = quote(f"{approved_form.form_code}_{approved_form.form_title}.{file_format}", safe="")
+    return Response(
+        content=data,
+        media_type=mime_type,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )
 
 
 @app.get("/api/v1/stream/{task_id}")

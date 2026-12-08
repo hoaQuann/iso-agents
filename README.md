@@ -86,12 +86,15 @@ Tại thư mục gốc của dự án, bạn chỉ cần dùng 4 tệp `.bat` sa
    - **Bước 1 — Nhập thông tin doanh nghiệp:** Điền đủ Khối A/B/C, tick chọn các tiêu chuẩn cần áp dụng *(nếu cần chuẩn mới ngoài danh sách, gõ thêm vào ô chuẩn tùy chỉnh)*; tải kèm PDF sơ đồ tổ chức, ảnh lưu đồ hoặc Excel danh sách học viên nếu có. Giữ nguyên chế độ mặc định **Clone theo file mẫu Google Drive** để giữ trọn vẹn 100% bố cục Word mẫu gốc.
    - **Bước 2 — Duyệt danh mục hồ sơ (HITL #1):** Bấm nút lập kế hoạch để AI quét các file mẫu trên Drive. Khi danh sách hiện ra, bạn **tick chọn 10–15 file mỗi lượt** để AI chạy ổn định, tránh bị nghẽn do gửi quá nhiều tài liệu cùng lúc.
    - **Bước 3 — Xuất & tải bộ hồ sơ (HITL #2):** Bấm nút thực thi, đợi AI xử lý từng tài liệu và tải về tệp nén **`bundle.zip`** chứa đầy đủ cây thư mục `.docx` sẵn sàng rà soát/in ấn.
+   - **Bước 4 — Tạo biểu mẫu vận hành (HITL #3):** Sau khi có ít nhất một tài liệu QA đạt, bấm **Đề xuất biểu mẫu**. Kiểm tra mã/tên, bộ phận lưu, thời hạn lưu và các trường dữ liệu; các trường gợi ý chung cần được xác nhận/chỉnh sửa. Duyệt hoặc từ chối từng form; chỉ form đã duyệt mới tải được dưới dạng `.docx` và `.xlsx`.
 3. **Tab 3 — `3. Drive, RAG & Vá Skill` (Nạp thêm tài liệu mới & Duyệt đề xuất cải tiến):**
    - **Nạp nhanh từng file (khuyên dùng cho người dùng mới):** Cuộn xuống phần **Nạp lẻ từng tệp vào 7 Kho Tri Thức RAG** → chọn đúng kho trong danh sách thả xuống → bấm chọn file (`.md`, `.docx`, `.pdf`, `.xlsx`) → bấm **`Nạp vào kho RAG`**.
    - **Nạp hàng loạt từ Google Drive:** Dán link thư mục Google Drive chuẩn 3 trụ cột vào ô đồng bộ, giữ chế độ **`Tự động: Nạp Trụ cột 02 & 03, giữ 01 làm Mẫu`** rồi bấm đồng bộ.
    - **Duyệt các đề xuất AI tự cải tiến:** Nếu thấy có mục chờ duyệt ở phần diff so sánh xanh/đỏ, hãy đọc qua xem AI rút kinh nghiệm có đúng chuyên môn không rồi bấm **`Duyệt`** (áp dụng) hoặc **`Loại bỏ`**. AI không bao giờ tự thay đổi quy tắc cốt lõi nếu chưa có người bấm duyệt.
 4. **Tab 4 — `4. 20 Skills & Trí nhớ dài hạn` (Xem lại ký ức & kỹ năng của AI):**
    - Dùng để xem AI đang nhớ những thông tin/quy ước gì về từng khách hàng và theo dõi danh mục **20 Skills** nghiệp vụ hiện có của hệ thống.
+
+**Giao diện & trợ năng:** Dùng nút mặt trời/mặt trăng ở góc trên để đổi giữa giao diện tối và sáng; lựa chọn được lưu trên thiết bị. Khi điều hướng các tab bằng bàn phím, dùng `←` / `→` hoặc `Home` / `End`; các nút và trường nhập đều có trạng thái focus rõ ràng.
 
 ### 0A.3. Bảng chọn nhanh 7 Kho Tri Thức khi nạp tài liệu mới
 
@@ -386,7 +389,7 @@ flowchart TD
 | Tab | Chức năng chính | Thao tác thường dùng |
 | :--- | :--- | :--- |
 | **Tab 1 — Trò chuyện (Có trí nhớ)** | Chat đa lượt qua `SK-11` (**15 Chat Tools**), SSE Streaming, chọn thủ công `Nhanh/Chuẩn/Chuyên sâu`, hiển thị Markdown/bảng/Chart.js/Mermaid & tải `.docx`/`.png`. | Tạo phiên mới, hỏi điều khoản ISO/luật VN, tính SPC/OEE/FMEA, vẽ biểu đồ/lưu đồ hoặc xuất trực tiếp 1 file Word (tạo mới TCVN 6909 hoặc điền mẫu Drive). |
-| **Tab 2 — Biểu mẫu 3 Khối & HITL** | Nhập hồ sơ doanh nghiệp (Khối A/B/C), upload PDF sơ đồ tổ chức, ảnh lưu đồ, Excel học viên; chạy 2 bước `HITL #1 → HITL #2`. | Chọn chế độ `drive_template_clone` (khuyên dùng) hoặc `hls_scratch`, bấm **Bước 1** để tick file `.docx` (khuyên 10–15 file/lượt), bấm **Bước 2** để xuất từng file & tải `bundle.zip`. |
+| **Tab 2 — Biểu mẫu 3 Khối & HITL** | Nhập hồ sơ doanh nghiệp (Khối A/B/C), upload PDF sơ đồ tổ chức, ảnh lưu đồ, Excel học viên; chạy `HITL #1 → HITL #2 → HITL #3`. | Bước 1 nhập dữ liệu; Bước 2 duyệt kế hoạch; Bước 3 xuất tài liệu; Bước 4 đề xuất biểu mẫu từ danh mục trong tài liệu QA đạt, sửa/duyệt/từ chối và tải DOCX/XLSX. Các trường gợi ý chung phải được người dùng xác nhận. |
 | **Tab 3 — Drive, RAG & Vá Skill *(Diff & Governance Studio)*** | Trung tâm nạp tri thức & quản trị tự tiến hóa có duyệt tay. | 1) **Diff Studio:** xem diff tô màu `+`/`-`, **Shadow A/B badge**, bảng **Champion vs Challenger** → `Duyệt` / `Loại bỏ`.<br>2) **Cổng `SK-18` & Housekeeping:** chạy kiểm duyệt ngay, xem `learning_audit_reports`, `template_slot_maps`, bấm `Xem trước (Dry-Run)` / `Dọn dẹp ngay`.<br>3) **Skill Scorecard (`SK-01..SK-20`):** xem `per-doc` / `final-pass` / `per-round`, lưu Snapshot, `Compact`, `Lịch sử & Rollback 1 chạm`.<br>4) **Python Tool Vault v2 (`SK-19`):** `Verify All`, `Quét tự sửa SK-19`, xem phiên bản/lỗi ẩn PII, `Rollback 1 chạm`.<br>5) **`SK-20` Code Advisor (`CHỈ ĐỌC`):** lọc `P0/P1/P2`, xem nháp diff + lệnh verify, bấm `Accept` / `Dismiss` *(chỉ đổi cờ DB, 0 sửa file)*.<br>6) **Edit-Delta `.docx`**, **Đồng bộ Google Drive**, **Upload RAG lẻ & Test tìm kiếm RAG**. |
 | **Tab 4 — 20 Skills & Trí nhớ dài hạn** | Xem hồ sơ dài hạn của các doanh nghiệp (`client_long_term_memory`) và danh mục 20 Markdown Skills (kèm badge `v1.0.0`, `owner_agent`, `model_tier`, kho RAG, đích bàn giao). | Kiểm tra AI đã ghi nhớ đúng quy ước khách hàng chưa và đối chiếu phiên bản Skill đang nạp. |
 

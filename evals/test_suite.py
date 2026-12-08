@@ -7,6 +7,7 @@ import os
 import shutil
 import tempfile
 import unicodedata
+from io import BytesIO
 from pathlib import Path
 
 # Cô lập 100% DB SQLite & thư mục output của pytest vào thư mục tạm để KHÔNG BAO GIỜ ghi rác vào data/iso_agent.db thật!
@@ -50,6 +51,7 @@ from src.core.state import (
     DocumentBlock,
     DocumentTable,
     IntegrationPreference,
+    QAReport,
     ScopeInfo,
     TraineeItem,
 )
@@ -58,6 +60,8 @@ from src.formatting.tcvn6909_docx_engine import TCVN6909DocxEngine, audit_docx_x
 from src.formatting.tcvn6909_validator import normalize_tcvn6909, validate_tcvn6909
 from src.graphs.main_workflow import ISOAgentOrchestrator
 from src.knowledge.ingestion import ingest_all_knowledge_buckets
+from src.knowledge.db_adapter import DualDatabaseAdapter
+from src.knowledge.persistent_store import PersistentWebMemoryStore
 from src.knowledge.rag_pipeline import PartitionedAgenticRAG
 from src.protocols.mcp_client import DriveMCPClient
 from src.tools.multimodal_parsers import parse_org_chart_pdf
@@ -324,6 +328,107 @@ def test_full_six_agent_langgraph_workflow_with_hitl_and_qa() -> None:
     tr_full = "\n".join(p.text for p in tr_doc.paragraphs)
     assert "Ngày .... tháng .... năm 20...." in tr_full
     assert "MẪU ABC" not in tr_full.upper()
+
+
+def test_hitl3_forms_require_qa_source_and_approval_before_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from openpyxl import load_workbook
+
+    import api.main as api_main
+
+    db_path = tmp_path / "hitl3.db"
+    store = PersistentWebMemoryStore(adapter=DualDatabaseAdapter(sqlite_path=db_path))
+    session_id = "SES-HITL3-TEST"
+    task_id = "TASK-HITL3-TEST"
+    store.create_session(session_id=session_id, title="HITL #3 test")
+
+    source_ast = DocumentAST(
+        doc_code="QT-ISO-01",
+        doc_title="Quy trình kiểm soát tài liệu",
+        doc_type="procedure_common",
+        banner=BannerMetadata(company_name="Công ty thử nghiệm", document_title="Quy trình", doc_code="QT-ISO-01"),
+        blocks=[
+            DocumentBlock(block_type="heading", level=1, text="Phụ lục: Danh mục biểu mẫu"),
+            DocumentBlock(
+                block_type="table",
+                table=DocumentTable(
+                    headers=["STT", "Mã biểu mẫu", "Tên hồ sơ / biểu mẫu", "Bộ phận lưu", "Thời gian lưu"],
+                    rows=[
+                        ["1", "BM-QT-ISO-01-01", "Phiếu yêu cầu sửa đổi tài liệu", "Ban ISO", "03 năm"],
+                        ["2", "BM-QT-ISO-01-02", "Sổ theo dõi phân phối tài liệu", "Thư ký ISO", "03 năm"],
+                    ],
+                ),
+            ),
+        ],
+    )
+    failed_ast = source_ast.model_copy(update={"doc_code": "QT-ISO-02"})
+    store.save_workflow_state(
+        session_id,
+        {
+            "task_id": task_id,
+            "session_id": session_id,
+            "status": "completed",
+            "drafted_asts": {"QT-ISO-01": source_ast, "QT-ISO-02": failed_ast},
+            "qa_reports": {
+                "QT-ISO-01": QAReport(doc_code="QT-ISO-01", docx_path="source.docx", passed=True),
+                "QT-ISO-02": QAReport(doc_code="QT-ISO-02", docx_path="failed.docx", passed=False),
+            },
+        },
+    )
+    monkeypatch.setattr(api_main, "get_web_memory_store", lambda: store)
+    client = TestClient(api_main.app)
+
+    generated = client.post(f"/api/v1/forms/{task_id}/drafts")
+    assert generated.status_code == 200
+    forms = generated.json()["forms"]
+    assert len(forms) == 2
+    assert {form["source_doc_code"] for form in forms} == {"QT-ISO-01"}
+    assert all(form["status"] == "pending_review" for form in forms)
+
+    form_id = forms[0]["form_id"]
+    assert client.get(f"/api/v1/forms/{task_id}/{form_id}/download/docx").status_code == 409
+    rejected = client.patch(
+        f"/api/v1/forms/{task_id}/{form_id}/review",
+        json={"decision": "reject", "reviewer_note": "Không phù hợp"},
+    )
+    assert rejected.status_code == 200
+    assert rejected.json()["form"]["status"] == "rejected"
+
+    approved_id = forms[1]["form_id"]
+    approved = client.patch(
+        f"/api/v1/forms/{task_id}/{approved_id}/review",
+        json={
+            "decision": "approve",
+            "form_code": "BM-QT-ISO-01-02A",
+            "form_title": "Sổ theo dõi phân phối tài liệu",
+            "responsible_department": "Thư ký ISO",
+            "retention_period": "03 năm",
+            "fields": [
+                {"field_name": "Ngày", "field_type": "date"},
+                {"field_name": "Tên tài liệu", "field_type": "text"},
+                {"field_name": "Người nhận", "field_type": "text"},
+            ],
+        },
+    )
+    assert approved.status_code == 200
+    assert approved.json()["form"]["status"] == "approved"
+    assert all(not field["needs_confirmation"] for field in approved.json()["form"]["fields"])
+
+    docx_resp = client.get(f"/api/v1/forms/{task_id}/{approved_id}/download/docx")
+    xlsx_resp = client.get(f"/api/v1/forms/{task_id}/{approved_id}/download/xlsx")
+    assert docx_resp.status_code == 200
+    assert xlsx_resp.status_code == 200
+    assert "SỔ THEO DÕI PHÂN PHỐI TÀI LIỆU" in "\n".join(
+        paragraph.text.upper() for paragraph in Document(BytesIO(docx_resp.content)).paragraphs
+    )
+    workbook = load_workbook(BytesIO(xlsx_resp.content), data_only=False)
+    assert workbook.sheetnames == ["Thông tin biểu mẫu", "Biểu mẫu"]
+    assert workbook["Biểu mẫu"]["B1"].value == "Ngày"
+
+    restored_store = PersistentWebMemoryStore(adapter=DualDatabaseAdapter(sqlite_path=db_path))
+    restored = restored_store.get_operational_form(task_id, approved_id)
+    assert restored is not None and restored.status == "approved"
+    assert restored_store.get_approved_operational_form_file(task_id, approved_id, "xlsx") is not None
+    assert client.get(f"/api/v1/forms/{task_id}/{form_id}/download/docx").status_code == 409
 
 
 def test_fastapi_endpoints_and_a2a_card() -> None:
