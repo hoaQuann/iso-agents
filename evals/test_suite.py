@@ -2586,7 +2586,7 @@ def test_v3_gateway_fail_closed_allowlist_hmac_and_cron_digest(tmp_path: Path) -
     # 3. Kiểm chứng Gateway Allowlist + duyệt Staging qua nút HMAC + Voice-to-Action + Cron 48h
     db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "v3_gateway.db")
     staging = KnowledgeStagingStore(adapter=db)
-    base_time = datetime(2026, 12, 1, 8, 30, 0)
+    base_time = datetime.now().replace(microsecond=0) - timedelta(days=5)
     staged = staging.extract_and_stage_from_chat(
         session_id="TG-99999",
         user_message="Quy chuẩn QCVN 16 áp dụng phương thức 5 kiểm soát quá trình sản xuất định kỳ 12 tháng.",
@@ -3372,7 +3372,7 @@ def test_sk18_auto_hooks_scheduler_and_qa_post_reflect(
     )
     assert bad_p is not None and good_p is not None
 
-    day_6 = datetime(2026, 12, 7, 8, 30, 0)
+    day_6 = datetime.now().replace(microsecond=0) + timedelta(days=1)
     soon_iso = (day_6 + timedelta(hours=24)).isoformat(timespec="seconds")
     db.execute("UPDATE knowledge_staging_buffer SET expires_at = ?", (soon_iso,))
 
@@ -6524,4 +6524,367 @@ def test_wave1_p0_security_and_autonomy_regressions(tmp_path: Path, monkeypatch)
     assert all(h["bucket"] == "kb_iso_standards" for h in dumped["packet_items"])
     assert all(h["chunk_id"] != "w1-c2" for h in dumped["packet_items"])
     assert dumped["filtered_out_superseded"] >= 1
+
+
+def test_wave2_p1_autonomy_and_hardening_regressions(tmp_path: Path, monkeypatch) -> None:
+    """Kiểm thử hồi quy Wave 2: Deep Research P1-2..7/P1-20, Runtime/Telegram/Hardware P1-7..12, LLM/SK-20/Token P1-13..18, API/SPA P1-19."""
+    from datetime import datetime, timedelta
+    import json as _json
+    import re as _re
+
+    import httpx
+
+    from api.gateways.telegram_adapter import redact_telegram_token
+    from src.agents.code_advisor_agent import correlate_trace_hotspots
+    from src.agents.secretary_reporter_agent import _compute_llm_and_latency_kpis, classify_trace_token_status
+    from src.core.hardware_profiler import evaluate_hardware_profile, get_cached_hardware_profile
+    from src.core.housekeeping import mark_cron_stage_checkpoint, should_run_startup_catchup
+    from src.core.llm_router import (
+        GeminiRouter,
+        _record_gemini_model_failure,
+        _select_gemini_models_with_breaker,
+        reset_gemini_router,
+        token_budget_scope,
+    )
+    from src.core.settings import get_settings
+    from src.core.tier_architecture import acquire_resource_mutex, release_resource_mutex
+    from src.knowledge.autonomous_research_loop import (
+        ResearchQuestionQueueStore,
+        run_daily_autonomous_research_cycle,
+    )
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.deep_research_engine import (
+        WebSourceApprovalQueueStore,
+        apply_conditional_refresh_result,
+        sanitize_html_for_ai_py,
+        search_web_with_fallback,
+    )
+    from src.knowledge.learning_store import LearningGovernanceStore
+    from src.knowledge.rag_pipeline import init_rag_schema
+    from src.knowledge.web_staging_bridge import (
+        WebCrawlRegistryStore,
+        WebIngestDocument,
+        ingest_web_candidates_to_staging,
+        is_hostname_allowed,
+    )
+
+    db_w2 = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "wave2_reg.db")
+    init_rag_schema(db_w2)
+
+    # --- 1) Deep Research & Web Staging (P1-2..7, P1-20, __VIEWSTATE <input>) ---
+    assert is_hostname_allowed("vanban.chinhphu.vn", ["chinhphu.vn"]) is True
+    assert is_hostname_allowed("evilchinhphu.vn", ["chinhphu.vn"]) is False
+    assert is_hostname_allowed("sub.example.com", ["example.com"]) is False
+
+    seen_tavily_bodies: list[dict] = []
+
+    def _tavily_filter_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "api.tavily.com":
+            seen_tavily_bodies.append(_json.loads(req.content.decode("utf-8")))
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"url": "https://www.facebook.com/spam-post", "title": "FB", "content": "spam"},
+                        {"url": "https://vanban.chinhphu.vn/chi-tiet?docid=205092", "title": "ND 08", "content": "ok"},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    monkeypatch.setenv("TAVILY_API_KEY", "test-tavily-wave2-offline")
+    monkeypatch.setenv("ENABLE_GEMINI_SEARCH_GROUNDING", "false")
+    monkeypatch.setenv("SEARXNG_BASE_URL", "")
+    monkeypatch.setenv("SEARCH_PROVIDER_ORDER", "tavily")
+    get_settings.cache_clear()
+    try:
+        with httpx.Client(transport=httpx.MockTransport(_tavily_filter_handler)) as cli:
+            sres = search_web_with_fallback(
+                "Nghị định 08/2022/NĐ-CP",
+                provider="tavily",
+                include_domains=["chinhphu.vn"],
+                exclude_domains=["facebook.com"],
+                http_client=cli,
+            )
+        assert sres["ok"] is True
+        assert seen_tavily_bodies and seen_tavily_bodies[0].get("include_domains") == ["chinhphu.vn"]
+        assert [h["url"] for h in sres["hits"]] == ["https://vanban.chinhphu.vn/chi-tiet?docid=205092"]
+
+        # dry_run=True KHÔNG ghi DB (không replenish)
+        rq_store = ResearchQuestionQueueStore(adapter=db_w2)
+        assert rq_store.list_questions(limit=20) == []
+        dry_res = run_daily_autonomous_research_cycle(
+            db=db_w2,
+            dry_run=True,
+            use_open_search_api=False,
+            run_due_refreshes=False,
+        )
+        assert dry_res.get("replenished_count", 0) == 0
+        assert rq_store.list_questions(limit=20) == []
+
+        # awaiting_source_approval giữ attempts=0 khi chỉ tìm thấy domain mới chờ duyệt
+        q_item = rq_store.enqueue_question(
+            question_text="Thông tư 02/2022/TT-BTNMT báo cáo bảo vệ môi trường",
+            target_bucket="kb_vietnam_laws",
+            origin="manual",
+            priority=95,
+        )
+
+        def _discover_unapproved(req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"results": [{"url": "https://newgov.vn/van-ban/tt-02-2022", "title": "TT 02", "content": "ok"}]},
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(_discover_unapproved)) as cli2:
+            run_daily_autonomous_research_cycle(
+                db=db_w2,
+                dry_run=False,
+                max_questions_per_day=1,
+                use_open_search_api=True,
+                search_provider="tavily",
+                run_due_refreshes=False,
+                http_client=cli2,
+                dns_resolver=lambda _h, _p: ["93.184.216.34"],
+            )
+        q_after = [x for x in rq_store.list_questions(limit=10) if x["question_id"] == q_item["question_id"]][0]
+        assert q_after["status"] == "awaiting_source_approval"
+        assert int(q_after["attempts"]) == 0
+    finally:
+        get_settings.cache_clear()
+
+    # submit_candidate: chặn domain đã rejected & khử trùng pending_approval theo domain (xuyên bucket)
+    sq_store = WebSourceApprovalQueueStore(adapter=db_w2)
+    c_rej = sq_store.submit_candidate(
+        topic_query="Spam test",
+        target_bucket="kb_vietnam_laws",
+        seed_urls=["https://spam-blog.example/a"],
+        discovery_provider="tavily",
+    )
+    sq_store.reject_candidate(c_rej["candidate_id"], reviewed_by="pytest", reason="off_topic")
+    c_rej2 = sq_store.submit_candidate(
+        topic_query="Spam test 2",
+        target_bucket="kb_iso_standards",
+        seed_urls=["https://spam-blog.example/b"],
+        discovery_provider="tavily",
+    )
+    assert c_rej2.get("skipped_rejected") is True and c_rej2.get("status") == "rejected"
+
+    c_dup1 = sq_store.submit_candidate(
+        topic_query="Tài liệu A",
+        target_bucket="kb_vietnam_laws",
+        seed_urls=["https://shared-doc.example/p1"],
+        discovery_provider="tavily",
+    )
+    c_dup2 = sq_store.submit_candidate(
+        topic_query="Tài liệu B",
+        target_bucket="kb_conformity_regulations",
+        seed_urls=["https://shared-doc.example/p2"],
+        discovery_provider="tavily",
+    )
+    assert c_dup2.get("deduplicated") is True and c_dup2["candidate_id"] == c_dup1["candidate_id"]
+
+    # superseded đẩy next_refresh_at & ẩn khỏi list_due_refreshes
+    reg_store = WebCrawlRegistryStore(adapter=db_w2)
+    ref_now = datetime(2026, 12, 8, 8, 30, 0)
+    reg_store.upsert_record(
+        url_hash="uh-sup-w2",
+        source_id="src-w2",
+        canonical_url="https://vanban.chinhphu.vn/doc/1",
+        hostname="vanban.chinhphu.vn",
+        title="Doc 1",
+        content_hash="hash-old",
+        etag="e1",
+        last_modified="",
+        target_bucket="kb_vietnam_laws",
+        candidate_id="WEB-1",
+        status="staged",
+        crawler_mode="http_cheerio",
+        now_iso=(ref_now - timedelta(days=31)).isoformat(timespec="seconds"),
+        next_refresh_at=(ref_now - timedelta(days=1)).isoformat(timespec="seconds"),
+        refresh_interval_days=30,
+        effective_status="in_force",
+        last_http_status=200,
+    )
+    assert any(r["url_hash"] == "uh-sup-w2" for r in reg_store.list_due_refreshes(now_iso=ref_now.isoformat(timespec="seconds")))
+    ref_out = apply_conditional_refresh_result(
+        url_hash="uh-sup-w2",
+        http_status=200,
+        new_content_hash="hash-new",
+        db=db_w2,
+        now=ref_now,
+    )
+    assert ref_out["action"] == "marked_superseded_resynthesis_required"
+    assert not any(r["url_hash"] == "uh-sup-w2" for r in reg_store.list_due_refreshes(now_iso=ref_now.isoformat(timespec="seconds")))
+
+    # WEB_INGEST_VERIFY_DNS=true chặn private IP
+    monkeypatch.setenv("WEB_INGEST_VERIFY_DNS", "true")
+    get_settings.cache_clear()
+    try:
+        allow_cfg = {
+            "enabled": True,
+            "sources": [
+                {
+                    "id": "src-dns",
+                    "enabled": True,
+                    "target_bucket": "kb_vietnam_laws",
+                    "knowledge_category": "legal_regulation",
+                    "allowed_hostnames": ["rebind.example.org"],
+                    "include_patterns": ["/doc/"],
+                    "exclude_patterns": [],
+                }
+            ],
+        }
+        doc_priv = WebIngestDocument(
+            source_id="src-dns",
+            url="https://rebind.example.org/doc/1",
+            title="Test DNS",
+            content_markdown="Nội dung tài liệu pháp lý dài đủ ngưỡng kiểm duyệt để kiểm thử DNS SSRF.",
+            robots_checked=True,
+        )
+        ing_blk = ingest_web_candidates_to_staging(
+            [doc_priv],
+            allowlist_cfg=allow_cfg,
+            db=db_w2,
+            emit_trace=False,
+            dns_resolver=lambda _h, _p: ["127.0.0.1"],
+        )
+        assert ing_blk["blocked_allowlist_count"] == 1 and ing_blk["staged_count"] == 0
+    finally:
+        monkeypatch.setenv("WEB_INGEST_VERIFY_DNS", "false")
+        get_settings.cache_clear()
+
+    # Comment __VIEWSTATE giả (không phải <input>) phải bị chặn
+    fake_vs_html = (
+        "<html><body><!-- __VIEWSTATE -->"
+        '<form id="form1" style="display: none"><p>INJECT_FAKE_COMMENT_VIEWSTATE</p></form>'
+        "<p>Văn bản hợp lệ.</p></body></html>"
+    )
+    san_fake_vs = sanitize_html_for_ai_py(fake_vs_html)
+    assert "Văn bản hợp lệ." in san_fake_vs["text"]
+    assert "INJECT_FAKE_COMMENT_VIEWSTATE" not in san_fake_vs["text"]
+    assert san_fake_vs["removed_hidden"] >= 1
+
+    # --- 2) Runtime / Telegram / Hardware (P1-7..12) ---
+    redacted = redact_telegram_token("HTTP error https://api.telegram.org/bot123456:FAKE_TOKEN_1234567890/getUpdates")
+    assert "FAKE_TOKEN_1234567890" not in redacted and "bot[REDACTED]" in redacted
+
+    mtx_file = tmp_path / ".resource_mutex.json"
+    ok_acq, info_acq = acquire_resource_mutex("playwright", ttl_secs=60, mutex_path=mtx_file)
+    assert ok_acq is True and info_acq.get("holder") == "playwright"
+    ok_other, _ = acquire_resource_mutex("ollama", ttl_secs=60, mutex_path=mtx_file)
+    assert ok_other is False
+    assert release_resource_mutex("playwright", mutex_path=mtx_file) is True
+    ok_after_rel, _ = acquire_resource_mutex("ollama", ttl_secs=60, mutex_path=mtx_file)
+    assert ok_after_rel is True
+    assert release_resource_mutex("ollama", mutex_path=mtx_file) is True
+
+    slot_dt = datetime(2026, 12, 8, 10, 0, 0)
+    cu_before = should_run_startup_catchup(db_w2, digest_hour=8, digest_minute=30, required_stages=("deep_research", "sk18"), now=slot_dt)
+    assert cu_before["due"] is True
+    mark_cron_stage_checkpoint(db_w2, slot_date="2026-12-08", stage="deep_research", status="completed")
+    mark_cron_stage_checkpoint(db_w2, slot_date="2026-12-08", stage="sk18", status="completed")
+    cu_after = should_run_startup_catchup(db_w2, digest_hour=8, digest_minute=30, required_stages=("deep_research", "sk18"), now=slot_dt)
+    assert cu_after["due"] is False
+
+    get_cached_hardware_profile.cache_clear()
+    hw_red = evaluate_hardware_profile(
+        provider="gemini",
+        dry_run=False,
+        ram_override_mb=(16384, 1200),
+        nvidia_smi_output="",
+    )
+    assert hw_red.hardware_fit == "red"
+    get_cached_hardware_profile.cache_clear()
+
+    # --- 3) Agents / LLM / SK-20 / Token (P1-13..18) ---
+    reset_gemini_router()
+    try:
+        assert _record_gemini_model_failure("m-404", RuntimeError("404 NOT_FOUND: model not found"), now=500.0, threshold=1, cooldown_seconds=120.0) is True
+        assert _select_gemini_models_with_breaker(["m-404", "m-ok"], now=510.0) == ["m-ok"]
+
+        lstore = LearningGovernanceStore(adapter=db_w2)
+        up1 = lstore.upsert_code_proposal(
+            fingerprint="fp-w2-defer",
+            category="code_quality",
+            severity="P2",
+            title="Test deferred proposal",
+        )
+        lstore.update_code_proposal_status(up1["proposal_id"], "deferred")
+        up2 = lstore.upsert_code_proposal(
+            fingerprint="fp-w2-defer",
+            category="code_quality",
+            severity="P2",
+            title="Test deferred proposal",
+        )
+        assert up2["action"] == "kept_deferred"
+
+        tr_dir = tmp_path / "w2_traces"
+        tr_dir.mkdir(parents=True, exist_ok=True)
+        (tr_dir / "2026-12-08.jsonl").write_text(
+            "\n".join(
+                _json.dumps(r, ensure_ascii=False)
+                for r in [
+                    {"ts": "2026-12-08T08:00:00", "event": "chat_turn", "fallback_triggered": True, "top_rag_score": 0.25},
+                    {"ts": "2026-12-08T08:01:00", "event": "chat_turn", "fallback_triggered": True, "top_rag_score": 0.22},
+                    {"ts": "2026-12-08T08:02:00", "event": "chat_turn", "fallback_triggered": True, "top_rag_score": 0.20},
+                    {"ts": "2026-12-08T08:03:00", "event": "pdf_ocr", "is_complete": False, "missing_page_ranges": ["1-8"]},
+                    {"ts": "2026-12-08T08:04:00", "event": "pdf_ocr", "is_complete": False, "missing_page_ranges": ["9-16"]},
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        drafts, _tstats = correlate_trace_hotspots(trace_dir=tr_dir, trace_limit=50)
+        assert drafts, "SK-20 phải phát hiện hotspot từ fallback_triggered / is_complete=False / top_rag_score"
+
+        assert classify_trace_token_status({"event": "chat_turn", "provider": "ollama", "model": "qwen2.5:7b", "total_tokens": 512}) == "local_ollama_unmetered"
+        kpis = _compute_llm_and_latency_kpis(
+            [
+                {"event": "chat_turn", "provider": "gemini", "model": "gemini-2.5-flash", "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150, "latency_ms": 200},
+                {"event": "workflow_execute", "provider": "gemini", "model": "gemini-2.5-flash", "prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150, "is_rollup_span": True, "latency_ms": 250},
+                {"event": "chat_turn", "provider": "ollama", "model": "qwen2.5:7b", "prompt_tokens": 400, "completion_tokens": 200, "total_tokens": 600, "latency_ms": 150},
+            ]
+        )
+        assert kpis["cloud_total_tokens"] == 150
+
+        # token_budget_scope vẫn chặn khi vượt trần ngày
+        r_bud = GeminiRouter()
+        r_bud.daily_budget_tokens = 100
+        r_bud.daily_tokens_used = 150
+        with token_budget_scope(max_tokens=10_000):
+            with pytest.raises(RuntimeError):
+                r_bud._check_budget()
+    finally:
+        reset_gemini_router()
+
+    # --- 4) API Auth & Web SPA (P1-19) ---
+    monkeypatch.setenv("ACCESS_PASSWORD", "wave2-secret-pw")
+    get_settings.cache_clear()
+    try:
+        cli_api = TestClient(app)
+        assert cli_api.get("/api/v1/skills?pw=wave2-secret-pw").status_code == 401
+        assert cli_api.get("/api/v1/skills", headers={"Authorization": "Bearer wave2-secret-pw"}).status_code == 200
+
+        # ZIP Content-Disposition sanitize task_id
+        from src.knowledge.persistent_store import get_web_memory_store
+        store_dl = get_web_memory_store()
+        monkeypatch.setattr(store_dl, "get_all_generated_docx_for_task", lambda _tid: [("QT-01.docx", "", b"PK\x03\x04dummy")])
+        z_resp = cli_api.get(
+            "/api/v1/download/t1;bad\"name/bundle.zip",
+            headers={"X-Access-Password": "wave2-secret-pw"},
+        )
+        assert z_resp.status_code == 200
+        cd = z_resp.headers.get("content-disposition", "")
+        assert 'filename="t1_bad_name_Bo_Ho_So_ISO.zip"' in cd
+    finally:
+        monkeypatch.setenv("ACCESS_PASSWORD", "")
+        get_settings.cache_clear()
+
+    app_js = Path("public/app.js").read_text(encoding="utf-8")
+    assert "&quot;" in app_js and "&#39;" in app_js
+    assert "function isAllowedQueryBackendUrl" in app_js
+    non_comment_js = "\n".join(ln for ln in app_js.splitlines() if not ln.lstrip().startswith("//"))
+    assert "?pw=" not in non_comment_js and not _re.search(r"pw=\$\{", non_comment_js)
+
 

@@ -836,7 +836,7 @@ def run_learning_governor(
     rules = load_governance_rules()
 
     staging.expire_overdue_items(now=now)
-    pending_items = staging.list_items(status="pending", limit=100)
+    pending_items = staging.list_items(status="pending", now=now, limit=100)
 
     verdicts: list[CandidateVerdict] = []
     decisions_to_execute: list[dict[str, Any]] = []
