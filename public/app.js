@@ -27,6 +27,7 @@ const state = {
   storageMode: "local_sqlite",
   storageLabel: "SQLite cục bộ (data/iso_agent.db)",
   selectedChatBuckets: new Set(),
+  chatDepth: "standard",
   uploadedOrgTree: null,
   uploadedOrgPdfPath: null,
   uploadedFlowchart: null,
@@ -435,6 +436,356 @@ function hydrateFormFromProfile(p) {
  * 2. CHAT CÓ TRÍ NHỚ (PERSISTENT CONVERSATION)
  * ============================================================================ */
 
+function _formatInlineMarkdown(escapedLine) {
+  let out = escapedLine;
+  out = out.replace(/`([^`]+?)`/g, "<code>$1</code>");
+  out = out.replace(/\*\*([^*]+?)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/(^|[^\*])\*([^*]+?)\*(?!\*)/g, "$1<em>$2</em>");
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  return out;
+}
+
+function renderSafeChatMarkdown(rawText) {
+  const src = String(rawText || "");
+  if (!src.trim()) return "";
+
+  const blocks = [];
+  const withPlaceholders = src.replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (_m, langRaw, body) => {
+    const idx = blocks.length;
+    const lang = String(langRaw || "").trim().toLowerCase();
+    const code = String(body || "").trim();
+    if (lang === "chart-json" || lang === "chart") {
+      blocks.push(
+        `<div class="chat-chart-card" data-chart-spec="${escapeHtml(code)}">` +
+          `<div class="chat-visual-head"><strong class="chart-card-title">Biểu đồ số liệu</strong>` +
+          `<button type="button" class="btn btn-secondary btn-sm btn-dl-chart-png hidden">Tải PNG</button></div>` +
+          `<div class="chat-chart-canvas-wrap"><canvas></canvas><div class="chat-chart-fallback"></div></div>` +
+        `</div>`
+      );
+    } else if (lang === "mermaid") {
+      blocks.push(
+        `<div class="chat-mermaid-card" data-mermaid-code="${escapeHtml(code)}">` +
+          `<div class="chat-visual-head"><strong>Sơ đồ quy trình</strong>` +
+          `<button type="button" class="btn btn-secondary btn-sm btn-dl-mermaid-svg hidden">Tải SVG</button></div>` +
+          `<div class="chat-mermaid-svg"><pre class="chat-code-block"><code>${escapeHtml(code)}</code></pre></div>` +
+        `</div>`
+      );
+    } else {
+      blocks.push(`<pre class="chat-code-block"><code>${escapeHtml(code)}</code></pre>`);
+    }
+    return `\n@@CHATBLK_${idx}@@\n`;
+  });
+
+  const lines = escapeHtml(withPlaceholders).split(/\r?\n/);
+  const htmlParts = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      i += 1;
+      continue;
+    }
+    const blkMatch = trimmed.match(/^@@CHATBLK_(\d+)@@$/);
+    if (blkMatch) {
+      htmlParts.push(blocks[Number(blkMatch[1])] || "");
+      i += 1;
+      continue;
+    }
+    if (/^#{1,4}\s+/.test(trimmed)) {
+      const m = trimmed.match(/^(#{1,4})\s+(.*)$/);
+      const lvl = m[1].length;
+      htmlParts.push(`<h${lvl}>${_formatInlineMarkdown(m[2])}</h${lvl}>`);
+      i += 1;
+      continue;
+    }
+    if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+      htmlParts.push("<hr />");
+      i += 1;
+      continue;
+    }
+    if (trimmed.startsWith("&gt;")) {
+      const qLines = [];
+      while (i < lines.length && lines[i].trim().startsWith("&gt;")) {
+        qLines.push(_formatInlineMarkdown(lines[i].trim().replace(/^&gt;\s?/, "")));
+        i += 1;
+      }
+      htmlParts.push(`<blockquote>${qLines.join("<br />")}</blockquote>`);
+      continue;
+    }
+    if (
+      trimmed.startsWith("|") &&
+      i + 1 < lines.length &&
+      /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1])
+    ) {
+      const parseCells = (rowStr) =>
+        rowStr
+          .trim()
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => _formatInlineMarkdown(c.trim()));
+      const headers = parseCells(lines[i]);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim().startsWith("|")) {
+        bodyRows.push(parseCells(lines[i]));
+        i += 1;
+      }
+      const thHtml = headers.map((h) => `<th>${h}</th>`).join("");
+      const trHtml = bodyRows
+        .map((r) => `<tr>${headers.map((_, ci) => `<td>${r[ci] ?? ""}</td>`).join("")}</tr>`)
+        .join("");
+      htmlParts.push(`<div class="table-scroll"><table class="chat-md-table"><thead><tr>${thHtml}</tr></thead><tbody>${trHtml}</tbody></table></div>`);
+      continue;
+    }
+    if (/^[-*+]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^[-*+]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${_formatInlineMarkdown(lines[i].trim().replace(/^[-*+]\s+/, ""))}</li>`);
+        i += 1;
+      }
+      htmlParts.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${_formatInlineMarkdown(lines[i].trim().replace(/^\d+[.)]\s+/, ""))}</li>`);
+        i += 1;
+      }
+      htmlParts.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+    const pLines = [];
+    while (i < lines.length) {
+      const cur = lines[i].trim();
+      if (
+        !cur ||
+        /^@@CHATBLK_\d+@@$/.test(cur) ||
+        /^#{1,4}\s+/.test(cur) ||
+        cur.startsWith("&gt;") ||
+        cur.startsWith("|") ||
+        /^[-*+]\s+/.test(cur) ||
+        /^\d+[.)]\s+/.test(cur)
+      ) {
+        break;
+      }
+      pLines.push(_formatInlineMarkdown(cur));
+      i += 1;
+    }
+    if (pLines.length) {
+      htmlParts.push(`<p>${pLines.join("<br />")}</p>`);
+    }
+  }
+  return htmlParts.join("\n");
+}
+
+function renderChatArtifactsHtml(artifacts) {
+  if (!Array.isArray(artifacts) || !artifacts.length) return "";
+  const cards = artifacts
+    .map((art) => {
+      const kind = String(art.kind || "docx");
+      const title = escapeHtml(art.title || art.filename || "Tệp đính kèm");
+      const fname = escapeHtml(art.filename || "artifact");
+      const dlPath = escapeHtml(art.download_path || `/api/v1/chat-artifacts/${encodeURIComponent(art.artifact_id || "")}/download`);
+      if (kind === "chart_png") {
+        return `
+          <div class="chat-artifact-card">
+            <div class="chat-artifact-head">
+              <strong>Biểu đồ PNG: ${title}</strong>
+              <button type="button" class="btn btn-secondary btn-sm" data-download-path="${dlPath}" data-download-name="${fname}">Tải ảnh (.png)</button>
+            </div>
+            <img class="chat-art-preview-img hidden" alt="${title}" data-art-path="${dlPath}" />
+          </div>`;
+      }
+      const meta = art.metadata || {};
+      const modeBadge = meta.template_used
+        ? `Điền mẫu Drive: ${meta.template_used}`
+        : meta.mode === "drive_template_clone"
+          ? "Điền mẫu Drive"
+          : "Chuẩn A4 TCVN 6909";
+      const qaBadge = art.qa_passed !== false ? "QA Đạt" : "Có cảnh báo";
+      return `
+        <div class="chat-artifact-card">
+          <div class="chat-artifact-head">
+            <div>
+              <strong>${title}</strong>
+              <div class="hint-text" style="margin-top:2px;"><code>${fname}</code> • <span class="pill pill-info">${escapeHtml(modeBadge)}</span> • <span class="pill ${art.qa_passed !== false ? "pill-ok" : "pill-warn"}">${qaBadge}</span></div>
+            </div>
+            <button type="button" class="btn btn-success btn-sm" data-download-path="${dlPath}" data-download-name="${fname}">Tải file Word (.docx)</button>
+          </div>
+        </div>`;
+    })
+    .join("");
+  return `<div class="chat-artifact-row">${cards}</div>`;
+}
+
+let _mermaidInited = false;
+
+async function hydrateChatVisuals(wrap) {
+  if (!wrap) return;
+
+  // 1. Tải ảnh PNG artifact qua fetch có header X-Access-Password
+  wrap.querySelectorAll("img.chat-art-preview-img[data-art-path]").forEach(async (img) => {
+    if (img.dataset.loaded === "1") return;
+    img.dataset.loaded = "1";
+    const path = img.dataset.artPath;
+    try {
+      const headers = new Headers();
+      const pw = getAccessPassword();
+      if (pw) headers.set("X-Access-Password", pw);
+      const res = await fetch(apiUrl(path), { headers });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      img.src = URL.createObjectURL(blob);
+      img.classList.remove("hidden");
+    } catch (_) {}
+  });
+
+  // 2. Render khối chart-json bằng Chart.js (hoặc fallback bảng khi offline)
+  const palette = ["#1d4ed8", "#059669", "#d97706", "#dc2626", "#7c3aed", "#0891b2", "#db2777"];
+  wrap.querySelectorAll(".chat-chart-card[data-chart-spec]").forEach((card) => {
+    if (card.dataset.hydrated === "1") return;
+    card.dataset.hydrated = "1";
+    const titleEl = card.querySelector(".chart-card-title");
+    const canvas = card.querySelector("canvas");
+    const fb = card.querySelector(".chat-chart-fallback");
+    const dlBtn = card.querySelector(".btn-dl-chart-png");
+    let spec = null;
+    try {
+      spec = JSON.parse(card.dataset.chartSpec || "{}");
+    } catch (_) {
+      fb.innerHTML = `<pre class="chat-code-block"><code>${escapeHtml(card.dataset.chartSpec || "")}</code></pre>`;
+      canvas.classList.add("hidden");
+      return;
+    }
+    if (titleEl && spec.title) {
+      titleEl.textContent = spec.unit ? `${spec.title} (${spec.unit})` : spec.title;
+    }
+    const labels = Array.isArray(spec.labels) ? spec.labels : [];
+    const rawDatasets = Array.isArray(spec.datasets) ? spec.datasets : [];
+    const ctypeRaw = String(spec.chart_type || spec.type || "bar").toLowerCase();
+
+    if (typeof window.Chart !== "function" || !labels.length || !rawDatasets.length) {
+      canvas.classList.add("hidden");
+      const ths = `<th>Mục</th>` + rawDatasets.map((d) => `<th>${escapeHtml(d.label || "Giá trị")}</th>`).join("");
+      const trs = labels
+        .map((lb, idx) => `<tr><td>${escapeHtml(lb)}</td>${rawDatasets.map((d) => `<td>${escapeHtml((d.data || [])[idx] ?? "")}</td>`).join("")}</tr>`)
+        .join("");
+      fb.innerHTML = `<div class="table-scroll"><table class="chat-md-table"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table></div>`;
+      return;
+    }
+
+    let chartCfg;
+    if (ctypeRaw === "pareto" && rawDatasets.length >= 1) {
+      const pairs = labels.map((l, i) => ({ label: l, val: Number((rawDatasets[0].data || [])[i] || 0) }));
+      pairs.sort((a, b) => b.val - a.val);
+      const total = pairs.reduce((s, p) => s + Math.max(0, p.val), 0) || 1;
+      let run = 0;
+      const cum = pairs.map((p) => {
+        run += Math.max(0, p.val);
+        return Number(((run / total) * 100).toFixed(1));
+      });
+      chartCfg = {
+        data: {
+          labels: pairs.map((p) => p.label),
+          datasets: [
+            { type: "bar", label: rawDatasets[0].label || "Tần suất", data: pairs.map((p) => p.val), backgroundColor: palette[0], yAxisID: "y" },
+            { type: "line", label: "Tích lũy (%)", data: cum, borderColor: "#dc2626", backgroundColor: "#dc2626", tension: 0.2, yAxisID: "y1" },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          scales: {
+            y: { beginAtZero: true, position: "left" },
+            y1: { beginAtZero: true, max: 100, position: "right", grid: { drawOnChartArea: false } },
+          },
+        },
+      };
+    } else {
+      const isHorizontal = ctypeRaw === "horizontal_bar";
+      const mappedType = isHorizontal ? "bar" : (["bar", "line", "pie", "doughnut", "radar"].includes(ctypeRaw) ? ctypeRaw : "bar");
+      const isPie = mappedType === "pie" || mappedType === "doughnut";
+      chartCfg = {
+        type: mappedType,
+        data: {
+          labels,
+          datasets: rawDatasets.map((ds, si) => ({
+            label: ds.label || `Dãy ${si + 1}`,
+            data: Array.isArray(ds.data) ? ds.data.map((x) => Number(x || 0)) : [],
+            backgroundColor: isPie ? labels.map((_, li) => palette[li % palette.length]) : palette[si % palette.length],
+            borderColor: palette[si % palette.length],
+            borderWidth: mappedType === "line" || mappedType === "radar" ? 2 : 1,
+            fill: mappedType === "radar",
+          })),
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          indexAxis: isHorizontal ? "y" : "x",
+        },
+      };
+    }
+
+    try {
+      if (canvas._chartInst) canvas._chartInst.destroy();
+      canvas._chartInst = new window.Chart(canvas.getContext("2d"), chartCfg);
+      if (dlBtn) {
+        dlBtn.classList.remove("hidden");
+        dlBtn.onclick = () => {
+          const url = canvas.toDataURL("image/png");
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `${(spec.title || "bieu-do").replace(/[^\w.-]+/g, "_")}.png`;
+          a.click();
+        };
+      }
+    } catch (_) {
+      canvas.classList.add("hidden");
+      fb.textContent = "Không khởi tạo được biểu đồ tương tác.";
+    }
+  });
+
+  // 3. Render khối mermaid bằng Mermaid.js (securityLevel: strict)
+  const mermaidCards = Array.from(wrap.querySelectorAll(".chat-mermaid-card[data-mermaid-code]"));
+  if (mermaidCards.length && window.mermaid) {
+    if (!_mermaidInited) {
+      try {
+        window.mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: "default" });
+        _mermaidInited = true;
+      } catch (_) {}
+    }
+    for (const card of mermaidCards) {
+      if (card.dataset.hydrated === "1") continue;
+      card.dataset.hydrated = "1";
+      const target = card.querySelector(".chat-mermaid-svg");
+      const dlBtn = card.querySelector(".btn-dl-mermaid-svg");
+      const code = card.dataset.mermaidCode || "";
+      try {
+        const uid = `mmd_${Math.random().toString(36).slice(2, 10)}`;
+        const rendered = await window.mermaid.render(uid, code);
+        if (target && rendered && rendered.svg) {
+          target.innerHTML = rendered.svg;
+          if (dlBtn) {
+            dlBtn.classList.remove("hidden");
+            dlBtn.onclick = () => {
+              const blob = new Blob([rendered.svg], { type: "image/svg+xml;charset=utf-8" });
+              const bUrl = URL.createObjectURL(blob);
+              const a = document.createElement("a");
+              a.href = bUrl;
+              a.download = "so_do_quy_trinh.svg";
+              a.click();
+              setTimeout(() => URL.revokeObjectURL(bUrl), 5000);
+            };
+          }
+        }
+      } catch (_) {}
+    }
+  }
+}
+
 function renderChatMessages(messages) {
   const wrap = document.getElementById("chatMessages");
   if (!messages.length) {
@@ -458,14 +809,18 @@ function renderChatMessages(messages) {
       const stagedList = (m.metadata && Array.isArray(m.metadata.staged_candidates) && m.metadata.staged_candidates.length)
         ? `<div class="pill pill-info" style="margin-top:6px; margin-left:4px;">Đã đưa vào Bộ nhớ tạm 7 ngày (${escapeHtml(m.metadata.staged_candidates.map((x) => x.suggested_bucket.replace("kb_", "")).join(", "))})</div>`
         : "";
+      const artifactsHtml = renderChatArtifactsHtml(m.metadata && m.metadata.artifacts);
+      const bodyHtml = m.role === "user" ? escapeHtml(m.content) : renderSafeChatMarkdown(m.content);
+      const bubbleCls = m.role === "user" ? "msg-bubble" : "msg-bubble chat-md";
       return `
         <div class="msg-row ${roleClass}">
           <div class="msg-meta">${escapeHtml(who)} • ${(m.created_at || "").replace("T", " ").slice(0, 19)}</div>
-          <div class="msg-bubble">${escapeHtml(m.content)}${cites}${factSaved}${stagedList}</div>
+          <div class="${bubbleCls}">${bodyHtml}${artifactsHtml}${cites}${factSaved}${stagedList}</div>
         </div>`;
     })
     .join("");
   wrap.scrollTop = wrap.scrollHeight;
+  hydrateChatVisuals(wrap);
 }
 
 async function sendChatMessage(e) {
@@ -475,19 +830,122 @@ async function sendChatMessage(e) {
   if (!text || !state.activeSessionId) return;
 
   const btn = document.getElementById("btnSendChat");
+  const wrap = document.getElementById("chatMessages");
   btn.disabled = true;
   input.value = "";
 
+  // Hiện ngay tin nhắn người dùng + bong bóng chờ stream
+  const emptyBox = wrap.querySelector(".empty-chat");
+  if (emptyBox) emptyBox.remove();
+  const tempUser = document.createElement("div");
+  tempUser.className = "msg-row user";
+  tempUser.innerHTML = `<div class="msg-meta">Bạn • vừa xong</div><div class="msg-bubble">${escapeHtml(text)}</div>`;
+  const tempAi = document.createElement("div");
+  tempAi.className = "msg-row assistant";
+  tempAi.innerHTML =
+    `<div class="msg-meta">AI Agent (${escapeHtml(state.chatDepth || "standard")}) • đang xử lý</div>` +
+    `<div class="msg-bubble chat-md">` +
+      `<div class="chat-stream-status">Đang kết nối AI Agent...</div>` +
+      `<div class="stream-delta-body"></div>` +
+      `<div class="stream-artifacts-body"></div>` +
+    `</div>`;
+  wrap.appendChild(tempUser);
+  wrap.appendChild(tempAi);
+  wrap.scrollTop = wrap.scrollHeight;
+
+  const statusEl = tempAi.querySelector(".chat-stream-status");
+  const deltaEl = tempAi.querySelector(".stream-delta-body");
+  const artEl = tempAi.querySelector(".stream-artifacts-body");
+  const streamedArtifacts = [];
+  let accumulatedText = "";
+
   try {
     const buckets = Array.from(state.selectedChatBuckets);
-    await api(`/api/v1/conversations/${state.activeSessionId}/chat`, {
+    const payload = {
+      message: text,
+      buckets: buckets.length ? buckets : null,
+      response_depth: state.chatDepth || "standard",
+    };
+
+    const headers = new Headers({ "Content-Type": "application/json" });
+    const pw = getAccessPassword();
+    if (pw) headers.set("X-Access-Password", pw);
+
+    let streamCompleted = false;
+    const res = await fetch(apiUrl(`/api/v1/conversations/${encodeURIComponent(state.activeSessionId)}/chat/stream`), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text, buckets: buckets.length ? buckets : null }),
+      headers,
+      body: JSON.stringify(payload),
     });
+
+    if (res.status === 401) {
+      throw new Error("Cần nhập đúng mã truy cập (ACCESS_PASSWORD) để trò chuyện.");
+    }
+    if (res.ok && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      let currentEvent = "message";
+
+      const handleSseChunk = (evtName, rawData) => {
+        if (!rawData) return;
+        let dataObj = {};
+        try {
+          dataObj = JSON.parse(rawData);
+        } catch (_) {
+          dataObj = { text: rawData };
+        }
+        if (evtName === "status") {
+          statusEl.textContent = dataObj.text || "Đang xử lý...";
+        } else if (evtName === "artifact") {
+          streamedArtifacts.push(dataObj);
+          artEl.innerHTML = renderChatArtifactsHtml(streamedArtifacts);
+          hydrateChatVisuals(artEl);
+          wrap.scrollTop = wrap.scrollHeight;
+        } else if (evtName === "delta") {
+          statusEl.textContent = "Đang trình bày câu trả lời...";
+          accumulatedText += String(dataObj.text || "");
+          deltaEl.innerHTML = renderSafeChatMarkdown(accumulatedText);
+          wrap.scrollTop = wrap.scrollHeight;
+        } else if (evtName === "error") {
+          throw new Error(dataObj.detail || "Lỗi trong luồng chat.");
+        } else if (evtName === "done") {
+          streamCompleted = true;
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || "";
+        for (const line of lines) {
+          if (line.startsWith("event:")) {
+            currentEvent = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            handleSseChunk(currentEvent, line.slice(5).trim());
+          } else if (!line.trim()) {
+            currentEvent = "message";
+          }
+        }
+      }
+    }
+
+    if (!streamCompleted) {
+      // Fallback sang endpoint đồng bộ nếu stream không khả dụng
+      await api(`/api/v1/conversations/${encodeURIComponent(state.activeSessionId)}/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+    }
+
     await Promise.all([openSession(state.activeSessionId, true), loadStagingDigest()]);
   } catch (err) {
-    alert("Lỗi gửi tin nhắn: " + err.message);
+    tempAi.remove();
+    tempUser.remove();
+    alert("Lỗi gửi tin nhắn: " + (err?.message || err));
   } finally {
     btn.disabled = false;
     input.focus();
@@ -601,7 +1059,7 @@ function renderHitlPlan(taskId, plan, generatedDocs = []) {
       const done = doneMap.get(d.doc_code);
       const dlPath = `/api/v1/download/${encodeURIComponent(taskId)}/doc/${encodeURIComponent(d.doc_code)}`;
       const statusCell = done
-        ? `<a class="btn btn-success btn-sm" href="${escapeHtml(apiUrl(dlPath))}" data-download-path="${escapeHtml(dlPath)}" data-download-name="${escapeHtml(`${d.doc_code}.docx`)}">Tải .docx (${done.qa_passed ? "QA Đạt" : "Cảnh báo"})</a>`
+        ? `<button type="button" class="btn btn-success btn-sm" data-download-path="${escapeHtml(dlPath)}" data-download-name="${escapeHtml(`${d.doc_code}.docx`)}">Tải .docx (${done.qa_passed ? "QA Đạt" : "Cảnh báo"})</button>`
         : `<span class="pill pill-info" id="doc-status-${escapeHtml(d.doc_code)}">Chờ phê duyệt</span>`;
       const tplHint = d.selected_template_path
         ? `<div class="hint-text" style="margin-top:2px;font-size:11px;opacity:0.85;">Mẫu Drive: <code>${escapeHtml(d.selected_template_path)}</code></div>`
@@ -644,7 +1102,6 @@ function renderHitlPlan(taskId, plan, generatedDocs = []) {
   const zipBtn = document.getElementById("btnDownloadZip");
   if (generatedDocs.length > 0) {
     const zipPath = `/api/v1/download/${encodeURIComponent(taskId)}/bundle.zip`;
-    zipBtn.href = apiUrl(zipPath);
     zipBtn.dataset.downloadPath = zipPath;
     zipBtn.dataset.downloadName = `${taskId}_Bo_Ho_So_ISO.zip`;
     zipBtn.classList.remove("hidden");
@@ -721,14 +1178,13 @@ async function runStep2PerDocExecution() {
         const warnCount = ((res.qa_report && res.qa_report.issues) || []).length;
         const badge = qaOk ? "QA Đạt" : `Cảnh báo (${warnCount})`;
         const dlPath = `/api/v1/download/${encodeURIComponent(state.activeTaskId)}/doc/${encodeURIComponent(d.doc_code)}`;
-        cell.outerHTML = `<a class="btn btn-success btn-sm" href="${escapeHtml(apiUrl(dlPath))}" data-download-path="${escapeHtml(dlPath)}" data-download-name="${escapeHtml(`${d.doc_code}.docx`)}">Tải .docx (${escapeHtml(badge)})</a>`;
+        cell.outerHTML = `<button type="button" class="btn btn-success btn-sm" data-download-path="${escapeHtml(dlPath)}" data-download-name="${escapeHtml(`${d.doc_code}.docx`)}">Tải .docx (${escapeHtml(badge)})</button>`;
       }
     }
 
     text.textContent = `Hoàn tất ${completed}/${docs.length} tài liệu Word chuẩn TCVN 6909:2001 và đã lưu bền vững vào DB!`;
     const zipBtn = document.getElementById("btnDownloadZip");
     const zipPath = `/api/v1/download/${encodeURIComponent(state.activeTaskId)}/bundle.zip`;
-    zipBtn.href = apiUrl(zipPath);
     zipBtn.dataset.downloadPath = zipPath;
     zipBtn.dataset.downloadName = `${state.activeTaskId}_Bo_Ho_So_ISO.zip`;
     zipBtn.classList.remove("hidden");
@@ -1905,14 +2361,24 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.querySelector('.tab-btn[data-tab="knowledge"]').click();
   };
 
-  // Tải tệp có xác thực header X-Access-Password qua fetch + Blob (không lộ mật khẩu trên URL `?pw=`)
+  // Bộ chọn thủ công độ chi tiết trả lời (Nhanh / Chuẩn / Chuyên sâu)
+  document.querySelectorAll(".chat-depth-bar .depth-btn").forEach((btn) => {
+    btn.onclick = () => {
+      state.chatDepth = btn.dataset.depth || "standard";
+      document.querySelectorAll(".chat-depth-bar .depth-btn").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+    };
+  });
+
+  // Tải tệp có xác thực header X-Access-Password qua fetch + Blob (tránh IDM bắt link & không lộ mật khẩu trên URL `?pw=`)
   document.addEventListener("click", (e) => {
-    const anchor = e.target && e.target.closest ? e.target.closest("a[data-download-path]") : null;
-    if (!anchor) return;
+    const target = e.target && e.target.closest ? e.target.closest("[data-download-path]") : null;
+    if (!target) return;
     e.preventDefault();
-    const path = anchor.dataset.downloadPath || "";
-    const fname = anchor.dataset.downloadName || "download";
-    downloadProtectedFile(path, fname, anchor);
+    const path = target.dataset.downloadPath || "";
+    const fname = target.dataset.downloadName || "download";
+    downloadProtectedFile(path, fname, target);
   });
 
   const btnNewSession = document.getElementById("btnNewSession");

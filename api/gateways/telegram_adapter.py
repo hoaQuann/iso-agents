@@ -38,6 +38,32 @@ def redact_telegram_token(text: Any) -> str:
     return _TELEGRAM_TOKEN_RE.sub("bot[REDACTED]", raw)
 
 
+def _split_telegram_text(text: str, max_len: int = 3850) -> list[str]:
+    """Tách văn bản dài thành nhiều phần <= `max_len` ký tự theo ranh giới đoạn/dòng sạch."""
+    raw = (text or "").strip()
+    if not raw:
+        return []
+    if len(raw) <= max_len:
+        return [raw]
+    chunks: list[str] = []
+    remaining = raw
+    while remaining:
+        if len(remaining) <= max_len:
+            chunks.append(remaining)
+            break
+        slice_part = remaining[:max_len]
+        cut = slice_part.rfind("\n\n")
+        if cut < int(max_len * 0.4):
+            cut = slice_part.rfind("\n")
+        if cut < int(max_len * 0.4):
+            cut = slice_part.rfind(" ")
+        if cut < 1:
+            cut = max_len
+        chunks.append(remaining[:cut].rstrip())
+        remaining = remaining[cut:].lstrip()
+    return [c for c in chunks if c]
+
+
 def _format_polling_error(exc: BaseException, *, now: datetime | None = None) -> str:
     """Định dạng lỗi Telegram Long Polling kèm timestamp, bóc sâu `__cause__` và che token `bot[REDACTED]`."""
     ts = (now or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
@@ -158,25 +184,114 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
     ) -> bool:
         if not self.config.bot_token:
             return False
-        payload: dict[str, Any] = {
-            "chat_id": str(chat_id),
-            "text": (text or "")[:3900],
-        }
-        if buttons:
-            payload["reply_markup"] = {"inline_keyboard": buttons}
+        parts = _split_telegram_text(text or "", max_len=3850)
+        if not parts:
+            return True
+        all_ok = True
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(f"{self._api_base}/sendMessage", json=payload)
+                for idx, part in enumerate(parts):
+                    payload: dict[str, Any] = {
+                        "chat_id": str(chat_id),
+                        "text": part,
+                    }
+                    if buttons and idx == len(parts) - 1:
+                        payload["reply_markup"] = {"inline_keyboard": buttons}
+                    resp = await client.post(f"{self._api_base}/sendMessage", json=payload)
+                    if resp.status_code != 200:
+                        all_ok = False
+                        logger.warning(
+                            "Telegram sendMessage HTTP %s: %s",
+                            resp.status_code,
+                            redact_telegram_token(resp.text[:240]),
+                        )
+            return all_ok
+        except Exception as exc:
+            logger.warning("Telegram sendMessage failed: %s", redact_telegram_token(exc))
+            return False
+
+    async def send_document(
+        self,
+        chat_id: str,
+        filename: str,
+        file_bytes: bytes,
+        caption: str = "",
+    ) -> bool:
+        """Gửi tệp .docx hoặc tài liệu đính kèm qua Telegram Bot API `/sendDocument`."""
+        if not self.config.bot_token or not file_bytes:
+            return False
+        try:
+            async with httpx.AsyncClient(timeout=35.0) as client:
+                data: dict[str, str] = {"chat_id": str(chat_id)}
+                if caption:
+                    data["caption"] = caption[:950]
+                resp = await client.post(
+                    f"{self._api_base}/sendDocument",
+                    data=data,
+                    files={"document": (filename, file_bytes)},
+                )
                 if resp.status_code != 200:
                     logger.warning(
-                        "Telegram sendMessage HTTP %s: %s",
+                        "Telegram sendDocument HTTP %s: %s",
                         resp.status_code,
                         redact_telegram_token(resp.text[:240]),
                     )
                 return resp.status_code == 200
         except Exception as exc:
-            logger.warning("Telegram sendMessage failed: %s", redact_telegram_token(exc))
+            logger.warning("Telegram sendDocument failed: %s", redact_telegram_token(exc))
             return False
+
+    async def send_photo(
+        self,
+        chat_id: str,
+        filename: str,
+        photo_bytes: bytes,
+        caption: str = "",
+    ) -> bool:
+        """Gửi ảnh biểu đồ PNG qua Telegram Bot API `/sendPhoto`."""
+        if not self.config.bot_token or not photo_bytes:
+            return False
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                data: dict[str, str] = {"chat_id": str(chat_id)}
+                if caption:
+                    data["caption"] = caption[:950]
+                resp = await client.post(
+                    f"{self._api_base}/sendPhoto",
+                    data=data,
+                    files={"photo": (filename, photo_bytes, "image/png")},
+                )
+                if resp.status_code != 200:
+                    logger.warning(
+                        "Telegram sendPhoto HTTP %s: %s",
+                        resp.status_code,
+                        redact_telegram_token(resp.text[:240]),
+                    )
+                return resp.status_code == 200
+        except Exception as exc:
+            logger.warning("Telegram sendPhoto failed: %s", redact_telegram_token(exc))
+            return False
+
+    async def _dispatch_chat_artifacts(self, chat_id: str, artifacts: list[dict[str, Any]] | None) -> None:
+        if not artifacts:
+            return
+        store = get_web_memory_store()
+        for art in artifacts[:4]:
+            aid = str(art.get("artifact_id") or "").strip()
+            if not aid:
+                continue
+            rec = await asyncio.to_thread(store.get_chat_artifact, aid)
+            if not rec:
+                continue
+            raw = bytes(rec.get("artifact_bytes") or b"")
+            if not raw:
+                continue
+            fname = str(rec.get("filename") or f"{aid}.bin")
+            title = str(rec.get("title") or fname)
+            if rec.get("kind") == "chart_png":
+                await self.send_photo(chat_id, fname, raw, caption=f"Biểu đồ: {title}")
+            else:
+                await self.send_document(chat_id, fname, raw, caption=f"Tài liệu Word: {title}")
 
     async def _send_chat_action(self, chat_id: str, action: str = "typing") -> None:
         """Gửi trạng thái 'typing...' tức thì để người dùng biết bot đã nhận tin và đang suy luận."""
@@ -324,6 +439,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                             ]
                         ]
                     await self.send_text(chat_id, str(res["reply"]), buttons=v_buttons)
+                    await self._dispatch_chat_artifacts(chat_id, res.get("artifacts"))
                 return res
 
             voice = msg.get("voice") or msg.get("audio")
@@ -364,6 +480,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                             ]
                         ]
                     await self.send_text(chat_id, str(res["reply"]), buttons=v_buttons)
+                    await self._dispatch_chat_artifacts(chat_id, res.get("artifacts"))
                 return res
 
             text = str(msg.get("text") or "").strip()
@@ -422,6 +539,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                         ]
                     ]
                 await self.send_text(chat_id, str(res["reply"]), buttons=t_buttons)
+                await self._dispatch_chat_artifacts(chat_id, res.get("artifacts"))
             return res
 
     async def _sleep_or_stop(self, seconds: float) -> None:

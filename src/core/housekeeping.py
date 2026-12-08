@@ -714,6 +714,40 @@ def prune_old_reports(
     }
 
 
+def prune_old_chat_artifacts(
+    output_dir: Path,
+    *,
+    max_age_days: int = 30,
+    dry_run: bool = True,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """Dọn tệp ảnh biểu đồ / `.docx` tạm trong `outputs/chat_artifacts/` quá `max_age_days` ngày."""
+    art_dir = (output_dir / "chat_artifacts").resolve()
+    if not art_dir.is_dir():
+        return {"files_removed": 0, "bytes_freed": 0, "samples": []}
+
+    ref = now_ts if now_ts is not None else time.time()
+    cutoff = ref - max(1, int(max_age_days)) * 86400
+    removed = 0
+    bytes_freed = 0
+    samples: list[str] = []
+
+    for f in sorted(art_dir.rglob("*")):
+        if not f.is_file() or not _is_within(f, art_dir):
+            continue
+        size, mtime = _safe_stat_size_mtime(f)
+        if mtime <= 0 or mtime >= cutoff:
+            continue
+        freed = _remove_file(f, art_dir, dry_run=dry_run)
+        removed += 1
+        bytes_freed += freed or size
+        if len(samples) < 10:
+            samples.append(f.name)
+
+    _remove_empty_dirs(art_dir, dry_run=dry_run)
+    return {"files_removed": removed, "bytes_freed": bytes_freed, "samples": samples}
+
+
 def run_housekeeping(
     *,
     db: DualDatabaseAdapter | None = None,
@@ -790,6 +824,12 @@ def run_housekeeping(
         dry_run=dry_run,
         today=ref_dt,
     )
+    chat_art_res = prune_old_chat_artifacts(
+        out_dir,
+        max_age_days=settings.housekeeping_output_dir_days if output_dir_days is None else output_dir_days,
+        dry_run=dry_run,
+        now_ts=ref_ts,
+    )
 
     tr_days = settings.trace_retention_days if trace_retention_days is None else int(trace_retention_days)
     trace_dir = out_dir / "traces"
@@ -823,6 +863,7 @@ def run_housekeeping(
         + log_res["files_removed"]
         + sk_hist_res["files_removed"]
         + rep_res["files_removed"]
+        + chat_art_res["files_removed"]
         + traces_removed
     )
     total_bytes = (
@@ -832,6 +873,7 @@ def run_housekeeping(
         + log_res["bytes_freed"]
         + sk_hist_res["bytes_freed"]
         + rep_res["bytes_freed"]
+        + chat_art_res["bytes_freed"]
     )
     total_db_rows = int(db_res.get("total_rows_pruned", 0))
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -853,6 +895,7 @@ def run_housekeeping(
         "runtime_logs": log_res,
         "skill_history": sk_hist_res,
         "reports_retention": rep_res,
+        "chat_artifacts": chat_art_res,
         "traces_removed": traces_removed,
         "db_retention": db_res,
         "wal_checkpoint": wal_res,

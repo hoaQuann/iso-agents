@@ -243,6 +243,7 @@ class BaseMessagingGateway(ABC):
             "session_id": session_id,
             "reply": res["assistant_message"]["content"],
             "tool_calls_used": res.get("tool_calls_used", []),
+            "artifacts": res.get("artifacts", []),
         }
         if res.get("hitl_1_proposal"):
             out["hitl_1_proposal"] = res["hitl_1_proposal"]
@@ -387,7 +388,13 @@ class BaseMessagingGateway(ABC):
             staging=self._get_staging(),
             router=self._router,
         )
-        return {"allowed": True, "imported": False, "session_id": session_id, "reply": res["assistant_message"]["content"]}
+        return {
+            "allowed": True,
+            "imported": False,
+            "session_id": session_id,
+            "reply": res["assistant_message"]["content"],
+            "artifacts": res.get("artifacts", []),
+        }
 
     def handle_signed_callback(
         self,

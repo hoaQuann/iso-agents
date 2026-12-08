@@ -2,7 +2,7 @@
 
 Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tích hợp, kiểm định và mở rộng** toàn bộ hệ thống Multi-Agent AI (`iso-agent-platform`, **Blueprint v3.0 Hybrid — Self-Evolving Agentic System**).
 
-> **Cập nhật Self-Evolving v0.4 (hoàn tất đủ 5 pha):** hệ thống hiện có **16 module Agent** (`src/agents/`), **20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`)**, **13 Chat Tools**, **10 builtin ISO Python Tools**, **61 FastAPI endpoints**, **21 bảng DB** *(19 chính + 2 FTS5: `python_tool_versions`, `tool_failure_events`, `skill_metrics_snapshots`, `skill_failure_clusters`, `code_improvement_proposals`)*, **18 loại sự kiện JSONL Telemetry v2** *(kèm `code_advisor`, `housekeeping` & OTLP `gen_ai.usage.*`)*, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio**.
+> **Cập nhật Self-Evolving v0.4 + Chat Rich Output v2:** hệ thống hiện có **16 module Agent** (`src/agents/`), **20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`)**, **15 Chat Tools**, **10 builtin ISO Python Tools**, **77 FastAPI endpoints** *(gồm SSE Streaming & tải Chat Artifacts)*, **22 bảng DB** *(20 chính + 2 FTS5)*, **18 loại sự kiện JSONL Telemetry v2**, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio**.
 
 ---
 
@@ -10,7 +10,7 @@ Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tí
 
 1. [Kiến Trúc 6 Lớp & Luồng Phối Hợp Agents](#1-kiến-trúc-6-lớp--luồng-phối-hợp-agents)
 2. [Danh Mục 16 Module Agents & 20 Markdown Skills (`SK-01` → `SK-20`)](#2-danh-mục-16-module-agents--20-markdown-skills-sk-01--sk-20)
-3. [13 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)](#3-13-công-cụ-tự-chủ-cho-gemini-chat-sk-11-native-function-calling)
+3. [15 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)](#3-15-công-cụ-tự-chủ-cho-gemini-chat-sk-11-native-function-calling)
 4. [Self-Growing Python Tool Vault v2 & Sandbox (`SK-16`, `SK-19`)](#4-self-growing-python-tool-vault-v2--sandbox-sk-16-sk-19)
 5. [Công Cụ Nội Bộ Luồng Workflow, RAG, OCR & Xuất Word](#5-công-cụ-nội-bộ-luồng-workflow-rag-ocr--xuất-word)
 6. [Bảng Đầy Đủ 61 API Endpoints (`api/main.py` & A2A)](#6-bảng-đầy-đủ-61-api-endpoints-apimainpy--a2a)
@@ -95,7 +95,7 @@ flowchart TB
 | 5 | `specialist_agents.py` | `SK-05`..`SK-08` | 4 chuyên gia soạn thảo `DocumentAST` (ISO/IMS, NSCL, Hợp chuẩn/Hợp quy, Đào tạo/ĐGNB); nhận `research_brief_vi`, gắn cờ `drafted_by` (`llm \| deterministic_fallback \| dry_run`) |
 | 6 | `formatter_agent.py` | `SK-09` | Chuyển `DocumentAST` → file `.docx` chuẩn **TCVN 6909:2001**, tự xoay ngang Landscape cho bảng `≥ 7` cột |
 | 7 | `qa_critic_agent.py` | `SK-10` | Kiểm duyệt 3 tầng (rò rỉ mẫu cũ, XML `.docx` & TCVN 6909, Gemini Vision PNG) + **Semantic Compliance Critic** (`gemini_flash`), vòng sửa tối đa 3 lần |
-| 8 | `chat_memory_agent.py` | `SK-11`, `SK-12` | Trợ lý Web/Telegram multi-turn, **2 tầng tri thức**, trí nhớ dài hạn `direct_long_term` + nén nền khử mâu thuẫn + **13 native chat tools** |
+| 8 | `chat_memory_agent.py` | `SK-11`, `SK-12` | Trợ lý Web/Telegram multi-turn, **2 tầng tri thức**, trí nhớ dài hạn `direct_long_term` + nén nền khử mâu thuẫn + **15 native chat tools** *(chọn độ chi tiết `fast/standard/deep`, vẽ biểu đồ PNG & xuất `.docx` trực tiếp)* |
 | 9 | `drive_markdown_agent.py` | `SK-13` | Chuyển DOCX/XLSX/PDF/OCR → Markdown chuẩn TCVN 6909 kèm YAML Frontmatter, lưu bản sao `knowledge_base/_converted_markdown/` |
 | 10 | `llm_modality_router_agent.py` | `SK-14` | Nhận diện `modality_tag` (`NATIVE_MARKDOWN`, `STRUCTURED_DOCX`, `PDF_TEXT_LAYER`, `PDF_SCANNED_IMAGE`...); PDF scan tự chuyển Gemini OCR |
 | 11 | `skill_reflector.py` | `SK-15` | Chỉ chạy khi `retry_count ≥ 1` & `qa_passed_all=True`; rút bài học đề xuất `skill_patch` vào `knowledge_staging_buffer` (**không tự sửa file**) |
@@ -132,7 +132,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 
 ---
 
-## 3. 13 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)
+## 3. 15 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)
 
 Được khai báo tại `_build_chat_tools()` trong `src/agents/chat_memory_agent.py`. Kích hoạt khi chat chạy bằng **Gemini** và `ENABLE_CHAT_TOOL_CALLING=true` (`max_tool_rounds=4`, tối đa 4 function calls/lượt).
 
@@ -151,6 +151,8 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | 11 | `propose_iso_plan_hitl1` | `company_full_name*`, `tax_code*`, `hq_address*`, `certification_scope*`, `management_systems*`, `productivity_tools=[]` | Lập kế hoạch nháp bộ hồ sơ ISO/IMS & **DỪNG TẠI HITL #1** (`hitl_1_pending=True`, không tự xuất `.docx`). Trên Telegram tự gắn nút inline HMAC `[Duyệt chạy]` / `[Hủy]` |
 | 12 | `review_learning_governance` | `auto_reject_blocked=False`, `run_vault_audit=True` | Gọi Agent 13 (`SK-18` Learning Governor) kiểm duyệt hàng chờ `skill_patch`, chặn Knowledge Poisoning/PII/Secret, rà Python Vault & trả tóm tắt báo cáo gửi `boss_agent` |
 | 13 | `optimize_or_repair_python_tool` | `tool_name`, `action="inspect"`, `candidate_code=""`, `target_version=0`, `reason=""` | Gọi `SK-19` kiểm tra sức khỏe/lỗi, đề xuất sửa lỗi/Challenger (qua `SK-18` → Staging), hoặc rollback 1 chạm Python tool |
+| 14 | `render_chart_artifact` | `chart_type*`, `title*`, `labels_json*`, `datasets_json*`, `unit=""` | Vẽ biểu đồ NSCL/ISO (`bar`, `horizontal_bar`, `line`, `pie`, `pareto`, `radar`) thành ảnh PNG lưu `chat_artifacts` & trả `artifact_id` để tải/gửi Telegram/nhúng vào Word |
+| 15 | `export_chat_docx` | `title*`, `doc_code=""`, `sections_json="[]"`, `template_keyword_or_id=""`, `custom_instructions=""`, `embedded_chart_ids_json="[]"` | Tạo 01 file `.docx` ngay trong Chat (tạo mới A4 TCVN 6909 kèm nhúng ảnh biểu đồ PNG **hoặc** điền trực tiếp file mẫu `.docx` có sẵn trên Google Drive), chạy Fast QA Tầng 1–2 & trả link tải |
 
 ---
 

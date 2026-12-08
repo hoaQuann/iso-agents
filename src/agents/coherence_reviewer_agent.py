@@ -53,6 +53,8 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "propose_iso_plan_hitl1",
         "review_learning_governance",
         "optimize_or_repair_python_tool",
+        "render_chart_artifact",
+        "export_chat_docx",
         # Intake & Multimodal (SK-01)
         "parse_org_chart_pdf",
         "extract_production_flowchart",

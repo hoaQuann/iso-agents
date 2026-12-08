@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ISO Agent Platform — Multi-Agent Hồ Sơ ISO & Trí Nhớ Bền Vững (TCVN 6909:2001)</title>
   <link rel="stylesheet" href="/styles.css" />
+  <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
 </head>
 <body>
   <div class="app-shell">
@@ -63,18 +65,26 @@
       <!-- TAB 1: CHAT CÓ TRÍ NHỚ BỀN VỮNG -->
       <section id="tab-chat" class="tab-panel active">
         <div class="chat-layout">
-          <div class="chat-bucket-bar">
-            <span class="label-small">Phân luồng kho RAG (bỏ trống = AI tự định tuyến):</span>
-            <div id="chatBucketChips" class="chip-row"></div>
+          <div class="chat-toolbar">
+            <div class="chat-bucket-bar">
+              <span class="label-small">Phân luồng kho RAG (bỏ trống = AI tự định tuyến):</span>
+              <div id="chatBucketChips" class="chip-row"></div>
+            </div>
+            <div class="chat-depth-bar" role="group" aria-label="Chế độ độ dài trả lời">
+              <span class="label-small">Độ chi tiết:</span>
+              <button type="button" class="depth-btn" data-depth="fast" title="Ngắn gọn, đi thẳng trọng tâm (1–1.5k token)">Nhanh</button>
+              <button type="button" class="depth-btn active" data-depth="standard" title="Cân bằng đầy đủ ý (3k token)">Chuẩn</button>
+              <button type="button" class="depth-btn" data-depth="deep" title="Phân tích sâu, nhiều ví dụ & trích dẫn dài (tới 6k token trên Gemini)">Chuyên sâu</button>
+            </div>
           </div>
           <div id="chatMessages" class="chat-messages">
             <div class="empty-chat">
               <h3>Trợ lý ISO AI có trí nhớ dài hạn</h3>
-              <p>Mọi tin nhắn, hồ sơ doanh nghiệp, kế hoạch IMS và file Word đã xuất đều được lưu bền vững theo từng phiên. Bạn có thể hỏi về điều khoản ISO, tích hợp IMS, QCVN/TCVN, hoặc nhắc lại thông tin đã trao đổi ở các lượt trước.</p>
+              <p>Mọi tin nhắn, hồ sơ doanh nghiệp, kế hoạch IMS và file Word đã xuất đều được lưu bền vững theo từng phiên. Bạn có thể hỏi điều khoản ISO, luật VN, yêu cầu vẽ biểu đồ/sơ đồ quy trình, hoặc soạn &amp; xuất file Word (kể cả điền trực tiếp mẫu có sẵn trên Google Drive).</p>
             </div>
           </div>
           <form id="chatForm" class="chat-input-bar">
-            <textarea id="chatInput" rows="2" placeholder="Nhập câu hỏi ISO, yêu cầu ghi nhớ thông tin doanh nghiệp hoặc hỏi về bộ hồ sơ đang soạn..."></textarea>
+            <textarea id="chatInput" rows="2" placeholder="Nhập câu hỏi ISO/luật VN, yêu cầu vẽ biểu đồ Pareto/OEE/lưu đồ, hoặc soạn &amp; xuất file Word (.docx)..."></textarea>
             <button type="submit" id="btnSendChat" class="btn btn-primary">Gửi</button>
           </form>
         </div>
@@ -292,7 +302,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
 
             <div class="action-bar">
               <button type="button" id="btnApproveExecute" class="btn btn-primary">Bước 2 — Phê duyệt HITL #1 & Xuất từng tài liệu chuẩn TCVN 6909:2001</button>
-              <a id="btnDownloadZip" class="btn btn-success hidden" href="#" download>Tải trọn bộ hồ sơ Word (.zip)</a>
+              <button type="button" id="btnDownloadZip" class="btn btn-success hidden">Tải trọn bộ hồ sơ Word (.zip)</button>
             </div>
           </div>
         </div>

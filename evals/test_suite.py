@@ -1463,7 +1463,7 @@ def test_p4b_autonomous_chat_tools_corrective_rag_semantic_critic_and_sk17_coher
         hitl1_acc=hitl1_acc,
         vault=vault,
     )
-    expected_13 = {
+    expected_15 = {
         "search_knowledge_base",
         "search_long_term_memory",
         "save_memory_fact",
@@ -1477,9 +1477,11 @@ def test_p4b_autonomous_chat_tools_corrective_rag_semantic_critic_and_sk17_coher
         "propose_iso_plan_hitl1",
         "review_learning_governance",
         "optimize_or_repair_python_tool",
+        "render_chart_artifact",
+        "export_chat_docx",
     }
-    assert {d["name"] for d in decls} == expected_13
-    assert len(decls) == 13
+    assert {d["name"] for d in decls} == expected_15
+    assert len(decls) == 15
 
     # save_memory_fact -> search_long_term_memory -> forget_memory_fact
     sv = handlers["save_memory_fact"](fact="Nhà máy P4B vận hành 2 ca/ngày theo ISO 9001:2015.")
@@ -5091,9 +5093,9 @@ def test_pha4_sk20_readonly_code_advisor_proposals_and_tab3_ui(tmp_path: Path, m
         assert dep_sum["budget_ok"] is True and dep_sum["heavy_hits"] == [] and dep_findings == []
         doc_findings, live_metrics = check_config_doc_parity(PROJECT_ROOT, db=db)
         assert live_metrics["skills_count"] == 20
-        assert live_metrics["fastapi_routes"] == 75
+        assert live_metrics["fastapi_routes"] == 77
         assert live_metrics["agent_modules_count"] == 17
-        assert live_metrics["chat_tools_count"] == 13
+        assert live_metrics["chat_tools_count"] == 15
         assert live_metrics["builtin_python_tools_count"] == 10
         assert doc_findings == [], f"Unexpected doc/config parity drift: {[f.title for f in doc_findings]}"
 
@@ -7118,6 +7120,184 @@ def test_wave3_p2_polish_and_hardening_regressions(tmp_path: Path, monkeypatch) 
     assert flt.filter(rec) is True
     assert "FAKE_TOKEN_ABCDEF987654" not in rec.getMessage()
     assert "bot[REDACTED]" in redact_telegram_token("https://api.telegram.org/bot998877:XYZ_abc123/sendMessage")
+
+
+def test_chat_rich_output_charts_docx_streaming_and_artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kiểm thử toàn diện Chat Rich Output v2:
+    1) Vẽ 6 loại biểu đồ PNG bằng Pillow (bar, horizontal_bar, line, pie, pareto, radar).
+    2) Tool `render_chart_artifact` + `export_chat_docx` (tạo mới TCVN 6909 nhúng ảnh PNG + điền mẫu Drive cục bộ).
+    3) SSE streaming `/chat/stream` (response_depth='deep') & tải `/chat-artifacts/{id}/download` tôn trọng ACCESS_PASSWORD.
+    4) Tách tin nhắn dài Telegram `_split_telegram_text` & dọn rác `prune_old_chat_artifacts`.
+    """
+    import time
+    from docx import Document
+    from api.gateways.telegram_adapter import _split_telegram_text
+    from api.main import app
+    from src.agents.chat_memory_agent import _build_chat_tools, normalize_chat_depth
+    from src.core.housekeeping import prune_old_chat_artifacts
+    from src.core.llm_router import reset_gemini_router
+    from src.core.settings import get_settings
+    from src.formatting.chart_renderer import render_chart_png
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.ingestion import init_rag_schema
+    import src.knowledge.persistent_store as pstore_mod
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+    import src.knowledge.rag_pipeline as rag_mod
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG
+    from src.tools.python_tool_vault import PythonToolVault
+
+    # 1) 6 loại biểu đồ PNG thuần Pillow
+    for ctype in ("bar", "horizontal_bar", "line", "pie", "pareto", "radar"):
+        raw_png = render_chart_png(
+            chart_type=ctype,
+            title=f"Kiểm thử biểu đồ {ctype}",
+            labels=["Lỗi hàn", "Xước bề mặt", "Thiếu tem", "Sai kích thước"],
+            datasets=[{"label": "Số lỗi", "data": [45, 28, 12, 5]}],
+            unit="Lỗi",
+        )
+        assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
+        assert len(raw_png) > 1500
+
+    assert normalize_chat_depth("deep") == "deep"
+    assert normalize_chat_depth("FAST") == "fast"
+    assert normalize_chat_depth("invalid_depth") == "standard"
+
+    # 2) Thiết lập DB & Drive cục bộ cô lập trong tmp_path
+    out_dir = tmp_path / "out_rich"
+    drive_dir = tmp_path / "mock_drive"
+    tpl_dir = drive_dir / "01_TAI_LIEU_MAU_TEMPLATES" / "02_He_Thong_ISO_Don_Le" / "ISO_9001_2015"
+    tpl_dir.mkdir(parents=True, exist_ok=True)
+    tpl_file = tpl_dir / "BM_Bien_Ban_Hop_ISO.docx"
+    tpl_doc = Document()
+    tpl_doc.add_paragraph("CÔNG TY CỔ PHẦN MẪU CŨ ABC — MST: 0101112223")
+    tpl_doc.add_paragraph("BIÊN BẢN HỌP XEM XÉT LÃNH ĐẠO")
+    tpl_doc.save(str(tpl_file))
+
+    monkeypatch.setenv("SQLITE_DB_PATH", str(tmp_path / "rich_chat.db"))
+    monkeypatch.setenv("OUTPUT_DIR", str(out_dir))
+    monkeypatch.setenv("GDRIVE_AUTH_MODE", "local")
+    monkeypatch.setenv("GDRIVE_LOCAL_MIRROR_DIR", str(drive_dir))
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    monkeypatch.setenv("ACCESS_PASSWORD", "rich-chat-secret")
+    get_settings.cache_clear()
+    reset_gemini_router()
+    old_mem_singleton = pstore_mod._DEFAULT_WEB_MEMORY
+    old_rag_singleton = rag_mod._DEFAULT_RAG
+    pstore_mod._DEFAULT_WEB_MEMORY = None
+    rag_mod._DEFAULT_RAG = None
+
+    try:
+        adapter = DualDatabaseAdapter(sqlite_path=tmp_path / "rich_chat.db")
+        init_rag_schema(adapter)
+        mem = PersistentWebMemoryStore(adapter=adapter)
+        pstore_mod._DEFAULT_WEB_MEMORY = mem
+        rag = PartitionedAgenticRAG(db=adapter)
+        rag_mod._DEFAULT_RAG = rag
+        vault = PythonToolVault(adapter=adapter)
+        ses = mem.create_session(title="Phiên Rich Chat", company_name="Công ty Cổ phần Thành Công Mới", tax_code="0309988776")
+        sid = ses["session_id"]
+
+        artifacts_acc: list[dict[str, Any]] = []
+        _, handlers = _build_chat_tools(
+            rag_engine=rag,
+            mem=mem,
+            client_key="0309988776",
+            rag_dicts_acc=[],
+            routed_buckets_acc=[],
+            session_id=sid,
+            company_name="Công ty Cổ phần Thành Công Mới",
+            vault=vault,
+            artifacts_acc=artifacts_acc,
+        )
+
+        # 2a) Tool render_chart_artifact
+        ch_res = handlers["render_chart_artifact"](
+            chart_type="pareto",
+            title="Phân tích lỗi công đoạn Q1",
+            labels_json='["Trầy xước", "Sai kích thước", "Mối hàn lỗi"]',
+            datasets_json='[{"label": "Số lượng lỗi", "data": [62, 25, 13]}]',
+            unit="Sản phẩm",
+        )
+        assert ch_res["ok"] is True
+        chart_aid = ch_res["artifact_id"]
+        assert ch_res["download_path"] == f"/api/v1/chat-artifacts/{chart_aid}/download"
+
+        # 2b) Mode B: Tạo mới .docx TCVN 6909 có nhúng ảnh biểu đồ PNG
+        dx_new = handlers["export_chat_docx"](
+            title="Báo cáo phân tích chất lượng Q1",
+            doc_code="BC-CL-Q1",
+            sections_json=(
+                '[{"heading": "Tổng quan chất lượng", "level": 1, '
+                '"paragraphs": ["Phân tích nguyên nhân gốc bằng biểu đồ Pareto."], '
+                '"table": {"headers": ["Loại lỗi", "Số lượng"], "rows": [["Trầy xước", "62"]]}}]'
+            ),
+            embedded_chart_ids_json=f'["{chart_aid}"]',
+            company_name="Công ty Cổ phần Thành Công Mới",
+            tax_code="0309988776",
+        )
+        assert dx_new["ok"] is True
+        assert dx_new["mode"] == "tcvn6909_new"
+        assert dx_new["qa_passed"] is True
+        new_rec = mem.get_chat_artifact(dx_new["artifact_id"])
+        assert new_rec is not None and new_rec["file_path"]
+        opened_new = Document(new_rec["file_path"])
+        assert len(opened_new.inline_shapes) >= 1
+
+        # 2c) Mode A: Điền trực tiếp file mẫu .docx Drive cục bộ ngay trong Chat
+        dx_clone = handlers["export_chat_docx"](
+            title="Biên bản họp xem xét lãnh đạo năm 2026",
+            doc_code="BB-HXX",
+            template_keyword_or_id="Bien Ban Hop",
+            custom_instructions="Cập nhật đúng tên Công ty Cổ phần Thành Công Mới.",
+            company_name="Công ty Cổ phần Thành Công Mới",
+            tax_code="0309988776",
+        )
+        assert dx_clone["ok"] is True
+        assert dx_clone["mode"] == "drive_template_clone"
+        assert "BM_Bien_Ban_Hop_ISO.docx" in dx_clone["template_used"]
+        clone_rec = mem.get_chat_artifact(dx_clone["artifact_id"])
+        assert clone_rec is not None
+        opened_clone = Document(clone_rec["file_path"])
+        clone_txt = "\n".join(p.text for p in opened_clone.paragraphs)
+        assert "thành công mới" in clone_txt.lower()
+        assert "mẫu cũ abc" not in clone_txt.lower()
+
+        # 3) FastAPI SSE /chat/stream + /chat-artifacts/{id}/download với ACCESS_PASSWORD
+        client = TestClient(app)
+        assert client.get(dx_new["download_path"]).status_code == 401
+        dl_ok = client.get(dx_new["download_path"], headers={"X-Access-Password": "rich-chat-secret"})
+        assert dl_ok.status_code == 200
+        assert dl_ok.content[:2] == b"PK"  # ZIP/DOCX signature
+
+        stream_resp = client.post(
+            f"/api/v1/conversations/{sid}/chat/stream",
+            headers={"X-Access-Password": "rich-chat-secret"},
+            json={"message": "Nhắc lại tên công ty giúp tôi", "response_depth": "deep"},
+        )
+        assert stream_resp.status_code == 200
+        assert "event: done" in stream_resp.text
+        assert '"response_depth": "deep"' in stream_resp.text
+
+        # 4) Telegram split & Housekeeping prune_old_chat_artifacts
+        long_txt = "\n\n".join(f"Đoạn số {i}: Nội dung hướng dẫn chi tiết tiêu chuẩn ISO 9001:2015." for i in range(120))
+        tg_parts = _split_telegram_text(long_txt, max_len=1200)
+        assert len(tg_parts) >= 4
+        assert all(len(p) <= 1200 for p in tg_parts)
+
+        stale_file = out_dir / "chat_artifacts" / "old_chart.png"
+        stale_file.write_bytes(b"stale")
+        stale_ts = time.time() - 45 * 86400
+        os.utime(stale_file, (stale_ts, stale_ts))
+        hk_dry = prune_old_chat_artifacts(out_dir, max_age_days=30, dry_run=True)
+        assert hk_dry["files_removed"] >= 1 and stale_file.exists()
+        hk_real = prune_old_chat_artifacts(out_dir, max_age_days=30, dry_run=False)
+        assert hk_real["files_removed"] >= 1 and not stale_file.exists()
+    finally:
+        pstore_mod._DEFAULT_WEB_MEMORY = old_mem_singleton
+        rag_mod._DEFAULT_RAG = old_rag_singleton
+        reset_gemini_router()
+        get_settings.cache_clear()
+
 
 
 

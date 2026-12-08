@@ -903,6 +903,7 @@ class GeminiRouter:
         temperature: float | None = None,
         max_tokens: int | None = None,
         max_tool_rounds: int = 3,
+        on_tool_event: Any = None,
     ) -> tuple[str, list[dict[str, Any]]]:
         """P1.2: Vòng lặp hội thoại có Native Function Calling (tối đa `max_tool_rounds` bước) cho Gemini Cloud.
         Khi chạy dry-run, Ollama Local hoặc không có tool -> tự chuyển thẳng sang `generate_chat()` nhanh."""
@@ -1009,6 +1010,11 @@ class GeminiRouter:
             for fc in fn_calls[:4]:
                 fname = str(getattr(fc, "name", "") or "").strip()
                 fargs = dict(getattr(fc, "args", None) or {})
+                if on_tool_event is not None:
+                    try:
+                        on_tool_event("tool_start", {"tool": fname, "args": fargs})
+                    except Exception as cb_exc:
+                        logger.debug("Bỏ qua lỗi callback on_tool_event(start): %s", cb_exc)
                 handler = tool_handlers.get(fname)
                 if handler is None:
                     out_payload: dict[str, Any] = {"ok": False, "error": f"Công cụ '{fname}' không được cấp phép."}
@@ -1018,7 +1024,13 @@ class GeminiRouter:
                         out_payload = raw_out if isinstance(raw_out, dict) else {"ok": True, "result": raw_out}
                     except Exception as exc:
                         out_payload = {"ok": False, "error": str(exc)[:300]}
-                tool_trace.append({"tool": fname, "args": fargs, "ok": bool(out_payload.get("ok", True))})
+                tool_ok = bool(out_payload.get("ok", True))
+                tool_trace.append({"tool": fname, "args": fargs, "ok": tool_ok})
+                if on_tool_event is not None:
+                    try:
+                        on_tool_event("tool_done", {"tool": fname, "ok": tool_ok})
+                    except Exception as cb_exc:
+                        logger.debug("Bỏ qua lỗi callback on_tool_event(done): %s", cb_exc)
                 resp_parts.append(types.Part.from_function_response(name=fname, response=out_payload))
 
             contents.append(types.Content(role="user", parts=resp_parts))

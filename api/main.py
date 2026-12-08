@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import asyncio
 import json
 import re
 import secrets
@@ -204,6 +205,7 @@ class RenameConversationRequest(BaseModel):
 class ChatRequest(BaseModel):
     message: str
     buckets: list[str] | None = None
+    response_depth: str = "standard"
 
 
 class DriveSyncRequest(BaseModel):
@@ -429,7 +431,69 @@ def chat_in_conversation(session_id: str, req: ChatRequest) -> dict[str, Any]:
         session_id=session_id,
         user_message=req.message,
         selected_buckets=req.buckets,
+        response_depth=req.response_depth,
     )
+
+
+@app.post("/api/v1/conversations/{session_id}/chat/stream")
+async def stream_chat_in_conversation(session_id: str, req: ChatRequest) -> EventSourceResponse:
+    """SSE Streaming cho Chat Tab 1: phát trạng thái công cụ, artifact tức thì và câu trả lời theo thời gian thực."""
+    if not req.message.strip():
+        raise HTTPException(status_code=400, detail="Nội dung tin nhắn không được để trống.")
+
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+
+    def _progress_cb(evt_type: str, data: dict[str, Any]) -> None:
+        loop.call_soon_threadsafe(queue.put_nowait, (evt_type, data))
+
+    def _worker() -> None:
+        try:
+            res = run_chat_with_memory(
+                session_id=session_id,
+                user_message=req.message,
+                selected_buckets=req.buckets,
+                response_depth=req.response_depth,
+                progress_cb=_progress_cb,
+            )
+            loop.call_soon_threadsafe(queue.put_nowait, ("_final", res))
+        except Exception as exc:
+            loop.call_soon_threadsafe(queue.put_nowait, ("_error", str(exc)))
+
+    async def _event_gen() -> AsyncIterator[dict[str, str]]:
+        worker_task = asyncio.create_task(asyncio.to_thread(_worker))
+        try:
+            while True:
+                try:
+                    kind, payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield {"event": "ping", "data": json.dumps({"ts": "keepalive"})}
+                    continue
+                if kind == "_error":
+                    yield {
+                        "event": "error",
+                        "data": json.dumps({"detail": str(payload or "Lỗi xử lý chat")}, ensure_ascii=False),
+                    }
+                    break
+                if kind == "_final":
+                    reply_text = str((payload.get("assistant_message") or {}).get("content") or "")
+                    # Stream theo đoạn nhỏ 48 ký tự để hiển thị mượt trên Web UI
+                    step = 48
+                    for idx in range(0, len(reply_text), step):
+                        yield {
+                            "event": "delta",
+                            "data": json.dumps({"text": reply_text[idx : idx + step]}, ensure_ascii=False),
+                        }
+                        if idx % (step * 4) == 0:
+                            await asyncio.sleep(0.004)
+                    yield {"event": "done", "data": json.dumps(payload, ensure_ascii=False)}
+                    break
+                yield {"event": str(kind), "data": json.dumps(payload, ensure_ascii=False)}
+        finally:
+            if not worker_task.done():
+                worker_task.cancel()
+
+    return EventSourceResponse(_event_gen())
 
 
 @app.get("/api/v1/memory/clients")
@@ -925,6 +989,30 @@ def download_single_docx(task_id: str, doc_code: str) -> Response:
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
+    )
+
+
+@app.get("/api/v1/chat-artifacts/{artifact_id}/download")
+def download_chat_artifact(artifact_id: str) -> Response:
+    """Tải trực tiếp tệp Word (.docx) hoặc ảnh biểu đồ PNG sinh từ Chat Tab 1 (bảo vệ qua `ACCESS_PASSWORD`)."""
+    item = get_web_memory_store().get_chat_artifact(artifact_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy artifact '{artifact_id}'.")
+    raw = bytes(item.get("artifact_bytes") or b"")
+    if not raw and item.get("file_path"):
+        art_root = (get_settings().resolved_output_dir / "chat_artifacts").resolve()
+        candidate = Path(str(item["file_path"])).resolve()
+        if candidate.is_file() and candidate.is_relative_to(art_root):
+            raw = candidate.read_bytes()
+    if not raw:
+        raise HTTPException(status_code=404, detail=f"Nội dung artifact '{artifact_id}' trống hoặc đã bị xóa.")
+    fname = str(item.get("filename") or f"{artifact_id}.bin")
+    encoded_name = quote(fname)
+    mime = str(item.get("mime_type") or "application/octet-stream")
+    return Response(
+        content=raw,
+        media_type=mime,
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}"},
     )
 

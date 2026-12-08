@@ -7,7 +7,9 @@ import logging
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
@@ -16,8 +18,17 @@ from src.core.llm_router import GeminiRouter, get_chat_router, get_gemini_router
 from src.core.settings import get_settings
 from src.core.skill_loader import get_skill_registry
 from src.core.telemetry import record_trace_event
-from src.core.state import CompanyProfile, MasterDocumentPlan, ScopeInfo
-from src.formatting.tcvn6909_validator import normalize_tcvn6909
+from src.core.state import (
+    BannerMetadata,
+    CompanyProfile,
+    DocumentAST,
+    DocumentBlock,
+    DocumentPlanItem,
+    DocumentTable,
+    MasterDocumentPlan,
+    ScopeInfo,
+)
+from src.formatting.tcvn6909_validator import normalize_tcvn6909, validate_tcvn6909
 from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
 from src.knowledge.rag_pipeline import PartitionedAgenticRAG, get_rag_pipeline
 from src.knowledge.session_compressor import build_bounded_hot_memory, maybe_compress_session_lineage
@@ -25,6 +36,212 @@ from src.knowledge.staging_memory import KnowledgeStagingStore, get_staging_stor
 from src.protocols.mcp_client import DriveMCPClient
 
 logger = logging.getLogger("iso_agent.chat_memory")
+
+CHAT_DEPTH_PROFILES: dict[str, dict[str, int]] = {
+    "fast": {
+        "gemini_max_tokens": 1536,
+        "ollama_max_tokens": 1024,
+        "rag_top_k_per_bucket": 2,
+        "rag_max_chunks": 4,
+        "rag_chunk_chars": 700,
+        "keep_recent_turns": 6,
+        "msg_clip_chars": 800,
+        "gemini_hist_chars": 5000,
+        "ollama_hist_chars": 3200,
+    },
+    "standard": {
+        "gemini_max_tokens": 3072,
+        "ollama_max_tokens": 1536,
+        "rag_top_k_per_bucket": 3,
+        "rag_max_chunks": 6,
+        "rag_chunk_chars": 1000,
+        "keep_recent_turns": 8,
+        "msg_clip_chars": 1100,
+        "gemini_hist_chars": 8000,
+        "ollama_hist_chars": 3800,
+    },
+    "deep": {
+        "gemini_max_tokens": 6144,
+        "ollama_max_tokens": 2048,
+        "rag_top_k_per_bucket": 4,
+        "rag_max_chunks": 10,
+        "rag_chunk_chars": 1200,
+        "keep_recent_turns": 10,
+        "msg_clip_chars": 1600,
+        "gemini_hist_chars": 12000,
+        "ollama_hist_chars": 4500,
+    },
+}
+
+
+def normalize_chat_depth(response_depth: str | None) -> str:
+    val = str(response_depth or "standard").strip().lower()
+    return val if val in CHAT_DEPTH_PROFILES else "standard"
+
+
+def _emit_chat_progress(progress_cb: Any, event_type: str, data: dict[str, Any]) -> None:
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(event_type, data)
+    except Exception as exc:
+        logger.debug("Bỏ qua lỗi progress_cb(%s): %s", event_type, exc)
+
+
+def _safe_chat_slug(raw: str, fallback: str = "TAI-LIEU") -> str:
+    ascii_only = re.sub(r"[^A-Za-z0-9._-]+", "-", normalize_tcvn6909(raw or "").strip())
+    cleaned = ascii_only.strip("-._")
+    return (cleaned[:48] or fallback)
+
+
+def _build_effective_company_profile(
+    base_profile: CompanyProfile | None,
+    *,
+    company_name: str = "",
+    tax_code: str = "",
+    hq_address: str = "",
+    scope: str = "",
+    fallback_company_name: str = "Doanh nghiệp tư vấn ISO",
+    fallback_tax_code: str = "0000000000",
+) -> CompanyProfile:
+    if base_profile is not None:
+        eff_name = normalize_tcvn6909(company_name.strip()) or base_profile.company_full_name
+        eff_tax = tax_code.strip() or base_profile.tax_code
+        eff_addr = normalize_tcvn6909(hq_address.strip()) or base_profile.hq_address
+        eff_scope = normalize_tcvn6909(scope.strip()) or base_profile.scopes.certification_scope
+        return base_profile.model_copy(
+            update={
+                "company_full_name": eff_name if len(eff_name) >= 2 else base_profile.company_full_name,
+                "tax_code": eff_tax if len(eff_tax) >= 5 else base_profile.tax_code,
+                "hq_address": eff_addr if len(eff_addr) >= 3 else base_profile.hq_address,
+                "scopes": ScopeInfo(assessment_scope=eff_scope if len(eff_scope) >= 2 else "Hệ thống quản lý ISO"),
+            }
+        )
+    c_name = normalize_tcvn6909(company_name.strip()) or normalize_tcvn6909(fallback_company_name) or "Doanh nghiệp tư vấn ISO"
+    if len(c_name) < 2:
+        c_name = "Doanh nghiệp tư vấn ISO"
+    c_tax = re.sub(r"\s+", "", tax_code.strip() or fallback_tax_code) or "0000000000"
+    if len(c_tax) < 5:
+        c_tax = c_tax.ljust(5, "0")
+    c_addr = normalize_tcvn6909(hq_address.strip()) or "Việt Nam"
+    if len(c_addr) < 3:
+        c_addr = "Việt Nam"
+    c_scope = normalize_tcvn6909(scope.strip()) or "Hệ thống quản lý theo tiêu chuẩn ISO"
+    if len(c_scope) < 2:
+        c_scope = "Hệ thống quản lý ISO"
+    return CompanyProfile(
+        company_full_name=c_name,
+        tax_code=c_tax,
+        hq_address=c_addr,
+        execution_addresses=[c_addr],
+        scopes=ScopeInfo(assessment_scope=c_scope),
+        management_systems=["ISO 9001:2015"],
+    )
+
+
+def _ensure_chart_image_on_disk(mem: PersistentWebMemoryStore, artifact_id: str, art_dir: Path) -> tuple[Path | None, str]:
+    rec = mem.get_chat_artifact(artifact_id)
+    if rec is None or rec.get("kind") != "chart_png":
+        return None, ""
+    fp = Path(str(rec.get("file_path") or ""))
+    if fp.is_file():
+        return fp, str(rec.get("title") or "")
+    raw_bytes = bytes(rec.get("artifact_bytes") or b"")
+    if not raw_bytes:
+        return None, ""
+    art_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = f"{_safe_chat_slug(artifact_id, 'chart')}.png"
+    target = art_dir / safe_name
+    target.write_bytes(raw_bytes)
+    return target, str(rec.get("title") or "")
+
+
+def _build_blocks_for_chat_docx(
+    *,
+    sections: list[dict[str, Any]],
+    custom_instructions: str,
+    embedded_chart_ids: list[str],
+    mem: PersistentWebMemoryStore,
+    art_dir: Path,
+) -> list[DocumentBlock]:
+    blocks: list[DocumentBlock] = []
+    used_chart_ids: set[str] = set()
+
+    for sec in sections:
+        if not isinstance(sec, dict):
+            continue
+        heading = normalize_tcvn6909(str(sec.get("heading") or sec.get("title") or "").strip())
+        if heading:
+            lvl_raw = sec.get("level", 1)
+            try:
+                lvl = max(1, min(4, int(lvl_raw)))
+            except (TypeError, ValueError):
+                lvl = 1
+            blocks.append(DocumentBlock(block_type="heading", level=lvl, text=heading))
+
+        for para in sec.get("paragraphs") or []:
+            ptxt = normalize_tcvn6909(str(para or "").strip())
+            if ptxt:
+                blocks.append(DocumentBlock(block_type="paragraph", text=ptxt))
+
+        bullets = [normalize_tcvn6909(str(b or "").strip()) for b in (sec.get("bullets") or []) if str(b or "").strip()]
+        if bullets:
+            blocks.append(DocumentBlock(block_type="bullet_list", items=bullets))
+
+        tbl = sec.get("table")
+        if isinstance(tbl, dict) and (tbl.get("headers") or tbl.get("rows")):
+            headers = [normalize_tcvn6909(str(h or "").strip()) for h in (tbl.get("headers") or [])]
+            rows = [[normalize_tcvn6909(str(c or "").strip()) for c in (r or [])] for r in (tbl.get("rows") or [])]
+            if headers:
+                blocks.append(
+                    DocumentBlock(
+                        block_type="table",
+                        table=DocumentTable(
+                            caption=normalize_tcvn6909(str(tbl.get("caption") or "").strip()),
+                            headers=headers,
+                            rows=rows,
+                            prefer_landscape=bool(tbl.get("prefer_landscape", len(headers) >= 7)),
+                        ),
+                    )
+                )
+
+        sec_chart = str(sec.get("chart_artifact_id") or "").strip()
+        if sec_chart:
+            img_path, img_title = _ensure_chart_image_on_disk(mem, sec_chart, art_dir)
+            if img_path is not None:
+                used_chart_ids.add(sec_chart)
+                blocks.append(
+                    DocumentBlock(
+                        block_type="image",
+                        image_path=str(img_path),
+                        image_caption=normalize_tcvn6909(str(sec.get("chart_caption") or img_title or "Biểu đồ minh họa")),
+                    )
+                )
+
+    if not blocks and custom_instructions.strip():
+        for para in re.split(r"\n{2,}", normalize_tcvn6909(custom_instructions.strip())):
+            line = para.strip()
+            if line:
+                blocks.append(DocumentBlock(block_type="paragraph", text=line))
+
+    for cid in embedded_chart_ids:
+        clean_cid = str(cid or "").strip()
+        if not clean_cid or clean_cid in used_chart_ids:
+            continue
+        img_path, img_title = _ensure_chart_image_on_disk(mem, clean_cid, art_dir)
+        if img_path is not None:
+            used_chart_ids.add(clean_cid)
+            blocks.append(
+                DocumentBlock(
+                    block_type="image",
+                    image_path=str(img_path),
+                    image_caption=img_title or "Biểu đồ phân tích dữ liệu",
+                )
+            )
+
+    if not blocks:
+        blocks.append(DocumentBlock(block_type="paragraph", text="Tài liệu được khởi tạo từ Trợ lý ISO AI."))
+    return blocks
 
 
 class _ConsolidatedMemoryList(BaseModel):
@@ -97,8 +314,13 @@ def _build_chat_tools(
     company_name: str = "",
     hitl1_acc: dict[str, Any] | None = None,
     vault: Any | None = None,
+    artifacts_acc: list[dict[str, Any]] | None = None,
+    profile: CompanyProfile | None = None,
+    llm_router: GeminiRouter | None = None,
+    long_term_facts: list[str] | None = None,
+    progress_cb: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Khai báo 13 công cụ tự chủ an toàn (RAG, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19) cho Gemini Native Function Calling."""
+    """Khai báo 15 công cụ tự chủ an toàn (RAG, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19, Biểu đồ PNG & Xuất Word .docx) cho Gemini Native Function Calling."""
     valid_buckets = list(rag_engine.list_buckets().keys())
     mem_company_name = company_name.strip() or f"Phiên {session_id or client_key}"
 
@@ -326,6 +548,76 @@ def _build_chat_tools(
                     "target_version": {"type": "integer", "description": "Số version mục tiêu khi action='rollback' (bỏ trống để về bản archived gần nhất)."},
                 },
                 "required": ["tool_name"],
+            },
+        },
+        {
+            "name": "render_chart_artifact",
+            "description": (
+                "Vẽ biểu đồ báo cáo NSCL/ISO (bar, horizontal_bar, line, pie, pareto, radar) thành ảnh PNG chất lượng cao, "
+                "lưu DB để tải xuống/gửi Telegram và trả về `artifact_id` dùng để nhúng thẳng vào file Word qua `export_chat_docx`. "
+                "Luôn tính chính xác số liệu qua Python Vault trước khi vẽ."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "chart_type": {
+                        "type": "string",
+                        "description": "Loại biểu đồ: 'bar' | 'horizontal_bar' | 'line' | 'pie' | 'pareto' | 'radar'.",
+                    },
+                    "title": {"type": "string", "description": "Tiêu đề biểu đồ bằng tiếng Việt chuẩn TCVN 6909."},
+                    "labels_json": {
+                        "type": "string",
+                        "description": "Chuỗi JSON mảng nhãn trục X/danh mục, VD: '[\"Tháng 1\",\"Tháng 2\",\"Tháng 3\"]'.",
+                    },
+                    "datasets_json": {
+                        "type": "string",
+                        "description": "Chuỗi JSON mảng dãy số liệu, VD: '[{\"label\":\"OEE (%)\",\"data\":[72.5,78.0,81.4]}]'.",
+                    },
+                    "unit": {"type": "string", "description": "Đơn vị đo tùy chọn (VD: '%', 'Lỗi/tháng', 'Điểm')."},
+                },
+                "required": ["chart_type", "title", "labels_json", "datasets_json"],
+            },
+        },
+        {
+            "name": "export_chat_docx",
+            "description": (
+                "Tạo và xuất trực tiếp 01 file Word (.docx) ngay trong khung Chat (hỗ trợ cả Web và Telegram). "
+                "Hỗ trợ 2 chế độ: (A) Điền trực tiếp vào file mẫu `.docx` có sẵn trên Google Drive khi truyền `template_keyword_or_id`; "
+                "(B) Tạo mới chuẩn A4 TCVN 6909:2001 từ `sections_json` và nhúng kèm ảnh biểu đồ qua `embedded_chart_ids_json`. "
+                "Nếu người dùng cần trọn bộ nhiều hồ sơ (10–30 file), tiếp tục dùng `propose_iso_plan_hitl1`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Tiêu đề chính của tài liệu Word."},
+                    "doc_code": {"type": "string", "description": "Mã hiệu tài liệu ngắn (VD: 'BC-OEE-01', 'QT-01')."},
+                    "sections_json": {
+                        "type": "string",
+                        "description": (
+                            "Chuỗi JSON mảng các mục (dùng cho chế độ tạo mới hoặc fallback): "
+                            "'[{\"heading\":\"Mục tiêu\",\"level\":1,\"paragraphs\":[\"...\"],\"bullets\":[\"...\"],"
+                            "\"table\":{\"headers\":[\"Cột 1\"],\"rows\":[[\"Giá trị\"]]},\"chart_artifact_id\":\"ART-...\"}]'."
+                        ),
+                    },
+                    "template_keyword_or_id": {
+                        "type": "string",
+                        "description": "File ID hoặc từ khóa tên file mẫu `.docx` trên Google Drive nếu muốn AI điền trực tiếp vào mẫu gốc.",
+                    },
+                    "custom_instructions": {
+                        "type": "string",
+                        "description": "Nội dung chi tiết hoặc hướng dẫn cụ thể cần điền vào mẫu Drive / đưa vào file Word.",
+                    },
+                    "company_name": {"type": "string", "description": "Tên doanh nghiệp (bỏ trống để tự lấy từ phiên/trí nhớ)."},
+                    "tax_code": {"type": "string", "description": "Mã số thuế (bỏ trống để tự lấy từ phiên)."},
+                    "hq_address": {"type": "string", "description": "Địa chỉ trụ sở (bỏ trống để tự lấy từ phiên)."},
+                    "scope": {"type": "string", "description": "Phạm vi áp dụng (tùy chọn)."},
+                    "include_signature_block": {"type": "boolean", "description": "Có thêm bảng ký duyệt 3 cột ở cuối file mới không (mặc định true)."},
+                    "embedded_chart_ids_json": {
+                        "type": "string",
+                        "description": "Chuỗi JSON mảng `artifact_id` các biểu đồ PNG vừa tạo để nhúng vào cuối/mục báo cáo.",
+                    },
+                },
+                "required": ["title"],
             },
         },
     ]
@@ -638,6 +930,266 @@ def _build_chat_tools(
             return {"ok": rep.decision in ("staged_for_approval", "healthy_no_action"), **rep.model_dump(mode="json")}
         return {"ok": False, "error": f"action '{act}' không hợp lệ (chọn inspect | repair | benchmark | rollback)."}
 
+    def _tool_render_chart_artifact(
+        chart_type: str,
+        title: str,
+        labels_json: str,
+        datasets_json: str,
+        unit: str = "",
+    ) -> dict[str, Any]:
+        from src.formatting.chart_renderer import render_chart_png
+
+        labels_raw = _parse_json_arg(labels_json, [])
+        datasets_raw = _parse_json_arg(datasets_json, [])
+        if not isinstance(labels_raw, list) or not labels_raw:
+            return {"ok": False, "error": "Tham số `labels_json` phải là mảng JSON không rỗng."}
+        if not isinstance(datasets_raw, list) or not datasets_raw:
+            return {"ok": False, "error": "Tham số `datasets_json` phải là mảng JSON không rỗng."}
+
+        clean_title = normalize_tcvn6909(title.strip() or "Biểu đồ phân tích")
+        clean_unit = normalize_tcvn6909(unit.strip())
+        aid = f"ART-{uuid4().hex[:10].upper()}"
+        art_dir = get_settings().resolved_output_dir / "chat_artifacts"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"{_safe_chat_slug(clean_title, 'bieu-do')}_{aid[-6:]}.png"
+        out_path = art_dir / fname
+
+        try:
+            png_bytes = render_chart_png(
+                chart_type=chart_type,
+                title=clean_title,
+                labels=[str(x) for x in labels_raw],
+                datasets=datasets_raw,
+                unit=clean_unit,
+                output_path=out_path,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": f"Không vẽ được biểu đồ: {exc}"}
+
+        chart_spec = {
+            "chart_type": (chart_type or "bar").strip().lower(),
+            "title": clean_title,
+            "unit": clean_unit,
+            "labels": [normalize_tcvn6909(str(x)) for x in labels_raw],
+            "datasets": datasets_raw,
+        }
+        meta = mem.save_chat_artifact(
+            session_id=session_id or "chat_session",
+            client_key=client_key,
+            kind="chart_png",
+            title=clean_title,
+            filename=fname,
+            mime_type="image/png",
+            artifact_bytes=png_bytes,
+            file_path=str(out_path),
+            qa_passed=True,
+            metadata={"chart_spec": chart_spec},
+            artifact_id=aid,
+        )
+        if artifacts_acc is not None:
+            artifacts_acc.append(meta)
+        _emit_chat_progress(progress_cb, "artifact", meta)
+        return {
+            "ok": True,
+            "artifact_id": meta["artifact_id"],
+            "filename": fname,
+            "download_path": meta["download_path"],
+            "chart_type": chart_spec["chart_type"],
+            "title": clean_title,
+            "note": "Có thể truyền artifact_id này vào `embedded_chart_ids_json` khi gọi `export_chat_docx` để nhúng thẳng biểu đồ vào file Word.",
+        }
+
+    def _tool_export_chat_docx(
+        title: str,
+        doc_code: str = "",
+        sections_json: str = "[]",
+        template_keyword_or_id: str = "",
+        custom_instructions: str = "",
+        company_name: str = "",
+        tax_code: str = "",
+        hq_address: str = "",
+        scope: str = "",
+        include_signature_block: bool = True,
+        embedded_chart_ids_json: str = "[]",
+    ) -> dict[str, Any]:
+        from docx import Document
+        from src.formatting.docx_template_tailor import (
+            build_template_edit_plan,
+            clone_and_apply_template_edits,
+            detect_legacy_company_names,
+            extract_full_text_from_docx,
+        )
+        from src.formatting.tcvn6909_docx_engine import TCVN6909DocxEngine, audit_docx_xml_compliance
+
+        clean_title = normalize_tcvn6909(title.strip() or "Tài liệu tư vấn ISO")
+        safe_code = _safe_chat_slug(doc_code.strip() or clean_title, "CHAT-DOC").upper()
+        aid = f"ART-{uuid4().hex[:10].upper()}"
+        art_dir = get_settings().resolved_output_dir / "chat_artifacts"
+        art_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"{_safe_chat_slug(safe_code, 'doc')}_{aid[-6:]}.docx"
+        out_path = art_dir / fname
+
+        eff_profile = _build_effective_company_profile(
+            profile,
+            company_name=company_name,
+            tax_code=tax_code,
+            hq_address=hq_address,
+            scope=scope,
+            fallback_company_name=mem_company_name,
+            fallback_tax_code=client_key or "0000000000",
+        )
+        tpl_query = (template_keyword_or_id or "").strip()
+        mode_used = "tcvn6909_new"
+        template_used_name = ""
+        qa_warnings: list[str] = []
+        qa_passed = True
+
+        # Mode A: Điền trực tiếp vào file mẫu .docx trên Google Drive (nếu có yêu cầu)
+        if tpl_query:
+            try:
+                d_client = DriveMCPClient()
+                tree = d_client.get_directory_tree(max_depth=10)
+                nodes = tree.get("nodes") or []
+                matched_node: dict[str, Any] | None = None
+                for n in nodes:
+                    if str(n.get("id") or "") == tpl_query and str(n.get("name") or "").lower().endswith(".docx"):
+                        matched_node = n
+                        break
+                if matched_node is None:
+                    kws = [w for w in re.split(r"[\s_/.-]+", tpl_query) if w]
+                    cands = d_client.search_tree_nodes(nodes, keywords=kws or [tpl_query], top_k=5, role_filter="template")
+                    if not cands:
+                        cands = d_client.search_tree_nodes(nodes, keywords=kws or [tpl_query], top_k=5, role_filter=None)
+                    for cand in cands:
+                        if str(cand.get("name") or "").lower().endswith(".docx"):
+                            matched_node = cand
+                            break
+                if matched_node is not None:
+                    local_tpl = d_client.download_file_to_local(str(matched_node["id"]))
+                    if local_tpl is not None and Path(local_tpl).is_file():
+                        template_used_name = str(matched_node.get("name") or Path(local_tpl).name)
+                        guidance_parts = [custom_instructions.strip()] if custom_instructions.strip() else []
+                        if long_term_facts:
+                            guidance_parts.append("Thông tin bổ sung của khách hàng:\n- " + "\n- ".join(long_term_facts[:8]))
+                        doc_item = DocumentPlanItem(
+                            doc_code=safe_code,
+                            doc_title=clean_title,
+                            doc_type="chat_template_fill",
+                            owner_specialist="specialist_iso",
+                            action="CLONE_TEMPLATE",
+                            standards_covered=list(eff_profile.management_systems or ["ISO 9001:2015"]),
+                            selected_template_id=str(matched_node.get("id") or ""),
+                            selected_template_path=str(matched_node.get("path") or template_used_name),
+                        )
+                        edit_plan, _, legacy_names = build_template_edit_plan(
+                            template_docx_path=Path(local_tpl),
+                            profile=eff_profile,
+                            doc_item=doc_item,
+                            rag_hits=rag_dicts_acc[:4],
+                            router=llm_router,
+                            research_brief_vi="\n\n".join(guidance_parts),
+                            tier="flash",
+                        )
+                        clone_and_apply_template_edits(
+                            source_docx_path=Path(local_tpl),
+                            output_docx_path=out_path,
+                            edit_plan=edit_plan,
+                            target_company_name=eff_profile.company_full_name,
+                        )
+                        full_txt = extract_full_text_from_docx(out_path)
+                        leaked = detect_legacy_company_names(full_txt, eff_profile.company_full_name)
+                        for lk in leaked:
+                            if lk not in legacy_names:
+                                qa_warnings.append(f"Nghi còn sót tên mẫu cũ: {lk}")
+                                qa_passed = False
+                        tcvn_chk = validate_tcvn6909(full_txt)
+                        if not tcvn_chk.valid:
+                            qa_warnings.extend(tcvn_chk.warnings[:3])
+                        Document(str(out_path))
+                        mode_used = "drive_template_clone"
+                    else:
+                        qa_warnings.append(f"Không tải được file mẫu '{matched_node.get('name')}' về cục bộ; chuyển sang tạo mới chuẩn TCVN 6909.")
+                else:
+                    qa_warnings.append(f"Không tìm thấy mẫu .docx khớp '{tpl_query}' trên Google Drive; chuyển sang tạo mới chuẩn TCVN 6909.")
+            except Exception as exc:
+                logger.warning("Clone mẫu Drive trong chat gặp lỗi (%s) — chuyển sang tạo mới chuẩn TCVN 6909.", exc)
+                qa_warnings.append(f"Lỗi khi điền mẫu Drive ({exc}); đã tự tạo mới chuẩn TCVN 6909.")
+
+        # Mode B (hoặc fallback khi không tải được mẫu Drive): Tạo mới chuẩn A4 TCVN 6909:2001
+        if mode_used != "drive_template_clone":
+            sections_raw = _parse_json_arg(sections_json, [])
+            if not isinstance(sections_raw, list):
+                sections_raw = []
+            chart_ids_raw = _parse_json_arg(embedded_chart_ids_json, [])
+            if not isinstance(chart_ids_raw, list):
+                chart_ids_raw = []
+            blocks = _build_blocks_for_chat_docx(
+                sections=sections_raw,
+                custom_instructions=custom_instructions,
+                embedded_chart_ids=[str(x) for x in chart_ids_raw],
+                mem=mem,
+                art_dir=art_dir,
+            )
+            if include_signature_block:
+                blocks.append(DocumentBlock(block_type="signature_block"))
+
+            ast = DocumentAST(
+                doc_code=safe_code,
+                doc_title=clean_title,
+                doc_type="chat_report",
+                banner=BannerMetadata(
+                    company_name=eff_profile.company_full_name,
+                    company_short_name=eff_profile.company_short_name,
+                    document_title=clean_title,
+                    doc_code=safe_code,
+                ),
+                blocks=blocks,
+                rag_citations=[f"[{h['bucket']}] {h['source_file']}" for h in rag_dicts_acc[:4]],
+                drafted_by="llm" if (llm_router and not llm_router.is_dry_run) else "dry_run",
+            )
+            TCVN6909DocxEngine().render(ast, out_path)
+            xml_issues = audit_docx_xml_compliance(out_path, safe_code)
+            err_issues = [iss.message for iss in xml_issues if iss.severity == "error"]
+            warn_issues = [iss.message for iss in xml_issues if iss.severity == "warning"]
+            if err_issues:
+                qa_passed = False
+                qa_warnings.extend(err_issues[:4])
+            qa_warnings.extend(warn_issues[:3])
+            mode_used = "tcvn6909_fallback" if tpl_query else "tcvn6909_new"
+
+        docx_bytes = out_path.read_bytes()
+        meta = mem.save_chat_artifact(
+            session_id=session_id or "chat_session",
+            client_key=client_key,
+            kind="docx",
+            title=clean_title,
+            filename=fname,
+            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            artifact_bytes=docx_bytes,
+            file_path=str(out_path),
+            qa_passed=qa_passed,
+            metadata={
+                "doc_code": safe_code,
+                "mode": mode_used,
+                "template_used": template_used_name,
+                "qa_warnings": qa_warnings,
+            },
+            artifact_id=aid,
+        )
+        if artifacts_acc is not None:
+            artifacts_acc.append(meta)
+        _emit_chat_progress(progress_cb, "artifact", meta)
+        return {
+            "ok": True,
+            "artifact_id": meta["artifact_id"],
+            "filename": fname,
+            "download_path": meta["download_path"],
+            "mode": mode_used,
+            "template_used": template_used_name,
+            "qa_passed": qa_passed,
+            "qa_warnings": qa_warnings,
+        }
+
     handlers = {
         "search_knowledge_base": _tool_search_kb,
         "search_long_term_memory": _tool_search_mem,
@@ -652,6 +1204,8 @@ def _build_chat_tools(
         "propose_iso_plan_hitl1": _tool_propose_iso_plan_hitl1,
         "review_learning_governance": _tool_review_learning_governance,
         "optimize_or_repair_python_tool": _tool_optimize_or_repair_python_tool,
+        "render_chart_artifact": _tool_render_chart_artifact,
+        "export_chat_docx": _tool_export_chat_docx,
     }
     return declarations, handlers
 
@@ -792,13 +1346,17 @@ def run_chat_with_memory(
     user_message: str,
     *,
     selected_buckets: list[str] | None = None,
+    response_depth: str = "standard",
+    progress_cb: Any = None,
     store: PersistentWebMemoryStore | None = None,
     rag: PartitionedAgenticRAG | None = None,
     staging: KnowledgeStagingStore | None = None,
     router: GeminiRouter | None = None,
 ) -> dict[str, Any]:
-    """Xử lý 1 lượt trò chuyện có đầy đủ trí nhớ phiên (DB), trí nhớ dài hạn, 7 kho RAG và Native Tool-Calling."""
+    """Xử lý 1 lượt trò chuyện có đầy đủ trí nhớ phiên (DB), trí nhớ dài hạn, 7 kho RAG, biểu đồ, xuất Word và Native Tool-Calling."""
     t_start = time.perf_counter()
+    depth_key = normalize_chat_depth(response_depth)
+    depth_cfg = CHAT_DEPTH_PROFILES[depth_key]
     mem = store or get_web_memory_store()
     rag_engine = rag or get_rag_pipeline()
     staging_store = staging or get_staging_store()
@@ -808,6 +1366,7 @@ def run_chat_with_memory(
     settings = get_settings()
     skill = get_skill_registry().get("SK-11")
 
+    _emit_chat_progress(progress_cb, "status", {"stage": "memory", "text": "Đang nạp trí nhớ dài hạn & ngữ cảnh phiên..."})
     clean_msg = normalize_tcvn6909(sanitize_prompt_input(user_message.strip()))
     ses_meta = mem.ensure_session(session_id)
 
@@ -826,7 +1385,12 @@ def run_chat_with_memory(
 
     # 2. Đọc lịch sử hội thoại + Nén phả hệ nếu vượt 70% ngân sách + Bộ nhớ nóng có trần cứng (<=2000 / <=1200)
     history = mem.get_messages(session_id, limit=60)
-    max_hist_chars = 3600 if (llm.is_ollama and llm.effective_num_ctx() <= 4096) else 6500
+    if llm.is_ollama and llm.effective_num_ctx() <= 4096:
+        max_hist_chars = min(depth_cfg["ollama_hist_chars"], 3600)
+    elif llm.is_ollama:
+        max_hist_chars = depth_cfg["ollama_hist_chars"]
+    else:
+        max_hist_chars = depth_cfg["gemini_hist_chars"]
     lineage = maybe_compress_session_lineage(
         session_id=session_id,
         client_key=client_key,
@@ -834,7 +1398,7 @@ def run_chat_with_memory(
         store=mem,
         router=llm,
         max_history_chars=max_hist_chars,
-        keep_recent_turns=6,
+        keep_recent_turns=depth_cfg["keep_recent_turns"],
     )
 
     # Cập nhật ghi nhớ dài hạn nếu người dùng đưa ra quy tắc/thông tin cần nhớ
@@ -888,8 +1452,13 @@ def run_chat_with_memory(
     # 3. Truy xuất đa kho RAG phân luồng (chỉ truy xuất khi câu hỏi có tín hiệu chuyên môn / chọn kho rõ ràng — giữ hội thoại tự nhiên)
     should_query_rag = bool(selected_buckets) or llm.is_dry_run or rag_engine.has_domain_bucket_match(clean_msg)
     if should_query_rag:
+        _emit_chat_progress(progress_cb, "status", {"stage": "rag", "text": "Đang tra cứu 7 kho tri thức RAG..."})
         routed_buckets = selected_buckets or rag_engine.route_buckets_for_query(clean_msg)
-        rag_chunks = rag_engine.multi_bucket_search(clean_msg, buckets=routed_buckets, top_k_per_bucket=2)
+        rag_chunks = rag_engine.multi_bucket_search(
+            clean_msg,
+            buckets=routed_buckets,
+            top_k_per_bucket=depth_cfg["rag_top_k_per_bucket"],
+        )
         rag_dicts = [c.to_dict() for c in rag_chunks]
     else:
         routed_buckets = []
@@ -928,6 +1497,17 @@ def run_chat_with_memory(
             context_parts.append(f"Trích đoạn liên quan từ các phiên cũ cùng khách hàng:\n{cold_block}")
 
         full_system = skill.build_system_prompt()
+        if depth_key == "deep":
+            full_system += (
+                "\n\n## Chế Độ Trả Lời Chuyên Sâu (`deep`)\n"
+                "- Trình bày đầy đủ, có chiều sâu (các điều khoản liên quan, bảng so sánh, ngoại lệ, ví dụ thực tế và các bước triển khai cụ thể), "
+                "không tự ý cắt ngắn làm mất ý quan trọng."
+            )
+        elif depth_key == "fast":
+            full_system += (
+                "\n\n## Chế Độ Trả Lời Nhanh (`fast`)\n"
+                "- Đi thẳng vào trọng tâm, súc tích, rõ ràng theo gạch đầu dòng ngắn."
+            )
         if context_parts:
             full_system = f"{full_system}\n\n## Ngữ Cảnh Trí Nhớ Đang Áp Dụng\n" + "\n\n".join(context_parts)
 
@@ -935,17 +1515,20 @@ def run_chat_with_memory(
         recent_msgs = lineage["recent_messages"]
         chat_turns: list[dict[str, str]] = []
         prior_msgs = recent_msgs[:-1] if recent_msgs and recent_msgs[-1].get("role") == "user" else recent_msgs
+        msg_clip = depth_cfg["msg_clip_chars"]
         for m in prior_msgs:
             chat_turns.append(
                 {
                     "role": "assistant" if m.get("role") == "assistant" else "user",
-                    "content": str(m.get("content") or "")[:900],
+                    "content": str(m.get("content") or "")[:msg_clip],
                 }
             )
 
         # Chỉ đính kèm ngữ cảnh RAG / Google Drive vào lượt hiện tại khi thực sự có dữ liệu truy xuất
+        rag_max_chunks = depth_cfg["rag_max_chunks"]
+        rag_chunk_chars = depth_cfg["rag_chunk_chars"]
         rag_block = "\n\n".join(
-            f"[{h['bucket']} | {h['source_file']}]\n{h['content'][:650]}" for h in rag_dicts[:5]
+            f"[{h['bucket']} | {h['source_file']}]\n{h['content'][:rag_chunk_chars]}" for h in rag_dicts[:rag_max_chunks]
         )
         turn_addons: list[str] = []
         if rag_block:
@@ -964,13 +1547,39 @@ def run_chat_with_memory(
 
         chat_tier = (settings.chat_model_tier or skill.model_tier or "gemini_flash").strip()
         chat_temp = 0.35 if rag_block else 0.6
-        chat_max_tokens = 1024 if llm.is_ollama else 2048
+        chat_max_tokens = depth_cfg["ollama_max_tokens"] if llm.is_ollama else depth_cfg["gemini_max_tokens"]
         tool_trace: list[dict[str, Any]] = []
         hitl1_acc: dict[str, Any] = {}
+        artifacts_acc: list[dict[str, Any]] = []
         fallback_triggered = False
         active_provider = llm.provider
         active_model = llm.resolve_model_name(chat_tier)
         use_native_tools = (not llm.is_ollama) and bool(getattr(settings, "enable_chat_tool_calling", True))
+
+        _emit_chat_progress(
+            progress_cb,
+            "status",
+            {"stage": "llm", "text": f"Đang tổng hợp câu trả lời ({depth_key}) với {active_model}..."},
+        )
+
+        def _on_tool_evt(evt_kind: str, payload: dict[str, Any]) -> None:
+            tname = str(payload.get("tool") or "")
+            label_map = {
+                "search_knowledge_base": "Đang tra cứu 7 kho tri thức RAG...",
+                "inspect_google_drive_tree": "Đang quét cây thư mục Google Drive...",
+                "fetch_drive_template_preview": "Đang đọc cấu trúc file mẫu Drive...",
+                "run_python_analysis": "Đang chạy tính toán Python Sandbox...",
+                "run_saved_python_tool": "Đang chạy công cụ Python Vault...",
+                "render_chart_artifact": "Đang vẽ biểu đồ báo cáo PNG...",
+                "export_chat_docx": "Đang xuất file Word (.docx)...",
+                "propose_iso_plan_hitl1": "Đang lập danh mục hồ sơ HITL #1...",
+            }
+            if evt_kind == "tool_start":
+                _emit_chat_progress(
+                    progress_cb,
+                    "status",
+                    {"stage": "tool", "tool": tname, "text": label_map.get(tname, f"Đang gọi công cụ `{tname}`...")},
+                )
 
         try:
             if use_native_tools:
@@ -983,6 +1592,11 @@ def run_chat_with_memory(
                     session_id=session_id,
                     company_name=company_key_name,
                     hitl1_acc=hitl1_acc,
+                    artifacts_acc=artifacts_acc,
+                    profile=profile,
+                    llm_router=llm,
+                    long_term_facts=long_term_facts,
+                    progress_cb=progress_cb,
                 )
                 raw_reply, tool_trace = llm.generate_chat_with_tools(
                     chat_turns,
@@ -993,6 +1607,7 @@ def run_chat_with_memory(
                     temperature=chat_temp,
                     max_tokens=chat_max_tokens,
                     max_tool_rounds=4,
+                    on_tool_event=_on_tool_evt,
                 )
             else:
                 raw_reply = llm.generate_chat(
@@ -1029,6 +1644,7 @@ def run_chat_with_memory(
     else:
         tool_trace = []
         hitl1_acc = {}
+        artifacts_acc = []
         fallback_triggered = False
         active_provider = "dry_run"
         active_model = "offline"
@@ -1078,6 +1694,7 @@ def run_chat_with_memory(
         client_key=client_key,
         metadata={
             "memory_mode": memory_mode,
+            "response_depth": depth_key,
             "routed_buckets": routed_buckets,
             "citations": [f"[{h['bucket']}] {h['source_file']}" for h in rag_dicts[:4]],
             "fact_saved": fact or "",
@@ -1088,8 +1705,14 @@ def run_chat_with_memory(
             "cold_session_hits_count": len(cold_session_hits),
             "tool_calls_used": [t["tool"] for t in tool_trace],
             "hitl_1_task_id": str(hitl1_acc.get("task_id") or ""),
+            "artifacts": artifacts_acc,
         },
     )
+    if artifacts_acc:
+        mem.link_chat_artifacts_to_message(
+            [str(a.get("artifact_id") or "") for a in artifacts_acc],
+            str(assistant_rec.get("message_id") or ""),
+        )
 
     # Hợp nhất & giải quyết mâu thuẫn trí nhớ dài hạn ở nền (0 ms độ trễ cho người dùng)
     if fact:
@@ -1152,11 +1775,13 @@ def run_chat_with_memory(
     return {
         "session_id": session_id,
         "memory_mode": memory_mode,
+        "response_depth": depth_key,
         "user_message": user_rec,
         "assistant_message": assistant_rec,
         "routed_buckets": routed_buckets,
         "citations": [f"[{h['bucket']}] {h['source_file']}" for h in rag_dicts[:4]],
         "tool_calls_used": [t["tool"] for t in tool_trace],
+        "artifacts": artifacts_acc,
         "hitl_1_proposal": hitl1_acc or None,
         "memory_fact_saved": fact,
         "staged_candidates": staged_candidates,

@@ -123,6 +123,32 @@ class PersistentWebMemoryStore:
                 ON session_summaries(session_id, created_at)
                 """
             )
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS chat_artifacts (
+                    artifact_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL DEFAULT '',
+                    client_key TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    file_path TEXT NOT NULL DEFAULT '',
+                    artifact_bytes {blob_col},
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    qa_passed INTEGER NOT NULL DEFAULT 1,
+                    metadata_json TEXT NOT NULL DEFAULT '{{}}',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_chat_artifacts_session
+                ON chat_artifacts(session_id, created_at DESC)
+                """
+            )
 
         # Migration tương thích ngược (giữ nguyên toàn bộ dữ liệu cũ trong data/iso_agent.db / Supabase)
         self.db.ensure_column("conversation_messages", "client_key", "TEXT NOT NULL DEFAULT ''")
@@ -284,6 +310,7 @@ class PersistentWebMemoryStore:
         self.db.execute("DELETE FROM session_summaries WHERE session_id = ?", (session_id,))
         self.db.execute("DELETE FROM conversation_messages WHERE session_id = ?", (session_id,))
         self.db.execute("DELETE FROM generated_documents WHERE session_id = ?", (session_id,))
+        self.db.execute("DELETE FROM chat_artifacts WHERE session_id = ?", (session_id,))
         self.db.execute("DELETE FROM client_long_term_memory WHERE tax_code = ?", (session_id,))
         self.db.execute("DELETE FROM conversations WHERE session_id = ?", (session_id,))
 
@@ -937,6 +964,158 @@ class PersistentWebMemoryStore:
             (task_id,),
         )
         return [(str(r[0]), str(r[1]), bytes(r[2])) for r in rows]
+
+    # ==========================================================================
+    # 7. CHAT ARTIFACTS (BIỂU ĐỒ PNG & FILE WORD .DOCX TẠO TRỰC TIẾP TRONG CHAT)
+    # ==========================================================================
+
+    def save_chat_artifact(
+        self,
+        *,
+        session_id: str,
+        kind: str,
+        title: str,
+        filename: str,
+        mime_type: str,
+        artifact_bytes: bytes,
+        client_key: str = "",
+        message_id: str = "",
+        file_path: str = "",
+        qa_passed: bool = True,
+        metadata: dict[str, Any] | None = None,
+        artifact_id: str = "",
+    ) -> dict[str, Any]:
+        """Lưu bền vững artifact sinh từ Chat (file Word .docx hoặc biểu đồ PNG) kèm metadata."""
+        self.ensure_session(session_id)
+        aid = (artifact_id or f"ART-{uuid4().hex[:10].upper()}").strip()
+        now = datetime.now().isoformat(timespec="seconds")
+        raw = bytes(artifact_bytes or b"")
+        meta_dict = dict(metadata or {})
+        meta_json = json.dumps(meta_dict, ensure_ascii=False)
+        self.db.execute(
+            """
+            INSERT INTO chat_artifacts
+            (artifact_id, session_id, message_id, client_key, kind, title, filename,
+             mime_type, file_path, artifact_bytes, size_bytes, qa_passed, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                aid,
+                session_id,
+                message_id,
+                client_key or session_id,
+                kind,
+                title,
+                filename,
+                mime_type,
+                file_path,
+                raw,
+                len(raw),
+                1 if qa_passed else 0,
+                meta_json,
+                now,
+            ),
+        )
+        return {
+            "artifact_id": aid,
+            "session_id": session_id,
+            "message_id": message_id,
+            "kind": kind,
+            "title": title,
+            "filename": filename,
+            "mime_type": mime_type,
+            "size_bytes": len(raw),
+            "qa_passed": bool(qa_passed),
+            "download_path": f"/api/v1/chat-artifacts/{aid}/download",
+            "metadata": meta_dict,
+            "created_at": now,
+        }
+
+    def get_chat_artifact(self, artifact_id: str) -> dict[str, Any] | None:
+        """Lấy đầy đủ thông tin + bytes của một Chat Artifact theo `artifact_id`."""
+        row = self.db.fetchone(
+            """
+            SELECT artifact_id, session_id, message_id, client_key, kind, title, filename,
+                   mime_type, file_path, artifact_bytes, size_bytes, qa_passed, metadata_json, created_at
+            FROM chat_artifacts
+            WHERE artifact_id = ?
+            """,
+            (artifact_id,),
+        )
+        if row is None:
+            return None
+        try:
+            meta = json.loads(row[12]) if row[12] else {}
+        except json.JSONDecodeError:
+            meta = {}
+        return {
+            "artifact_id": str(row[0]),
+            "session_id": str(row[1]),
+            "message_id": str(row[2] or ""),
+            "client_key": str(row[3] or ""),
+            "kind": str(row[4]),
+            "title": str(row[5]),
+            "filename": str(row[6]),
+            "mime_type": str(row[7]),
+            "file_path": str(row[8] or ""),
+            "artifact_bytes": bytes(row[9] or b""),
+            "size_bytes": int(row[10] or 0),
+            "qa_passed": bool(row[11]),
+            "download_path": f"/api/v1/chat-artifacts/{row[0]}/download",
+            "metadata": meta,
+            "created_at": str(row[13]),
+        }
+
+    def list_chat_artifacts(self, session_id: str, *, limit: int = 30) -> list[dict[str, Any]]:
+        """Liệt kê danh sách artifact của phiên (không nạp BLOB bytes để tối ưu RAM)."""
+        rows = self.db.fetchall(
+            """
+            SELECT artifact_id, session_id, message_id, kind, title, filename,
+                   mime_type, size_bytes, qa_passed, metadata_json, created_at
+            FROM chat_artifacts
+            WHERE session_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (session_id, max(1, min(100, int(limit)))),
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                meta = json.loads(r[9]) if r[9] else {}
+            except json.JSONDecodeError:
+                meta = {}
+            out.append(
+                {
+                    "artifact_id": str(r[0]),
+                    "session_id": str(r[1]),
+                    "message_id": str(r[2] or ""),
+                    "kind": str(r[3]),
+                    "title": str(r[4]),
+                    "filename": str(r[5]),
+                    "mime_type": str(r[6]),
+                    "size_bytes": int(r[7] or 0),
+                    "qa_passed": bool(r[8]),
+                    "download_path": f"/api/v1/chat-artifacts/{r[0]}/download",
+                    "metadata": meta,
+                    "created_at": str(r[10]),
+                }
+            )
+        return out
+
+    def link_chat_artifacts_to_message(self, artifact_ids: list[str], message_id: str) -> int:
+        """Gắn `message_id` cho các artifact vừa sinh trong một lượt trả lời."""
+        clean_ids = [str(aid).strip() for aid in artifact_ids if str(aid).strip()]
+        if not clean_ids or not message_id:
+            return 0
+        updated = 0
+        for aid in clean_ids:
+            self.db.execute(
+                "UPDATE chat_artifacts SET message_id = ? WHERE artifact_id = ?",
+                (message_id, aid),
+            )
+            updated += 1
+        return updated
 
 
 _DEFAULT_WEB_MEMORY: PersistentWebMemoryStore | None = None
