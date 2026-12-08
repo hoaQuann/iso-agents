@@ -6,23 +6,23 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://iso-agent-backend.onrender.com/api/:path*"
+      "destination": "https://demo.iso-agents.com/api/:path*"
     },
     {
       "source": "/.well-known/:path*",
-      "destination": "https://iso-agent-backend.onrender.com/.well-known/:path*"
+      "destination": "https://demo.iso-agents.com/.well-known/:path*"
     },
     {
       "source": "/health",
-      "destination": "https://iso-agent-backend.onrender.com/health"
+      "destination": "https://demo.iso-agents.com/health"
     },
     {
       "source": "/docs",
-      "destination": "https://iso-agent-backend.onrender.com/docs"
+      "destination": "https://demo.iso-agents.com/docs"
     },
     {
       "source": "/openapi.json",
-      "destination": "https://iso-agent-backend.onrender.com/openapi.json"
+      "destination": "https://demo.iso-agents.com/openapi.json"
     }
   ]
 }

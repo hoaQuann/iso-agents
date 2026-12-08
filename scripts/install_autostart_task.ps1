@@ -158,9 +158,20 @@ function Show-Status {
         Write-Host "Ollama (:11434): TẮT" -ForegroundColor DarkYellow
     }
 
+    $cfAlive = $null
+    try {
+        $cfAlive = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+            $_.Name -like "cloudflared*" -and
+            ($_.CommandLine -like "*tunnel*run*" -or $_.CommandLine -like "*127.0.0.1:$Port*")
+        } | Select-Object -First 1
+    } catch {}
     $urlFile = Join-Path $LogDir "tunnel_url.txt"
-    if (Test-Path $urlFile) {
-        Write-Host "Tunnel URL gần nhất: $((Get-Content $urlFile -Raw).Trim())" -ForegroundColor Cyan
+    $savedTunnelUrl = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { "" }
+    if ($cfAlive) {
+        $urlSuffix = if ($savedTunnelUrl) { " -> $savedTunnelUrl" } else { "" }
+        Write-Host "Cloudflare Tunnel: ACTIVE (PID=$($cfAlive.ProcessId))$urlSuffix" -ForegroundColor Green
+    } elseif ($savedTunnelUrl) {
+        Write-Host "Tunnel URL gần nhất (tiến trình cloudflared đang tắt): $savedTunnelUrl" -ForegroundColor Yellow
     }
     Write-Host "Thư mục log: $LogDir" -ForegroundColor DarkGray
 }

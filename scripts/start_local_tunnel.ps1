@@ -70,6 +70,18 @@ function Read-DotEnvValue {
 if (-not $LocalOnly -and -not $TunnelToken) {
     $TunnelToken = Read-DotEnvValue "CLOUDFLARE_TUNNEL_TOKEN"
 }
+$RequireNamedTunnelRaw = if ($env:CLOUDFLARE_REQUIRE_NAMED_TUNNEL) { $env:CLOUDFLARE_REQUIRE_NAMED_TUNNEL } else { Read-DotEnvValue "CLOUDFLARE_REQUIRE_NAMED_TUNNEL" }
+$RequireNamedTunnel = ($RequireNamedTunnelRaw.Trim().ToLower() -in @("1", "true", "yes", "on"))
+$PublicTunnelUrl = if ($env:CLOUDFLARE_PUBLIC_URL) { $env:CLOUDFLARE_PUBLIC_URL } else { Read-DotEnvValue "CLOUDFLARE_PUBLIC_URL" }
+if (-not $PublicTunnelUrl) {
+    $PublicTunnelUrl = if ($env:PUBLIC_URL) { $env:PUBLIC_URL } else { Read-DotEnvValue "PUBLIC_URL" }
+}
+$PublicTunnelUrl = $PublicTunnelUrl.Trim().TrimEnd("/")
+if (-not $LocalOnly -and $RequireNamedTunnel -and -not $TunnelToken) {
+    $msg = "CLOUDFLARE_REQUIRE_NAMED_TUNNEL=true nhưng thiếu CLOUDFLARE_TUNNEL_TOKEN trong .env — từ chối mở Quick Tunnel ngẫu nhiên."
+    Write-BootLog "ERROR: $msg" "Red"
+    Write-Error $msg
+}
 
 function Resolve-Binary {
     param([string]$Name, [string[]]$CandidatePaths)
@@ -470,12 +482,32 @@ function Wait-BackendHealthy {
 
 function Start-BackgroundTunnel {
     $cfLog = New-TimestampedLogPath -Prefix "tunnel"
+    $urlFile = Join-Path $LogDir "tunnel_url.txt"
     if ($TunnelToken) {
-        $tp = Start-Process -FilePath $CloudflaredExe -ArgumentList @("tunnel", "run", "--token", $TunnelToken) -WindowStyle Hidden -RedirectStandardError $cfLog -PassThru
-        Write-BootLog "[3/3] Đã bật Named Cloudflare Tunnel (PID=$($tp.Id), log=$(Split-Path -Leaf $cfLog))." "Green"
+        $prevToken = $env:TUNNEL_TOKEN
+        try {
+            # Truyền token qua biến môi trường TUNNEL_TOKEN thay vì CLI --token để tránh lộ trong Win32_Process.CommandLine
+            $env:TUNNEL_TOKEN = $TunnelToken
+            $tp = Start-Process -FilePath $CloudflaredExe -ArgumentList @("tunnel", "run") -WindowStyle Hidden -RedirectStandardError $cfLog -PassThru
+        } finally {
+            if ($null -ne $prevToken -and $prevToken -ne "") {
+                $env:TUNNEL_TOKEN = $prevToken
+            } else {
+                Remove-Item Env:TUNNEL_TOKEN -ErrorAction SilentlyContinue
+            }
+        }
+        if ($PublicTunnelUrl) {
+            Set-Content -Path $urlFile -Value $PublicTunnelUrl -Encoding UTF8
+            Write-BootLog "[3/3] Đã bật Named Cloudflare Tunnel -> $PublicTunnelUrl (PID=$($tp.Id), log=$(Split-Path -Leaf $cfLog))." "Green"
+        } else {
+            Write-BootLog "[3/3] Đã bật Named Cloudflare Tunnel (PID=$($tp.Id), log=$(Split-Path -Leaf $cfLog))." "Green"
+        }
         return $tp
     }
-    $urlFile = Join-Path $LogDir "tunnel_url.txt"
+    if ($RequireNamedTunnel) {
+        Write-BootLog "ERROR: CLOUDFLARE_REQUIRE_NAMED_TUNNEL=true nhưng thiếu CLOUDFLARE_TUNNEL_TOKEN — không mở Quick Tunnel." "Red"
+        return $null
+    }
     if (Test-Path $urlFile) { Remove-Item -Path $urlFile -Force -ErrorAction SilentlyContinue }
     $tp = Start-Process -FilePath $CloudflaredExe -ArgumentList @("tunnel", "--url", "http://${ProbeHost}:$Port") -WindowStyle Hidden -RedirectStandardError $cfLog -PassThru
     for ($j = 0; $j -lt 30; $j++) {
@@ -650,7 +682,20 @@ try {
     } else {
         Write-BootLog "[3/3] Đang mở Cloudflare Tunnel trỏ tới http://${ProbeHost}:$Port ..." "Yellow"
         if ($TunnelToken) {
-            & $CloudflaredExe tunnel run --token $TunnelToken
+            $prevToken = $env:TUNNEL_TOKEN
+            try {
+                if ($PublicTunnelUrl) {
+                    Write-Host "      -> Named Cloudflare Tunnel công khai: $PublicTunnelUrl" -ForegroundColor Green
+                }
+                $env:TUNNEL_TOKEN = $TunnelToken
+                & $CloudflaredExe tunnel run
+            } finally {
+                if ($null -ne $prevToken -and $prevToken -ne "") {
+                    $env:TUNNEL_TOKEN = $prevToken
+                } else {
+                    Remove-Item Env:TUNNEL_TOKEN -ErrorAction SilentlyContinue
+                }
+            }
         } else {
             Write-Host "      -> Chờ vài giây, sao chép link https://*.trycloudflare.com (hoặc domain riêng) gửi cho bạn bè!" -ForegroundColor Cyan
             Write-Host "      -> Mẹo: Bạn cũng có thể mở https://iso-agents.vercel.app?backend=<LINK_TUNNEL>" -ForegroundColor DarkGray

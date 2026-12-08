@@ -317,9 +317,9 @@ async function loadHealth(retryOnWake = true) {
     }
   }
 
-  wrap.innerHTML = `<span class="pill pill-warn">Chưa kết nối Backend Docker</span>`;
+  wrap.innerHTML = `<span class="pill pill-warn">Chưa kết nối Backend</span>`;
   document.getElementById("sessionList").innerHTML =
-    `<div class="empty-hint">Chưa kết nối tới Backend Docker. Hãy mở mục <strong>Kết nối Backend Docker</strong> bên dưới để dán URL Render (<code>https://iso-agent-backend.onrender.com</code>) hoặc cập nhật <code>vercel.json</code>.</div>`;
+    `<div class="empty-hint">Chưa kết nối tới Backend cục bộ / Cloudflare Tunnel. Hãy kiểm tra dịch vụ <code>ISOAgentPlatform</code> hoặc mở mục <strong>Kết nối Backend</strong> bên dưới để dán URL (VD: <code>https://demo.iso-agents.com</code>).</div>`;
   return false;
 }
 
