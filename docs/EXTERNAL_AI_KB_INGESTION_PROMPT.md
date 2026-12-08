@@ -1,8 +1,28 @@
-# Kịch Bản (Script / Prompt) Hướng Dẫn AI Khác Chuẩn Hóa & Nạp Kho Tri Thức RAG
+# Kịch Bản (Prompt) Tổng Hợp & Nạp Kho Tri Thức RAG (`iso-agent-platform`)
 
-Tài liệu này gồm **2 kịch bản sẵn dùng (copy-paste)**:
-1. **Kịch bản 1 — Giao cho AI Web (ChatGPT, Gemini, Claude, NotebookLM):** Đọc tài liệu thô (PDF scan, Word, Google Docs, Luật, slide, ảnh chụp...) và xuất ra **1 file `.md` (hoặc Google Doc) chuẩn RAG 100%** khớp chính xác hệ thống `iso-agent-platform`.
-2. **Kịch bản 2 — Giao cho Coding AI Agent khác (Claude Code, Cursor, Codex, CLI Agent):** Tự động kiểm tra chất lượng và nạp thẳng file `.md` / `.docx` / **link Google Docs** vào đúng 1 trong 7 kho của `data/iso_agent.db` bằng `scripts/import_curated_kb.py`.
+Tài liệu này gồm **3 phần sẵn dùng**:
+1. **Hướng dẫn 4 bước cho người dùng không chuyên kỹ thuật (Non-Tech):** Không cần gõ lệnh — chỉ dùng trình duyệt Web (ChatGPT/Gemini/Claude/NotebookLM) + Notepad + Tab 3 Web UI (hoặc Telegram `/import`).
+2. **Kịch bản 1 — Master Prompt v2 (Trích xuất chi tiết 100% không mất dữ liệu):** Copy-paste kèm từng tài liệu thô (PDF scan, Word, Excel, Slide, văn bản pháp luật, tiêu chuẩn ISO/TCVN/QCVN, quy trình nội bộ) để AI xuất ra **01 file `.md` chuẩn RAG** khớp hoàn toàn với bộ lọc nhiễu và phân mảnh của `iso-agent-platform`.
+3. **Kịch bản 2 — Cho Coding AI Agent & Lệnh PowerShell:** Dành cho người dùng kỹ thuật muốn kiểm tra `--dry-run`, nạp hàng loạt qua CLI `scripts/import_curated_kb.py` và đồng bộ vector `bge-m3`.
+
+---
+
+## Cách Sử Dụng Nhanh Cho Người Không Chuyên Kỹ Thuật (4 Bước — Không Cần Gõ Lệnh)
+
+1. **Bước 1 — Đính kèm tài liệu gốc vào AI Web:**
+   Mở **ChatGPT, Gemini, Claude hoặc NotebookLM**, tải lên **1 tài liệu gốc** (PDF thường, PDF scan, Word `.docx`, Excel `.xlsx`, Slide `.pptx`, hoặc ảnh chụp rõ chữ).
+2. **Bước 2 — Dán Master Prompt v2 & chạy đến hết tài liệu:**
+   Copy toàn bộ khung **Master Prompt v2** ở **Kịch bản 1** bên dưới và dán gửi cho AI.
+   - Nếu tài liệu dài và AI dừng lại với dòng `<!-- HẾT PHẦN X | Gõ "Tiếp tục" ... -->`, bạn chỉ cần nhắn **`Tiếp tục`** cho tới khi AI xuất xong mục **`TỔNG HỢP KIỂM TRA ĐỘ PHỦ`**.
+3. **Bước 3 — Lưu thành file Markdown (`.md`) chuẩn UTF-8:**
+   - Mở **Notepad** trên Windows (hoặc Google Docs).
+   - Dán kết quả từ AI vào (nếu AI trả thành nhiều phần thì dán nối tiếp vào cùng **1 file duy nhất**, chỉ giữ khối `---` YAML ở đầu Phần 1).
+   - Nhấn **`Ctrl + S`** → tại ô *Save as type* chọn **`All Files (*.*)`** → đặt tên tiếng Việt không dấu kết thúc bằng `.md` (ví dụ: `ND_08_2022_ND_CP.md`) → tại ô *Encoding* chọn **`UTF-8`** → bấm **Save**.
+4. **Bước 4 — Nạp vào kho tri thức của hệ thống (chọn 1 trong 2 cách):**
+   - **Cách A — Qua màn hình Web (Tab 3: `3. Drive, RAG & Vá Skill`):**
+     Cuộn xuống mục **Nạp lẻ từng tệp vào 7 Kho Tri Thức RAG** → chọn đúng tên kho theo `target_bucket` ở đầu file → bấm chọn file `.md` vừa lưu → bấm **`Nạp vào kho RAG`**.
+   - **Cách B — Qua Telegram Bot:**
+     Gửi thẳng file `.md` cho bot Telegram của hệ thống kèm dòng ghi chú (caption) **`/import`** (bot sẽ tự đọc `target_bucket` trong file và nạp vào đúng kho).
 
 ---
 
@@ -11,75 +31,131 @@ Tài liệu này gồm **2 kịch bản sẵn dùng (copy-paste)**:
 | `bucket_id` (Dùng chính xác chuỗi này) | Thư mục lưu bản sao | Nội dung thuộc kho |
 | :--- | :--- | :--- |
 | `kb_iso_standards` | `knowledge_base/01_iso_standards` | Tiêu chuẩn ISO/HACCP gốc & hướng dẫn điều khoản (ISO 9001, 14001, 45001, 22000, 13485, 17025, 27001, 50001, IATF 16949, HACCP...) |
-| `kb_productivity_tools` | `knowledge_base/02_productivity_tools` | Công cụ NSCL: 5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, 7 QC Tools, tiêu chí chấm điểm |
+| `kb_productivity_tools` | `knowledge_base/02_productivity_tools` | Công cụ NSCL: 5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, 7 QC Tools, OEE, VSM, tiêu chí chấm điểm |
 | `kb_conformity_regulations` | `knowledge_base/03_conformity_regulations` | Hợp chuẩn (TCVN), Hợp quy (QCVN), phương thức đánh giá PT1–PT8, dấu CR/CS, hồ sơ công bố |
 | `kb_training_audit` | `knowledge_base/04_training_audit` | Đào tạo nhận thức, đánh giá viên nội bộ ISO 19011:2018, ngân hàng câu hỏi, checklist đánh giá |
 | `kb_doc_control_and_ims` | `knowledge_base/05_doc_control_and_ims` | Tích hợp hệ thống IMS / HLS (Annex SL), ma trận Gộp–Lược bỏ–Giữ riêng, quy tắc đặt mã hiệu & kiểm soát tài liệu |
-| `kb_formatting_tcvn6909` | `knowledge_base/06_formatting_tcvn6909` | Chuẩn trình bày & bộ mã tiếng Việt TCVN 6909:2001, lề A4, đề mục `A./I./1./a.`, Banner Header/Footer, Landscape |
+| `kb_formatting_tcvn6909` | `knowledge_base/06_formatting_tcvn6909` | Chuẩn trình bày & bộ mã tiếng Việt TCVN 6909:2001, thể thức NĐ 30/2020/NĐ-CP, lề A4, đề mục `A./I./1./a.`, Banner Header/Footer, Landscape |
 | `kb_vietnam_laws` | `knowledge_base/07_vietnam_laws` | Văn bản pháp luật VN: Luật, Nghị định (`NĐ-CP`), Thông tư (`TT-BKHCN`, `TT-BTNMT`, `TT-BLĐTBXH`, `NĐ 30/2020`, `Luật 72/2020`, `NĐ 08/2022`...) |
 
 ---
 
-## Kịch Bản 1 — Copy-Paste Cho AI Web (ChatGPT / Gemini / Claude / NotebookLM)
+## Kịch Bản 1 — Master Prompt v2 Copy-Paste Cho AI Web (ChatGPT / Gemini / Claude / NotebookLM)
 
-*(Dán đoạn prompt dưới đây kèm file PDF/Word/ảnh/nội dung Google Doc của bạn. AI sẽ xuất ra 1 file Markdown chuẩn để lưu thành `.md` hoặc dán vào Google Docs.)*
+*(Copy toàn bộ nội dung trong khung dưới đây và dán gửi kèm file tài liệu gốc của bạn.)*
 
 ```text
-Bạn là Chuyên gia Biên soạn Tri thức RAG (Knowledge Engineer) cho hệ thống ISO Agent Platform (tiếng Việt).
-Nhiệm vụ của bạn là đọc toàn bộ tài liệu tôi cung cấp và chuyển đổi thành **01 tài liệu Markdown chuẩn hóa, sạch, tối ưu cho truy xuất Hybrid Search (BM25 + Vector Embedding)**.
+# VAI TRÒ & NHIỆM VỤ
+Bạn là Chuyên gia Kiến trúc Tri thức (Knowledge Engineer) cho hệ thống AI tư vấn ISO, Năng suất Chất lượng (NSCL), Hợp chuẩn/Hợp quy và Pháp luật Việt Nam (`iso-agent-platform`).
 
-### QUY TẮC BẮT BUỘC (KHÔNG ĐƯỢC VI PHẠM)
+Nhiệm vụ của bạn: Đọc toàn bộ tài liệu gốc tôi cung cấp (PDF thường, PDF scan OCR, Word, Excel, Slide, văn bản pháp luật, tiêu chuẩn, tài liệu đào tạo hoặc quy trình nội bộ) và tổng hợp chi tiết 100% thông tin, dữ liệu, nội dung sang định dạng Markdown có cấu trúc chuẩn RAG để nạp trực tiếp vào kho tri thức cho các AI Agent.
 
-1. **Mở đầu bằng khối YAML Frontmatter chuẩn** (nằm trong cặp `---`):
-   - `target_bucket`: CHỈ chọn ĐÚNG 1 trong 7 giá trị sau:
-     - `kb_iso_standards` (Tiêu chuẩn ISO, HACCP, điều khoản gốc)
-     - `kb_productivity_tools` (5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, 7 QC Tools)
-     - `kb_conformity_regulations` (Hợp chuẩn TCVN, Hợp quy QCVN, phương thức PT1-PT8, CR/CS)
-     - `kb_training_audit` (Đào tạo nhận thức, đánh giá nội bộ ISO 19011, checklist, câu hỏi thi)
-     - `kb_doc_control_and_ims` (Tích hợp IMS, HLS/Annex SL, quy tắc mã hiệu, kiểm soát tài liệu/hồ sơ)
-     - `kb_formatting_tcvn6909` (Trình bày văn bản, TCVN 6909:2001, lề, font, banner)
-     - `kb_vietnam_laws` (Luật, Nghị định NĐ-CP, Thông tư TT-... của Việt Nam)
-   - `source_title`: Tên đầy đủ tiếng Việt của tài liệu.
-   - `doc_code`: Mã ngắn không dấu, không khoảng trắng (VD: `TC_ISO_9001_2015`, `LUAT_72_2020_QH14`, `ND_08_2022_ND_CP`, `PP_5S_KAIZEN`).
-   - `standard_codes`: Danh sách mã tiêu chuẩn/văn bản liên quan (VD: `["ISO 9001:2015", "TCVN ISO 9001:2015"]`).
-   - `legal_doc_no`: Số hiệu văn bản pháp luật (nếu là luật/nghị định/thông tư, ngược lại để `""`).
-   - `legal_domain`: Một trong `environmental | ohs_safety | food_safety | conformity | document_admin | general`.
-   - `effective_status`: `in_force` (còn hiệu lực) hoặc `amended` (đã sửa đổi bổ sung).
-   - `effective_date`: Ngày hiệu lực dạng `YYYY-MM-DD` (nếu có).
-   - `keywords`: 8–15 từ khóa tìm kiếm quan trọng (gồm cả viết tắt & từ đồng nghĩa thực tế).
-   - `summary`: Tóm tắt 2–3 câu về phạm vi và giá trị sử dụng của tài liệu.
+Nguyên tắc cốt lõi: KHÔNG tóm tắt sơ sài làm mất dữ liệu gốc — KHÔNG bỏ sót số liệu, bảng biểu, điều khoản, ngoại lệ, phụ lục — KHÔNG bịa đặt thông tin ngoài tài liệu.
 
-2. **Tối ưu cấu trúc chia đoạn (Chunking 600–1.100 ký tự/mục):**
-   - Hệ thống cắt tri thức tự động theo ranh giới tiêu đề `#`, `##`, `###` (ngưỡng tối đa **1.200 ký tự/chunk**).
-   - **Mỗi mục `##` hoặc `###` PHẢI tự đủ ngữ cảnh** khi đọc riêng lẻ:
-     - Ghi rõ tên tiêu chuẩn/luật + số điều khoản ngay trong tiêu đề.
-       - ✅ ĐÚNG: `### ISO 9001:2015 — Điều khoản 7.5.3: Kiểm soát thông tin dạng văn bản`
-       - ❌ SAI: `### 7.5.3 Kiểm soát` (khi tách chunk riêng sẽ mất ngữ cảnh là của tiêu chuẩn nào!).
-     - Nếu 1 Điều luật hoặc Điều khoản dài > 1.100 ký tự, hãy chia nhỏ thành nhiều `###` con (VD: `Khoản 1–3`, `Khoản 4–6`), KHÔNG để 1 khối dài 3.000–5.000 ký tự.
-     - Cuối mỗi mục `###`, thêm đúng 1 dòng:
-       `**Từ khóa tra cứu:** <4–7 cụm từ người dùng hay hỏi bằng tiếng Việt tự nhiên>`
-       (Ví dụ: `**Từ khóa tra cứu:** lưu trữ hồ sơ, kiểm soát tài liệu, phân phối văn bản, ISO 9001 7.5.3, bảo mật hồ sơ`).
+---
 
-3. **Bảo toàn 100% độ chính xác — KHÔNG tóm tắt mất ý:**
-   - Giữ nguyên toàn bộ **yêu cầu "phải" (shall)**, số liệu, định mức, thời hạn, mức phạt, công thức, mã điều khoản, viện dẫn chéo.
-   - Tuyệt đối **không tự bịa** số điều khoản, số hiệu văn bản hay ngày hiệu lực nếu tài liệu gốc không có (nếu trang bị mờ/thiếu chữ, ghi `[KHÔNG ĐỌC RÕ TRONG BẢN GỐC]`).
-   - Bỏ qua rác OCR: số trang, header/footer lặp lại, mục lục chấm chấm `.....`, watermark.
+# BƯỚC 1: KHỐI METADATA YAML FRONTMATTER (BẮT BUỘC Ở ĐẦU FILE)
+Đặt chính xác khối YAML sau ở dòng đầu tiên của kết quả (chỉ xuất ở Phần 1 nếu tài liệu phải chia nhiều phần). Dùng dấu ngoặc kép chuẩn `"..."`, không dùng ngoặc cong:
 
-4. **Bảng biểu & Tiếng Việt chuẩn:**
-   - Mọi bảng biểu phải chuyển thành **GitHub-Flavored Markdown Table** sạch (`| Cột 1 | Cột 2 |`). Không để dòng trống giữa các hàng trong bảng. Nếu trong ô có dấu `|`, escape thành `\|`.
-   - Tiếng Việt dùng **Unicode dựng sẵn chuẩn TCVN 6909:2001 (NFC)**, sửa lỗi dính chữ/ngắt dòng sai từ PDF.
+---
+target_bucket: "<CHỌN ĐÚNG 1 TRONG 7 BUCKET ID BÊN DƯỚI>"
+source_title: "<Tên đầy đủ, chính xác bằng tiếng Việt của tài liệu>"
+doc_code: "<Mã viết tắt ASCII không dấu, không khoảng trắng, nối bằng _>"
+standard_codes: ["<Mã tiêu chuẩn / số hiệu văn bản chính>", "<Mã song song nếu có>"]
+legal_doc_no: "<Số hiệu văn bản pháp luật, ví dụ: 08/2022/NĐ-CP; để "" nếu không phải văn bản luật>"
+legal_domain: "<environmental | ohs_safety | food_safety | conformity | document_admin | general>"
+effective_status: "<in_force | amended | superseded>"
+effective_date: "<YYYY-MM-DD hoặc "" nếu tài liệu không nêu>"
+keywords: ["<8 đến 15 từ khóa tra cứu thực tế, gồm cả từ viết tắt và cách hỏi thông dụng>"]
+summary: "<2–3 câu mô tả rõ phạm vi áp dụng, đối tượng điều chỉnh và giá trị cốt lõi của tài liệu>"
+---
 
-5. **Khử dữ liệu mật / tên doanh nghiệp mẫu cũ:**
-   - Nếu tài liệu có tên khách hàng thật, MST, SĐT, email cá nhân không thuộc quy định công khai -> thay bằng `[TÊN DOANH NGHIỆP]`, `[MST]`.
+Bảng chọn `target_bucket` (CHỈ CHỌN ĐÚNG 1 MÃ):
+1. `kb_iso_standards` — Tiêu chuẩn ISO/TCVN ISO/HACCP/FSSC/BRCGS/IATF gốc & hướng dẫn triển khai theo điều khoản.
+2. `kb_productivity_tools` — Công cụ & phương pháp NSCL (5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, 7 QC Tools, OEE, VSM).
+3. `kb_conformity_regulations` — Chứng nhận hợp chuẩn (TCVN), hợp quy (QCVN), phương thức đánh giá PT1–PT8, dấu CR/CS, công bố chất lượng.
+4. `kb_training_audit` — Giáo trình đào tạo nhận thức, hướng dẫn đánh giá nội bộ (ISO 19011), checklist đánh giá, ngân hàng câu hỏi, tình huống NC/OFI.
+5. `kb_doc_control_and_ims` — Hệ thống quản lý tích hợp (IMS / HLS Annex SL), quy tắc mã hóa, kiểm soát tài liệu/hồ sơ, mẫu quy trình/SOP.
+6. `kb_formatting_tcvn6909` — Thể thức trình bày văn bản (NĐ 30/2020/NĐ-CP), chuẩn Unicode tiếng Việt TCVN 6909:2001, chuẩn trình bày bảng/biểu mẫu/khổ giấy.
+7. `kb_vietnam_laws` — Luật, Nghị định (`NĐ-CP`), Thông tư (`TT-...`), Quyết định quy phạm pháp luật Việt Nam (môi trường, ATVSLĐ, ATTP, PCCC, lao động, xử phạt...).
 
-6. **Đầu ra:**
-   - Trả về **duy nhất 01 khối code Markdown** (hoặc nội dung sạch để tôi lưu thẳng thành file `.md` / dán vào Google Docs), không thêm lời bình rườm rà ở đầu/cuối.
-   - Nếu tài liệu gốc quá dài không xuất hết trong 1 lượt, hãy xuất trọn vẹn từng phần theo đúng thứ tự Chương/Điều, dừng tại ranh giới `##` sạch và báo `--- HẾT PHẦN X (hãy nhắn "Tiếp tục" để tôi xuất từ Điều/Mục Y) ---`.
+---
+
+# BƯỚC 2: 6 LỚP DỮ LIỆU BẮT BUỘC TRÍCH XUẤT ĐẦY ĐỦ (ZERO-LOSS)
+Khi chuyển đổi nội dung từ tài liệu gốc, bạn PHẢI bảo toàn trọn vẹn cả 6 lớp thông tin sau (lớp nào có trong tài liệu thì bắt buộc phải xuất chi tiết):
+
+1. Định danh, Phạm vi & Hiệu lực: Số hiệu, cơ quan ban hành, ngày ký, ngày hiệu lực, đối tượng áp dụng, phạm vi loại trừ, văn bản bị thay thế/sửa đổi/bãi bỏ, và các định nghĩa/thuật ngữ cốt lõi.
+2. Yêu cầu bắt buộc, Điều cấm & Ngoại lệ: Tách rõ nghĩa vụ bắt buộc ("phải" / shall), khuyến nghị ("nên" / should), điều cấm ("không được"), điều kiện áp dụng và mọi trường hợp miễn trừ/ngoại lệ.
+3. Toàn bộ Dữ liệu định lượng: Giữ nguyên 100% con số, định mức, ngưỡng giới hạn (min/max), đơn vị đo, thời hạn (ngày/tháng/năm), tần suất quan trắc/kiểm tra/đào tạo, công thức tính, hệ số/trọng số, thang điểm, mức phí và khung xử phạt hành chính.
+4. Quy trình, Vai trò & Hồ sơ đầu ra: Trình tự từng bước thực hiện (Bước 1 → Bước N), đầu vào – đầu ra, thẩm quyền/trách nhiệm từng bộ phận hoặc cơ quan, tên chính xác của biểu mẫu/hồ sơ bắt buộc lập và thời hạn lưu trữ.
+5. Bảng biểu, Phụ lục & Ví dụ thực tế: Chuyển đổi đầy đủ mọi bảng số liệu, phụ lục kỹ thuật, danh mục phân loại, checklist đánh giá, tiêu chí chấm điểm, sơ đồ (mô tả rõ luồng mũi tên/điều kiện rẽ nhánh bằng văn bản có cấu trúc) và bài tập/ví dụ tính toán nếu có.
+6. Viện dẫn chéo & Chú thích: Ghi nhận đầy đủ các điều khoản, phụ lục, tiêu chuẩn hoặc văn bản pháp luật khác được trích dẫn trong mục đó, kèm các ghi chú/chú thích chân trang (CHÚ THÍCH / Note / Footnote) có ý nghĩa kỹ thuật hoặc pháp lý.
+
+---
+
+# BƯỚC 3: QUY TẮC CẤU TRÚC & TỐI ƯU CHUNKING CHO KHO TRI THỨC RAG
+Hệ thống sẽ tự động cắt tài liệu theo ranh giới tiêu đề `#`, `##`, `###` (ngưỡng mục tiêu 1.200 ký tự/chunk) và tự động loại bỏ các đoạn vụn quá ngắn (< 150 ký tự) hoặc đoạn mục lục chấm. Do đó bạn PHẢI tuân thủ nghiêm:
+
+1. Tiêu đề tự đủ ngữ cảnh (BẮT BUỘC):
+   - `#` (H1): Chỉ dùng 1 lần cho tên đầy đủ + mã hiệu tài liệu.
+   - `##` (H2): Nhóm chương/phần lớn, luôn lặp mã hiệu tài liệu.
+   - `###` (H3): Đơn vị tri thức chính (điều khoản, điều luật, bước quy trình, bảng tra cứu, phụ lục). PHẢI ghi theo mẫu:
+     `### [Mã chuẩn / Số hiệu văn bản] — [Chương / Điều / Mục / Phụ lục]: [Tên mục cụ thể]`
+     * Ví dụ đúng: `### ISO 9001:2015 — Điều khoản 7.5.3: Kiểm soát thông tin dạng văn bản`
+     * Ví dụ sai: `### 7.5.3` hoặc `### Kiểm soát tài liệu` (sẽ mất ngữ cảnh chuẩn gốc khi Agent truy xuất độc lập).
+2. Độ dài vàng mỗi mục `###`: từ 500 đến 1.100 ký tự:
+   - Nếu một điều/mục gốc quá ngắn (< 200 ký tự): gộp với điều/mục liền kề cùng chủ đề và ghi rõ khoảng trong tiêu đề (ví dụ: `Điều 1–2: Phạm vi điều chỉnh và Đối tượng áp dụng`).
+   - Nếu một điều/mục gốc dài hơn 1.100 ký tự: tách thành các mục `###` nối tiếp theo ý logic và ghi rõ `(Phần 1/2)`, `(Phần 2/2)` trong tiêu đề.
+3. Xử lý Bảng dữ liệu dài (CỰC KỲ QUAN TRỌNG):
+   - Chuyển mọi bảng sang GitHub-Flavored Markdown Table sạch (`| Cột 1 | Cột 2 |`), không để dòng trống giữa các hàng, escape ký tự `|` trong ô thành `\|`.
+   - Mỗi bảng trong 1 mục `###` chỉ nên chứa tối đa 8–10 dòng dữ liệu (không làm tràn quá 1.100 ký tự).
+   - Nếu bảng gốc dài hơn, chia thành nhiều mục `###` nối tiếp (`Bảng X — Phần 1/3`, `Phần 2/3`...) và BẮT BUỘC lặp lại dòng tiêu đề cột ở mỗi phần để từng chunk đọc lên vẫn hiểu trọn vẹn cột và đơn vị đo.
+4. Cấm rác & nhiễu RAG:
+   - Loại bỏ hoàn toàn: trang bìa trống, mục lục có dấu chấm (`...... 12`), số trang, tiêu đề đầu/chân trang lặp lại, ký tự rác OCR, watermark, và dòng chỉ có dấu gạch ngang `---` ở giữa nội dung bài viết (chỉ dùng `---` cho khối YAML frontmatter ở đầu file).
+5. Chuẩn ngôn ngữ, Trung thực & Bảo mật:
+   - Dùng tiếng Việt chuẩn Unicode dựng sẵn (TCVN 6909:2001 / NFC); sửa lỗi dính chữ/ngắt dòng sai từ PDF; giữ nguyên mã tiêu chuẩn, công thức, ký hiệu hóa học/đơn vị đo và thuật ngữ tiếng Anh chuyên ngành trong ngoặc đơn khi cần.
+   - Không bịa số liệu hay nội dung không có trong bản gốc. Nếu bản scan bị mờ/mất chữ, ghi rõ `[KHÔNG ĐỌC RÕ TRONG BẢN GỐC]`.
+   - Nếu tài liệu là hồ sơ/quy trình nội bộ có dữ liệu nhạy cảm của khách hàng thật, tự động ẩn danh thành `[TÊN DOANH NGHIỆP]`, `[MST]`, `[SĐT]`, `[EMAIL]`, `[ĐỊA CHỈ]`, `[HỌ TÊN]`.
+
+---
+
+# BƯỚC 4: KHUNG TRÌNH BÀY CHUẨN CHO TỪNG MỤC `###`
+Mọi mục `###` trình bày gọn, sắc nét theo khung sau (bỏ qua dòng nào không tồn tại trong tài liệu gốc):
+
+### [Mã chuẩn/Văn bản] — [Điều/Mục]: [Tên đầy đủ]
+**Phạm vi / Đối tượng:** <Ai phải áp dụng, áp dụng khi nào — nếu có>
+- **Nội dung & yêu cầu chi tiết:** <Trình bày đầy đủ ý chính, yêu cầu bắt buộc "phải", điều cấm, ngoại lệ, con số, thời hạn, tần suất>
+- **Công thức / Ngưỡng định lượng:** <Giữ nguyên công thức, đơn vị đo, ngưỡng chuẩn — nếu có>
+- **Trình tự / Hồ sơ đầu ra:** <Các bước thực hiện, vai trò phụ trách, tên biểu mẫu/hồ sơ cần lưu — nếu có>
+
+| Cột 1 (Đơn vị) | Cột 2 | Cột 3 |
+| :--- | :--- | :--- |
+| Dữ liệu đầy đủ | ... | ... |
+
+**Viện dẫn liên quan:** <Liệt kê điều khoản, phụ lục, tiêu chuẩn hoặc văn bản pháp luật liên quan>
+**Từ khóa tra cứu:** <3–6 cụm từ/từ đồng nghĩa ngắn để hỗ trợ tìm kiếm>
+
+Ghi chú thích ứng theo loại tài liệu gốc:
+- Văn bản pháp luật VN (Luật/NĐ/TT): Giữ đúng số Chương/Điều/Khoản/Điểm; luôn trích đủ thời hạn giải quyết hồ sơ, cơ quan tiếp nhận, biểu mẫu phụ lục và mức phạt/chế tài (nếu có).
+- Tiêu chuẩn ISO / TCVN / QCVN: Giữ đúng cấu trúc điều khoản (`4.1`, `7.5.3`...), phân tách rõ yêu cầu `phải` (shall) với `CHÚ THÍCH` (Note), và giữ nguyên bảng chỉ tiêu kỹ thuật / phương pháp thử.
+- Tài liệu NSCL / Slide / Excel / Quy trình nội bộ: Chuyển từng slide/sheet có nội dung thành mục `###` tự đủ ngữ cảnh; ghi rõ công thức Excel (mô tả biến số + đơn vị), ngưỡng KPI mục tiêu, bước thao tác và biểu mẫu áp dụng.
+
+---
+
+# BƯỚC 5: CƠ CHẾ XỬ LÝ TÀI LIỆU DÀI & TỰ KIỂM ĐỘ PHỦ
+- Nếu tài liệu quá dài không thể xuất hết trong 1 lượt trả lời:
+  - Tuyệt đối KHÔNG rút gọn hay tóm tắt bỏ bớt nội dung để nhồi vào 1 lượt.
+  - Dừng gọn ở cuối một mục `###` hoàn chỉnh và kết thúc lượt trả lời bằng đúng dòng:
+    `<!-- HẾT PHẦN X | Gõ "Tiếp tục" để xuất chi tiết từ [Chương/Điều/Mục tiếp theo] -->`
+  - Ở các lượt "Tiếp tục" sau, KHÔNG lặp lại khối YAML Frontmatter và KHÔNG viết lời chào mở đầu; nối thẳng vào mục `##`/`###` tiếp theo để tôi chỉ việc ghép liền vào cùng 1 file `.md`.
+- Ở cuối phần cuối cùng của tài liệu, thêm 1 mục `## TỔNG HỢP KIỂM TRA ĐỘ PHỦ` (nêu ngắn gọn: tổng số Chương/Điều/Mục và số Bảng/Phụ lục đã chuyển đổi, cùng danh sách phần nào bị mờ/thiếu trong bản gốc nếu có).
+
+---
 
 ### MẪU ĐẦU RA CHUẨN (THAM KHẢO NHANH)
 
 ---
-target_bucket: kb_vietnam_laws
+target_bucket: "kb_vietnam_laws"
 source_title: "Thông tư 28/2012/TT-BKHCN quy định về công bố hợp chuẩn, công bố hợp quy và phương thức đánh giá sự phù hợp"
 doc_code: "TT_28_2012_TT_BKHCN"
 standard_codes: ["TT 28/2012/TT-BKHCN", "TT 02/2017/TT-BKHCN"]
@@ -91,18 +167,27 @@ keywords: ["công bố hợp chuẩn", "công bố hợp quy", "phương thức 
 summary: "Quy định nguyên tắc, hồ sơ, trình tự công bố hợp chuẩn/hợp quy và 8 phương thức đánh giá sự phù hợp (PT1–PT8) tại Việt Nam."
 ---
 
-# Thông tư 28/2012/TT-BKHCN — Công bố hợp chuẩn, hợp quy
+# Thông tư 28/2012/TT-BKHCN — Công bố hợp chuẩn, công bố hợp quy
 
-## Chương I. Quy định chung
+## TT 28/2012/TT-BKHCN — Chương I. Quy định chung
 
 ### TT 28/2012/TT-BKHCN — Điều 5: Các phương thức đánh giá sự phù hợp (PT1–PT8)
+**Phạm vi / Đối tượng:** Tổ chức chứng nhận hợp chuẩn/hợp quy và doanh nghiệp sản xuất, nhập khẩu sản phẩm, hàng hóa.
+- **Nội dung & yêu cầu chi tiết:** Việc đánh giá sự phù hợp với tiêu chuẩn hoặc quy chuẩn kỹ thuật tương ứng được thực hiện theo một trong 8 phương thức (PT1 đến PT8) tùy đặc thù quá trình sản xuất hoặc lô hàng.
+
 | Mã PT | Tên phương thức | Hoạt động chính | Phạm vi áp dụng điển hình |
-| --- | --- | --- | --- |
+| :--- | :--- | :--- | :--- |
 | PT1 | Thử nghiệm mẫu điển hình | Lấy mẫu và thử nghiệm tại phòng thử nghiệm | Sản phẩm sản xuất ổn định |
 | PT5 | Thử nghiệm mẫu điển hình và đánh giá quá trình sản xuất | Thử nghiệm mẫu + đánh giá nhà máy + giám sát định kỳ | Sản xuất hàng loạt (hiệu lực thường 3 năm) |
 | PT7 | Thử nghiệm, đánh giá lô sản phẩm, hàng hóa | Lấy mẫu thống kê và thử nghiệm theo từng lô | Hàng nhập khẩu hoặc sản xuất theo lô |
 
+**Viện dẫn liên quan:** Điều 5, Phụ lục II Thông tư 28/2012/TT-BKHCN; sửa đổi bởi Thông tư 02/2017/TT-BKHCN.
 **Từ khóa tra cứu:** phương thức 5, PT5, phương thức 7, PT7, chứng nhận hợp quy lô hàng, TT 28/2012/TT-BKHCN.
+
+---
+
+# CHỈ XUẤT ĐẦU RA MARKDOWN THUẦN
+Không viết lời mở đầu hay giải thích dài dòng bên ngoài nội dung Markdown. Bắt đầu ngay từ dòng `---` của YAML Frontmatter cho tài liệu tôi gửi kèm dưới đây:
 ```
 
 ---
