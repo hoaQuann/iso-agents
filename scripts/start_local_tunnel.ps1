@@ -109,10 +109,17 @@ $UvExe = Resolve-Binary "uv" @(
     "$env:LOCALAPPDATA\Programs\uv\uv.exe"
 )
 
-$LlmProvCfg = (if ($env:LLM_PROVIDER) { $env:LLM_PROVIDER } else { Read-DotEnvValue "LLM_PROVIDER" }).Trim().ToLower()
-$ChatProvCfg = (if ($env:CHAT_LLM_PROVIDER) { $env:CHAT_LLM_PROVIDER } else { Read-DotEnvValue "CHAT_LLM_PROVIDER" }).Trim().ToLower()
-$EmbedProvCfg = (if ($env:EMBEDDING_PROVIDER) { $env:EMBEDDING_PROVIDER } else { Read-DotEnvValue "EMBEDDING_PROVIDER" }).Trim().ToLower()
-$AutoOllamaCfg = (if ($env:AUTO_START_OLLAMA) { $env:AUTO_START_OLLAMA } else { Read-DotEnvValue "AUTO_START_OLLAMA" }).Trim().ToLower()
+function Get-ConfigValue {
+    param([string]$Key)
+    $envVal = [Environment]::GetEnvironmentVariable($Key)
+    if ($envVal) { return $envVal.Trim().ToLower() }
+    return (Read-DotEnvValue $Key).Trim().ToLower()
+}
+
+$LlmProvCfg = Get-ConfigValue "LLM_PROVIDER"
+$ChatProvCfg = Get-ConfigValue "CHAT_LLM_PROVIDER"
+$EmbedProvCfg = Get-ConfigValue "EMBEDDING_PROVIDER"
+$AutoOllamaCfg = Get-ConfigValue "AUTO_START_OLLAMA"
 
 $NeedsOllama = $true
 $OllamaFatal = $false
