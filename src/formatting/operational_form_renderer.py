@@ -22,6 +22,7 @@ from src.formatting.tcvn6909_validator import normalize_tcvn6909
 
 def _build_ast(form: OperationalFormDraft) -> DocumentAST:
     field_names = [field.field_name for field in form.fields]
+    empty_row_cells = ["☐" if field.field_type == "checkbox" else "" for field in form.fields]
     notes = [
         "Các trường trong biểu mẫu được đề xuất tự động và cần người dùng xác nhận tại HITL #3."
         if any(field.needs_confirmation for field in form.fields)
@@ -41,7 +42,7 @@ def _build_ast(form: OperationalFormDraft) -> DocumentAST:
             table=DocumentTable(
                 caption="Thông tin ghi nhận",
                 headers=["STT", *field_names],
-                rows=[["", *("" for _ in field_names)] for _ in range(12)],
+                rows=[[str(row_no), *empty_row_cells] for row_no in range(1, 13)],
                 prefer_landscape=len(field_names) >= 6,
             ),
         ),

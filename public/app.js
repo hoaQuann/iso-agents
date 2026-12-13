@@ -415,11 +415,15 @@ async function openSession(sessionId, refreshSidebar = true) {
       detail.generated_documents || [],
       state.operationalForms
     );
+    if (state.activeTaskId) {
+      window.ISOLiveTopology?.connect(state.activeTaskId, { view: "iso_pipeline", autoOpen: false });
+    }
   } else {
     state.activeTaskId = null;
     state.activePlan = null;
     state.operationalForms = [];
     document.getElementById("hitlPanel").classList.add("hidden");
+    window.ISOLiveTopology?.disconnect();
   }
 
   if (refreshSidebar) {
@@ -887,6 +891,7 @@ async function sendChatMessage(e) {
     if (pw) headers.set("X-Access-Password", pw);
 
     let streamCompleted = false;
+    window.ISOLiveTopology?.connect(state.activeSessionId, { view: "chat_research", autoOpen: false });
     const res = await fetch(apiUrl(`/api/v1/conversations/${encodeURIComponent(state.activeSessionId)}/chat/stream`), {
       method: "POST",
       headers,
@@ -1193,6 +1198,7 @@ async function runStep1Plan() {
     state.activeTaskId = res.task_id;
     state.activePlan = res.master_plan;
     renderHitlPlan(res.task_id, res.master_plan, []);
+    window.ISOLiveTopology?.connect(res.task_id, { view: "iso_pipeline", autoOpen: false });
     await refreshSessionList(state.activeSessionId);
   } catch (err) {
     alert("Lỗi lập kế hoạch HITL #1: " + err.message);
@@ -1222,6 +1228,7 @@ async function runStep2PerDocExecution() {
   btn.disabled = true;
   wrap.classList.remove("hidden");
   fill.style.width = "0%";
+  window.ISOLiveTopology?.connect(state.activeTaskId, { view: "iso_pipeline", autoOpen: false });
 
   let completed = 0;
 
@@ -1267,6 +1274,7 @@ async function generateOperationalForms() {
   const status = document.getElementById("hitl3Status");
   button.disabled = true;
   status.textContent = "Đang lấy danh mục biểu mẫu từ tài liệu QA đạt...";
+  window.ISOLiveTopology?.connect(state.activeTaskId, { view: "iso_pipeline", autoOpen: false });
   try {
     const result = await api(`/api/v1/forms/${encodeURIComponent(state.activeTaskId)}/drafts`, {
       method: "POST",

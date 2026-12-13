@@ -42,12 +42,110 @@ $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $LauncherPath = Join-Path $ProjectRoot "scripts\start_local_tunnel.ps1"
 $LogDir = Join-Path $ProjectRoot "outputs\logs"
 
+function Test-TcpPortOpen {
+    param([string]$TargetHost = "127.0.0.1", [int]$TargetPort = 8000, [int]$TimeoutMs = 200)
+    $tcp = $null
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $iar = $tcp.BeginConnect($TargetHost, $TargetPort, $null, $null)
+        $connected = $iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)
+        if (-not $connected) { return $false }
+        $tcp.EndConnect($iar)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($tcp) {
+            try { $tcp.Close() } catch {}
+            try { $tcp.Dispose() } catch {}
+        }
+    }
+}
+
 function Test-BackendHealthy {
+    if (-not (Test-TcpPortOpen -TargetHost "127.0.0.1" -TargetPort $Port -TimeoutMs 200)) {
+        return $false
+    }
     try {
         $h = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 2
         return ($h.status -eq "ok")
     } catch {
         return $false
+    }
+}
+
+function Read-DotEnvValue {
+    param([string]$Key)
+    $dotEnv = Join-Path $ProjectRoot ".env"
+    if (-not (Test-Path $dotEnv)) { return "" }
+    $match = Get-Content -Path $dotEnv -ErrorAction SilentlyContinue | Where-Object { $_ -match "^\s*$Key\s*=" } | Select-Object -First 1
+    if (-not $match) { return "" }
+    $val = ($match -split "=", 2)[1].Trim()
+    if ($val.Length -ge 2 -and (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'")))) {
+        $val = $val.Substring(1, $val.Length - 2)
+    } else {
+        $val = ($val -replace '\s+#.*$', '').Trim()
+    }
+    return $val
+}
+
+function Get-ConfigValue {
+    param([string]$Key)
+    $envVal = [Environment]::GetEnvironmentVariable($Key)
+    if ($envVal) { return $envVal.Trim().ToLower() }
+    return (Read-DotEnvValue $Key).Trim().ToLower()
+}
+
+function Test-OllamaFatalConfigured {
+    $autoOllama = Get-ConfigValue "AUTO_START_OLLAMA"
+    if ($autoOllama -in @("0", "false", "no", "off")) { return $false }
+    $llmProv = Get-ConfigValue "LLM_PROVIDER"
+    $chatProv = Get-ConfigValue "CHAT_LLM_PROVIDER"
+    $embedProv = Get-ConfigValue "EMBEDDING_PROVIDER"
+    return (($llmProv -in @("ollama", "local", "local_ollama")) -or
+            ($chatProv -in @("ollama", "local", "local_ollama")) -or
+            ($embedProv -eq "ollama"))
+}
+
+function Show-RecentFailureLogs {
+    param([switch]$IsTunnel)
+    Write-Host ""
+    $autoLog = Join-Path $LogDir "autostart.log"
+    Write-Host "=== 20 dòng cuối autostart.log ===" -ForegroundColor Yellow
+    if (Test-Path $autoLog) {
+        Get-Content -Path $autoLog -Tail 20 -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+    } else {
+        Write-Host "(Chưa có $autoLog)" -ForegroundColor DarkGray
+    }
+
+    $latestErr = Get-ChildItem -Path $LogDir -Filter "backend_*.err.log" -File -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    Write-Host ""
+    if ($latestErr) {
+        Write-Host "=== 20 dòng cuối $($latestErr.Name) ===" -ForegroundColor Yellow
+        $errLines = Get-Content -Path $latestErr.FullName -Tail 20 -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($errLines) {
+            $errLines | ForEach-Object { Write-Host $_ }
+        } else {
+            Write-Host "(Tệp $($latestErr.Name) trống)" -ForegroundColor DarkGray
+        }
+    } else {
+        Write-Host "=== Không tìm thấy backend_*.err.log ===" -ForegroundColor DarkGray
+    }
+
+    if ($IsTunnel) {
+        $latestTun = Get-ChildItem -Path $LogDir -Filter "tunnel_*.log" -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($latestTun) {
+            Write-Host ""
+            Write-Host "=== 20 dòng cuối $($latestTun.Name) ===" -ForegroundColor Yellow
+            $tunLines = Get-Content -Path $latestTun.FullName -Tail 20 -Encoding UTF8 -ErrorAction SilentlyContinue
+            if ($tunLines) {
+                $tunLines | ForEach-Object { Write-Host $_ }
+            } else {
+                Write-Host "(Tệp $($latestTun.Name) trống)" -ForegroundColor DarkGray
+            }
+        }
     }
 }
 
@@ -90,13 +188,29 @@ function Stop-IsoAgentProcesses {
         $cmd = [string]$p.CommandLine
         if (-not $cmd) { continue }
         if ($p.ProcessId -eq $PID) { continue }
-        if ($cmd -like "*start_local_tunnel.ps1*" -or
-            ($cmd -like "*uvicorn*" -and $cmd -like "*api.main:app*" -and $cmd -like "*$Port*") -or
-            ($cmd -like "*cloudflared*" -and ($cmd -like "*127.0.0.1:$Port*" -or $cmd -like "*tunnel*run*"))) {
+        $isLauncher = ($p.Name -match "^(powershell|pwsh)\.exe$") -and ($cmd -like "*start_local_tunnel.ps1*")
+        $isUvicorn = ($cmd -like "*uvicorn*") -and ($cmd -like "*api.main:app*") -and ($cmd -like "*$Port*")
+        $isTunnel = ($cmd -like "*cloudflared*") -and ($cmd -like "*127.0.0.1:$Port*" -or $cmd -like "*tunnel*run*")
+        if ($isLauncher -or $isUvicorn -or $isTunnel) {
             try {
                 & taskkill /PID $p.ProcessId /T /F 2>$null | Out-Null
             } catch {}
         }
+    }
+
+    # Chờ tối đa 5s để Task & cổng $Port giải phóng hoàn toàn trước khi start lại (tránh race MultipleInstances IgnoreNew)
+    $swStop = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($swStop.Elapsed.TotalSeconds -lt 5) {
+        $taskRunning = $false
+        if ($existing) {
+            try {
+                $tCur = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                if ($tCur -and $tCur.State -eq "Running") { $taskRunning = $true }
+            } catch {}
+        }
+        $portBusy = Test-TcpPortOpen -TargetHost "127.0.0.1" -TargetPort $Port -TimeoutMs 100
+        if (-not $taskRunning -and -not $portBusy) { break }
+        Start-Sleep -Milliseconds 250
     }
 
     # Xóa link Quick Tunnel & PID file cũ
@@ -252,12 +366,35 @@ switch ($Action) {
             }
             return
         }
+        $isOllamaFatal = Test-OllamaFatalConfigured
+        $waitSeconds = if ($isOllamaFatal) { 65 } else { 45 }
+        $launchStart = Get-Date
         Start-ScheduledTask -TaskName $TaskName
-        Write-Host "Đã kích hoạt Task '$TaskName'. Đang chờ Ollama + Backend sẵn sàng..." -ForegroundColor Yellow
+        if ($isOllamaFatal) {
+            Write-Host "Đã kích hoạt Task '$TaskName'. Đang chờ Ollama (fatal) + Backend sẵn sàng (tối đa ${waitSeconds}s)..." -ForegroundColor Yellow
+        } else {
+            Write-Host "Đã kích hoạt Task '$TaskName'. Đang chờ Backend sẵn sàng (tối đa ${waitSeconds}s; Ollama chạy nền nếu cần)..." -ForegroundColor Yellow
+        }
         $ok = $false
-        for ($i = 0; $i -lt 45; $i++) {
-            Start-Sleep -Seconds 1
+        $swWait = [System.Diagnostics.Stopwatch]::StartNew()
+        $notRunningStreak = 0
+        while ($swWait.Elapsed.TotalSeconds -lt $waitSeconds) {
+            Start-Sleep -Milliseconds 500
             if (Test-BackendHealthy) { $ok = $true; break }
+            if ($swWait.Elapsed.TotalSeconds -ge 4) {
+                try {
+                    $tNow = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+                    $tInfo = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
+                    if ($tNow -and $tNow.State -ne "Running" -and $tInfo -and $tInfo.LastRunTime -ge $launchStart.AddSeconds(-2)) {
+                        $notRunningStreak++
+                        if ($notRunningStreak -ge 3) {
+                            break
+                        }
+                    } else {
+                        $notRunningStreak = 0
+                    }
+                } catch {}
+            }
         }
         $argStr = ($task.Actions | Select-Object -First 1).Arguments
         $isTunnel = -not ($argStr -like "*-LocalOnly*")
@@ -281,7 +418,15 @@ switch ($Action) {
             Start-Process "http://localhost:$Port"
         }
         if (-not $ok) {
-            Write-Warning "Chưa thấy /health phản hồi sau 45 giây. Xem log tại $LogDir\autostart.log"
+            $elapsedSec = [math]::Round($swWait.Elapsed.TotalSeconds, 1)
+            $tFailInfo = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
+            $tFailTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            $resDec = if ($tFailInfo) { $tFailInfo.LastTaskResult } else { "unknown" }
+            $resHex = if ($tFailInfo) { "0x{0:X8}" -f ([uint32]$tFailInfo.LastTaskResult) } else { "n/a" }
+            $tState = if ($tFailTask) { $tFailTask.State } else { "unknown" }
+            Write-Host "[ERROR] Chưa thấy /health phản hồi sau ${elapsedSec}s (TaskState=$tState, LastTaskResult=$resDec [$resHex])." -ForegroundColor Red
+            Show-RecentFailureLogs -IsTunnel:$isTunnel
+            exit 1
         }
     }
     "restart" {

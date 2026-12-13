@@ -26,9 +26,11 @@ from sse_starlette.sse import EventSourceResponse
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
+from src.core.live_graph_bus import live_graph_bus
 from src.core.settings import PROJECT_ROOT, get_settings
 from src.core.skill_loader import get_skill_registry
 from src.core.state import CompanyProfile, OperationalFormDraft, OperationalFormField
+from src.core.telemetry import emit_agent_flow
 from src.formatting.operational_form_renderer import (
     render_operational_form_docx,
     render_operational_form_xlsx,
@@ -868,9 +870,14 @@ async def upload_knowledge_doc(
     """Cho phép tải thêm khung hồ sơ tài liệu trực tiếp từ Web UI vào 1 trong 7 kho RAG bền vững."""
     upload_dir = get_settings().resolved_output_dir / "_rag_uploads"
     target = _safe_upload_target(upload_dir, file.filename, default_name=f"{uuid4().hex[:8]}.md")
-    target.write_bytes(await _read_upload_bytes_limited(file))
+    raw_bytes = await _read_upload_bytes_limited(file)
+
+    def _save_and_ingest() -> int:
+        target.write_bytes(raw_bytes)
+        return ingest_single_file_to_bucket(target, bucket_id=bucket)
+
     try:
-        chunks_added = ingest_single_file_to_bucket(target, bucket_id=bucket)
+        chunks_added = await asyncio.to_thread(_save_and_ingest)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"status": "ingested", "bucket": bucket, "file_name": target.name, "chunks_added": chunks_added}
@@ -896,8 +903,13 @@ def rag_search(req: RAGSearchRequest) -> dict[str, Any]:
 async def upload_org_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
     upload_dir = get_settings().resolved_output_dir / "_uploads"
     target = _safe_upload_target(upload_dir, file.filename, default_name="org_chart.pdf", prefix=f"{uuid4().hex[:8]}_")
-    target.write_bytes(await _read_upload_bytes_limited(file))
-    org_tree = parse_org_chart_pdf(target)
+    raw_bytes = await _read_upload_bytes_limited(file)
+
+    def _save_and_parse() -> Any:
+        target.write_bytes(raw_bytes)
+        return parse_org_chart_pdf(target)
+
+    org_tree = await asyncio.to_thread(_save_and_parse)
     return {
         "saved_path": str(target),
         "org_tree": org_tree.model_dump(),
@@ -909,8 +921,13 @@ async def upload_org_pdf(file: UploadFile = File(...)) -> dict[str, Any]:
 async def upload_flowchart_image(file: UploadFile = File(...)) -> dict[str, Any]:
     upload_dir = get_settings().resolved_output_dir / "_uploads"
     target = _safe_upload_target(upload_dir, file.filename, default_name="flowchart.png", prefix=f"{uuid4().hex[:8]}_")
-    target.write_bytes(await _read_upload_bytes_limited(file))
-    flow = extract_production_flowchart(target)
+    raw_bytes = await _read_upload_bytes_limited(file)
+
+    def _save_and_extract() -> Any:
+        target.write_bytes(raw_bytes)
+        return extract_production_flowchart(target)
+
+    flow = await asyncio.to_thread(_save_and_extract)
     return {"saved_path": str(target), "production_flow": flow.model_dump()}
 
 
@@ -918,8 +935,13 @@ async def upload_flowchart_image(file: UploadFile = File(...)) -> dict[str, Any]
 async def upload_trainees(file: UploadFile = File(...)) -> dict[str, Any]:
     upload_dir = get_settings().resolved_output_dir / "_uploads"
     target = _safe_upload_target(upload_dir, file.filename, default_name="trainees.xlsx", prefix=f"{uuid4().hex[:8]}_")
-    target.write_bytes(await _read_upload_bytes_limited(file))
-    trainees = parse_trainees_file(target)
+    raw_bytes = await _read_upload_bytes_limited(file)
+
+    def _save_and_parse() -> Any:
+        target.write_bytes(raw_bytes)
+        return parse_trainees_file(target)
+
+    trainees = await asyncio.to_thread(_save_and_parse)
     return {"saved_path": str(target), "count": len(trainees), "trainees": [t.model_dump() for t in trainees]}
 
 
@@ -1000,22 +1022,27 @@ def create_operational_form_drafts(task_id: str) -> dict[str, Any]:
     workflow_state = _load_task_workflow(task_id)
     store = get_web_memory_store()
     session_id = str(workflow_state.get("session_id") or f"SES-{task_id}")
-    drafts = extract_operational_form_drafts(task_id, session_id, workflow_state)
+    emit_agent_flow(task_id, "form_builder", "running", edge_from="hitl_2", edge_to="form_builder")
+    drafts = extract_operational_form_drafts(task_id, session_id, workflow_state, store=store)
     if not drafts:
         qa_reports = workflow_state.get("qa_reports") or {}
         if not any(
             report.passed if hasattr(report, "passed") else bool((report or {}).get("passed", False))
             for report in qa_reports.values()
         ):
+            emit_agent_flow(task_id, "form_builder", "error", meta={"reason": "no_qa_passed"})
             raise HTTPException(
                 status_code=409,
                 detail="Chưa có tài liệu HITL #2 nào QA đạt; không thể tạo bản nháp biểu mẫu.",
             )
+        emit_agent_flow(task_id, "form_builder", "error", meta={"reason": "no_form_register"})
         raise HTTPException(
             status_code=422,
             detail="Không tìm thấy danh mục biểu mẫu có mã và tên rõ ràng trong các tài liệu QA đạt.",
         )
     saved = [store.create_operational_form_draft(form) for form in drafts]
+    emit_agent_flow(task_id, "form_builder", "done", meta={"forms_count": len(saved)})
+    emit_agent_flow(task_id, "hitl_3", "hitl_paused", edge_from="form_builder", edge_to="hitl_3", meta={"forms_count": len(saved)})
     return {"task_id": task_id, "forms": [form.model_dump(mode="json") for form in saved]}
 
 
@@ -1102,6 +1129,13 @@ def review_operational_form(
 
     if not store.save_operational_form_review(reviewed, docx_bytes=docx_bytes, xlsx_bytes=xlsx_bytes):
         raise HTTPException(status_code=409, detail="Biểu mẫu đã được xử lý bởi một yêu cầu khác; hãy tải lại danh sách.")
+    remaining_pending = any(f.status == "pending_review" for f in store.list_operational_forms(task_id))
+    emit_agent_flow(
+        task_id,
+        "hitl_3",
+        "hitl_paused" if remaining_pending else "done",
+        meta={"form_code": reviewed.form_code, "decision": req.decision},
+    )
     return {"form": reviewed.model_dump(mode="json")}
 
 
@@ -1561,7 +1595,7 @@ async def upload_approved_docx_edit_delta(
     ai_bytes = b""
 
     if tid:
-        loaded = mem_store.load_workflow_state_by_task(tid)
+        loaded = await asyncio.to_thread(mem_store.load_workflow_state_by_task, tid)
         if loaded:
             session_id = loaded[0]
             st_dict = loaded[1] or {}
@@ -1579,7 +1613,7 @@ async def upload_approved_docx_edit_delta(
             raise HTTPException(status_code=413, detail=f"Tệp ai_file vượt quá giới hạn {max_mb} MB.")
         ai_fname = up_ai_name
     elif tid and dcode:
-        stored_ai = mem_store.get_generated_docx_bytes(tid, dcode)
+        stored_ai = await asyncio.to_thread(mem_store.get_generated_docx_bytes, tid, dcode)
         if stored_ai is None:
             raise HTTPException(
                 status_code=404,
@@ -1610,27 +1644,30 @@ async def upload_approved_docx_edit_delta(
             scopes=ScopeInfo(assessment_scope="N/A"),
         )
 
-    with tempfile.TemporaryDirectory() as tmp:
-        td = Path(tmp)
-        ai_path = _safe_upload_target(td, ai_fname or "ai_draft.docx", default_name="ai_draft.docx")
-        ap_path = _safe_upload_target(td, f"approved_{fname}", default_name="approved.docx")
-        ai_path.write_bytes(ai_bytes)
-        ap_path.write_bytes(raw_bytes)
-        effective_tpl: Path | str | None = src_tpl_path or None
-        if tpl_bytes:
-            tpl_path = _safe_upload_target(td, f"tpl_{tpl_fname}", default_name="tpl_source.docx")
-            tpl_path.write_bytes(tpl_bytes)
-            effective_tpl = tpl_path
-        return ingest_user_approved_docx_delta(
-            ai_docx_path=ai_path,
-            approved_docx_path=ap_path,
-            source_template_path=effective_tpl,
-            profile=profile,
-            session_id=session_id,
-            task_id=tid or "UPLOAD-DELTA",
-            doc_code=dcode or Path(ai_fname).stem[:32],
-            target_skill_id=target_skill_id.strip() or "SK-05",
-        )
+    def _run_edit_delta() -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            ai_path = _safe_upload_target(td, ai_fname or "ai_draft.docx", default_name="ai_draft.docx")
+            ap_path = _safe_upload_target(td, f"approved_{fname}", default_name="approved.docx")
+            ai_path.write_bytes(ai_bytes)
+            ap_path.write_bytes(raw_bytes)
+            effective_tpl: Path | str | None = src_tpl_path or None
+            if tpl_bytes:
+                tpl_path = _safe_upload_target(td, f"tpl_{tpl_fname}", default_name="tpl_source.docx")
+                tpl_path.write_bytes(tpl_bytes)
+                effective_tpl = tpl_path
+            return ingest_user_approved_docx_delta(
+                ai_docx_path=ai_path,
+                approved_docx_path=ap_path,
+                source_template_path=effective_tpl,
+                profile=profile,
+                session_id=session_id,
+                task_id=tid or "UPLOAD-DELTA",
+                doc_code=dcode or Path(ai_fname).stem[:32],
+                target_skill_id=target_skill_id.strip() or "SK-05",
+            )
+
+    return await asyncio.to_thread(_run_edit_delta)
 
 
 @app.get("/api/v1/learning/web-sources")
@@ -1724,26 +1761,29 @@ async def ingest_authorized_web_attachment(
     raw_bytes = await _read_upload_bytes_limited(file)
     mode_val = crawler_mode if crawler_mode in ALLOWED_CRAWLER_MODES else "http_cheerio"
 
-    with tempfile.TemporaryDirectory() as tmp:
-        target = _safe_upload_target(Path(tmp), fname, default_name=f"attachment{ext}")
-        target.write_bytes(raw_bytes)
-        res = ingest_web_attachment_to_staging(
-            target,
-            source_id=source_id.strip(),
-            url=url.strip(),
-            title=title.strip(),
-            parent_page_url=parent_page_url.strip(),
-            published_date=published_date.strip(),
-            etag=etag.strip(),
-            last_modified=last_modified.strip(),
-            worker_run_id=worker_run_id.strip(),
-            robots_checked=bool(robots_checked),
-            crawler_mode=mode_val,  # type: ignore[arg-type]
-            emit_trace=True,
-        )
-        if not res.get("ok") and res.get("status") in ("rejected_allowlist", "rejected_extension"):
-            raise HTTPException(status_code=403, detail=res.get("reason") or "Bị từ chối bởi allowlist.")
-        return res
+    def _save_and_ingest_attachment() -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as tmp:
+            target = _safe_upload_target(Path(tmp), fname, default_name=f"attachment{ext}")
+            target.write_bytes(raw_bytes)
+            return ingest_web_attachment_to_staging(
+                target,
+                source_id=source_id.strip(),
+                url=url.strip(),
+                title=title.strip(),
+                parent_page_url=parent_page_url.strip(),
+                published_date=published_date.strip(),
+                etag=etag.strip(),
+                last_modified=last_modified.strip(),
+                worker_run_id=worker_run_id.strip(),
+                robots_checked=bool(robots_checked),
+                crawler_mode=mode_val,  # type: ignore[arg-type]
+                emit_trace=True,
+            )
+
+    res = await asyncio.to_thread(_save_and_ingest_attachment)
+    if not res.get("ok") and res.get("status") in ("rejected_allowlist", "rejected_extension"):
+        raise HTTPException(status_code=403, detail=res.get("reason") or "Bị từ chối bởi allowlist.")
+    return res
 
 
 # ==============================================================================
@@ -2093,4 +2133,54 @@ if _PUBLIC_DIR.exists():
     def serve_web_config_js() -> FileResponse:
         return FileResponse(str(_PUBLIC_DIR / "config.js"), media_type="application/javascript")
 
+    @app.get("/live_topology.js", include_in_schema=False)
+    def serve_live_topology_js() -> FileResponse:
+        return FileResponse(str(_PUBLIC_DIR / "live_topology.js"), media_type="application/javascript")
+
+    @app.get("/live_topology.css", include_in_schema=False)
+    def serve_live_topology_css() -> FileResponse:
+        return FileResponse(str(_PUBLIC_DIR / "live_topology.css"), media_type="text/css")
+
     app.mount("/static", StaticFiles(directory=str(_PUBLIC_DIR)), name="static")
+
+
+@app.get("/api/v1/topology/{task_id}")
+async def get_task_topology_snapshot(task_id: str) -> dict[str, Any]:
+    """Lấy ảnh chụp lịch sử sự kiện Live Topology (dùng khi F5 hoặc fallback serverless)."""
+    return {
+        "task_id": task_id,
+        "events": live_graph_bus.get_snapshot(task_id),
+    }
+
+
+@app.get("/api/v1/stream/{task_id}/topology")
+async def stream_task_topology(task_id: str, request: Request, once: bool = False) -> StreamingResponse:
+    """Endpoint SSE phát trực tiếp dòng chảy sơ đồ Live Agent Topology (có heartbeat giữ kết nối)."""
+
+    async def event_generator() -> AsyncIterator[str]:
+        if once:
+            for snap in live_graph_bus.get_snapshot(task_id):
+                yield f"event: {snap['type']}\ndata: {json.dumps(snap, ensure_ascii=False)}\n\n"
+            return
+
+        subscription = live_graph_bus.subscribe(task_id, heartbeat_seconds=15.0)
+        try:
+            async for ev in subscription:
+                if await request.is_disconnected():
+                    break
+                if ev is None:
+                    yield ": keep-alive\n\n"
+                else:
+                    yield f"event: {ev['type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+        finally:
+            await subscription.aclose()
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

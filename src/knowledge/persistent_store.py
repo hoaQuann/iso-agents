@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import zipfile
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -49,6 +51,12 @@ class PersistentWebMemoryStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_conversations_task
+                ON conversations(active_task_id, updated_at DESC)
                 """
             )
             cur.execute(
@@ -356,29 +364,34 @@ class PersistentWebMemoryStore:
         mid = f"MSG-{uuid4().hex[:10]}"
         now = datetime.now().isoformat(timespec="microseconds")
         meta_json = json.dumps(metadata or {}, ensure_ascii=False)
-        self.db.execute(
-            """
-            INSERT INTO conversation_messages
-            (message_id, session_id, client_key, role, agent_name, content, metadata_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (mid, session_id, eff_client_key, role, agent_name, content, meta_json, now),
-        )
-        if not self.db.is_postgres:
-            try:
-                self.db.execute(
+        with self.db.connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db._adapt_sql(
                     """
-                    INSERT INTO conversation_messages_fts (message_id, session_id, client_key, role, content)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (mid, session_id, eff_client_key, role, content),
-                )
-            except Exception as exc:
-                logger.debug("Bỏ qua đồng bộ FTS5 cho tin nhắn '%s': %s", mid, exc)
-        self.db.execute(
-            "UPDATE conversations SET updated_at = ? WHERE session_id = ?",
-            (datetime.now().isoformat(timespec="seconds"), session_id),
-        )
+                    INSERT INTO conversation_messages
+                    (message_id, session_id, client_key, role, agent_name, content, metadata_json, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """
+                ),
+                (mid, session_id, eff_client_key, role, agent_name, content, meta_json, now),
+            )
+            if not self.db.is_postgres:
+                try:
+                    cur.execute(
+                        """
+                        INSERT INTO conversation_messages_fts (message_id, session_id, client_key, role, content)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (mid, session_id, eff_client_key, role, content),
+                    )
+                except Exception as exc:
+                    logger.debug("Bỏ qua đồng bộ FTS5 cho tin nhắn '%s': %s", mid, exc)
+            cur.execute(
+                self.db._adapt_sql("UPDATE conversations SET updated_at = ? WHERE session_id = ?"),
+                (datetime.now().isoformat(timespec="seconds"), session_id),
+            )
+            conn.commit()
         return {
             "message_id": mid,
             "session_id": session_id,
@@ -549,16 +562,18 @@ class PersistentWebMemoryStore:
         ]
 
     def get_messages(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        order_tiebreak = "message_id DESC" if self.db.is_postgres else "rowid DESC"
         rows = self.db.fetchall(
-            """
+            f"""
             SELECT message_id, session_id, role, agent_name, content, metadata_json, created_at
             FROM conversation_messages
             WHERE session_id = ?
-            ORDER BY created_at ASC
+            ORDER BY created_at DESC, {order_tiebreak}
             LIMIT ?
             """,
             (session_id, limit),
         )
+        rows = list(reversed(rows))
         return [
             {
                 "message_id": r[0],
@@ -710,6 +725,59 @@ class PersistentWebMemoryStore:
         if not ses:
             return {}
         return self.deserialize_workflow_state(ses.get("workflow_state", {}))
+
+    def load_chat_workflow_context(self, session_id: str) -> dict[str, Any]:
+        """Đọc nhẹ ngữ cảnh chat (`company_profile` dict + tóm tắt `master_plan`) mà không validate hàng chục `DocumentAST`."""
+        row = self.db.fetchone(
+            """
+            SELECT company_name, tax_code, active_task_id, status, workflow_state_json
+            FROM conversations WHERE session_id = ?
+            """,
+            (session_id,),
+        )
+        if row is None:
+            return {}
+        raw_json = str(row[4] or "").strip()
+        raw_state: dict[str, Any] = {}
+        if raw_json and raw_json != "{}":
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    raw_state = parsed
+            except json.JSONDecodeError as exc:
+                logger.warning("Bỏ qua workflow_state_json lỗi cú pháp ở phiên '%s': %s", session_id, exc)
+
+        raw_profile = raw_state.get("company_profile")
+        profile_dict = raw_profile if isinstance(raw_profile, dict) else None
+
+        raw_plan = raw_state.get("master_plan")
+        plan_summary: dict[str, Any] | None = None
+        if isinstance(raw_plan, dict):
+            raw_docs = raw_plan.get("documents") if isinstance(raw_plan.get("documents"), list) else []
+            plan_summary = {
+                "summary_vi": str(raw_plan.get("summary_vi") or ""),
+                "doc_count": len(raw_docs),
+                "documents": [
+                    {
+                        "doc_code": str(d.get("doc_code") or ""),
+                        "doc_title": str(d.get("doc_title") or ""),
+                        "action": str(d.get("action") or ""),
+                        "standard": str(d.get("standard") or ""),
+                    }
+                    for d in raw_docs
+                    if isinstance(d, dict)
+                ],
+            }
+
+        return {
+            "session_id": session_id,
+            "company_name": str(row[0] or ""),
+            "tax_code": str(row[1] or ""),
+            "active_task_id": str(row[2] or ""),
+            "status": str(row[3] or "active"),
+            "company_profile": profile_dict,
+            "master_plan": plan_summary,
+        }
 
     # ==========================================================================
     # 4. TRÍ NHỚ DÀI HẠN VỀ DOANH NGHIỆP & SỞ THÍCH NGƯỜI DÙNG
@@ -1085,6 +1153,242 @@ class PersistentWebMemoryStore:
         if row is None or row[1] is None:
             return None
         return OperationalFormDraft.model_validate(json.loads(row[0])), bytes(row[1])
+
+    def get_operational_form_by_id(self, form_id: str) -> OperationalFormDraft | None:
+        row = self.db.fetchone(
+            """
+            SELECT form_json FROM operational_forms
+            WHERE form_id = ?
+            LIMIT 1
+            """,
+            (form_id,),
+        )
+        return OperationalFormDraft.model_validate(json.loads(row[0])) if row else None
+
+    @staticmethod
+    def _extract_systems_from_profile(profile_raw: Any) -> list[str]:
+        if not isinstance(profile_raw, dict):
+            return []
+        scopes = profile_raw.get("scopes") if isinstance(profile_raw.get("scopes"), dict) else {}
+        found: list[str] = []
+        for container in (profile_raw, scopes):
+            for key in ("management_systems", "productivity_tools"):
+                for item in container.get(key) or []:
+                    val = str(item or "").strip()
+                    if val and val not in found:
+                        found.append(val)
+            for c_item in container.get("conformity_standards") or []:
+                if isinstance(c_item, dict):
+                    code = str(c_item.get("standard_code") or "").strip()
+                    if code and code not in found:
+                        found.append(code)
+        return found
+
+    @staticmethod
+    def _infer_system_from_subfolder(subfolder: str) -> str:
+        root = str(subfolder or "").split("/", 1)[0].strip()
+        m = re.match(r"^(ISO|TCVN|QCVN|HACCP|SA)_?(\d+)(?:_(\d{4}))?$", root, re.IGNORECASE)
+        if m:
+            prefix = m.group(1).upper()
+            num = m.group(2)
+            yr = m.group(3)
+            return f"{prefix} {num}:{yr}" if yr else f"{prefix} {num}"
+        return root
+
+    def list_document_bundles(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        """Liệt kê riêng từng đợt xây dựng hồ sơ (Công ty + Thời điểm + Hệ thống tiêu chuẩn + Số tài liệu/biểu mẫu)."""
+        bundles: dict[str, dict[str, Any]] = {}
+
+        def _ensure(tid: str) -> dict[str, Any]:
+            if tid not in bundles:
+                bundles[tid] = {
+                    "task_id": tid,
+                    "session_id": "",
+                    "company_name": "",
+                    "tax_code": "",
+                    "systems": [],
+                    "built_at": "",
+                    "doc_count": 0,
+                    "qa_passed_count": 0,
+                    "form_count": 0,
+                    "form_approved_count": 0,
+                    "form_pending_count": 0,
+                    "status": "unknown",
+                }
+            return bundles[tid]
+
+        doc_rows = self.db.fetchall(
+            """
+            SELECT task_id, MAX(session_id), COUNT(*), COALESCE(SUM(qa_passed), 0), MAX(created_at)
+            FROM generated_documents
+            GROUP BY task_id
+            ORDER BY MAX(created_at) DESC
+            LIMIT ?
+            """,
+            (max(1, int(limit) * 2),),
+        )
+        for tid, sid, cnt, qa_cnt, max_ts in doc_rows:
+            entry = _ensure(str(tid))
+            entry["session_id"] = str(sid or entry["session_id"])
+            entry["doc_count"] = int(cnt or 0)
+            entry["qa_passed_count"] = int(qa_cnt or 0)
+            entry["built_at"] = max(entry["built_at"], str(max_ts or ""))
+            entry["status"] = "completed"
+            sf_rows = self.db.fetchall(
+                "SELECT DISTINCT subfolder FROM generated_documents WHERE task_id = ?",
+                (str(tid),),
+            )
+            for (sf,) in sf_rows:
+                inferred = self._infer_system_from_subfolder(str(sf or ""))
+                if inferred and inferred not in entry["systems"]:
+                    entry["systems"].append(inferred)
+
+        try:
+            proj_rows = self.db.fetchall(
+                """
+                SELECT task_id, company_name, tax_code, profile_json, status, created_at, updated_at
+                FROM client_projects
+                ORDER BY updated_at DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit) * 2),),
+            )
+            for tid, cname, tax, pjson, st, cts, uts in proj_rows:
+                entry = _ensure(str(tid))
+                if cname:
+                    entry["company_name"] = str(cname)
+                if tax:
+                    entry["tax_code"] = str(tax)
+                if st:
+                    entry["status"] = str(st)
+                ts = str(uts or cts or "")
+                if ts > entry["built_at"]:
+                    entry["built_at"] = ts
+                try:
+                    prof = json.loads(pjson or "{}")
+                except Exception as exc:
+                    logger.debug("Bỏ qua profile_json lỗi của project '%s': %s", tid, exc)
+                    prof = {}
+                parsed_sys = self._extract_systems_from_profile(prof)
+                if parsed_sys:
+                    entry["systems"] = parsed_sys
+        except Exception as exc:
+            logger.debug("Bỏ qua client_projects khi gom danh mục đợt hồ sơ: %s", exc)
+
+        form_rows = self.db.fetchall(
+            """
+            SELECT task_id, MAX(session_id), COUNT(*),
+                   SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN status = 'pending_review' THEN 1 ELSE 0 END),
+                   MAX(updated_at)
+            FROM operational_forms
+            GROUP BY task_id
+            """
+        )
+        for tid, sid, fcnt, fapp, fpend, fts in form_rows:
+            entry = _ensure(str(tid))
+            if not entry["session_id"] and sid:
+                entry["session_id"] = str(sid)
+            entry["form_count"] = int(fcnt or 0)
+            entry["form_approved_count"] = int(fapp or 0)
+            entry["form_pending_count"] = int(fpend or 0)
+            if not entry["built_at"] and fts:
+                entry["built_at"] = str(fts)
+
+        conv_rows = self.db.fetchall(
+            """
+            SELECT active_task_id, session_id, company_name, tax_code, title, updated_at, workflow_state_json
+            FROM conversations
+            WHERE COALESCE(active_task_id, '') != ''
+            """
+        )
+        for tid, sid, cname, tax, title, uts, ws_raw in conv_rows:
+            entry = _ensure(str(tid))
+            if not entry["session_id"]:
+                entry["session_id"] = str(sid or "")
+            if not entry["company_name"]:
+                entry["company_name"] = str(cname or title or "")
+            if not entry["tax_code"] and tax:
+                entry["tax_code"] = str(tax)
+            if not entry["built_at"] and uts:
+                entry["built_at"] = str(uts)
+            if not entry["systems"] and ws_raw:
+                try:
+                    ws_obj = json.loads(ws_raw)
+                    prof = ws_obj.get("company_profile") if isinstance(ws_obj, dict) else {}
+                    parsed_sys = self._extract_systems_from_profile(prof)
+                    if parsed_sys:
+                        entry["systems"] = parsed_sys
+                except Exception as exc:
+                    logger.debug("Bỏ qua workflow_state_json lỗi cho task '%s': %s", tid, exc)
+
+        ordered = sorted(
+            bundles.values(),
+            key=lambda x: (x.get("built_at") or "", x.get("task_id") or ""),
+            reverse=True,
+        )
+        return ordered[: max(1, int(limit))]
+
+    def build_task_bundle_zip_bytes(
+        self,
+        task_id: str,
+        *,
+        include_approved_forms: bool = True,
+    ) -> tuple[str, bytes, dict[str, int]]:
+        """Đóng gói trọn bộ .docx và biểu mẫu HITL #3 đã duyệt thành 1 tệp ZIP duy nhất."""
+        docs = self.get_all_generated_docx_for_task(task_id)
+        form_rows: list[tuple[str, Any, Any]] = []
+        if include_approved_forms:
+            form_rows = self.db.fetchall(
+                """
+                SELECT form_json, docx_bytes, xlsx_bytes
+                FROM operational_forms
+                WHERE task_id = ? AND status = 'approved'
+                ORDER BY created_at ASC, form_id ASC
+                """,
+                (task_id,),
+            )
+
+        buf = BytesIO()
+        used_names: set[str] = set()
+        form_files_count = 0
+
+        def _unique_arc(raw_path: str) -> str:
+            cand = raw_path.replace("\\", "/").lstrip("/") or "document.docx"
+            if cand not in used_names:
+                used_names.add(cand)
+                return cand
+            stem = Path(cand).stem
+            ext = Path(cand).suffix
+            parent = str(Path(cand).parent).replace("\\", "/")
+            idx = 2
+            while True:
+                alt = f"{stem}_{idx}{ext}"
+                full = alt if parent in ("", ".") else f"{parent}/{alt}"
+                if full not in used_names:
+                    used_names.add(full)
+                    return full
+                idx += 1
+
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname, sub, raw in docs:
+                arc = f"{sub.strip('/')}/{fname}" if sub and sub.strip("/") else fname
+                zf.writestr(_unique_arc(arc), raw)
+            for fjson, dbytes, xbytes in form_rows:
+                try:
+                    meta = json.loads(fjson or "{}")
+                except Exception as exc:
+                    logger.debug("Bỏ qua form_json lỗi khi đóng gói ZIP: %s", exc)
+                    meta = {}
+                safe_code = re.sub(r"[^0-9A-Za-z._-]+", "_", str(meta.get("form_code") or "FORM")).strip("_") or "FORM"
+                if dbytes:
+                    zf.writestr(_unique_arc(f"Bieu_Mau_HITL3/{safe_code}.docx"), bytes(dbytes))
+                    form_files_count += 1
+                if xbytes:
+                    zf.writestr(_unique_arc(f"Bieu_Mau_HITL3/{safe_code}.xlsx"), bytes(xbytes))
+                    form_files_count += 1
+
+        return f"{task_id}_Bo_Ho_So_ISO.zip", buf.getvalue(), {"docs": len(docs), "form_files": form_files_count}
 
     # ==========================================================================
     # 7. CHAT ARTIFACTS (BIỂU ĐỒ PNG & FILE WORD .DOCX TẠO TRỰC TIẾP TRONG CHAT)

@@ -551,6 +551,262 @@ def _inspect_python_file_ast(
                     )
                 )
 
+    _inspect_schema_state_explosion(rel_path, tree, proposals)
+    _inspect_unprotected_llm_structured(rel_path, tree, proposals)
+    _inspect_async_blocking_io(rel_path, tree, proposals)
+
+
+_SCHEMA_LENGTH_KWS: frozenset[str] = frozenset({"min_length", "max_length", "min_items", "max_items"})
+
+
+def _collect_basemodel_defs(tree: ast.AST) -> dict[str, ast.ClassDef]:
+    models: dict[str, ast.ClassDef] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        bases = [
+            b.id if isinstance(b, ast.Name) else (b.attr if isinstance(b, ast.Attribute) else "")
+            for b in node.bases
+        ]
+        if "BaseModel" in bases:
+            models[node.name] = node
+    return models
+
+
+def _analyze_type_annotation(ann: ast.AST | None) -> tuple[bool, list[str]]:
+    """Trả về `(is_list_type, referenced_type_names)` từ annotation AST (hỗ trợ `list[X]`, `Optional[...]`, `|`)."""
+    if ann is None:
+        return False, []
+    if isinstance(ann, ast.Name):
+        return False, [ann.id]
+    if isinstance(ann, ast.Attribute):
+        return False, [ann.attr]
+    if isinstance(ann, ast.BinOp) and isinstance(ann.op, ast.BitOr):
+        l_list, l_names = _analyze_type_annotation(ann.left)
+        r_list, r_names = _analyze_type_annotation(ann.right)
+        return (l_list or r_list), l_names + r_names
+    if isinstance(ann, ast.Subscript):
+        base_id = (
+            ann.value.id
+            if isinstance(ann.value, ast.Name)
+            else (ann.value.attr if isinstance(ann.value, ast.Attribute) else "")
+        )
+        slice_elts = list(ann.slice.elts) if isinstance(ann.slice, ast.Tuple) else [ann.slice]
+        inner_list = False
+        inner_names: list[str] = []
+        for el in slice_elts:
+            sub_is_list, sub_names = _analyze_type_annotation(el)
+            inner_list = inner_list or sub_is_list
+            inner_names.extend(sub_names)
+        if base_id.lower() in {"list", "sequence"}:
+            return True, inner_names
+        if base_id in {"Optional", "Union"}:
+            return inner_list, inner_names
+        return False, inner_names
+    return False, []
+
+
+def _field_length_keywords(stmt: ast.AnnAssign) -> set[str]:
+    if not isinstance(stmt.value, ast.Call):
+        return set()
+    return {kw.arg for kw in stmt.value.keywords if kw.arg in _SCHEMA_LENGTH_KWS}
+
+
+def _inspect_schema_state_explosion(
+    rel_path: str,
+    tree: ast.AST,
+    proposals: list[CodeProposalDraft],
+) -> None:
+    models = _collect_basemodel_defs(tree)
+    if not models:
+        return
+
+    used_schemas: dict[str, int] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "generate_structured":
+            schema_expr: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
+            if schema_expr is None:
+                for kw in node.keywords:
+                    if kw.arg == "response_schema":
+                        schema_expr = kw.value
+                        break
+            if isinstance(schema_expr, ast.Name) and schema_expr.id in models:
+                used_schemas.setdefault(schema_expr.id, int(models[schema_expr.id].lineno))
+
+    for schema_name, cls_line in used_schemas.items():
+        list_hits: list[str] = []
+        str_hits: list[str] = []
+        visited: set[str] = set()
+
+        def _scan_model(cur_name: str, inside_list: bool) -> None:
+            if cur_name in visited or cur_name not in models:
+                return
+            visited.add(cur_name)
+            for stmt in models[cur_name].body:
+                if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+                    continue
+                fname = stmt.target.id
+                is_list, ref_names = _analyze_type_annotation(stmt.annotation)
+                kws = _field_length_keywords(stmt)
+                if is_list and kws:
+                    list_hits.append(f"{cur_name}.{fname}({','.join(sorted(kws))})")
+                elif kws and ("str" in ref_names) and inside_list:
+                    str_hits.append(f"{cur_name}.{fname}({','.join(sorted(kws))})")
+                for ref in ref_names:
+                    if ref in models:
+                        _scan_model(ref, inside_list or is_list)
+
+        _scan_model(schema_name, False)
+        if not list_hits:
+            continue
+        proposals.append(
+            CodeProposalDraft(
+                fingerprint=_make_fingerprint("schema_state_explosion", rel_path, schema_name),
+                category="code_quality",
+                severity="P1",
+                title=normalize_tcvn6909(
+                    f"Rủi ro `schema_state_explosion` ở `{schema_name}` trong {rel_path}:{cls_line}"
+                ),
+                file_path=rel_path,
+                line_number=cls_line,
+                metric_summary=f"schema={schema_name}, list_constraints={len(list_hits)}, nested_str_constraints={len(str_hits)}",
+                evidence={
+                    "rule": "schema_state_explosion",
+                    "schema": schema_name,
+                    "list_constraints": list_hits,
+                    "nested_str_constraints": str_hits,
+                },
+                rationale_vi=normalize_tcvn6909(
+                    f"Schema `{schema_name}` truyền vào `.generate_structured()` có ràng buộc độ dài/số phần tử trên field `list[...]` "
+                    f"({', '.join(list_hits)}), dễ gây lỗi `400 INVALID_ARGUMENT: too many states for serving` trên Gemini API. "
+                    f"Gỡ `min_length`/`max_length` khỏi schema và cắt độ dài an toàn bằng Python sau khi parse."
+                ),
+                verify_command="uv run pytest -q evals/test_suite.py -k sk20_functional",
+            )
+        )
+
+
+def _inspect_unprotected_llm_structured(
+    rel_path: str,
+    tree: ast.AST,
+    proposals: list[CodeProposalDraft],
+) -> None:
+    if not rel_path.startswith(("src/agents/", "api/")):
+        return
+    try_nodes: tuple[type[ast.AST], ...] = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+
+    def _walk(node: ast.AST, *, in_try: bool, qual: str) -> None:
+        if isinstance(node, ast.ClassDef):
+            next_qual = f"{qual}.{node.name}" if qual else node.name
+            for ch in node.body:
+                _walk(ch, in_try=False, qual=next_qual)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            next_qual = f"{qual}.{node.name}" if qual else node.name
+            for ch in node.body:
+                _walk(ch, in_try=False, qual=next_qual)
+            return
+        if isinstance(node, try_nodes):
+            has_handler = bool(getattr(node, "handlers", None))
+            for stmt in getattr(node, "body", ()):
+                _walk(stmt, in_try=(in_try or has_handler), qual=qual)
+            for handler in getattr(node, "handlers", ()):
+                _walk(handler, in_try=in_try, qual=qual)
+            for stmt in getattr(node, "orelse", ()) + getattr(node, "finalbody", ()):
+                _walk(stmt, in_try=in_try, qual=qual)
+            return
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "generate_structured"
+            and not in_try
+        ):
+            fn_label = qual or "<module>"
+            ln = int(node.lineno)
+            proposals.append(
+                CodeProposalDraft(
+                    fingerprint=_make_fingerprint("unprotected_llm_structured", rel_path, fn_label, str(ln)),
+                    category="code_quality",
+                    severity="P2",
+                    title=normalize_tcvn6909(
+                        f"Gọi `.generate_structured()` không có `try/except` (`unprotected_llm_structured`) tại {rel_path}:{ln}"
+                    ),
+                    file_path=rel_path,
+                    line_number=ln,
+                    metric_summary=f"function={fn_label}, in_try=False",
+                    evidence={"rule": "unprotected_llm_structured", "function": fn_label, "line": ln},
+                    rationale_vi=normalize_tcvn6909(
+                        f"Lời gọi `.generate_structured()` trong `{fn_label}` chưa được bọc `try/except`, "
+                        f"có thể làm sập luồng/HTTP 500 khi LLM lỗi schema hoặc quá tải."
+                    ),
+                    verify_command="uv run pytest -q evals/test_suite.py -k sk20_functional",
+                )
+            )
+        for ch in ast.iter_child_nodes(node):
+            _walk(ch, in_try=in_try, qual=qual)
+
+    _walk(tree, in_try=False, qual="")
+
+
+def _is_fastapi_route_decorator(dec: ast.AST) -> bool:
+    target = dec.func if isinstance(dec, ast.Call) else dec
+    if not isinstance(target, ast.Attribute):
+        return False
+    if target.attr not in {"get", "post", "put", "patch", "delete"}:
+        return False
+    return isinstance(target.value, ast.Name) and target.value.id == "app"
+
+
+def _inspect_async_blocking_io(
+    rel_path: str,
+    tree: ast.AST,
+    proposals: list[CodeProposalDraft],
+) -> None:
+    if not rel_path.startswith("api/"):
+        return
+    blocking_methods = frozenset({"write_bytes", "write_text", "read_bytes", "read_text"})
+
+    def _scan_direct_calls(node: ast.AST, route_name: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            bad_call = ""
+            attr = node.func.attr
+            if attr in blocking_methods:
+                bad_call = f".{attr}()"
+            elif attr == "run" and isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
+                bad_call = "subprocess.run()"
+            elif attr == "sleep" and isinstance(node.func.value, ast.Name) and node.func.value.id == "time":
+                bad_call = "time.sleep()"
+            if bad_call:
+                ln = int(node.lineno)
+                proposals.append(
+                    CodeProposalDraft(
+                        fingerprint=_make_fingerprint("async_blocking_io", rel_path, route_name, str(ln), bad_call),
+                        category="code_quality",
+                        severity="P1",
+                        title=normalize_tcvn6909(
+                            f"I/O đồng bộ `{bad_call}` trong route `async def {route_name}` (`async_blocking_io`) tại {rel_path}:{ln}"
+                        ),
+                        file_path=rel_path,
+                        line_number=ln,
+                        metric_summary=f"route={route_name}, blocking_call={bad_call}",
+                        evidence={"rule": "async_blocking_io", "route": route_name, "blocking_call": bad_call, "line": ln},
+                        rationale_vi=normalize_tcvn6909(
+                            f"Route bất đồng bộ `{route_name}` gọi trực tiếp `{bad_call}` trên event loop asyncio; "
+                            f"hãy bọc qua `await asyncio.to_thread(...)` để tránh nghẽn SSE/health."
+                        ),
+                        verify_command="uv run pytest -q evals/test_suite.py -k sk20_functional",
+                    )
+                )
+        for ch in ast.iter_child_nodes(node):
+            _scan_direct_calls(ch, route_name)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef) and any(_is_fastapi_route_decorator(d) for d in node.decorator_list):
+            for stmt in node.body:
+                _scan_direct_calls(stmt, node.name)
+
 
 def scan_code_quality(repo_root: Path | None = None) -> tuple[list[CodeProposalDraft], dict[str, Any]]:
     """Quét chất lượng mã nguồn Python (`src/`, `api/`) và TypeScript (`services/crawler-worker/src/`)."""

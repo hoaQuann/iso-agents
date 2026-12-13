@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
 from typing import Any
 
 from langgraph.types import Send
@@ -25,6 +26,7 @@ from src.core.state import (
     SubAgentFinding,
     SubTaskSpec,
 )
+from src.core.telemetry import emit_agent_flow
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.rag_pipeline import PartitionedAgenticRAG, get_rag_pipeline
 
@@ -169,13 +171,29 @@ def execute_single_subagent(
     rag: PartitionedAgenticRAG | None = None,
     router: GeminiRouter | None = None,
     execution_mode: str = "parallel_send",
+    task_id: str = "",
+    slot_index: int = 1,
 ) -> SubAgentFinding:
     """Thực thi 1 Sub-Agent trong hộp ngữ cảnh cô lập, chỉ đọc (Read-Only) trên đúng `allowed_buckets`."""
     llm = router or get_gemini_router()
     rag_engine = rag or get_rag_pipeline()
+    t0 = time.perf_counter()
+    node_id = f"sub_agent_{max(1, min(MAX_SUBAGENTS, int(slot_index)))}"
+
+    if task_id:
+        emit_agent_flow(
+            task_id,
+            node_id,
+            "running",
+            edge_from="drive_router",
+            edge_to=node_id,
+            meta={"execution_mode": execution_mode, "sub_task_id": sub_task.sub_task_id, "topic": sub_task.topic},
+        )
 
     # Rào chắn ngân sách token cứng: dừng sớm an toàn nếu còn dưới 25%
     if _remaining_budget_ratio(llm) < MIN_REMAINING_BUDGET_RATIO:
+        if task_id:
+            emit_agent_flow(task_id, node_id, "error", meta={"reason": "budget_guard", "execution_mode": execution_mode})
         return SubAgentFinding(
             sub_task_id=sub_task.sub_task_id,
             topic=sub_task.topic,
@@ -199,6 +217,15 @@ def execute_single_subagent(
     for round_idx in range(1, max_rounds + 1):
         tried_queries.append(cur_query)
         rounds_executed = round_idx
+        if task_id:
+            emit_agent_flow(
+                task_id,
+                node_id,
+                "waiting_tool",
+                edge_from=node_id,
+                edge_to="rag_7_buckets",
+                meta={"buckets": sub_task.allowed_buckets, "round": round_idx, "execution_mode": execution_mode},
+            )
         round_hits = rag_engine.multi_bucket_search(
             cur_query,
             buckets=sub_task.allowed_buckets or None,
@@ -248,6 +275,15 @@ def execute_single_subagent(
                 f"sau {rounds_executed} vòng Corrective RAG — nên nạp thêm tài liệu gốc vào {', '.join(sub_task.allowed_buckets)}."
             )
         if not llm.is_dry_run:
+            if task_id:
+                emit_agent_flow(
+                    task_id,
+                    node_id,
+                    "waiting_tool",
+                    edge_from=node_id,
+                    edge_to="gemini_router",
+                    meta={"provider": llm.provider, "execution_mode": execution_mode},
+                )
             context_block = "\n\n".join(f"[{h.bucket} | {h.source_file}]\n{h.content[:550]}" for h in hits[:4])
             prompt = (
                 f"Bạn là Sub-Agent nghiên cứu Read-Only cho chủ đề: {sub_task.topic}.\n"
@@ -271,6 +307,18 @@ def execute_single_subagent(
             key_facts.append(f"({h.source_file}) {snippet}")
 
     mode_lit = "sequential_bounded" if execution_mode == "sequential_bounded" else "parallel_send"
+    if task_id:
+        emit_agent_flow(
+            task_id,
+            node_id,
+            "done",
+            meta={
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                "hits": len(hits),
+                "rounds": rounds_executed,
+                "execution_mode": mode_lit,
+            },
+        )
     return SubAgentFinding(
         sub_task_id=sub_task.sub_task_id,
         topic=sub_task.topic,
@@ -304,9 +352,10 @@ def route_dynamic_research_branches(state: ISOAgentGraphState) -> Any:
     if should_run_sequential_for_hardware():
         return "sequential_research"
 
+    tid = str(state.get("task_id") or "")
     return [
-        Send("sub_agent_worker", {"sub_task": task, "execution_mode": "parallel_send"})
-        for task in bounded
+        Send("sub_agent_worker", {"sub_task": task, "execution_mode": "parallel_send", "task_id": tid, "slot_index": idx + 1})
+        for idx, task in enumerate(bounded)
     ]
 
 
@@ -315,7 +364,9 @@ def run_sub_agent_worker_node(payload: dict[str, Any]) -> dict[str, Any]:
     raw_task = payload["sub_task"]
     task = raw_task if isinstance(raw_task, SubTaskSpec) else SubTaskSpec.model_validate(raw_task)
     mode = str(payload.get("execution_mode", "parallel_send"))
-    finding = execute_single_subagent(task, execution_mode=mode)
+    tid = str(payload.get("task_id") or "")
+    slot_idx = int(payload.get("slot_index", 1) or 1)
+    finding = execute_single_subagent(task, execution_mode=mode, task_id=tid, slot_index=slot_idx)
     return {"sub_agent_findings": [finding]}
 
 
@@ -331,8 +382,9 @@ def run_sequential_bounded_research_node(
         raw_tasks = plan_bounded_subtasks(state["company_profile"], state.get("master_plan"))
 
     bounded = list(raw_tasks)[:MAX_SUBAGENTS]
+    tid = str(state.get("task_id") or "")
     findings: list[SubAgentFinding] = []
-    for task in bounded:
+    for idx, task in enumerate(bounded):
         t_obj = task if isinstance(task, SubTaskSpec) else SubTaskSpec.model_validate(task)
         findings.append(
             execute_single_subagent(
@@ -340,6 +392,8 @@ def run_sequential_bounded_research_node(
                 rag=rag,
                 router=router,
                 execution_mode="sequential_bounded",
+                task_id=tid,
+                slot_index=idx + 1,
             )
         )
     return {"sub_agent_findings": findings}

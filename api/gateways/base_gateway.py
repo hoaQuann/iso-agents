@@ -150,66 +150,56 @@ class BaseMessagingGateway(ABC):
     def _get_chat_router(self) -> GeminiRouter:
         return self._router or get_chat_router()
 
-    def handle_incoming_text(self, user_id: str | int, text: str) -> dict[str, Any]:
-        """Xử lý tin nhắn văn bản từ người dùng trong danh sách trắng, đồng bộ chung DB phiên với Web SPA."""
-        if not self.is_user_allowed(user_id):
-            return {"allowed": False, "reply": ""}
-
-        session_id = f"TG-{str(user_id).strip()}"
-        clean = (text or "").strip()
-        if clean.lower() in ("/start", "/help"):
+    def _handle_memory_command(self, session_id: str, clean: str) -> dict[str, Any]:
+        mem = get_web_memory_store()
+        low_arg = clean[len("/memory") :].strip().lower()
+        if low_arg in ("clear", "reset", "xoa het", "xóa hết"):
+            _, msg_vi = mem.delete_client_memory_fact(session_id, clear_all=True)
+            return {"allowed": True, "session_id": session_id, "reply": msg_vi}
+        m_del = re.match(r"^(?:del|delete|rm|xoa|xóa)\s+(\d+)$", low_arg)
+        if m_del:
+            _, msg_vi = mem.delete_client_memory_fact(session_id, index_1based=int(m_del.group(1)))
+            return {"allowed": True, "session_id": session_id, "reply": msg_vi}
+        facts = [f for r in mem.get_client_memory(session_id, limit=3) for f in r.get("learned_facts", [])]
+        if not facts:
             return {
                 "allowed": True,
                 "session_id": session_id,
-                "reply": (
-                    "Chào bạn! ISO Agent Platform (v3.0 Hybrid) đã kết nối với máy của bạn.\n"
-                    "- Nhắn câu hỏi bất kỳ (kiến thức chung + 7 kho ISO/QCVN/Luật VN + Sandbox Python).\n"
-                    "- Trí nhớ dài hạn hoạt động tự động (vĩnh viễn, không hết hạn 7 ngày).\n"
-                    "- Gửi tin nhắn thoại (Voice) để hỏi bằng giọng nói.\n"
-                    "- Gửi file `.md`/`.docx`/`.pdf` kèm caption `/import` (hoặc `/import <bucket_id>`) để nạp thẳng vào Kho RAG!\n"
-                    "- Lệnh nhanh: `/stats` (xem 7 kho RAG) • `/memory` (xem/xóa trí nhớ) • `/digest` (duyệt vá Skill)."
-                ),
+                "reply": "Hiện chưa có mục trí nhớ dài hạn nào được lưu riêng cho bạn. Cứ trò chuyện tự nhiên — bot sẽ tự nhớ các thông tin/ưu tiên quan trọng!",
             }
+        lines = [f"Trí nhớ dài hạn đã lưu ({len(facts)} mục):", *[f"{i}. {it[:180]}" for i, it in enumerate(facts, start=1)], "\nĐể xóa 1 mục: `/memory del <số>` • Xóa tất cả: `/memory clear`"]
+        return {"allowed": True, "session_id": session_id, "reply": "\n".join(lines)}
 
-        if clean.lower() == "/stats":
-            rag = get_rag_pipeline()
-            rows = rag.db.fetchall("SELECT bucket, COUNT(*), COUNT(DISTINCT source_file) FROM rag_chunks GROUP BY bucket")
-            by_b = {str(r[0]): (int(r[1]), int(r[2])) for r in rows}
-            total_c = sum(v[0] for v in by_b.values())
-            total_f = sum(v[1] for v in by_b.values())
-            lines = [f"Thống kê 7 Kho Tri Thức RAG ({total_c} chunks | {total_f} tài liệu):"]
-            for bid in rag.list_buckets():
-                ch, fi = by_b.get(bid, (0, 0))
-                tag = " [mỏng]" if ch < 10 else ""
-                lines.append(f"- {bid}: {ch} chunks ({fi} file){tag}")
-            return {"allowed": True, "session_id": session_id, "reply": "\n".join(lines)}
+    def _dispatch_slash_command(self, user_id: str | int, session_id: str, clean: str) -> dict[str, Any] | None:
+        cmd = clean.lower().split()[0] if clean else ""
+        if cmd in ("/start", "/help", "/menu"):
+            from api.gateways.telegram_ui import render_home_menu
 
-        if clean.lower() == "/memory" or clean.lower().startswith("/memory "):
-            mem = get_web_memory_store()
-            arg = clean[len("/memory") :].strip()
-            low_arg = arg.lower()
-            if low_arg in ("clear", "reset", "xoa het", "xóa hết"):
-                _, msg_vi = mem.delete_client_memory_fact(session_id, clear_all=True)
-                return {"allowed": True, "session_id": session_id, "reply": msg_vi}
-            m_del = re.match(r"^(?:del|delete|rm|xoa|xóa)\s+(\d+)$", low_arg)
-            if m_del:
-                _, msg_vi = mem.delete_client_memory_fact(session_id, index_1based=int(m_del.group(1)))
-                return {"allowed": True, "session_id": session_id, "reply": msg_vi}
-            recs = mem.get_client_memory(session_id, limit=3)
-            facts = [f for r in recs for f in r.get("learned_facts", [])]
-            if not facts:
-                return {
-                    "allowed": True,
-                    "session_id": session_id,
-                    "reply": "Hiện chưa có mục trí nhớ dài hạn nào được lưu riêng cho bạn. Cứ trò chuyện tự nhiên — bot sẽ tự nhớ các thông tin/ưu tiên quan trọng!",
-                }
-            lines = [f"Trí nhớ dài hạn đã lưu ({len(facts)} mục):"]
-            for idx, item in enumerate(facts, start=1):
-                lines.append(f"{idx}. {item[:180]}")
-            lines.append("\nĐể xóa 1 mục: `/memory del <số>` • Xóa tất cả: `/memory clear`")
-            return {"allowed": True, "session_id": session_id, "reply": "\n".join(lines)}
+            return render_home_menu(user_id, get_web_memory_store(), self.config.hmac_secret)
+        if cmd in ("/projects", "/hoso", "/duan"):
+            from api.gateways.telegram_ui import render_bundles_list
 
-        if clean.lower() == "/import" or clean.lower().startswith("/import "):
+            return render_bundles_list(user_id, get_web_memory_store(), self.config.hmac_secret, page=0)
+        if cmd in ("/forms", "/bieumau"):
+            from api.gateways.telegram_ui import get_selected_task, render_bundles_list, render_forms_page
+
+            st = get_web_memory_store()
+            tid = get_selected_task(user_id, st) or ((st.list_document_bundles(limit=1) or [{}])[0].get("task_id", ""))
+            return render_forms_page(tid, st, self.config.hmac_secret, page=0, edit_message=False) if tid else render_bundles_list(user_id, st, self.config.hmac_secret, page=0)
+        if cmd in ("/research", "/nghiencuu"):
+            from api.gateways.telegram_ui import get_selected_task, render_research_monitor
+
+            st = get_web_memory_store()
+            return render_research_monitor(st, self.config.hmac_secret, selected_task_id=get_selected_task(user_id, st))
+        if cmd == "/stats":
+            from api.gateways.telegram_ui import render_stats_view
+
+            res_stats = render_stats_view(get_web_memory_store(), self.config.hmac_secret)
+            res_stats["session_id"] = session_id
+            return res_stats
+        if cmd == "/memory":
+            return self._handle_memory_command(session_id, clean)
+        if cmd == "/import":
             buckets_str = ", ".join(load_yaml_config("knowledge_buckets.yaml").get("buckets", {}).keys())
             return {
                 "allowed": True,
@@ -222,28 +212,55 @@ class BaseMessagingGateway(ABC):
                     f"7 kho hợp lệ: {buckets_str}"
                 ),
             }
-
-        if clean.lower() == "/digest":
+        if cmd == "/digest":
             digest = self._get_staging().build_weekly_digest(warn_before_hours=48)
-            return {
-                "allowed": True,
-                "session_id": session_id,
-                "digest": digest,
-                "reply": digest["digest_markdown"],
-            }
+            return {"allowed": True, "session_id": session_id, "digest": digest, "reply": digest["digest_markdown"]}
+        return None
+
+    def handle_incoming_text(self, user_id: str | int, text: str) -> dict[str, Any]:
+        """Xử lý tin nhắn văn bản từ người dùng trong danh sách trắng, đồng bộ chung DB phiên với Web SPA."""
+        if not self.is_user_allowed(user_id):
+            return {"allowed": False, "reply": ""}
+
+        session_id = f"TG-{str(user_id).strip()}"
+        clean = (text or "").strip()
+        cmd_res = self._dispatch_slash_command(user_id, session_id, clean)
+        if cmd_res is not None:
+            return cmd_res
+
+        from api.gateways.telegram_ui import (
+            build_chat_next_step_buttons,
+            build_selected_task_context_prefix,
+            markdown_to_telegram_html,
+            set_last_topic,
+        )
+
+        st = get_web_memory_store()
+        set_last_topic(user_id, clean, st)
+        ctx_prefix = build_selected_task_context_prefix(user_id, st)
+        prompt_text = f"{ctx_prefix}\n\n{clean}" if ctx_prefix else clean
 
         res = run_chat_with_memory(
             session_id=session_id,
-            user_message=clean,
+            user_message=prompt_text,
+            store=st,
             staging=self._get_staging(),
             router=self._router,
         )
+        artifacts = res.get("artifacts", [])
         out: dict[str, Any] = {
             "allowed": True,
             "session_id": session_id,
-            "reply": res["assistant_message"]["content"],
+            "reply": markdown_to_telegram_html(res["assistant_message"]["content"]),
+            "parse_mode": "HTML",
             "tool_calls_used": res.get("tool_calls_used", []),
-            "artifacts": res.get("artifacts", []),
+            "artifacts": artifacts,
+            "buttons": build_chat_next_step_buttons(
+                user_id,
+                artifacts=artifacts,
+                store=st,
+                secret=self.config.hmac_secret,
+            ),
         }
         if res.get("hitl_1_proposal"):
             out["hitl_1_proposal"] = res["hitl_1_proposal"]
@@ -272,6 +289,72 @@ class BaseMessagingGateway(ABC):
         chat_res["reply"] = f"[Nội dung ghi âm]: {transcript}\n\n{chat_res['reply']}"
         return chat_res
 
+    def _extract_attachment_text(self, file_bytes: bytes, safe_leaf: str, suffix: str) -> tuple[str, str]:
+        with tempfile.TemporaryDirectory(prefix="tg_doc_") as td:
+            tmp_path = Path(td) / safe_leaf
+            tmp_path.write_bytes(file_bytes)
+            if suffix in (".md", ".txt"):
+                return tmp_path.read_text(encoding="utf-8", errors="replace"), "telegram_markdown_direct"
+            conv = convert_file_to_structured_markdown(tmp_path, router=self._get_router())
+            return conv.markdown_body, conv.converter_engine
+
+    def _import_attachment_to_rag(
+        self,
+        raw_text: str,
+        safe_leaf: str,
+        cap: str,
+        engine: str,
+        save_copy: bool,
+    ) -> dict[str, Any]:
+        import yaml
+
+        kb_cfg = load_yaml_config("knowledge_buckets.yaml")
+        valid_buckets = set(kb_cfg.get("buckets", {}).keys())
+        norm = normalize_tcvn6909(raw_text).lstrip("\ufeff").strip()
+        fm_meta: dict[str, Any] = {}
+        body = norm
+        m_fm = re.match(r"^(?:---+|—\s*-*)\s*\r?\n([\s\S]*?)\r?\n(?:---+|—\s*-*)\s*(?:\r?\n|$)([\s\S]*)$", norm)
+        if m_fm:
+            raw_y = m_fm.group(1).replace("\u201c", '"').replace("\u201d", '"').replace("\u2018", "'").replace("\u2019", "'")
+            try:
+                parsed = yaml.safe_load(raw_y)
+                if isinstance(parsed, dict):
+                    fm_meta = parsed
+                    body = m_fm.group(2).strip()
+            except Exception as exc:
+                logger.debug("Bỏ qua YAML frontmatter không hợp lệ khi nạp file đính kèm gateway: %s", exc)
+
+        parts = cap.split()
+        toks = parts[1:] if cap.lower().startswith("/import") else parts
+        explicit_bkt = next((t.strip() for t in toks if t.strip() in valid_buckets), "")
+        fm_bkt = str(fm_meta.get("target_bucket") or fm_meta.get("bucket") or "").strip()
+        bucket_id = explicit_bkt or (fm_bkt if fm_bkt in valid_buckets else classify_document_to_bucket(file_name=safe_leaf, text_preview=body[:2500]))
+
+        doc_code = str(fm_meta.get("doc_code") or "").strip()
+        source_name = f"{re.sub(r'[^0-9A-Za-zÀ-ỹ._-]+', '_', doc_code).strip('_')}.md" if doc_code else f"{Path(safe_leaf).stem}.md"
+        meta = {**{k: v for k, v in fm_meta.items() if k not in ("bucket", "source_file")}, "converter_engine": engine, "ingested_via": "telegram_import"}
+
+        if save_copy:
+            bdir = PROJECT_ROOT / kb_cfg["buckets"][bucket_id]["source_dir"]
+            bdir.mkdir(parents=True, exist_ok=True)
+            (bdir / source_name).write_text(build_frontmatter_markdown(markdown_body=body, metadata=meta), encoding="utf-8")
+
+        added = ingest_text_to_bucket(
+            raw_text=body,
+            source_name=source_name,
+            bucket_id=bucket_id,
+            extra_metadata=meta,
+            router=self._get_router(),
+        )
+        return {
+            "allowed": True,
+            "imported": True,
+            "bucket": bucket_id,
+            "source_name": source_name,
+            "chunks_added": added,
+            "reply": f"Đã nạp thành công `{source_name}` vào kho `{bucket_id}` (+{added} chunks, đồng bộ FTS5 sẵn sàng tra cứu ngay!).",
+        }
+
     def handle_incoming_document(
         self,
         user_id: str | int,
@@ -282,9 +365,7 @@ class BaseMessagingGateway(ABC):
         save_copy: bool = True,
         store: PersistentWebMemoryStore | None = None,
     ) -> dict[str, Any]:
-        """P1.5: Xử lý tệp đính kèm (.md/.docx/.txt/.xlsx/.pdf) gửi qua Telegram:
-        - Caption bắt đầu bằng `/import` (hoặc chứa `nạp kho`): nạp thẳng vào 1 trong 7 kho RAG + lưu bản sao `.md`.
-        - Ngược lại: trích xuất văn bản sạch và hỏi đáp ngay trên nội dung tệp đó."""
+        """P1.5: Xử lý tệp đính kèm (.md/.docx/.txt/.xlsx/.pdf) gửi qua Telegram."""
         if not self.is_user_allowed(user_id):
             return {"allowed": False, "reply": ""}
         if not file_bytes:
@@ -295,89 +376,16 @@ class BaseMessagingGateway(ABC):
         safe_leaf = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(file_name or "document.md").name).strip(". ") or "document.md"
         suffix = Path(safe_leaf).suffix.lower()
         if suffix not in {".md", ".docx", ".txt", ".xlsx", ".pdf"}:
-            return {
-                "allowed": True,
-                "reply": f"Chưa hỗ trợ định dạng `{suffix}`. Hãy gửi `.md`, `.docx`, `.txt`, `.xlsx` hoặc `.pdf`.",
-            }
+            return {"allowed": True, "reply": f"Chưa hỗ trợ định dạng `{suffix}`. Hãy gửi `.md`, `.docx`, `.txt`, `.xlsx` hoặc `.pdf`."}
 
-        cap = (caption or "").strip()
-        is_import = cap.lower().startswith("/import") or ("nạp kho" in cap.lower()) or ("nap kho" in cap.lower())
-
-        with tempfile.TemporaryDirectory(prefix="tg_doc_") as td:
-            tmp_path = Path(td) / safe_leaf
-            tmp_path.write_bytes(file_bytes)
-            if suffix in (".md", ".txt"):
-                raw_text = tmp_path.read_text(encoding="utf-8", errors="replace")
-                engine = "telegram_markdown_direct"
-            else:
-                conv = convert_file_to_structured_markdown(tmp_path, router=self._get_router())
-                raw_text = conv.markdown_body
-                engine = conv.converter_engine
-
+        raw_text, engine = self._extract_attachment_text(file_bytes, safe_leaf, suffix)
         if not raw_text.strip():
             return {"allowed": True, "reply": f"Không trích xuất được nội dung chữ từ `{safe_leaf}`."}
 
-        if is_import:
-            import yaml
+        cap = (caption or "").strip()
+        if cap.lower().startswith("/import") or ("nạp kho" in cap.lower()) or ("nap kho" in cap.lower()):
+            return self._import_attachment_to_rag(raw_text, safe_leaf, cap, engine, save_copy)
 
-            kb_cfg = load_yaml_config("knowledge_buckets.yaml")
-            valid_buckets = set(kb_cfg.get("buckets", {}).keys())
-            norm = normalize_tcvn6909(raw_text).lstrip("\ufeff").strip()
-            fm_meta: dict[str, Any] = {}
-            body = norm
-            m_fm = re.match(r"^(?:---+|—\s*-*)\s*\r?\n([\s\S]*?)\r?\n(?:---+|—\s*-*)\s*(?:\r?\n|$)([\s\S]*)$", norm)
-            if m_fm:
-                raw_y = (
-                    m_fm.group(1)
-                    .replace("\u201c", '"')
-                    .replace("\u201d", '"')
-                    .replace("\u2018", "'")
-                    .replace("\u2019", "'")
-                )
-                try:
-                    parsed = yaml.safe_load(raw_y)
-                    if isinstance(parsed, dict):
-                        fm_meta = parsed
-                        body = m_fm.group(2).strip()
-                except Exception as exc:
-                    logger.debug("Bỏ qua YAML frontmatter không hợp lệ khi nạp file đính kèm gateway: %s", exc)
-
-            explicit_bkt = ""
-            parts = cap.split()
-            for tok in parts[1:] if cap.lower().startswith("/import") else parts:
-                if tok.strip() in valid_buckets:
-                    explicit_bkt = tok.strip()
-                    break
-
-            fm_bkt = str(fm_meta.get("target_bucket") or fm_meta.get("bucket") or "").strip()
-            bucket_id = explicit_bkt or (fm_bkt if fm_bkt in valid_buckets else classify_document_to_bucket(file_name=safe_leaf, text_preview=body[:2500]))
-
-            doc_code = str(fm_meta.get("doc_code") or "").strip()
-            source_name = f"{re.sub(r'[^0-9A-Za-zÀ-ỹ._-]+', '_', doc_code).strip('_')}.md" if doc_code else f"{Path(safe_leaf).stem}.md"
-            meta = {**{k: v for k, v in fm_meta.items() if k not in ("bucket", "source_file")}, "converter_engine": engine, "ingested_via": "telegram_import"}
-
-            if save_copy:
-                bdir = PROJECT_ROOT / kb_cfg["buckets"][bucket_id]["source_dir"]
-                bdir.mkdir(parents=True, exist_ok=True)
-                (bdir / source_name).write_text(build_frontmatter_markdown(markdown_body=body, metadata=meta), encoding="utf-8")
-
-            added = ingest_text_to_bucket(
-                raw_text=body,
-                source_name=source_name,
-                bucket_id=bucket_id,
-                extra_metadata=meta,
-                router=self._get_router(),
-            )
-            return {
-                "allowed": True,
-                "imported": True,
-                "bucket": bucket_id,
-                "source_name": source_name,
-                "chunks_added": added,
-                "reply": f"Đã nạp thành công `{source_name}` vào kho `{bucket_id}` (+{added} chunks, đồng bộ FTS5 sẵn sàng tra cứu ngay!).",
-            }
-
-        # Không phải /import -> đưa trích đoạn tệp vào hỏi đáp ngay trong phiên Telegram
         question = cap or f"Hãy tóm tắt ngắn gọn các ý chính trong tệp `{safe_leaf}` giúp tôi."
         combined_msg = f"{question}\n\n[Nội dung tệp đính kèm `{safe_leaf}`]:\n{normalize_tcvn6909(raw_text)[:6000]}"
         session_id = f"TG-{str(user_id).strip()}"
@@ -418,6 +426,11 @@ class BaseMessagingGateway(ABC):
         kind = payload["kind"]
         entity_id = payload["entity_id"]
         action = payload["action"]
+
+        if kind in {"m", "p", "d", "f", "r", "n"}:
+            from api.gateways.telegram_actions import handle_interactive_callback
+
+            return handle_interactive_callback(self, user_id, kind, entity_id, action)
 
         if kind == "s":
             decision = "approve" if action == "ok" else "reject"

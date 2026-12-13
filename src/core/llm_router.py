@@ -205,6 +205,30 @@ def token_budget_scope(max_tokens: int | None = None) -> Iterator[dict[str, int]
         _RUN_BUDGET_CTX.reset(token)
 
 
+_SCHEMA_CONSTRAINT_KEYS: frozenset[str] = frozenset({"minLength", "maxLength", "minItems", "maxItems"})
+
+
+def _strip_schema_constraints(schema_obj: Any) -> Any:
+    """Đệ quy lược bỏ `minLength`/`maxLength`/`minItems`/`maxItems` khỏi JSON Schema để tránh lỗi state-explosion."""
+    if isinstance(schema_obj, dict):
+        return {
+            k: _strip_schema_constraints(v)
+            for k, v in schema_obj.items()
+            if k not in _SCHEMA_CONSTRAINT_KEYS
+        }
+    if isinstance(schema_obj, list):
+        return [_strip_schema_constraints(item) for item in schema_obj]
+    return schema_obj
+
+
+def _is_schema_state_explosion_error(exc: Exception) -> bool:
+    """Nhận diện lỗi Gemini `400 INVALID_ARGUMENT` do `response_schema` quá nhiều ràng buộc trạng thái."""
+    msg = str(exc or "").lower()
+    if "too many states" in msg:
+        return True
+    return ("invalid_argument" in msg or "400" in msg) and "schema" in msg
+
+
 def _extract_json_payload(raw_text: str) -> str:
     """Bóc tách khối JSON sạch từ phản hồi của Local LLM (kể cả khi bọc trong ```json ... ```)."""
     text = (raw_text or "").strip()
@@ -369,16 +393,58 @@ class GeminiRouter:
             return False
         return self._is_local_ollama_reachable()
 
+    def _build_gemini_http_options(self) -> Any | None:
+        """Tạo `types.HttpOptions` từ `guardrails.request_timeout_seconds` (clamp 30..180s, đổi sang ms) & giới hạn retry SDK."""
+        guardrails = self.model_config.get("guardrails") if isinstance(self.model_config, dict) else None
+        raw_timeout = guardrails.get("request_timeout_seconds", 90) if isinstance(guardrails, dict) else 90
+        try:
+            timeout_sec = int(float(raw_timeout))
+        except (TypeError, ValueError):
+            timeout_sec = 90
+        timeout_sec = max(30, min(180, timeout_sec))
+        timeout_ms = timeout_sec * 1000
+        try:
+            from google.genai import types  # type: ignore
+        except ImportError:
+            return None
+        http_opts_cls = getattr(types, "HttpOptions", None)
+        if http_opts_cls is None:
+            return None
+        retry_opts_cls = getattr(types, "HttpRetryOptions", None)
+        kwargs: dict[str, Any] = {"timeout": timeout_ms}
+        if retry_opts_cls is not None:
+            try:
+                kwargs["retry_options"] = retry_opts_cls(
+                    attempts=2,
+                    initial_delay=0.8,
+                    max_delay=4.0,
+                )
+            except Exception as exc:
+                logger.debug("Bỏ qua HttpRetryOptions khi khởi tạo Gemini HttpOptions: %s", exc)
+        try:
+            return http_opts_cls(**kwargs)
+        except Exception as exc:
+            logger.debug("Không thể tạo Gemini HttpOptions: %s", exc)
+            return None
+
     def _get_client(self) -> Any:
         if self._client is None:
             from google import genai  # type: ignore
 
             key = self.settings.gemini_api_key.strip()
+            http_options = self._build_gemini_http_options()
+            kwargs: dict[str, Any] = {"api_key": key}
             # Tự động nhận diện khóa Vertex AI Express Mode (bắt đầu bằng "AQ.") so với AI Studio ("AIza...")
             if key.startswith("AQ."):
-                self._client = genai.Client(vertexai=True, api_key=key)
-            else:
-                self._client = genai.Client(api_key=key)
+                kwargs["vertexai"] = True
+            if http_options is not None:
+                kwargs["http_options"] = http_options
+            try:
+                self._client = genai.Client(**kwargs)
+            except TypeError:
+                # Fallback an toàn nếu mock genai.Client trong test không nhận tham số http_options
+                kwargs.pop("http_options", None)
+                self._client = genai.Client(**kwargs)
         return self._client
 
     def resolve_model_name(self, tier: str) -> str:
@@ -410,7 +476,7 @@ class GeminiRouter:
             for x in (self.model_config.get("tiers", {}).get(tier, {}).get("fallback_models") or [])
             if str(x).strip()
         ]
-        defaults = ["gemini-4-hydrogen", "gemini-2.5-pro", "gemini-2.5-flash"] if tier == "gemini_pro" else ["gemini-4-hydrogen", "gemini-2.5-flash"]
+        defaults = ["gemini-4-hydrogen", "gemini-2.5-flash"]
         chain: list[str] = []
         for cand in [primary, *env_fallbacks, *yaml_fallbacks, *defaults]:
             if cand and cand not in chain:
@@ -423,6 +489,7 @@ class GeminiRouter:
         tier: str,
         contents: Any,
         config: Any,
+        reject_empty_text: bool = False,
     ) -> Any:
         """Gọi `client.models.generate_content` qua chuỗi fallback + circuit breaker `429/503`."""
         client = self._get_client()
@@ -433,6 +500,17 @@ class GeminiRouter:
         for idx, mname in enumerate(chain):
             try:
                 resp = client.models.generate_content(model=mname, contents=contents, config=config)
+                if reject_empty_text and idx + 1 < len(chain):
+                    fn_calls = list(getattr(resp, "function_calls", None) or [])
+                    resp_text = (getattr(resp, "text", None) or "").strip()
+                    if not fn_calls and not resp_text:
+                        self._record_usage(resp)
+                        logger.warning(
+                            "Gemini model '%s' trả về nội dung rỗng (không có function_calls) — tự động fallback sang '%s'.",
+                            mname,
+                            chain[idx + 1],
+                        )
+                        continue
                 _record_gemini_model_success(mname)
                 self.last_provider_used = "gemini"
                 self.last_model_used = mname
@@ -870,7 +948,12 @@ class GeminiRouter:
             max_output_tokens=resolved_max_tokens,
         )
         try:
-            response = self._call_gemini_generate_content(tier=tier, contents=contents, config=config)
+            response = self._call_gemini_generate_content(
+                tier=tier,
+                contents=contents,
+                config=config,
+                reject_empty_text=True,
+            )
         except Exception as exc:
             if self._should_fallback_to_ollama_on_error(exc):
                 local_model = self._resolve_local_model_name(tier)
@@ -974,7 +1057,12 @@ class GeminiRouter:
                 tools=[tool_obj] if use_tools_this_round else None,
             )
             try:
-                response = self._call_gemini_generate_content(tier=tier, contents=contents, config=cfg)
+                response = self._call_gemini_generate_content(
+                    tier=tier,
+                    contents=contents,
+                    config=cfg,
+                    reject_empty_text=True,
+                )
             except Exception as exc:
                 if self._should_fallback_to_ollama_on_error(exc):
                     local_model = self._resolve_local_model_name(tier)
@@ -1046,6 +1134,7 @@ class GeminiRouter:
                     temperature=temp,
                     max_output_tokens=resolved_max_tokens,
                 ),
+                reject_empty_text=True,
             )
         except Exception as exc:
             if self._should_fallback_to_ollama_on_error(exc):
@@ -1133,6 +1222,47 @@ class GeminiRouter:
         try:
             response = self._call_gemini_generate_content(tier=tier, contents=contents, config=config)
         except Exception as exc:
+            if _is_schema_state_explosion_error(exc):
+                logger.warning(
+                    "Gemini `response_schema` bị từ chối do giới hạn trạng thái (%s) — tự thử lại 1 lần ở chế độ JSON thuần.",
+                    str(exc)[:160],
+                )
+                relaxed_schema = _strip_schema_constraints(response_schema.model_json_schema())
+                json_instruction = (
+                    f"{prompt}\n\n"
+                    "CHỈ TRẢ VỀ DUY NHẤT MỘT ĐỐI TƯỢNG JSON HỢP LỆ khớp đúng JSON Schema sau "
+                    "(không thêm markdown hay lời giải thích):\n"
+                    f"{json.dumps(relaxed_schema, ensure_ascii=False)}"
+                )
+                json_contents: list[Any] = [json_instruction]
+                for raw_bytes, mime_type in attachments or []:
+                    json_contents.append(types.Part.from_bytes(data=raw_bytes, mime_type=mime_type))
+                json_config = types.GenerateContentConfig(
+                    system_instruction=system_instruction or None,
+                    temperature=temp,
+                    response_mime_type="application/json",
+                )
+                try:
+                    fallback_resp = self._call_gemini_generate_content(
+                        tier=tier,
+                        contents=json_contents,
+                        config=json_config,
+                    )
+                except Exception as retry_exc:
+                    if self._should_fallback_to_ollama_on_error(retry_exc):
+                        local_model = self._resolve_local_model_name(tier)
+                        logger.warning(
+                            "Toàn bộ Gemini Cloud lỗi 429/503 sau schema fallback (%s) — failover `generate_structured` sang Ollama local '%s'.",
+                            str(retry_exc)[:120],
+                            local_model,
+                        )
+                        parsed_local = _run_local_structured(local_model)
+                        self.last_model_fallback_used = True
+                        return parsed_local
+                    raise
+                self._record_usage(fallback_resp)
+                cleaned_json = _extract_json_payload(getattr(fallback_resp, "text", None) or "")
+                return response_schema.model_validate_json(cleaned_json)
             if self._should_fallback_to_ollama_on_error(exc):
                 local_model = self._resolve_local_model_name(tier)
                 logger.warning(

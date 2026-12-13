@@ -371,6 +371,18 @@ def _line_polarity(text_line: str) -> str:
     return "neutral"
 
 
+_QA_PATCH_BOILERPLATE_RE = re.compile(
+    r"^\*{0,2}bài học từ qa critic\b[^:]*:\*{0,2}\s*(?:kiểm tra bắt buộc trước khi bàn giao để ngăn lặp lại lỗi:\s*)?",
+    re.IGNORECASE,
+)
+
+
+def _strip_qa_patch_boilerplate(text_line: str) -> str:
+    cleaned = normalize_tcvn6909(text_line or "").strip(" -*#\t")
+    stripped = _QA_PATCH_BOILERPLATE_RE.sub("", cleaned).strip(" *`_\"'“”")
+    return stripped or cleaned
+
+
 def detect_skill_contradictions(existing_body: str, candidate_text: str) -> list[str]:
     """Phát hiện xung đột cực tính (cấm/bỏ qua vs bắt buộc/hợp lệ) giữa câu mới và quy tắc đang có trong skill."""
     existing_lines = [
@@ -385,17 +397,19 @@ def detect_skill_contradictions(existing_body: str, candidate_text: str) -> list
     ]
     hits: list[str] = []
     for cl in cand_lines:
-        cl_pol = _line_polarity(cl)
+        cl_core = _strip_qa_patch_boilerplate(cl)
+        cl_pol = _line_polarity(cl_core)
         if cl_pol == "neutral":
             continue
-        cl_toks = set(_content_tokens(cl))
+        cl_toks = set(_content_tokens(cl_core))
         if len(cl_toks) < 2:
             continue
         for el in existing_lines:
-            el_pol = _line_polarity(el)
+            el_core = _strip_qa_patch_boilerplate(el)
+            el_pol = _line_polarity(el_core)
             if el_pol == "neutral" or el_pol == cl_pol:
                 continue
-            el_toks = set(_content_tokens(el))
+            el_toks = set(_content_tokens(el_core))
             shared = cl_toks & el_toks
             overlap = len(shared) / float(max(1, min(len(cl_toks), len(el_toks))))
             if len(shared) >= 2 and overlap >= 0.45:

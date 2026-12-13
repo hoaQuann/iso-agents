@@ -4321,17 +4321,17 @@ def test_pha1_telemetry_v2_circuit_breaker_rag_cache_and_sk18_regex(tmp_path: Pa
         assert "KNOWLEDGE_POISONING" not in p_clean.violation_codes
         assert p_clean.verdict == "approve_recommended"
 
-        # 5) SQLite WAL pragma cache hoạt động đúng & giữ busy_timeout=15000 mỗi connection
+        # 5) SQLite WAL pragma cache hoạt động đúng & giữ busy_timeout=30000 mỗi connection
         wal_db = tmp_path / "p1_wal.db"
         wal_adapter = DualDatabaseAdapter(database_url="", sqlite_path=wal_db)
         with wal_adapter.connect() as c1:
             mode = str(c1.execute("PRAGMA journal_mode").fetchone()[0]).lower()
             bt1 = int(c1.execute("PRAGMA busy_timeout").fetchone()[0])
-            assert mode == "wal" and bt1 == 15000
+            assert mode == "wal" and bt1 == 30000
         assert str(wal_db.resolve()) in _WAL_INITIALIZED_PATHS
         with wal_adapter.connect() as c2:
             bt2 = int(c2.execute("PRAGMA busy_timeout").fetchone()[0])
-            assert bt2 == 15000
+            assert bt2 == 30000
 
         # 6) Guard hồi quy: 0 nhánh `except Exception: pass` im lặng trong src/ & api/
         silent_hits: list[str] = []
@@ -4789,7 +4789,7 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
         db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_db)
         staging = KnowledgeStagingStore(adapter=db)
         lstore = LearningGovernanceStore(adapter=db)
-        day0 = datetime(2026, 12, 6, 9, 0, 0)
+        day0 = datetime.now().replace(microsecond=0)
 
         r1 = reflect_on_qa_recovery(
             session_id="S-1",
@@ -4899,6 +4899,7 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
         assert sh_dup.is_near_duplicate is True and sh_dup.passed_gate is False
 
         # 4) Skill Compaction (>= 4 khối `[Skill Patch]`) -> SK-18 manual_only -> Approve -> Rollback 1 chạm
+        initial_patch_blocks = inspect_skill_file_stats("SK-05", skills_dir=tmp_skills)["patch_blocks_count"]
         patch_texts = [
             "- Luôn kiểm tra chéo mã hiệu phụ lục và danh mục biểu mẫu cuối quy trình ISO.",
             "- Luôn kiểm tra chéo mã hiệu phụ lục và danh mục biểu mẫu ở cuối quy trình ISO.",  # near-dup!
@@ -4914,7 +4915,7 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
                 candidate_id=f"SKP-T{idx}",
             )
         stats_bloated = inspect_skill_file_stats("SK-05", skills_dir=tmp_skills)
-        assert stats_bloated["patch_blocks_count"] == 4 and stats_bloated["needs_compaction"] is True
+        assert stats_bloated["patch_blocks_count"] == initial_patch_blocks + 4 and stats_bloated["needs_compaction"] is True
 
         comp_rep = audit_and_propose_skill_compaction(
             "SK-05",
@@ -4931,7 +4932,7 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
         assert comp_rep.after_lines < comp_rep.before_lines
         assert "@@" in comp_rep.unified_diff
         # File gốc CHƯA bị sửa trước khi con người duyệt!
-        assert inspect_skill_file_stats("SK-05", skills_dir=tmp_skills)["patch_blocks_count"] == 4
+        assert inspect_skill_file_stats("SK-05", skills_dir=tmp_skills)["patch_blocks_count"] == initial_patch_blocks + 4
 
         # SK-18 kiểm duyệt SKC-... luôn giữ `approve_recommended`, KHÔNG tự apply!
         gov = run_learning_governor(
@@ -4966,7 +4967,7 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
             emit_trace=True,
         )
         assert rb_res["ok"] is True
-        assert inspect_skill_file_stats("SK-05", skills_dir=tmp_skills)["patch_blocks_count"] == 4
+        assert inspect_skill_file_stats("SK-05", skills_dir=tmp_skills)["patch_blocks_count"] == initial_patch_blocks + 4
         assert _frontmatter_sha256(dst_sk05.read_text(encoding="utf-8")) == orig_fm_hash
         assert len(read_recent_traces(limit=5, event_type="skill_rollback", trace_dir=tmp_out / "traces")) >= 1
 
@@ -5198,8 +5199,8 @@ def test_pha4_sk20_readonly_code_advisor_proposals_and_tab3_ui(tmp_path: Path, m
         assert dep_sum["budget_ok"] is True and dep_sum["heavy_hits"] == [] and dep_findings == []
         doc_findings, live_metrics = check_config_doc_parity(PROJECT_ROOT, db=db)
         assert live_metrics["skills_count"] == 20
-        assert live_metrics["fastapi_routes"] == 77
-        assert live_metrics["agent_modules_count"] == 17
+        assert live_metrics["fastapi_routes"] == 83
+        assert live_metrics["agent_modules_count"] == 18
         assert live_metrics["chat_tools_count"] == 15
         assert live_metrics["builtin_python_tools_count"] == 10
         assert doc_findings == [], f"Unexpected doc/config parity drift: {[f.title for f in doc_findings]}"
@@ -7402,6 +7403,744 @@ def test_chat_rich_output_charts_docx_streaming_and_artifacts(tmp_path: Path, mo
         rag_mod._DEFAULT_RAG = old_rag_singleton
         reset_gemini_router()
         get_settings.cache_clear()
+
+
+def test_hitl3_extracts_forms_from_drive_template_clone_docx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from openpyxl import load_workbook
+
+    import api.main as api_main
+    from src.agents.form_builder_agent import extract_operational_form_drafts
+
+    db_path = tmp_path / "hitl3_clone.db"
+    store = PersistentWebMemoryStore(adapter=DualDatabaseAdapter(sqlite_path=db_path))
+    session_id = "SES-HITL3-CLONE"
+    task_id = "TASK-HITL3-CLONE"
+    store.create_session(session_id=session_id, title="HITL #3 Drive Clone test")
+
+    docx_path = tmp_path / "QT-CLONE-01.docx"
+    doc = Document()
+    doc.add_heading("Phụ lục: Danh mục biểu mẫu vận hành", level=1)
+    tbl = doc.add_table(rows=3, cols=5)
+    rows_data = [
+        ["STT", "Mã biểu mẫu", "Tên hồ sơ / biểu mẫu", "Bộ phận lưu", "Thời gian lưu"],
+        ["1", "BM-QT-CLONE-01", "Phiếu kiểm tra thiết bị", "Phòng Kỹ thuật", "03 năm"],
+        ["2", "BM-QT-CLONE-02", "Sổ nhật ký bảo trì", "Phòng Bảo trì", "05 năm"],
+    ]
+    for r_idx, row_vals in enumerate(rows_data):
+        for c_idx, val in enumerate(row_vals):
+            tbl.cell(r_idx, c_idx).text = val
+    doc.save(docx_path)
+
+    store.save_generated_docx(
+        session_id=session_id,
+        task_id=task_id,
+        doc_code="QT-CLONE-01",
+        file_path=docx_path,
+        qa_passed=True,
+    )
+    empty_blocks_ast = DocumentAST(
+        doc_code="QT-CLONE-01",
+        doc_title="Quy trình bảo trì thiết bị",
+        doc_type="procedure_common",
+        banner=BannerMetadata(
+            company_name="Công ty Clone Test",
+            document_title="Quy trình bảo trì thiết bị",
+            doc_code="QT-CLONE-01",
+        ),
+        blocks=[],
+    )
+    workflow_state = {
+        "task_id": task_id,
+        "session_id": session_id,
+        "status": "completed",
+        "drafted_asts": {"QT-CLONE-01": empty_blocks_ast},
+        "qa_reports": {"QT-CLONE-01": QAReport(doc_code="QT-CLONE-01", docx_path=str(docx_path), passed=True)},
+    }
+    store.save_workflow_state(session_id, workflow_state)
+
+    monkeypatch.setattr(api_main, "get_web_memory_store", lambda: store)
+    client = TestClient(api_main.app)
+
+    generated = client.post(f"/api/v1/forms/{task_id}/drafts")
+    assert generated.status_code == 200
+    forms = generated.json()["forms"]
+    assert len(forms) == 2
+    assert {f["form_code"] for f in forms} == {"BM-QT-CLONE-01", "BM-QT-CLONE-02"}
+
+    first_id = forms[0]["form_id"]
+    assert client.get(f"/api/v1/forms/{task_id}/{first_id}/download/docx").status_code == 409
+
+    approved = client.patch(
+        f"/api/v1/forms/{task_id}/{first_id}/review",
+        json={
+            "decision": "approve",
+            "form_code": forms[0]["form_code"],
+            "form_title": forms[0]["form_title"],
+            "responsible_department": "Phòng Kỹ thuật",
+            "retention_period": "03 năm",
+            "fields": [{"field_name": "Ngày kiểm tra", "field_type": "date"}],
+        },
+    )
+    assert approved.status_code == 200
+    assert approved.json()["form"]["status"] == "approved"
+
+    dl_docx = client.get(f"/api/v1/forms/{task_id}/{first_id}/download/docx")
+    dl_xlsx = client.get(f"/api/v1/forms/{task_id}/{first_id}/download/xlsx")
+    assert dl_docx.status_code == 200 and dl_docx.content[:2] == b"PK"
+    assert dl_xlsx.status_code == 200
+    wb = load_workbook(BytesIO(dl_xlsx.content), data_only=False)
+    assert wb.sheetnames == ["Thông tin biểu mẫu", "Biểu mẫu"]
+
+    docx_path.unlink()
+    fallback_drafts = extract_operational_form_drafts(
+        task_id=task_id,
+        session_id=session_id,
+        workflow_state=workflow_state,
+        store=store,
+    )
+    assert {d.form_code for d in fallback_drafts} == {"BM-QT-CLONE-01", "BM-QT-CLONE-02"}
+
+
+def test_live_graph_bus_threadsafe_and_topology_endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    import threading
+
+    import api.main as api_main
+    from src.core.live_graph_bus import LiveGraphBus, live_graph_bus
+    from src.core.settings import get_settings
+
+    bus = LiveGraphBus(max_history=10, max_tasks=3)
+
+    async def _run_bus_checks() -> None:
+        sub = bus.subscribe("T-THREAD", heartbeat_seconds=0.04)
+        first_hb = await asyncio.wait_for(anext(sub), timeout=0.5)
+        assert first_hb is None  # Timeout phát heartbeat nhưng không hủy generator
+
+        def _worker() -> None:
+            bus.emit_sync(
+                "T-THREAD",
+                node_id="specialist",
+                status="running",
+                edge_from="sub_agent_1",
+                edge_to="specialist",
+                meta={"mode": "parallel"},
+            )
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join(timeout=2.0)
+
+        ev = await asyncio.wait_for(anext(sub), timeout=1.0)
+        assert ev is not None
+        assert ev["node_id"] == "specialist"
+        assert ev["status"] == "running"
+        assert ev["edge_from"] == "sub_agent_1"
+        await sub.aclose()
+
+    asyncio.run(_run_bus_checks())
+
+    # Kiểm tra cắt LRU max_tasks=3 cho các task không có subscriber
+    for idx in range(1, 5):
+        bus.emit_sync(f"T-LRU-{idx}", node_id="intake", status="done")
+    assert bus.get_snapshot("T-LRU-1") == []
+    assert len(bus.get_snapshot("T-LRU-4")) == 1
+
+    monkeypatch.setenv("ACCESS_PASSWORD", "topo-secret")
+    get_settings.cache_clear()
+    try:
+        live_graph_bus.emit_sync("TASK-TOPO-API", node_id="boss", status="running", meta={"step": 1})
+        client = TestClient(api_main.app)
+
+        assert client.get("/live_topology.js").status_code == 200
+        assert client.get("/live_topology.css").status_code == 200
+
+        assert client.get("/api/v1/topology/TASK-TOPO-API").status_code == 401
+        snap_ok = client.get(
+            "/api/v1/topology/TASK-TOPO-API",
+            headers={"X-Access-Password": "topo-secret"},
+        )
+        assert snap_ok.status_code == 200
+        assert any(ev["node_id"] == "boss" for ev in snap_ok.json()["events"])
+
+        assert client.get("/api/v1/stream/TASK-TOPO-API/topology?once=true").status_code == 401
+        sse_ok = client.get(
+            "/api/v1/stream/TASK-TOPO-API/topology?once=true",
+            headers={"X-Access-Password": "topo-secret"},
+        )
+        assert sse_ok.status_code == 200
+        assert "event: graph_update" in sse_ok.text
+        assert '"node_id": "boss"' in sse_ok.text
+    finally:
+        get_settings.cache_clear()
+
+
+def test_perf_quick_wins_persistence_docker_router_and_rag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.core.settings import get_settings
+    from src.formatting.visual_preview import find_libreoffice
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG, init_rag_schema
+    from src.tools import sandbox_executor as sbx
+
+    # (a) PersistentWebMemoryStore.get_messages giữ N tin mới nhất theo thứ tự tăng dần & load_chat_workflow_context nhẹ
+    db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "perf_mem.db")
+    store = PersistentWebMemoryStore(adapter=db)
+    ses_id = "SES-PERF-HIST"
+    store.create_session(session_id=ses_id, company_name="Công ty Thử Nghiệm", tax_code="0312345678")
+    for idx in range(1, 9):
+        store.append_message(ses_id, role="user" if idx % 2 else "assistant", content=f"msg-{idx}")
+
+    recent = store.get_messages(ses_id, limit=3)
+    assert [m["content"] for m in recent] == ["msg-6", "msg-7", "msg-8"]
+
+    store.db.execute(
+        "UPDATE conversations SET workflow_state_json = ? WHERE session_id = ?",
+        (
+            json.dumps(
+                {
+                    "company_profile": {"company_full_name": "Công ty Thử Nghiệm", "tax_code": "0312345678"},
+                    "master_plan": {
+                        "summary_vi": "Kế hoạch 2 tài liệu",
+                        "documents": [
+                            {"doc_code": "ST-01", "doc_title": "Sổ tay chất lượng", "action": "create", "standard": "ISO 9001:2015"},
+                        ],
+                    },
+                    "drafted_asts": {"ST-01": {"invalid_field_that_would_fail_ast": True}},
+                },
+                ensure_ascii=False,
+            ),
+            ses_id,
+        ),
+    )
+    ctx = store.load_chat_workflow_context(ses_id)
+    assert ctx["company_profile"]["tax_code"] == "0312345678"
+    assert ctx["master_plan"]["doc_count"] == 1
+    assert ctx["master_plan"]["documents"][0]["doc_code"] == "ST-01"
+
+    # (b) TTL cache 60s + .cache_clear() cho is_docker_available() và find_libreoffice()
+    docker_calls = {"n": 0}
+    sbx.is_docker_available.cache_clear()
+    monkeypatch.setattr(sbx.shutil, "which", lambda _name: "/usr/bin/docker")
+
+    def _fake_docker_info(*_args, **_kwargs):
+        docker_calls["n"] += 1
+        return SimpleNamespace(returncode=0, stdout="27.0.0", stderr="")
+
+    monkeypatch.setattr(sbx.subprocess, "run", _fake_docker_info)
+    try:
+        assert sbx.is_docker_available() is True
+        assert sbx.is_docker_available() is True
+        assert docker_calls["n"] == 1
+        sbx.is_docker_available.cache_clear()
+        assert sbx.is_docker_available() is True
+        assert docker_calls["n"] == 2
+    finally:
+        sbx.is_docker_available.cache_clear()
+
+    lo_calls = {"n": 0}
+    find_libreoffice.cache_clear()
+    try:
+        import src.formatting.visual_preview as vp_mod
+
+        def _fake_which(name: str):
+            lo_calls["n"] += 1
+            return "/usr/bin/soffice" if name == "soffice" else None
+
+        monkeypatch.setattr(vp_mod.shutil, "which", _fake_which)
+        assert find_libreoffice() == "/usr/bin/soffice"
+        assert find_libreoffice() == "/usr/bin/soffice"
+        assert lo_calls["n"] == 1
+        find_libreoffice.cache_clear()
+        assert find_libreoffice() == "/usr/bin/soffice"
+        assert lo_calls["n"] == 2
+    finally:
+        find_libreoffice.cache_clear()
+
+    # (c) GeminiRouter: HttpOptions timeout/retry, bỏ gemini-2.5-pro khỏi fallback mặc định, fallback khi reply rỗng
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakePerfKey1234567890123456789")
+    monkeypatch.setenv("GEMINI_MODEL_PRO", "gemini-4-hydrogen")
+    monkeypatch.setenv("GEMINI_MODEL_FLASH", "gemini-4-hydrogen")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODELS", "gemini-2.5-flash")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    get_settings.cache_clear()
+    reset_gemini_router()
+    try:
+        router = GeminiRouter(provider_override="gemini")
+        pro_chain = router.gemini_fallback_models_for_tier("gemini_pro")
+        assert "gemini-2.5-pro" not in pro_chain
+        assert pro_chain == ["gemini-4-hydrogen", "gemini-2.5-flash"]
+
+        client = router._get_client()
+        assert client is not None
+        http_opts = router._build_gemini_http_options()
+        assert http_opts is not None
+        assert http_opts.timeout == 120_000
+        assert http_opts.retry_options.attempts == 2
+
+        seen_models_chat: list[str] = []
+
+        class _EmptyThenOkModels:
+            def generate_content(self, *, model: str, contents, config):
+                seen_models_chat.append(model)
+                if model == "gemini-4-hydrogen":
+                    return SimpleNamespace(text="", function_calls=[], usage_metadata=None)
+                return SimpleNamespace(text="Câu trả lời từ fallback", function_calls=[], usage_metadata=None)
+
+        router._client = SimpleNamespace(models=_EmptyThenOkModels())
+        chat_out = router.generate_chat([{"role": "user", "content": "Xin chào"}], tier="gemini_flash")
+        assert chat_out == "Câu trả lời từ fallback"
+        assert seen_models_chat == ["gemini-4-hydrogen", "gemini-2.5-flash"]
+
+        seen_models_chat.clear()
+        tool_out, trace = router.generate_chat_with_tools(
+            [{"role": "user", "content": "Kiểm tra"}],
+            tool_declarations=[{"name": "ping", "description": "ping", "parameters": {"type": "object", "properties": {}}}],
+            tool_handlers={"ping": lambda: {"ok": True}},
+            tier="gemini_flash",
+        )
+        assert tool_out == "Câu trả lời từ fallback"
+        assert trace == []
+        assert seen_models_chat == ["gemini-4-hydrogen", "gemini-2.5-flash"]
+    finally:
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        get_settings.cache_clear()
+        reset_gemini_router()
+
+    # (d) Multi-bucket RAG không ép 1024d lên bucket 3072d khi lẫn model
+    rag_db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "perf_rag.db")
+    init_rag_schema(rag_db)
+    rag_db.execute(
+        """
+        INSERT INTO rag_chunks (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json, embedding_model, embedding_dim)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("c-loc", "kb_iso_standards", "iso9001.md", 0, "Chính sách chất lượng ISO 9001", "{}", json.dumps([0.5] * 1024), "ollama:bge-m3", 1024),
+    )
+    rag_db.execute(
+        """
+        INSERT INTO rag_chunks (chunk_id, bucket, source_file, chunk_index, content, metadata_json, embedding_json, embedding_model, embedding_dim)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        ("c-cloud", "kb_vietnam_laws", "luat_clsp.md", 0, "Luật Chất lượng sản phẩm hàng hóa", "{}", json.dumps([0.5] * 3072), "gemini:gemini-embedding-001", 3072),
+    )
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "auto")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    get_settings.cache_clear()
+    try:
+        r_rag = GeminiRouter(provider_override="gemini")
+        monkeypatch.setattr(r_rag, "_is_local_ollama_reachable", lambda: True)
+        monkeypatch.setattr(r_rag, "_embed_texts_local", lambda texts: [[0.5] * 1024 for _ in texts])
+        monkeypatch.setattr(r_rag, "embed_texts", lambda texts: [[0.5] * 3072 for _ in texts])
+
+        rag = PartitionedAgenticRAG(db=rag_db, router=r_rag)
+        hits = rag.multi_bucket_search("ISO 9001 chất lượng sản phẩm", buckets=["kb_iso_standards", "kb_vietnam_laws"], top_k_per_bucket=2)
+        assert {h.chunk_id for h in hits} == {"c-loc", "c-cloud"}
+    finally:
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        get_settings.cache_clear()
+        reset_gemini_router()
+
+
+def test_hitl3_schema_no_state_explosion_graceful_fallback_and_filters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from pydantic import BaseModel, Field
+
+    from src.agents import form_builder_agent as fb_mod
+    from src.core.llm_router import GeminiRouter, reset_gemini_router
+    from src.core.settings import get_settings
+
+    # (a) _FormSuggestions.model_json_schema() đệ quy KHÔNG chứa minLength / maxLength / maxItems
+    def _collect_keys(obj: Any) -> set[str]:
+        keys: set[str] = set()
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                keys.add(str(k))
+                keys |= _collect_keys(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                keys |= _collect_keys(item)
+        return keys
+
+    schema_keys = _collect_keys(fb_mod._FormSuggestions.model_json_schema())
+    assert not (schema_keys & {"minLength", "maxLength", "minItems", "maxItems"})
+
+    # (b) _suggest_form_fields bắt lỗi Gemini 400 INVALID_ARGUMENT không raise và giữ nguyên default fields
+    draft = fb_mod.OperationalFormDraft(
+        form_id="FORM-TEST-1",
+        task_id="T-1",
+        session_id="S-1",
+        form_code="BM.HT.01.01",
+        form_title="Phiếu kiểm soát tài liệu",
+        source_doc_code="QT.HT.01",
+        source_doc_title="Quy trình kiểm soát tài liệu",
+        source_doc_type="procedure_common",
+        source_ast_sha256="abc",
+        source_excerpt="Bảng danh mục biểu mẫu",
+        fields=[fb_mod.OperationalFormField(field_name=n, needs_confirmation=True) for n in fb_mod._GENERIC_FIELDS],
+        created_at="2026-12-14T00:00:00",
+        updated_at="2026-12-14T00:00:00",
+    )
+
+    class _BoomRouter:
+        def generate_structured(self, *_args, **_kwargs):
+            raise RuntimeError("400 INVALID_ARGUMENT: The specified schema produces a constraint that has too many states for serving")
+
+    monkeypatch.setattr(fb_mod, "get_gemini_router", lambda: _BoomRouter())
+    fb_mod._suggest_form_fields([draft], "Nội dung quy trình kiểm soát tài liệu.")
+    assert [f.field_name for f in draft.fields] == list(fb_mod._GENERIC_FIELDS)
+
+    # (c) _extract_tables_into_drafts lọc sạch "-", "Mã hiệu", "STCL", "QT.HT.01" nhưng giữ "BM.HT.01.01" và "BM-QT-ISO-01-01"
+    ast_obj = DocumentAST(
+        doc_code="QT.HT.01",
+        doc_title="Quy trình hệ thống",
+        doc_type="procedure_common",
+        banner=BannerMetadata(company_name="Công ty A", document_title="Quy trình hệ thống", doc_code="QT.HT.01"),
+        blocks=[],
+    )
+    tables = [
+        (
+            "Danh mục biểu mẫu",
+            ["Mã hiệu", "Tên biểu mẫu", "Bộ phận lưu", "Thời gian lưu"],
+            [
+                ["-", "Dòng gạch ngang", "HC", "1 năm"],
+                ["Mã hiệu", "Tiêu đề cột lặp lại", "HC", "1 năm"],
+                ["STCL", "Sổ tay chất lượng", "Ban ISO", "5 năm"],
+                ["QT.HT.01", "Quy trình kiểm soát tài liệu", "Ban ISO", "5 năm"],
+                ["BM.HT.01.01", "Phiếu đề xuất ban hành tài liệu", "Ban ISO", "3 năm"],
+                ["BM-QT-ISO-01-01", "Biên bản xem xét lãnh đạo", "Ban ISO", "5 năm"],
+            ],
+        )
+    ]
+    extracted = fb_mod._extract_tables_into_drafts(
+        tables,
+        task_id="T-FILT",
+        session_id="S-FILT",
+        doc_code="QT.HT.01",
+        ast=ast_obj,
+        ast_hash="hash1",
+        company_name="Công ty A",
+        now="2026-12-14T00:00:00",
+        seen_codes=set(),
+    )
+    assert [d.form_code for d in extracted] == ["BM.HT.01.01", "BM-QT-ISO-01-01"]
+
+    # (d) GeminiRouter.generate_structured tự cứu khi gặp lỗi "too many states for serving"
+    class _ConstrainedOut(BaseModel):
+        items: list[str] = Field(default_factory=list, max_length=5)
+        label: str = Field(..., min_length=1, max_length=32)
+
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeStructKey1234567890123456789")
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "false")
+    get_settings.cache_clear()
+    reset_gemini_router()
+    try:
+        r_struct = GeminiRouter(provider_override="gemini")
+        seen_configs: list[Any] = []
+
+        def _fake_call_gemini(*, tier: str, contents: Any, config: Any, reject_empty_text: bool = False):
+            seen_configs.append(config)
+            if len(seen_configs) == 1:
+                raise RuntimeError("400 INVALID_ARGUMENT: The specified schema produces a constraint that has too many states for serving")
+            return SimpleNamespace(
+                text='{"items": ["a", "b"], "label": "ok"}',
+                parsed=None,
+                usage_metadata=None,
+            )
+
+        monkeypatch.setattr(r_struct, "_call_gemini_generate_content", _fake_call_gemini)
+        res = r_struct.generate_structured("Trích JSON", _ConstrainedOut, tier="gemini_flash")
+        assert res is not None
+        assert res.items == ["a", "b"] and res.label == "ok"
+        assert len(seen_configs) == 2
+        assert getattr(seen_configs[0], "response_schema", None) is not None
+        assert getattr(seen_configs[1], "response_schema", None) is None
+        assert getattr(seen_configs[1], "response_mime_type", None) == "application/json"
+    finally:
+        monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+        get_settings.cache_clear()
+        reset_gemini_router()
+
+
+def test_sk20_functional_code_review_criteria_and_live_repo_gate(tmp_path: Path) -> None:
+    from src.agents.code_advisor_agent import scan_code_quality
+    from src.core.settings import PROJECT_ROOT
+
+    fake_repo = tmp_path / "fake_sk20_func"
+    (fake_repo / "src" / "agents").mkdir(parents=True)
+    (fake_repo / "api").mkdir(parents=True)
+
+    (fake_repo / "src" / "agents" / "bad_schema_agent.py").write_text(
+        "from pydantic import BaseModel, Field\n\n"
+        "class _BadChild(BaseModel):\n"
+        "    name: str = Field(..., min_length=1, max_length=160)\n\n"
+        "class _BadParent(BaseModel):\n"
+        "    items: list[_BadChild] = Field(default_factory=list, max_length=20)\n\n"
+        "def run_bad(router):\n"
+        "    return router.generate_structured('prompt', _BadParent)\n",
+        encoding="utf-8",
+    )
+    (fake_repo / "api" / "main.py").write_text(
+        "from pathlib import Path\n\n"
+        "@app.post('/api/v1/bad-upload')\n"
+        "async def bad_upload(data: bytes):\n"
+        "    Path('tmp.bin').write_bytes(data)\n"
+        "    return {'ok': True}\n",
+        encoding="utf-8",
+    )
+
+    fake_props, _ = scan_code_quality(fake_repo)
+    fake_rules = {str(p.evidence.get("rule") or "") for p in fake_props}
+    assert "schema_state_explosion" in fake_rules
+    assert "unprotected_llm_structured" in fake_rules
+    assert "async_blocking_io" in fake_rules
+
+    live_props, _ = scan_code_quality(PROJECT_ROOT)
+    assert [p for p in live_props if p.evidence.get("rule") == "schema_state_explosion"] == []
+    assert [p for p in live_props if p.evidence.get("rule") == "unprotected_llm_structured"] == []
+    assert [p for p in live_props if p.evidence.get("rule") == "async_blocking_io"] == []
+
+
+def test_telegram_interactive_bundles_hitl3_research_zip_and_next_steps(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import json
+    import zipfile
+
+    import api.gateways.base_gateway as bg_mod
+    import api.gateways.telegram_actions as ta_mod
+    import api.gateways.telegram_adapter as tg_mod
+    import api.gateways.telegram_ui as ui_mod
+    from api.gateways.base_gateway import GatewayRuntimeConfig, verify_callback_payload
+    from api.gateways.telegram_adapter import TelegramGatewayAdapter
+    from src.core.settings import get_settings
+    from src.knowledge.memory import ClientMemoryStore
+
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    get_settings.cache_clear()
+
+    db = DualDatabaseAdapter(sqlite_path=tmp_path / "tg_interactive.db")
+    ClientMemoryStore(db=db)
+    store = PersistentWebMemoryStore(adapter=db)
+    monkeypatch.setattr(bg_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ui_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ta_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(tg_mod, "get_web_memory_store", lambda: store)
+
+    # 1) Tạo 2 đợt xây dựng tách biệt cho CÙNG công ty (khác thời điểm & hệ thống ISO)
+    def _make_sample_docx(path: Path, form_code: str, form_title: str) -> None:
+        doc = Document()
+        doc.add_heading("Phụ lục biểu mẫu", level=1)
+        tbl = doc.add_table(rows=2, cols=5)
+        for idx, hdr in enumerate(["STT", "Mã biểu mẫu", "Tên biểu mẫu", "Bộ phận lưu", "Thời gian lưu"]):
+            tbl.cell(0, idx).text = hdr
+        for idx, val in enumerate(["1", form_code, form_title, "Ban ISO", "03 năm"]):
+            tbl.cell(1, idx).text = val
+        doc.save(path)
+
+    doc1_p = tmp_path / "QT-9001.docx"
+    doc2_p = tmp_path / "QT-14001.docx"
+    _make_sample_docx(doc1_p, "BM-TG-9001-01", "Phiếu kiểm tra chất lượng")
+    _make_sample_docx(doc2_p, "BM-TG-14001-01", "Nhật ký kiểm soát môi trường")
+
+    sid = "TG-777888"
+    store.create_session(session_id=sid, title="Công ty Minh Phát")
+    store.save_generated_docx(
+        session_id=sid,
+        task_id="ISO-BUILD-01",
+        doc_code="QT-9001",
+        file_path=doc1_p,
+        subfolder="ISO_9001_2026/02. Quy trinh",
+        qa_passed=True,
+    )
+    store.save_generated_docx(
+        session_id=sid,
+        task_id="ISO-BUILD-02",
+        doc_code="QT-14001",
+        file_path=doc2_p,
+        subfolder="ISO_14001_2015/02. Quy trinh",
+        qa_passed=True,
+    )
+    db.execute("UPDATE generated_documents SET created_at = ? WHERE task_id = ?", ("2026-12-10T09:00:00", "ISO-BUILD-01"))
+    db.execute("UPDATE generated_documents SET created_at = ? WHERE task_id = ?", ("2026-12-14T01:20:00", "ISO-BUILD-02"))
+    db.execute(
+        """
+        INSERT INTO client_projects (task_id, company_name, tax_code, profile_json, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "ISO-BUILD-01",
+            "Công ty Cổ phần Minh Phát",
+            "0109876543",
+            json.dumps({"management_systems": ["ISO 9001:2026"]}, ensure_ascii=False),
+            "completed",
+            "2026-12-10T09:00:00",
+            "2026-12-10T09:00:00",
+        ),
+    )
+    db.execute(
+        """
+        INSERT INTO client_projects (task_id, company_name, tax_code, profile_json, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "ISO-BUILD-02",
+            "Công ty Cổ phần Minh Phát",
+            "0109876543",
+            json.dumps({"management_systems": ["ISO 14001:2015"]}, ensure_ascii=False),
+            "completed",
+            "2026-12-14T01:20:00",
+            "2026-12-14T01:20:00",
+        ),
+    )
+
+    bundles = store.list_document_bundles(limit=10)
+    assert [b["task_id"] for b in bundles] == ["ISO-BUILD-02", "ISO-BUILD-01"]
+    assert bundles[0]["systems"] == ["ISO 14001:2015"]
+    assert bundles[1]["systems"] == ["ISO 9001:2026"]
+
+    secret = "tg-interactive-hmac-secret-2026"
+    gw = TelegramGatewayAdapter(
+        GatewayRuntimeConfig(enabled=True, bot_token="123:mock", allowed_user_ids={"777888"}, hmac_secret=secret)
+    )
+
+    def _assert_buttons_valid(btn_rows: list[list[dict[str, str]]] | None) -> list[dict[str, str]]:
+        flat: list[dict[str, str]] = []
+        assert btn_rows and len(btn_rows) >= 1
+        for row in btn_rows:
+            for btn in row:
+                cb_data = btn["callback_data"]
+                assert len(cb_data.encode("utf-8")) <= 64
+                ok_v, _, err_v = verify_callback_payload(cb_data, secret=secret)
+                assert ok_v, err_v
+                flat.append(btn)
+        return flat
+
+    # 2) /menu & /projects & đóng khung HTML
+    menu_res = gw.handle_incoming_text("777888", "/menu")
+    assert menu_res["parse_mode"] == "HTML" and "┏━━━" in menu_res["reply"]
+    _assert_buttons_valid(menu_res["buttons"])
+
+    proj_res = gw.handle_incoming_text("777888", "/projects")
+    assert "ISO-BUILD-02" in proj_res["reply"] and "ISO-BUILD-01" in proj_res["reply"]
+    proj_btns = _assert_buttons_valid(proj_res["buttons"])
+
+    # 3) Chọn đợt ISO-BUILD-01 -> tải từng file .docx -> tạo HITL #3 -> duyệt xuất DOCX/XLSX -> tải .zip
+    sel_cb = next(b["callback_data"] for b in proj_btns if "ISO 9001" in proj_res["reply"] and "#2" in b["text"])
+    sel_res = gw.handle_signed_callback("777888", sel_cb)
+    assert sel_res["ok"] and "ISO-BUILD-01" in sel_res["message"]
+    sel_btns = _assert_buttons_valid(sel_res["buttons"])
+
+    list_docs_cb = next(b["callback_data"] for b in sel_btns if "Tải từng file" in b["text"])
+    docs_res = gw.handle_signed_callback("777888", list_docs_cb)
+    doc_btns = _assert_buttons_valid(docs_res["buttons"])
+    dl_doc_cb = next(b["callback_data"] for b in doc_btns if "QT-9001" in b["text"])
+    dl_doc_res = gw.handle_signed_callback("777888", dl_doc_cb)
+    assert dl_doc_res["ok"] and dl_doc_res["documents_to_send"][0][1][:2] == b"PK"
+
+    fgen_cb = next(b["callback_data"] for b in sel_btns if "Đề xuất biểu mẫu" in b["text"])
+    fgen_res = gw.handle_signed_callback("777888", fgen_cb)
+    assert fgen_res["ok"] and "BM-TG-9001-01" in fgen_res["message"]
+    form_btns = _assert_buttons_valid(fgen_res["buttons"])
+    vw_cb = next(b["callback_data"] for b in form_btns if "BM-TG-9001" in b["text"])
+    vw_res = gw.handle_signed_callback("777888", vw_cb)
+    vw_btns = _assert_buttons_valid(vw_res["buttons"])
+
+    approve_cb = next(b["callback_data"] for b in vw_btns if "Duyệt" in b["text"])
+    app_res = gw.handle_signed_callback("777888", approve_cb)
+    assert app_res["ok"] and len(app_res["documents_to_send"]) == 2
+    assert {f[0].split(".")[-1] for f in app_res["documents_to_send"]} == {"docx", "xlsx"}
+
+    zip_cb = next(b["callback_data"] for b in sel_btns if "trọn bộ" in b["text"])
+    zip_res = gw.handle_signed_callback("777888", zip_cb)
+    assert zip_res["ok"] and zip_res["documents_to_send"]
+    zname, zbytes, _ = zip_res["documents_to_send"][0]
+    assert zname.endswith(".zip")
+    with zipfile.ZipFile(BytesIO(zbytes), "r") as zf:
+        names = zf.namelist()
+        assert any("QT-9001.docx" in n for n in names)
+        assert any(n.startswith("Bieu_Mau_HITL3/") and n.endswith(".xlsx") for n in names)
+
+    # 4) /research & Giám sát + Next-Step chat buttons
+    res_mon = gw.handle_incoming_text("777888", "/research")
+    assert "GIÁM SÁT NGHIÊN CỨU" in res_mon["reply"]
+    _assert_buttons_valid(res_mon["buttons"])
+
+    chat_res = gw.handle_incoming_text("777888", "Tóm tắt điểm kiểm soát chính của quy trình vừa chọn")
+    assert chat_res["allowed"] and chat_res["parse_mode"] == "HTML"
+    next_btns = _assert_buttons_valid(chat_res["buttons"])
+    deep_cb = next(b["callback_data"] for b in next_btns if "Phân tích" in b["text"])
+    deep_res = gw.handle_signed_callback("777888", deep_cb)
+    assert deep_res["ok"] and deep_res["message"]
+    _assert_buttons_valid(deep_res["buttons"])
+
+    # 5) TelegramGatewayAdapter.process_update định tuyến editMessageText, sendDocument & HTML-400 plain fallback
+    sent_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str = "{}") -> None:
+            self.status_code = status_code
+            self.text = text
+
+        def json(self) -> dict[str, Any]:
+            return {"ok": self.status_code == 200}
+
+    class _FakeAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def post(self, url: str, json: dict[str, Any] | None = None, data: Any = None, files: Any = None) -> _FakeResp:
+            ep = url.rsplit("/", 1)[-1]
+            sent_calls.append((ep, dict(json or data or {})))
+            if ep == "sendMessage" and json and json.get("parse_mode") == "HTML" and "<bad>" in json.get("text", ""):
+                return _FakeResp(400, "can't parse entities")
+            return _FakeResp(200, "{}")
+
+    monkeypatch.setattr(tg_mod.httpx, "AsyncClient", _FakeAsyncClient)
+
+    async def _run_adapter_checks() -> None:
+        ok_fb = await gw.send_text("777888", "Hello <bad> world", parse_mode="HTML")
+        assert ok_fb is True
+        await gw.process_update(
+            {
+                "callback_query": {
+                    "id": "cb-1",
+                    "from": {"id": 777888},
+                    "message": {"message_id": 42, "chat": {"id": 777888}},
+                    "data": zip_cb,
+                }
+            }
+        )
+
+    asyncio.run(_run_adapter_checks())
+    endpoints_hit = [ep for ep, _ in sent_calls]
+    assert "answerCallbackQuery" in endpoints_hit
+    assert "sendDocument" in endpoints_hit
+    assert "sendMessage" in endpoints_hit
+    get_settings.cache_clear()
+
+
+
 
 
 

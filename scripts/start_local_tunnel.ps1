@@ -53,6 +53,26 @@ function Write-BootLog {
     }
 }
 
+function Test-TcpPortOpen {
+    param([string]$TargetHost = "127.0.0.1", [int]$TargetPort = 8000, [int]$TimeoutMs = 200)
+    $tcp = $null
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $iar = $tcp.BeginConnect($TargetHost, $TargetPort, $null, $null)
+        $connected = $iar.AsyncWaitHandle.WaitOne($TimeoutMs, $false)
+        if (-not $connected) { return $false }
+        $tcp.EndConnect($iar)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($tcp) {
+            try { $tcp.Close() } catch {}
+            try { $tcp.Dispose() } catch {}
+        }
+    }
+}
+
 function Read-DotEnvValue {
     param([string]$Key)
     $dotEnv = Join-Path $ProjectRoot ".env"
@@ -68,6 +88,16 @@ function Read-DotEnvValue {
     return $val
 }
 
+$script:startedOllamaProc = $null
+$script:ollamaAsyncStarted = $false
+$script:ollamaLoggedReady = $false
+$script:isDuplicateExit = $false
+$backendProc = $null
+$watchedBackendPid = 0
+$tunnelProc = $null
+$restartFatal = $false
+
+try {
 if (-not $LocalOnly -and -not $TunnelToken) {
     $TunnelToken = Read-DotEnvValue "CLOUDFLARE_TUNNEL_TOKEN"
 }
@@ -363,35 +393,38 @@ $orphanBackendPid = 0
 $orphanStartedAt = ""
 $oldWrapperPid = 0
 try {
-    $already = Invoke-RestMethod -Uri "http://${ProbeHost}:$Port/health" -TimeoutSec 2
-    if ($already.status -eq "ok") {
-        $existingMeta = Read-BackendPidMeta
-        $recordedBackendPid = 0
-        if ($null -ne $existingMeta) {
-            if ($null -ne $existingMeta.wrapper_pid) {
-                [void][int]::TryParse([string]$existingMeta.wrapper_pid, [ref]$oldWrapperPid)
+    if (Test-TcpPortOpen -TargetHost $ProbeHost -TargetPort $Port -TimeoutMs 200) {
+        $already = Invoke-RestMethod -Uri "http://${ProbeHost}:$Port/health" -TimeoutSec 2
+        if ($already.status -eq "ok") {
+            $existingMeta = Read-BackendPidMeta
+            $recordedBackendPid = 0
+            if ($null -ne $existingMeta) {
+                if ($null -ne $existingMeta.wrapper_pid) {
+                    [void][int]::TryParse([string]$existingMeta.wrapper_pid, [ref]$oldWrapperPid)
+                }
+                if ($null -ne $existingMeta.backend_pid) {
+                    [void][int]::TryParse([string]$existingMeta.backend_pid, [ref]$recordedBackendPid)
+                }
+                if ($existingMeta.started_at) {
+                    $orphanStartedAt = [string]$existingMeta.started_at
+                }
             }
-            if ($null -ne $existingMeta.backend_pid) {
-                [void][int]::TryParse([string]$existingMeta.backend_pid, [ref]$recordedBackendPid)
+            if (Test-IsWatchdogAlive -WrapperPid $oldWrapperPid) {
+                Write-BootLog "Backend ISO Agent đã chạy sẵn tại http://${ProbeHost}:$Port (version=$($already.version), WatchdogPID=$oldWrapperPid). Bỏ qua khởi chạy trùng." "Green"
+                $script:isDuplicateExit = $true
+                exit 0
             }
-            if ($existingMeta.started_at) {
-                $orphanStartedAt = [string]$existingMeta.started_at
+            $attachedOrphan = $true
+            $alreadyHealth = $already
+            $orphanBackendProc = Resolve-LiveBackendProcess -RecordedPid $recordedBackendPid -ListenPort $Port
+            if ($orphanBackendProc) {
+                $orphanBackendPid = $orphanBackendProc.Id
+                if (-not $orphanStartedAt) {
+                    try { $orphanStartedAt = $orphanBackendProc.StartTime.ToString("yyyy-MM-ddTHH:mm:ss") } catch {}
+                }
+            } elseif ($recordedBackendPid -gt 0) {
+                $orphanBackendPid = $recordedBackendPid
             }
-        }
-        if (Test-IsWatchdogAlive -WrapperPid $oldWrapperPid) {
-            Write-BootLog "Backend ISO Agent đã chạy sẵn tại http://${ProbeHost}:$Port (version=$($already.version), WatchdogPID=$oldWrapperPid). Bỏ qua khởi chạy trùng." "Green"
-            exit 0
-        }
-        $attachedOrphan = $true
-        $alreadyHealth = $already
-        $orphanBackendProc = Resolve-LiveBackendProcess -RecordedPid $recordedBackendPid -ListenPort $Port
-        if ($orphanBackendProc) {
-            $orphanBackendPid = $orphanBackendProc.Id
-            if (-not $orphanStartedAt) {
-                try { $orphanStartedAt = $orphanBackendProc.StartTime.ToString("yyyy-MM-ddTHH:mm:ss") } catch {}
-            }
-        } elseif ($recordedBackendPid -gt 0) {
-            $orphanBackendPid = $recordedBackendPid
         }
     }
 } catch {}
@@ -422,40 +455,68 @@ Write-BootLog "=================================================================
 Write-BootLog " ISO AGENT PLATFORM — LOCAL AI (GTX 1650 + RAM) & CLOUDFLARE WEB" "Cyan"
 Write-BootLog "==================================================================" "Cyan"
 
-# 1. Đảm bảo Ollama server đang lắng nghe trên 127.0.0.1:11434
-$script:startedOllamaProc = $null
+# 1. Helper kiểm tra / khởi động Ollama server trên 127.0.0.1:11434
+function Test-OllamaListening {
+    if (-not (Test-TcpPortOpen -TargetHost "127.0.0.1" -TargetPort 11434 -TimeoutMs 200)) {
+        return $false
+    }
+    try {
+        $null = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Start-OllamaAsync {
+    if (-not $NeedsOllama -or -not $OllamaExe) { return }
+    if (Test-OllamaListening) {
+        $script:ollamaLoggedReady = $true
+        Write-BootLog "[1/3] Ollama Local AI sẵn sàng (http://127.0.0.1:11434)." "Green"
+        return
+    }
+    $alreadyServing = Get-Process -Name "ollama" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $alreadyServing) {
+        Write-BootLog "[1/3] Kích hoạt Ollama Server bất đồng bộ ở nền (OLLAMA_MODELS=$OllamaModelsDir, không chặn FastAPI)..." "Yellow"
+        try {
+            $script:startedOllamaProc = Start-Process -FilePath $OllamaExe -ArgumentList "serve" -WindowStyle Hidden -PassThru
+            $script:ollamaAsyncStarted = $true
+        } catch {
+            Write-BootLog "WARNING: Không thể khởi động Ollama ở nền: $($_.Exception.Message)" "Yellow"
+        }
+    } else {
+        $script:ollamaAsyncStarted = $true
+        Write-BootLog "[1/3] Phát hiện tiến trình Ollama đang khởi tạo ở nền (PID=$($alreadyServing.Id))." "DarkCyan"
+    }
+}
+
 function Ensure-OllamaReady {
     param([switch]$Fatal)
     if (-not $NeedsOllama -or -not $OllamaExe) {
         return $false
     }
-    $ollamaReady = $false
-    try {
-        $null = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2
-        $ollamaReady = $true
-    } catch {
-        $ollamaReady = $false
-    }
+    $ollamaReady = Test-OllamaListening
     if (-not $ollamaReady) {
-        Write-BootLog "[1/3] Đang khởi động Ollama Server (OLLAMA_MODELS=$OllamaModelsDir)..." "Yellow"
+        Write-BootLog "[1/3] Đang khởi động Ollama Server đồng bộ (OLLAMA_MODELS=$OllamaModelsDir)..." "Yellow"
         $script:startedOllamaProc = Start-Process -FilePath $OllamaExe -ArgumentList "serve" -WindowStyle Hidden -PassThru
-        for ($i = 0; $i -lt 30; $i++) {
+        $swOll = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($swOll.Elapsed.TotalSeconds -lt 55) {
             Start-Sleep -Milliseconds 500
-            try {
-                $null = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2
+            if (Test-OllamaListening) {
                 $ollamaReady = $true
                 break
-            } catch {}
+            }
         }
     }
     if (-not $ollamaReady) {
         if ($Fatal) {
-            Write-BootLog "ERROR: Không thể kết nối tới Ollama tại http://127.0.0.1:11434." "Red"
+            Write-BootLog "ERROR: Không thể kết nối tới Ollama tại http://127.0.0.1:11434 sau 55s." "Red"
             Write-Error "Không thể kết nối tới Ollama tại http://127.0.0.1:11434."
         }
         Write-BootLog "WARNING: Chưa kết nối được tới Ollama tại http://127.0.0.1:11434 (tiếp tục giám sát Backend)." "Yellow"
         return $false
     }
+    $script:ollamaLoggedReady = $true
     Write-BootLog "[1/3] Ollama Local AI sẵn sàng (http://127.0.0.1:11434)." "Green"
     return $true
 }
@@ -465,8 +526,6 @@ if (-not $attachedOrphan) {
         Write-BootLog "[1/3] Bỏ qua khởi động Ollama (tiết kiệm ~92 MB RAM ở chế độ 100% Cloud / -SkipOllama)." "DarkCyan"
     } elseif ($OllamaFatal) {
         $null = Ensure-OllamaReady -Fatal
-    } else {
-        $null = Ensure-OllamaReady
     }
 }
 
@@ -505,14 +564,22 @@ function Start-BackendProcess {
 }
 
 function Wait-BackendHealthy {
-    param($Proc, [int]$MaxAttempts = 60)
-    for ($i = 0; $i -lt $MaxAttempts; $i++) {
-        Start-Sleep -Milliseconds 500
-        if ($Proc.HasExited) { return $null }
-        try {
-            $h = Invoke-RestMethod -Uri "http://${ProbeHost}:$Port/health" -TimeoutSec 2
-            if ($h.status -eq "ok") { return $h }
-        } catch {}
+    param($Proc, [int]$MaxWaitSeconds = 45)
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $MaxWaitSeconds) {
+        if ($Proc) {
+            try {
+                $Proc.Refresh()
+                if ($Proc.HasExited) { return $null }
+            } catch {}
+        }
+        if (Test-TcpPortOpen -TargetHost $ProbeHost -TargetPort $Port -TimeoutMs 200) {
+            try {
+                $h = Invoke-RestMethod -Uri "http://${ProbeHost}:$Port/health" -TimeoutSec 2
+                if ($h.status -eq "ok") { return $h }
+            } catch {}
+        }
+        Start-Sleep -Milliseconds 300
     }
     return $null
 }
@@ -574,7 +641,10 @@ if ($attachedOrphan) {
     Write-BootLog "[2/3] Đang khởi động ISO Agent FastAPI Server trên ${BindHost}:$Port..." "Yellow"
     $backendProc = Start-BackendProcess
     $watchedBackendPid = $backendProc.Id
-    $health = Wait-BackendHealthy -Proc $backendProc -MaxAttempts 60
+    if ($NeedsOllama -and -not $OllamaFatal) {
+        Start-OllamaAsync
+    }
+    $health = Wait-BackendHealthy -Proc $backendProc -MaxWaitSeconds 45
     if (-not $health) {
         if ($backendProc -and -not $backendProc.HasExited) {
             & taskkill /PID $backendProc.Id /T /F 2>$null | Out-Null
@@ -586,9 +656,6 @@ if ($attachedOrphan) {
     Write-BootLog "[2/3] Backend sẵn sàng (PID=$($backendProc.Id), WatchdogPID=$PID): http://${BindHost}:$Port | v$($health.version) | Core: $($health.llm_provider)/$($health.active_model_pro) | Chat: $($health.chat_llm_provider)/$($health.active_model_chat) | Gateway: $($health.gateway_enabled) | Drive: $($health.gdrive_mode) | DB: $($health.storage_mode)" "Green"
 }
 
-$tunnelProc = $null
-$restartFatal = $false
-try {
     if ($Background -or ($attachedOrphan -and $LocalOnly)) {
         $pollSec = [Math]::Max(3, $WatchdogIntervalSeconds)
         $maxRestarts = [Math]::Max(1, $MaxBackendRestarts)
@@ -617,6 +684,13 @@ try {
 
         while ($true) {
             Start-Sleep -Seconds $pollSec
+
+            if ($NeedsOllama -and $script:ollamaAsyncStarted -and -not $script:ollamaLoggedReady) {
+                if (Test-OllamaListening) {
+                    $script:ollamaLoggedReady = $true
+                    Write-BootLog "[1/3] Ollama Local AI đã sẵn sàng ở nền (http://127.0.0.1:11434)." "Green"
+                }
+            }
 
             # 1. Canh tiến trình FastAPI Backend + probe /health định kỳ (kill & restart sau 3 lần fail liên tiếp)
             $exitState = Get-BackendExitState -Proc $backendProc -TargetPid $watchedBackendPid
@@ -677,10 +751,16 @@ try {
                 $backoff = [Math]::Min(30, 3 * [Math]::Pow(2, $crashTimestamps.Count - 1))
                 Write-BootLog "WARNING: Watchdog phát hiện Backend thoát bất ngờ (PID=$watchedBackendPid, ExitCode=$exitCode). Tự khởi động lại lần $($crashTimestamps.Count)/$maxRestarts sau ${backoff}s (bind ${BindHost}:$Port)..." "Yellow"
                 Start-Sleep -Seconds $backoff
-                $null = Ensure-OllamaReady
+                if ($NeedsOllama) {
+                    if ($OllamaFatal) {
+                        $null = Ensure-OllamaReady
+                    } else {
+                        Start-OllamaAsync
+                    }
+                }
                 $backendProc = Start-BackendProcess
                 $watchedBackendPid = $backendProc.Id
-                $reHealth = Wait-BackendHealthy -Proc $backendProc -MaxAttempts 60
+                $reHealth = Wait-BackendHealthy -Proc $backendProc -MaxWaitSeconds 45
                 if ($reHealth) {
                     $consecutiveHealthFailures = 0
                     Write-BootLog "Watchdog đã khôi phục Backend thành công (PID=$($backendProc.Id), http://${BindHost}:$Port)." "Green"
@@ -741,36 +821,43 @@ try {
             & $CloudflaredExe tunnel --url "http://${ProbeHost}:$Port"
         }
     }
+} catch {
+    $errMsg = $_.Exception.Message
+    $stack = $_.ScriptStackTrace
+    Write-BootLog "FATAL: $errMsg | $stack" "Red"
+    throw
 } finally {
-    Write-BootLog "Đang tắt FastAPI Backend..." "Yellow"
-    if ($tunnelProc) {
-        try {
-            $tunnelProc.Refresh()
-            if (-not $tunnelProc.HasExited) {
-                & taskkill /PID $tunnelProc.Id /T /F 2>$null | Out-Null
-            }
-        } catch {}
+    if (-not $script:isDuplicateExit) {
+        Write-BootLog "Đang tắt FastAPI Backend..." "Yellow"
+        if ($tunnelProc) {
+            try {
+                $tunnelProc.Refresh()
+                if (-not $tunnelProc.HasExited) {
+                    & taskkill /PID $tunnelProc.Id /T /F 2>$null | Out-Null
+                }
+            } catch {}
+        }
+        if ($backendProc) {
+            try {
+                $backendProc.Refresh()
+                if (-not $backendProc.HasExited) {
+                    & taskkill /PID $backendProc.Id /T /F 2>$null | Out-Null
+                }
+            } catch {}
+        } elseif ($watchedBackendPid -gt 0 -and (Get-Process -Id $watchedBackendPid -ErrorAction SilentlyContinue)) {
+            & taskkill /PID $watchedBackendPid /T /F 2>$null | Out-Null
+        }
+        Remove-OwnBackendPidFile
+        if ($script:startedOllamaProc) {
+            try {
+                $script:startedOllamaProc.Refresh()
+                if (-not $script:startedOllamaProc.HasExited) {
+                    Write-BootLog "Đang tắt tiến trình Ollama khởi chạy kèm..." "Yellow"
+                    Stop-Process -Id $script:startedOllamaProc.Id -Force -ErrorAction SilentlyContinue
+                }
+            } catch {}
+        }
+        $global:LASTEXITCODE = 0
     }
-    if ($backendProc) {
-        try {
-            $backendProc.Refresh()
-            if (-not $backendProc.HasExited) {
-                & taskkill /PID $backendProc.Id /T /F 2>$null | Out-Null
-            }
-        } catch {}
-    } elseif ($watchedBackendPid -gt 0 -and (Get-Process -Id $watchedBackendPid -ErrorAction SilentlyContinue)) {
-        & taskkill /PID $watchedBackendPid /T /F 2>$null | Out-Null
-    }
-    Remove-OwnBackendPidFile
-    if ($script:startedOllamaProc) {
-        try {
-            $script:startedOllamaProc.Refresh()
-            if (-not $script:startedOllamaProc.HasExited) {
-                Write-BootLog "Đang tắt tiến trình Ollama khởi chạy kèm..." "Yellow"
-                Stop-Process -Id $script:startedOllamaProc.Id -Force -ErrorAction SilentlyContinue
-            }
-        } catch {}
-    }
-    $global:LASTEXITCODE = 0
 }
 if ($restartFatal) { exit 1 }

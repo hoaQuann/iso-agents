@@ -20,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import time
 from pathlib import Path
 from typing import Any, Literal
 import uuid
@@ -412,17 +414,42 @@ def _close_windows_job(job_handle: Any | None) -> None:
         logger.debug("Không đóng được Windows JobObject handle: %s", exc)
 
 
+_DOCKER_AVAIL_LOCK = threading.Lock()
+_DOCKER_AVAIL_TTL_SECONDS = 60.0
+_DOCKER_AVAIL_CACHE: tuple[float, bool] | None = None
+
+
 def is_docker_available() -> bool:
-    """Kiểm tra nhanh Docker daemon có sẵn sàng trên máy hay không (timeout 2s)."""
+    """Kiểm tra nhanh Docker daemon có sẵn sàng trên máy hay không (timeout 2s, cache TTL 60s)."""
+    global _DOCKER_AVAIL_CACHE
+    now = time.monotonic()
+    with _DOCKER_AVAIL_LOCK:
+        if _DOCKER_AVAIL_CACHE is not None and (now - _DOCKER_AVAIL_CACHE[0]) < _DOCKER_AVAIL_TTL_SECONDS:
+            return _DOCKER_AVAIL_CACHE[1]
+
     exe = shutil.which("docker")
-    if not exe:
-        return False
-    try:
-        res = subprocess.run([exe, "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True, timeout=2.0)
-        return res.returncode == 0
-    except Exception as exc:
-        logger.debug("Docker daemon chưa sẵn sàng khi kiểm tra sandbox: %s", exc)
-        return False
+    avail = False
+    if exe:
+        try:
+            res = subprocess.run([exe, "info", "--format", "{{.ServerVersion}}"], capture_output=True, text=True, timeout=2.0)
+            avail = res.returncode == 0
+        except Exception as exc:
+            logger.debug("Docker daemon chưa sẵn sàng khi kiểm tra sandbox: %s", exc)
+            avail = False
+
+    with _DOCKER_AVAIL_LOCK:
+        _DOCKER_AVAIL_CACHE = (time.monotonic(), avail)
+    return avail
+
+
+def _clear_docker_available_cache() -> None:
+    """Xóa cache trạng thái Docker daemon (phục vụ kiểm thử)."""
+    global _DOCKER_AVAIL_CACHE
+    with _DOCKER_AVAIL_LOCK:
+        _DOCKER_AVAIL_CACHE = None
+
+
+is_docker_available.cache_clear = _clear_docker_available_cache  # type: ignore[attr-defined]
 
 
 def check_docker_sandbox_availability(*, require_docker: bool = False) -> tuple[bool, str]:

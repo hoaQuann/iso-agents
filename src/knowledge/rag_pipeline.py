@@ -553,18 +553,17 @@ class PartitionedAgenticRAG:
         # Khi đang chạy Gemini Cloud nhưng kho RAG lưu `ollama:*` (VD: `ollama:bge-m3`, 1024 chiều),
         # tránh gọi `gemini-embedding-001` lệch chiều: ưu tiên dùng `ollama:bge-m3` cục bộ khi `EMBEDDING_PROVIDER=auto`,
         # hoặc chuyển thẳng sang nhánh FTS5/BM25 siêu tốc nếu Ollama tắt.
-        has_local_bge_bucket = False
-        first_local_bkt = ""
-        first_local_dim = 0
+        local_bkts: list[tuple[str, int]] = []
+        non_local_bkts: list[str] = []
         for bkt in buckets:
             em, edim = self._dominant_bucket_embedding(bkt)
             if em.startswith(("ollama:", "llama_cpp:")) and edim >= 512:
-                has_local_bge_bucket = True
-                first_local_bkt = bkt
-                first_local_dim = edim
-                break
-        if not has_local_bge_bucket:
+                local_bkts.append((bkt, edim))
+            elif em or edim > 0:
+                non_local_bkts.append(bkt)
+        if not local_bkts or non_local_bkts:
             return True, False
+        first_local_bkt, first_local_dim = local_bkts[0]
 
         cfg_emb = str(getattr(getattr(self.router, "settings", None), "effective_embedding_provider", "auto") or "auto").lower()
         probe_fn = getattr(self.router, "_is_local_ollama_reachable", None)
@@ -1098,28 +1097,40 @@ class PartitionedAgenticRAG:
         top_k_per_bucket: int = 3,
     ) -> list[RetrievedChunk]:
         target_buckets = buckets or self.route_buckets_for_query(query)
-        vector_enabled, force_local_embed = self._resolve_vector_query_plan(
-            target_buckets,
-            use_vector=None,
-            has_precomputed_embedding=False,
-        )
-        shared_q_emb: list[float] | None = None
-        if vector_enabled:
-            cand_q = self._embed_query_cached(query, force_local_ollama=force_local_embed)
-            if cand_q:
-                shared_q_emb = cand_q
-            else:
-                vector_enabled = False
+        bucket_plans: dict[str, tuple[bool, bool]] = {
+            bkt: self._resolve_vector_query_plan(
+                [bkt],
+                use_vector=None,
+                has_precomputed_embedding=False,
+            )
+            for bkt in target_buckets
+        }
+        needs_local = any(vec_on and use_loc for vec_on, use_loc in bucket_plans.values())
+        needs_default = any(vec_on and (not use_loc) for vec_on, use_loc in bucket_plans.values())
+
+        emb_local: list[float] | None = None
+        if needs_local:
+            emb_local = self._embed_query_cached(query, force_local_ollama=True) or None
+
+        emb_default: list[float] | None = None
+        if needs_default:
+            emb_default = self._embed_query_cached(query, force_local_ollama=False) or None
 
         merged: list[RetrievedChunk] = []
         seen_ids: set[str] = set()
+        any_vector_used = False
         for bkt in target_buckets:
+            vec_on, use_loc = bucket_plans[bkt]
+            bkt_emb = (emb_local if use_loc else emb_default) if vec_on else None
+            bkt_vec_enabled = bool(vec_on and bkt_emb is not None)
+            if bkt_vec_enabled:
+                any_vector_used = True
             hits = self.search_bucket(
                 bkt,
                 query,
                 top_k=top_k_per_bucket,
-                query_embedding=shared_q_emb,
-                use_vector=vector_enabled,
+                query_embedding=bkt_emb,
+                use_vector=bkt_vec_enabled,
             )
             for h in hits:
                 if h.chunk_id not in seen_ids:
@@ -1127,20 +1138,28 @@ class PartitionedAgenticRAG:
                     merged.append(h)
 
         min_score = float(self.defaults.get("min_relevance_score", 0.25))
-        if merged and merged[0].score < min_score and (vector_enabled or merged[0].score > 0.0):
+        if merged and merged[0].score < min_score and (any_vector_used or merged[0].score > 0.0):
             expanded = f"{query} huong dan ap dung yeu cau tai lieu bieu mau"
-            exp_emb = (
-                self._embed_query_cached(expanded, force_local_ollama=force_local_embed) or None
-                if vector_enabled
+            exp_local = (
+                (self._embed_query_cached(expanded, force_local_ollama=True) or None)
+                if (needs_local and emb_local is not None)
+                else None
+            )
+            exp_default = (
+                (self._embed_query_cached(expanded, force_local_ollama=False) or None)
+                if (needs_default and emb_default is not None)
                 else None
             )
             for bkt in target_buckets:
+                vec_on, use_loc = bucket_plans[bkt]
+                bkt_exp_emb = (exp_local if use_loc else exp_default) if vec_on else None
+                bkt_exp_enabled = bool(vec_on and bkt_exp_emb is not None)
                 for h in self.search_bucket(
                     bkt,
                     expanded,
                     top_k=2,
-                    query_embedding=exp_emb,
-                    use_vector=vector_enabled,
+                    query_embedding=bkt_exp_emb,
+                    use_vector=bkt_exp_enabled,
                 ):
                     if h.chunk_id not in seen_ids:
                         seen_ids.add(h.chunk_id)

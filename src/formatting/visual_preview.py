@@ -4,23 +4,53 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 
+_LIBREOFFICE_CACHE_LOCK = threading.Lock()
+_LIBREOFFICE_TTL_SECONDS = 60.0
+_LIBREOFFICE_CACHE: tuple[float, str | None] | None = None
+
+
 def find_libreoffice() -> str | None:
-    """Tìm đường dẫn soffice (LibreOffice) trên Windows/Linux/macOS."""
+    """Tìm đường dẫn soffice (LibreOffice) trên Windows/Linux/macOS (cache TTL 60s)."""
+    global _LIBREOFFICE_CACHE
+    now = time.monotonic()
+    with _LIBREOFFICE_CACHE_LOCK:
+        if _LIBREOFFICE_CACHE is not None and (now - _LIBREOFFICE_CACHE[0]) < _LIBREOFFICE_TTL_SECONDS:
+            return _LIBREOFFICE_CACHE[1]
+
+    found_path: str | None = None
     for name in ("soffice", "libreoffice"):
         found = shutil.which(name)
         if found:
-            return found
-    win_candidates = [
-        Path("C:/Program Files/LibreOffice/program/soffice.exe"),
-        Path("C:/Program Files (x86)/LibreOffice/program/soffice.exe"),
-    ]
-    for path in win_candidates:
-        if path.exists():
-            return str(path)
-    return None
+            found_path = found
+            break
+    if found_path is None:
+        win_candidates = [
+            Path("C:/Program Files/LibreOffice/program/soffice.exe"),
+            Path("C:/Program Files (x86)/LibreOffice/program/soffice.exe"),
+        ]
+        for path in win_candidates:
+            if path.exists():
+                found_path = str(path)
+                break
+
+    with _LIBREOFFICE_CACHE_LOCK:
+        _LIBREOFFICE_CACHE = (time.monotonic(), found_path)
+    return found_path
+
+
+def _clear_libreoffice_cache() -> None:
+    """Xóa cache đường dẫn LibreOffice (phục vụ kiểm thử)."""
+    global _LIBREOFFICE_CACHE
+    with _LIBREOFFICE_CACHE_LOCK:
+        _LIBREOFFICE_CACHE = None
+
+
+find_libreoffice.cache_clear = _clear_libreoffice_cache  # type: ignore[attr-defined]
 
 
 def render_docx_preview_images(docx_path: str | Path, output_dir: str | Path, max_pages: int = 5) -> list[str]:

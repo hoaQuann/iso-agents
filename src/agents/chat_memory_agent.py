@@ -17,7 +17,7 @@ from src.core.guardrails import sanitize_prompt_input
 from src.core.llm_router import GeminiRouter, get_chat_router, get_gemini_router
 from src.core.settings import get_settings
 from src.core.skill_loader import get_skill_registry
-from src.core.telemetry import record_trace_event
+from src.core.telemetry import emit_agent_flow, record_trace_event
 from src.core.state import (
     BannerMetadata,
     CompanyProfile,
@@ -1270,6 +1270,7 @@ def _build_offline_memory_reply(
     history: list[dict[str, Any]],
     profile: CompanyProfile | None,
     plan: MasterDocumentPlan | None,
+    plan_summary: dict[str, Any] | None = None,
     long_term_facts: list[str],
     rag_hits: list[dict[str, Any]],
     drive_tree_preview: str,
@@ -1322,6 +1323,13 @@ def _build_offline_memory_reply(
         lines.append(f"\n**Kế hoạch hồ sơ hiện tại ({len(plan.documents)} tài liệu):** {plan.summary_vi}")
         for d in plan.documents[:8]:
             lines.append(f"- `{d.doc_code}` — {d.doc_title} (`{d.action}`)")
+    elif plan_summary is not None and any(k in low for k in ("kế hoạch", "danh mục", "tài liệu", "tích hợp", "lược bỏ", "ims")):
+        p_docs = plan_summary.get("documents") or []
+        p_count = int(plan_summary.get("doc_count", len(p_docs)))
+        lines.append(f"\n**Kế hoạch hồ sơ hiện tại ({p_count} tài liệu):** {plan_summary.get('summary_vi', '')}")
+        for d in p_docs[:8]:
+            if isinstance(d, dict):
+                lines.append(f"- `{d.get('doc_code', '')}` — {d.get('doc_title', '')} (`{d.get('action', '')}`)")
 
     # 4. Bổ sung tri thức truy xuất từ 7 kho RAG phân luồng
     if rag_hits:
@@ -1367,13 +1375,35 @@ def run_chat_with_memory(
     skill = get_skill_registry().get("SK-11")
 
     _emit_chat_progress(progress_cb, "status", {"stage": "memory", "text": "Đang nạp trí nhớ dài hạn & ngữ cảnh phiên..."})
+    emit_agent_flow(session_id, "gateway", "done", view="chat_research", meta={"channel": "telegram" if session_id.startswith("TG-") else "web"})
+    emit_agent_flow(session_id, "chat_memory", "running", view="chat_research", edge_from="gateway", edge_to="chat_memory", meta={"depth": depth_key})
     clean_msg = normalize_tcvn6909(sanitize_prompt_input(user_message.strip()))
     ses_meta = mem.ensure_session(session_id)
 
-    # Đọc trạng thái workflow để xác định client_key cô lập đa khách hàng
-    wf_state = mem.load_workflow_state_by_session(session_id)
-    profile: CompanyProfile | None = wf_state.get("company_profile")
-    plan: MasterDocumentPlan | None = wf_state.get("master_plan")
+    # Đọc trạng thái workflow nhẹ (tránh giải mã/validate hàng chục DocumentAST ở mỗi lượt chat)
+    ctx_loader = getattr(mem, "load_chat_workflow_context", None)
+    profile: CompanyProfile | None = None
+    plan: MasterDocumentPlan | None = None
+    plan_summary: dict[str, Any] | None = None
+    if callable(ctx_loader):
+        wf_ctx = ctx_loader(session_id) or {}
+        raw_prof = wf_ctx.get("company_profile")
+        if isinstance(raw_prof, CompanyProfile):
+            profile = raw_prof
+        elif isinstance(raw_prof, dict) and raw_prof:
+            try:
+                profile = CompanyProfile.model_validate(raw_prof)
+            except Exception as exc:
+                logger.debug("Bỏ qua company_profile không hợp lệ trong chat context: %s", exc)
+        raw_plan = wf_ctx.get("master_plan")
+        if isinstance(raw_plan, MasterDocumentPlan):
+            plan = raw_plan
+        elif isinstance(raw_plan, dict):
+            plan_summary = raw_plan
+    else:
+        wf_state = mem.load_workflow_state_by_session(session_id)
+        profile = wf_state.get("company_profile")
+        plan = wf_state.get("master_plan")
     client_key = (
         (profile.tax_code if profile and profile.tax_code else "")
         or str(ses_meta.get("tax_code") or "")
@@ -1430,6 +1460,10 @@ def run_chat_with_memory(
         )
     if plan is not None:
         project_rule_lines.append(f"Kế hoạch IMS ({len(plan.documents)} TL): {plan.summary_vi}")
+    elif plan_summary is not None:
+        p_docs = plan_summary.get("documents") or []
+        p_count = int(plan_summary.get("doc_count", len(p_docs)))
+        project_rule_lines.append(f"Kế hoạch IMS ({p_count} TL): {plan_summary.get('summary_vi', '')}")
     hot_mem = build_bounded_hot_memory(
         project_rules=project_rule_lines,
         user_preferences=long_term_facts,
@@ -1454,6 +1488,7 @@ def run_chat_with_memory(
     if should_query_rag:
         _emit_chat_progress(progress_cb, "status", {"stage": "rag", "text": "Đang tra cứu 7 kho tri thức RAG..."})
         routed_buckets = selected_buckets or rag_engine.route_buckets_for_query(clean_msg)
+        emit_agent_flow(session_id, "tool_dispatcher", "waiting_tool", view="chat_research", edge_from="chat_memory", edge_to="rag_7_buckets", meta={"buckets": routed_buckets})
         rag_chunks = rag_engine.multi_bucket_search(
             clean_msg,
             buckets=routed_buckets,
@@ -1574,12 +1609,32 @@ def run_chat_with_memory(
                 "export_chat_docx": "Đang xuất file Word (.docx)...",
                 "propose_iso_plan_hitl1": "Đang lập danh mục hồ sơ HITL #1...",
             }
+            target_edge = (
+                "rag_7_buckets"
+                if tname == "search_knowledge_base"
+                else (
+                    "python_sandbox"
+                    if tname in ("run_python_analysis", "run_saved_python_tool", "render_chart_artifact", "export_chat_docx")
+                    else "tool_dispatcher"
+                )
+            )
             if evt_kind == "tool_start":
+                emit_agent_flow(
+                    session_id,
+                    "tool_dispatcher",
+                    "waiting_tool",
+                    view="chat_research",
+                    edge_from="chat_memory" if target_edge == "tool_dispatcher" else "tool_dispatcher",
+                    edge_to=target_edge,
+                    meta={"tool": tname},
+                )
                 _emit_chat_progress(
                     progress_cb,
                     "status",
                     {"stage": "tool", "tool": tname, "text": label_map.get(tname, f"Đang gọi công cụ `{tname}`...")},
                 )
+            elif evt_kind == "tool_done":
+                emit_agent_flow(session_id, "tool_dispatcher", "done", view="chat_research", meta={"tool": tname, "ok": bool(payload.get("ok", True))})
 
         try:
             if use_native_tools:
@@ -1653,6 +1708,7 @@ def run_chat_with_memory(
             history=history,
             profile=profile,
             plan=plan,
+            plan_summary=plan_summary,
             long_term_facts=long_term_facts,
             rag_hits=rag_dicts,
             drive_tree_preview=drive_tree_preview,
@@ -1686,6 +1742,15 @@ def run_chat_with_memory(
             )
 
     # 7. Lưu phản hồi của AI vào DB + FTS5 Cold Archive vĩnh viễn (không hết hạn)
+    emit_agent_flow(
+        session_id,
+        "chat_memory",
+        "done",
+        view="chat_research",
+        edge_from="chat_memory",
+        edge_to="gemini_router",
+        meta={"model": active_model, "depth": depth_key, "tools_count": len(tool_trace), "artifacts_count": len(artifacts_acc)},
+    )
     assistant_rec = mem.append_message(
         session_id,
         role="assistant",

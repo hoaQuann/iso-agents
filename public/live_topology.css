@@ -1,0 +1,539 @@
+/* public/live_topology.css
+
+Toàn bộ class sử dụng tiền tố .iso-topo-* để cô lập 100% với public/styles.css hiện có.
+Tự động thích ứng Enterprise Dark & Light theme theo html[data-theme].
+*/
+
+.iso-topo-fab,
+.iso-topo-drawer {
+  --topo-surface: #0b1120;
+  --topo-surface-2: #0f172a;
+  --topo-surface-3: #1e293b;
+  --topo-surface-pre: #020617;
+  --topo-border: #334155;
+  --topo-border-soft: #1e293b;
+  --topo-text: #e2e8f0;
+  --topo-text-strong: #f8fafc;
+  --topo-text-muted: #94a3b8;
+  --topo-grid-dot: rgba(148, 163, 184, 0.12);
+  --topo-zone-fill: rgba(15, 23, 42, 0.55);
+  --topo-node-fill: #111827;
+  --topo-node-stroke: #475569;
+  --topo-node-sub: #94a3b8;
+  --topo-edge: #334155;
+  --topo-edge-res: #293548;
+  --topo-legend-bg: #090f1d;
+}
+
+:root[data-theme="light"] .iso-topo-fab,
+:root[data-theme="light"] .iso-topo-drawer {
+  --topo-surface: #ffffff;
+  --topo-surface-2: #f8fafc;
+  --topo-surface-3: #e2e8f0;
+  --topo-surface-pre: #f1f5f9;
+  --topo-border: #cbd5e1;
+  --topo-border-soft: #e2e8f0;
+  --topo-text: #1e293b;
+  --topo-text-strong: #0f172a;
+  --topo-text-muted: #475569;
+  --topo-grid-dot: rgba(15, 23, 42, 0.08);
+  --topo-zone-fill: rgba(241, 245, 249, 0.85);
+  --topo-node-fill: #ffffff;
+  --topo-node-stroke: #94a3b8;
+  --topo-node-sub: #475569;
+  --topo-edge: #cbd5e1;
+  --topo-edge-res: #94a3b8;
+  --topo-legend-bg: #f8fafc;
+}
+
+.iso-topo-fab {
+  position: fixed;
+  right: 20px;
+  bottom: 78px;
+  z-index: 9990;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--topo-border);
+  background: var(--topo-surface-2);
+  color: var(--topo-text-strong);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 10px 25px rgba(2, 6, 23, 0.25);
+  transition: transform 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+}
+
+.iso-topo-fab:hover {
+  transform: translateY(-2px);
+  background: var(--topo-surface-3);
+  border-color: #38bdf8;
+}
+
+.iso-topo-fab-dot {
+width: 9px;
+height: 9px;
+border-radius: 50%;
+background: #64748b;
+transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+
+.iso-topo-fab-dot.is-live {
+background: #22c55e;
+box-shadow: 0 0 0 4px rgba(34, 197, 94, 0.25);
+animation: isoTopoDotPulse 1.4s infinite;
+}
+
+/* Drawer trượt từ dưới lên / phủ góc rộng để nhìn rõ toàn bộ sơ đồ ngang */
+.iso-topo-drawer {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  bottom: 16px;
+  z-index: 9995;
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 14px;
+  border: 1px solid var(--topo-border);
+  background: var(--topo-surface);
+  color: var(--topo-text);
+  box-shadow: 0 24px 60px rgba(2, 6, 23, 0.45);
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  transform: translateY(115%);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+}
+
+.iso-topo-drawer.is-open {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.iso-topo-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--topo-border-soft);
+  background: var(--topo-surface-2);
+  border-radius: 14px 14px 0 0;
+}
+
+.iso-topo-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.iso-topo-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--topo-text-strong);
+  letter-spacing: 0.01em;
+}
+
+.iso-topo-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--topo-surface-3);
+  color: var(--topo-text-muted);
+  border: 1px solid var(--topo-border);
+}
+
+.iso-topo-counters {
+  font-variant-numeric: tabular-nums;
+}
+
+.iso-topo-badge.mode-parallel {
+  background: rgba(16, 185, 129, 0.14);
+  color: #10b981;
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.iso-topo-badge.mode-sequential {
+  background: rgba(245, 158, 11, 0.14);
+  color: #d97706;
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.iso-topo-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.iso-topo-tabs {
+  display: inline-flex;
+  background: var(--topo-surface-pre);
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--topo-border-soft);
+}
+
+.iso-topo-tab {
+  border: none;
+  background: transparent;
+  color: var(--topo-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.iso-topo-tab.is-active {
+  background: var(--topo-surface-3);
+  color: #0284c7;
+}
+
+:root[data-theme="dark"] .iso-topo-tab.is-active {
+  color: #38bdf8;
+}
+
+.iso-topo-btn {
+  border: 1px solid var(--topo-border);
+  background: var(--topo-surface-3);
+  color: var(--topo-text);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.iso-topo-btn:hover {
+  border-color: #38bdf8;
+  background: var(--topo-surface-2);
+}
+
+.iso-topo-btn.is-close {
+  background: transparent;
+  color: var(--topo-text-muted);
+}
+
+.iso-topo-btn.is-close:hover {
+  color: var(--topo-text-strong);
+  border-color: #ef4444;
+}
+
+/* Khu vực chính: SVG bên trái + Inspector & Event Feed bên phải */
+.iso-topo-body {
+display: grid;
+grid-template-columns: minmax(0, 1fr) 310px;
+gap: 0;
+min-height: 360px;
+overflow: hidden;
+}
+
+@media (max-width: 980px) {
+.iso-topo-body {
+grid-template-columns: 1fr;
+overflow-y: auto;
+}
+}
+
+.iso-topo-canvas-wrap {
+  position: relative;
+  padding: 12px 14px;
+  overflow: auto;
+  background:
+    radial-gradient(circle at 1px 1px, var(--topo-grid-dot) 1px, transparent 0);
+  background-size: 20px 20px;
+}
+
+.iso-topo-svg {
+  width: 100%;
+  min-width: 860px;
+  height: auto;
+  display: block;
+  user-select: none;
+}
+
+/* Nhóm vùng (Swimlane / Parallel Zone) */
+.iso-topo-zone {
+  fill: var(--topo-zone-fill);
+  stroke: var(--topo-border);
+  stroke-width: 1.25;
+  stroke-dasharray: 5 4;
+}
+
+.iso-topo-zone-label {
+  fill: var(--topo-text-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Đường nối (Edges) */
+.iso-topo-edge {
+  fill: none;
+  stroke: var(--topo-edge);
+  stroke-width: 2;
+  transition: stroke 0.2s ease, stroke-width 0.2s ease;
+}
+
+.iso-topo-edge.is-resource {
+  stroke-dasharray: 4 4;
+  stroke: var(--topo-edge-res);
+}
+
+.iso-topo-edge.is-retry {
+stroke-dasharray: 5 3;
+stroke: rgba(239, 68, 68, 0.35);
+}
+
+.iso-topo-edge.is-flowing {
+stroke: #38bdf8;
+stroke-width: 3;
+stroke-dasharray: 9 6;
+animation: isoTopoFlow 0.55s linear infinite;
+}
+
+.iso-topo-edge.is-flowing.is-retry {
+stroke: #ef4444;
+}
+
+.iso-topo-edge.is-flowing.is-resource {
+stroke: #a78bfa;
+}
+
+/* Khung Agent (Nodes) */
+.iso-topo-node {
+cursor: pointer;
+}
+
+.iso-topo-node rect {
+  fill: var(--topo-node-fill);
+  stroke: var(--topo-node-stroke);
+  stroke-width: 1.6;
+  transition: fill 0.18s ease, stroke 0.18s ease, stroke-width 0.18s ease, filter 0.18s ease;
+}
+
+.iso-topo-node:hover rect {
+  stroke: var(--topo-text-muted);
+}
+
+.iso-topo-node.is-selected rect {
+  stroke: #38bdf8;
+  stroke-width: 2.6;
+}
+
+.iso-topo-node-title {
+  fill: var(--topo-text-strong);
+  font-size: 12px;
+  font-weight: 700;
+  pointer-events: none;
+}
+
+.iso-topo-node-sub {
+  fill: var(--topo-node-sub);
+  font-size: 10px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.iso-topo-status-dot {
+fill: #475569;
+transition: fill 0.2s ease;
+}
+
+/* Các trạng thái hoạt động thời gian thực */
+.iso-topo-node.status-running rect {
+  fill: rgba(56, 189, 248, 0.15);
+  stroke: #38bdf8;
+  stroke-width: 2.5;
+  filter: drop-shadow(0 0 8px rgba(56, 189, 248, 0.45));
+  animation: isoTopoNodePulse 1.3s ease-in-out infinite;
+}
+.iso-topo-node.status-running .iso-topo-status-dot {
+  fill: #38bdf8;
+}
+
+.iso-topo-node.status-waiting_tool rect {
+  fill: rgba(167, 139, 250, 0.16);
+  stroke: #a78bfa;
+  stroke-width: 2.4;
+  stroke-dasharray: 6 3;
+}
+.iso-topo-node.status-waiting_tool .iso-topo-status-dot {
+  fill: #a78bfa;
+}
+
+.iso-topo-node.status-hitl_paused rect {
+  fill: rgba(245, 158, 11, 0.16);
+  stroke: #f59e0b;
+  stroke-width: 2.5;
+  filter: drop-shadow(0 0 8px rgba(245, 158, 11, 0.4));
+}
+.iso-topo-node.status-hitl_paused .iso-topo-status-dot {
+  fill: #f59e0b;
+}
+
+.iso-topo-node.status-done rect {
+  fill: rgba(16, 185, 129, 0.14);
+  stroke: #10b981;
+  stroke-width: 2;
+}
+.iso-topo-node.status-done .iso-topo-status-dot {
+  fill: #10b981;
+}
+
+.iso-topo-node.status-error rect {
+  fill: rgba(239, 68, 68, 0.16);
+  stroke: #ef4444;
+  stroke-width: 2.5;
+}
+.iso-topo-node.status-error .iso-topo-status-dot {
+  fill: #ef4444;
+}
+
+/* Cột Inspector bên phải */
+.iso-topo-sidebar {
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--topo-border-soft);
+  background: var(--topo-surface-2);
+  overflow: hidden;
+}
+
+.iso-topo-inspector {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--topo-border-soft);
+  font-size: 12px;
+}
+
+.iso-topo-inspector h4,
+.iso-topo-feed-head {
+  margin: 0 0 8px 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--topo-text-muted);
+}
+
+.iso-topo-inspector-status {
+  margin-top: 4px;
+  color: var(--topo-text-muted);
+}
+
+.iso-topo-jump-btn {
+  margin-top: 8px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: #f59e0b;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.iso-topo-jump-btn:hover {
+  background: rgba(245, 158, 11, 0.25);
+}
+
+.iso-topo-inspector pre {
+  margin: 8px 0 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--topo-surface-pre);
+  color: var(--topo-text);
+  border: 1px solid var(--topo-border-soft);
+  font-size: 11px;
+  max-height: 125px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.iso-topo-feed {
+  padding: 10px 14px;
+  flex: 1;
+  overflow-y: auto;
+  max-height: 210px;
+}
+
+.iso-topo-feed-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px dashed var(--topo-border-soft);
+  font-size: 11px;
+  color: var(--topo-text);
+}
+
+.iso-topo-feed-time {
+  color: var(--topo-text-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.iso-topo-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--topo-border-soft);
+  background: var(--topo-legend-bg);
+  font-size: 11px;
+  color: var(--topo-text-muted);
+  border-radius: 0 0 14px 14px;
+}
+
+.iso-topo-legend span {
+display: inline-flex;
+align-items: center;
+gap: 5px;
+}
+
+.iso-topo-swatch {
+width: 8px;
+height: 8px;
+border-radius: 50%;
+display: inline-block;
+}
+
+@keyframes isoTopoFlow {
+to {
+stroke-dashoffset: -30;
+}
+}
+
+@keyframes isoTopoNodePulse {
+0%, 100% {
+filter: drop-shadow(0 0 3px rgba(56, 189, 248, 0.3));
+}
+50% {
+filter: drop-shadow(0 0 11px rgba(56, 189, 248, 0.65));
+}
+}
+
+@keyframes isoTopoDotPulse {
+0%, 100% {
+box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.25);
+}
+50% {
+box-shadow: 0 0 0 6px rgba(34, 197, 94, 0.08);
+}
+}

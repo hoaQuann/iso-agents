@@ -91,11 +91,11 @@ class DualDatabaseAdapter:
             finally:
                 conn.close()
         else:
-            conn = sqlite3.connect(str(self.sqlite_path), timeout=15.0)
+            conn = sqlite3.connect(str(self.sqlite_path), timeout=30.0)
             raw_path = str(self.sqlite_path)
             wal_key = raw_path
             try:
-                conn.execute("PRAGMA busy_timeout=15000")
+                conn.execute("PRAGMA busy_timeout=30000")
                 if raw_path != ":memory:":
                     try:
                         wal_key = str(self.sqlite_path.resolve())

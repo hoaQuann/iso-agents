@@ -305,3 +305,29 @@ def read_recent_traces(
         return collected
     except Exception:
         return []
+
+def emit_agent_flow(
+    task_id: str,
+    node_id: str,
+    status: str,
+    *,
+    view: str = "iso_pipeline",
+    edge_from: str | None = None,
+    edge_to: str | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    """Cầu nối thread-safe từ Telemetry sang LiveGraphBus."""
+    try:
+        from src.core.live_graph_bus import live_graph_bus
+
+        live_graph_bus.emit_sync(
+            task_id=task_id,
+            node_id=node_id,
+            status=status,
+            view=view,
+            edge_from=edge_from,
+            edge_to=edge_to,
+            meta=meta,
+        )
+    except Exception as exc:
+        logger.debug("Bỏ qua lỗi emit_agent_flow(%s/%s): %s", task_id, node_id, exc)

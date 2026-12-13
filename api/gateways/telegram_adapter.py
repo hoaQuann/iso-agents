@@ -181,6 +181,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         text: str,
         *,
         buttons: list[list[dict[str, str]]] | None = None,
+        parse_mode: str | None = None,
     ) -> bool:
         if not self.config.bot_token:
             return False
@@ -195,9 +196,19 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                         "chat_id": str(chat_id),
                         "text": part,
                     }
+                    if parse_mode:
+                        payload["parse_mode"] = parse_mode
                     if buttons and idx == len(parts) - 1:
                         payload["reply_markup"] = {"inline_keyboard": buttons}
                     resp = await client.post(f"{self._api_base}/sendMessage", json=payload)
+                    if resp.status_code == 400 and parse_mode:
+                        plain_payload = {
+                            "chat_id": str(chat_id),
+                            "text": re.sub(r"<[^>]+>", "", part),
+                        }
+                        if "reply_markup" in payload:
+                            plain_payload["reply_markup"] = payload["reply_markup"]
+                        resp = await client.post(f"{self._api_base}/sendMessage", json=plain_payload)
                     if resp.status_code != 200:
                         all_ok = False
                         logger.warning(
@@ -209,6 +220,67 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         except Exception as exc:
             logger.warning("Telegram sendMessage failed: %s", redact_telegram_token(exc))
             return False
+
+    async def edit_message_text(
+        self,
+        chat_id: str,
+        message_id: int,
+        text: str,
+        *,
+        buttons: list[list[dict[str, str]]] | None = None,
+        parse_mode: str | None = None,
+    ) -> bool:
+        if not self.config.bot_token or not message_id or len(text or "") > 3850:
+            return await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+        payload: dict[str, Any] = {
+            "chat_id": str(chat_id),
+            "message_id": int(message_id),
+            "text": text,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if buttons:
+            payload["reply_markup"] = {"inline_keyboard": buttons}
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(f"{self._api_base}/editMessageText", json=payload)
+                if resp.status_code == 200:
+                    return True
+                if resp.status_code == 400 and "message is not modified" in resp.text.lower():
+                    return True
+                if resp.status_code == 400 and parse_mode:
+                    fallback = {
+                        "chat_id": str(chat_id),
+                        "message_id": int(message_id),
+                        "text": re.sub(r"<[^>]+>", "", text),
+                    }
+                    if buttons:
+                        fallback["reply_markup"] = {"inline_keyboard": buttons}
+                    resp2 = await client.post(f"{self._api_base}/editMessageText", json=fallback)
+                    if resp2.status_code == 200:
+                        return True
+        except Exception as exc:
+            logger.debug("Telegram editMessageText fallback sang send_text: %s", redact_telegram_token(exc))
+        return await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+
+    async def _register_bot_commands(self) -> None:
+        if not self.config.bot_token:
+            return
+        commands = [
+            {"command": "menu", "description": "Bảng điều khiển tương tác & Kho hồ sơ"},
+            {"command": "projects", "description": "Chọn bộ hồ sơ (Công ty · Thời gian · Hệ thống)"},
+            {"command": "forms", "description": "Duyệt & xuất biểu mẫu vận hành HITL #3"},
+            {"command": "research", "description": "Giám sát & chạy Nghiên cứu tự học"},
+            {"command": "stats", "description": "Thống kê 7 Kho Tri Thức RAG"},
+            {"command": "digest", "description": "Duyệt hàng chờ tự học (Staging 7 ngày)"},
+            {"command": "memory", "description": "Xem hoặc xóa trí nhớ dài hạn"},
+            {"command": "help", "description": "Hướng dẫn sử dụng bot"},
+        ]
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(f"{self._api_base}/setMyCommands", json={"commands": commands})
+        except Exception as exc:
+            logger.debug("Bỏ qua đăng ký Telegram setMyCommands: %s", redact_telegram_token(exc))
 
     async def send_document(
         self,
@@ -343,46 +415,172 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             dl_resp.raise_for_status()
             return dl_resp.content
 
+    def _combine_reply_buttons(self, res: dict[str, Any]) -> list[list[dict[str, str]]] | None:
+        rows: list[list[dict[str, str]]] = []
+        h1 = res.get("hitl_1_proposal")
+        if isinstance(h1, dict) and h1.get("task_id"):
+            tid = str(h1["task_id"])
+            rows.append(
+                [
+                    {"text": "✅ Duyệt chạy xuất hồ sơ", "callback_data": sign_callback_payload("h", tid, "ok", secret=self.config.hmac_secret)},
+                    {"text": "❌ Hủy kế hoạch", "callback_data": sign_callback_payload("h", tid, "no", secret=self.config.hmac_secret)},
+                ]
+            )
+        extra = res.get("buttons")
+        if isinstance(extra, list):
+            for r in extra:
+                if isinstance(r, list) and r:
+                    rows.append(r)
+        return rows or None
+
+    async def _send_digest_cards(self, chat_id: str, digest: dict[str, Any], summary_text: str) -> None:
+        await self.send_text(chat_id, summary_text)
+        for it in (digest.get("items") or [])[:6]:
+            cid = str(it["candidate_id"])
+            is_skill = it.get("entry_type") == "skill_patch"
+            ok_tok = sign_callback_payload("s", cid, "ok", secret=self.config.hmac_secret)
+            no_tok = sign_callback_payload("s", cid, "no", secret=self.config.hmac_secret)
+            await self.send_text(
+                chat_id,
+                f"`{cid}` — {it['title']}\n{str(it.get('synthesized_content', ''))[:350]}",
+                buttons=[
+                    [
+                        {"text": "Duyệt vá Skill" if is_skill else "Lưu vào Kho RAG", "callback_data": ok_tok},
+                        {"text": "Loại bỏ", "callback_data": no_tok},
+                    ]
+                ],
+            )
+
+    async def _deliver_response_payload(
+        self,
+        chat_id: str,
+        res: dict[str, Any],
+        *,
+        edit_message_id: int | None = None,
+    ) -> None:
+        if res.get("digest") and (res["digest"].get("items") or []):
+            await self._send_digest_cards(chat_id, res["digest"], str(res.get("reply") or res.get("message") or ""))
+            return
+        body = redact_telegram_token(str(res.get("message") or res.get("reply") or ""))
+        buttons = self._combine_reply_buttons(res)
+        parse_mode = res.get("parse_mode")
+        if body:
+            if res.get("edit_message") and edit_message_id:
+                await self.edit_message_text(chat_id, edit_message_id, body, buttons=buttons, parse_mode=parse_mode)
+            elif parse_mode:
+                try:
+                    await self.send_text(chat_id, body, buttons=buttons, parse_mode=parse_mode)
+                except TypeError:
+                    await self.send_text(chat_id, body, buttons=buttons)
+            else:
+                await self.send_text(chat_id, body, buttons=buttons)
+        for doc_item in res.get("documents_to_send") or []:
+            fname, raw_bytes, cap = doc_item
+            await self.send_document(chat_id, str(fname), bytes(raw_bytes), caption=str(cap or ""))
+        await self._dispatch_chat_artifacts(chat_id, res.get("artifacts"))
+
+    async def _run_with_typing(
+        self,
+        chat_id: str,
+        uid: str,
+        label: str,
+        err_reply: str,
+        async_fn: Any,
+    ) -> tuple[dict[str, Any] | None, str]:
+        stop_typing = asyncio.Event()
+        typing_task = asyncio.create_task(self._typing_keepalive(chat_id, stop_typing))
+        try:
+            res = await async_fn()
+            return res, ""
+        except Exception as exc:
+            safe_err = redact_telegram_token(f"{type(exc).__name__}: {exc}")
+            logger.error("Telegram %s failed for user %s:\n%s", label, uid, redact_telegram_token(traceback.format_exc()))
+            return {"allowed": True, "ok": False, "error": safe_err, "reply": err_reply}, safe_err
+        finally:
+            stop_typing.set()
+            typing_task.cancel()
+            try:
+                await typing_task
+            except asyncio.CancelledError:
+                logger.debug("Typing keepalive stopped for %s chat %s.", label, chat_id)
+
+    async def _handle_callback_update(self, cb: dict[str, Any]) -> dict[str, Any]:
+        uid = str((cb.get("from") or {}).get("id", ""))
+        cb_msg = cb.get("message") or {}
+        chat_id = str((cb_msg.get("chat") or {}).get("id", uid))
+        msg_id = cb_msg.get("message_id")
+        cb_id = str(cb.get("id", ""))
+        data = str(cb.get("data", ""))
+
+        if not self.is_user_allowed(uid):
+            await self._answer_callback_query(cb_id, "Từ chối truy cập.")
+            return {"ok": False, "error": "Người dùng không thuộc danh sách trắng (GATEWAY_ALLOWED_USER_IDS)."}
+
+        await self._answer_callback_query(cb_id, "Đang xử lý yêu cầu...")
+        async with self._get_chat_lock(chat_id):
+            res, err = await self._run_with_typing(
+                chat_id,
+                uid,
+                "callback handling",
+                "Xin lỗi, bot gặp lỗi khi xử lý thao tác duyệt. Vui lòng thử lại sau.",
+                lambda: asyncio.to_thread(self.handle_signed_callback, uid, data),
+            )
+            if err:
+                await self.send_text(chat_id, str(res["reply"]))
+                return {"ok": False, "error": err}
+            assert res is not None
+            if not res.get("ok"):
+                err_msg = redact_telegram_token(str(res.get("error", "Từ chối.")))
+                await self.send_text(chat_id, f"Không thể thực hiện: {err_msg}")
+                return res
+            await self._deliver_response_payload(
+                chat_id,
+                res,
+                edit_message_id=int(msg_id) if isinstance(msg_id, int) else None,
+            )
+            return res
+
+    async def _handle_document_update(self, uid: str, chat_id: str, msg: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
+        async def _exec() -> dict[str, Any]:
+            file_bytes = await self._download_telegram_file(str(doc["file_id"]))
+            fname = str(doc.get("file_name") or "document.md")
+            caption = str(msg.get("caption") or "").strip()
+            return await asyncio.to_thread(self.handle_incoming_document, uid, file_bytes, fname, caption=caption)
+
+        res, _ = await self._run_with_typing(
+            chat_id,
+            uid,
+            "document handling",
+            "Xin lỗi, bot gặp lỗi khi xử lý tệp đính kèm. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
+            _exec,
+        )
+        assert res is not None
+        await self._deliver_response_payload(chat_id, res)
+        return res
+
+    async def _handle_voice_update(self, uid: str, chat_id: str, voice: dict[str, Any]) -> dict[str, Any]:
+        async def _exec() -> dict[str, Any]:
+            audio_bytes = await self._download_telegram_file(str(voice["file_id"]))
+            mime = str(voice.get("mime_type") or "audio/ogg")
+            return await asyncio.to_thread(self.handle_incoming_voice, uid, audio_bytes, mime_type=mime)
+
+        res, _ = await self._run_with_typing(
+            chat_id,
+            uid,
+            "voice handling",
+            "Xin lỗi, bot gặp lỗi khi xử lý tin nhắn thoại. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
+            _exec,
+        )
+        assert res is not None
+        await self._deliver_response_payload(chat_id, res)
+        return res
+
     async def process_update(self, update: dict[str, Any]) -> dict[str, Any]:
-        """Xử lý 1 bản tin Telegram Update (callback_query, text message hoặc voice note)."""
-        # 1. Nút bấm Inline (duyệt HITL #1 hoặc duyệt Staging 7 ngày) — ack TRƯỚC khi thực thi tác vụ nặng
+        """Xử lý 1 bản tin Telegram Update (callback_query, text message, document hoặc voice note)."""
         cb = update.get("callback_query")
         if isinstance(cb, dict):
-            uid = str((cb.get("from") or {}).get("id", ""))
-            chat_id = str(((cb.get("message") or {}).get("chat") or {}).get("id", uid))
-            cb_id = str(cb.get("id", ""))
-            data = str(cb.get("data", ""))
+            return await self._handle_callback_update(cb)
 
-            if not self.is_user_allowed(uid):
-                await self._answer_callback_query(cb_id, "Từ chối truy cập.")
-                return {"ok": False, "error": "Người dùng không thuộc danh sách trắng (GATEWAY_ALLOWED_USER_IDS)."}
-
-            await self._answer_callback_query(cb_id, "Đang xử lý yêu cầu...")
-            async with self._get_chat_lock(chat_id):
-                try:
-                    res = await asyncio.to_thread(self.handle_signed_callback, uid, data)
-                except Exception as exc:
-                    safe_err = redact_telegram_token(f"{type(exc).__name__}: {exc}")
-                    logger.error(
-                        "Telegram callback handling failed for user %s:\n%s",
-                        uid,
-                        redact_telegram_token(traceback.format_exc()),
-                    )
-                    await self.send_text(
-                        chat_id,
-                        "Xin lỗi, bot gặp lỗi khi xử lý thao tác duyệt. Vui lòng thử lại sau.",
-                    )
-                    return {"ok": False, "error": safe_err}
-
-                if not res.get("ok"):
-                    err_msg = redact_telegram_token(str(res.get("error", "Từ chối.")))
-                    await self.send_text(chat_id, f"Không thể thực hiện: {err_msg}")
-                    return res
-                msg = redact_telegram_token(str(res.get("message", "Đã thực hiện.")))
-                await self.send_text(chat_id, msg)
-                return res
-
-        # 2. Tin nhắn chữ hoặc tin nhắn thoại (Voice-to-Action)
         msg = update.get("message")
         if not isinstance(msg, dict):
             return {"ignored": True}
@@ -392,154 +590,28 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         if not self.is_user_allowed(uid):
             return {"allowed": False, "user_id": uid}
 
-        # Xử lý tuần tự theo từng chat_id bằng Lock để tránh lệch thứ tự lượt hội thoại
         async with self._get_chat_lock(chat_id):
             doc = msg.get("document")
             if isinstance(doc, dict) and doc.get("file_id"):
-                stop_typing = asyncio.Event()
-                typing_task = asyncio.create_task(self._typing_keepalive(chat_id, stop_typing))
-                try:
-                    file_bytes = await self._download_telegram_file(str(doc["file_id"]))
-                    fname = str(doc.get("file_name") or "document.md")
-                    caption = str(msg.get("caption") or "").strip()
-                    res = await asyncio.to_thread(
-                        self.handle_incoming_document,
-                        uid,
-                        file_bytes,
-                        fname,
-                        caption=caption,
-                    )
-                except Exception as exc:
-                    logger.error(
-                        "Telegram document handling failed for user %s:\n%s",
-                        uid,
-                        redact_telegram_token(traceback.format_exc()),
-                    )
-                    res = {
-                        "allowed": True,
-                        "error": redact_telegram_token(f"{type(exc).__name__}: {exc}"),
-                        "reply": "Xin lỗi, bot gặp lỗi khi xử lý tệp đính kèm. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
-                    }
-                finally:
-                    stop_typing.set()
-                    typing_task.cancel()
-                    try:
-                        await typing_task
-                    except asyncio.CancelledError:
-                        logger.debug("Typing keepalive stopped for chat %s.", chat_id)
-                if res.get("reply"):
-                    v_buttons = None
-                    h1 = res.get("hitl_1_proposal")
-                    if isinstance(h1, dict) and h1.get("task_id"):
-                        tid = str(h1["task_id"])
-                        v_buttons = [
-                            [
-                                {"text": "Duyệt chạy xuất hồ sơ", "callback_data": sign_callback_payload("h", tid, "ok", secret=self.config.hmac_secret)},
-                                {"text": "Hủy kế hoạch", "callback_data": sign_callback_payload("h", tid, "no", secret=self.config.hmac_secret)},
-                            ]
-                        ]
-                    await self.send_text(chat_id, str(res["reply"]), buttons=v_buttons)
-                    await self._dispatch_chat_artifacts(chat_id, res.get("artifacts"))
-                return res
+                return await self._handle_document_update(uid, chat_id, msg, doc)
 
             voice = msg.get("voice") or msg.get("audio")
             if isinstance(voice, dict) and voice.get("file_id"):
-                stop_typing = asyncio.Event()
-                typing_task = asyncio.create_task(self._typing_keepalive(chat_id, stop_typing))
-                try:
-                    audio_bytes = await self._download_telegram_file(str(voice["file_id"]))
-                    mime = str(voice.get("mime_type") or "audio/ogg")
-                    res = await asyncio.to_thread(self.handle_incoming_voice, uid, audio_bytes, mime_type=mime)
-                except Exception as exc:
-                    logger.error(
-                        "Telegram voice handling failed for user %s:\n%s",
-                        uid,
-                        redact_telegram_token(traceback.format_exc()),
-                    )
-                    res = {
-                        "allowed": True,
-                        "error": redact_telegram_token(f"{type(exc).__name__}: {exc}"),
-                        "reply": "Xin lỗi, bot gặp lỗi khi xử lý tin nhắn thoại. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
-                    }
-                finally:
-                    stop_typing.set()
-                    typing_task.cancel()
-                    try:
-                        await typing_task
-                    except asyncio.CancelledError:
-                        logger.debug("Typing keepalive stopped for chat %s.", chat_id)
-                if res.get("reply"):
-                    v_buttons = None
-                    h1 = res.get("hitl_1_proposal")
-                    if isinstance(h1, dict) and h1.get("task_id"):
-                        tid = str(h1["task_id"])
-                        v_buttons = [
-                            [
-                                {"text": "Duyệt chạy xuất hồ sơ", "callback_data": sign_callback_payload("h", tid, "ok", secret=self.config.hmac_secret)},
-                                {"text": "Hủy kế hoạch", "callback_data": sign_callback_payload("h", tid, "no", secret=self.config.hmac_secret)},
-                            ]
-                        ]
-                    await self.send_text(chat_id, str(res["reply"]), buttons=v_buttons)
-                    await self._dispatch_chat_artifacts(chat_id, res.get("artifacts"))
-                return res
+                return await self._handle_voice_update(uid, chat_id, voice)
 
             text = str(msg.get("text") or "").strip()
             if not text:
                 return {"ignored": True}
 
-            stop_typing = asyncio.Event()
-            typing_task = asyncio.create_task(self._typing_keepalive(chat_id, stop_typing))
-            try:
-                res = await asyncio.to_thread(self.handle_incoming_text, uid, text)
-            except Exception as exc:
-                logger.error(
-                    "Telegram text handling failed for user %s:\n%s",
-                    uid,
-                    redact_telegram_token(traceback.format_exc()),
-                )
-                res = {
-                    "allowed": True,
-                    "error": redact_telegram_token(f"{type(exc).__name__}: {exc}"),
-                    "reply": "Xin lỗi, bot gặp lỗi khi xử lý yêu cầu. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
-                }
-            finally:
-                stop_typing.set()
-                typing_task.cancel()
-                try:
-                    await typing_task
-                except asyncio.CancelledError:
-                    logger.debug("Typing keepalive stopped for chat %s.", chat_id)
-
-            if res.get("digest") and (res["digest"].get("items") or []):
-                await self.send_text(chat_id, str(res["reply"]))
-                for it in res["digest"]["items"][:6]:
-                    cid = str(it["candidate_id"])
-                    is_skill = it.get("entry_type") == "skill_patch"
-                    ok_tok = sign_callback_payload("s", cid, "ok", secret=self.config.hmac_secret)
-                    no_tok = sign_callback_payload("s", cid, "no", secret=self.config.hmac_secret)
-                    await self.send_text(
-                        chat_id,
-                        f"`{cid}` — {it['title']}\n{str(it.get('synthesized_content', ''))[:350]}",
-                        buttons=[
-                            [
-                                {"text": "Duyệt vá Skill" if is_skill else "Lưu vào Kho RAG", "callback_data": ok_tok},
-                                {"text": "Loại bỏ", "callback_data": no_tok},
-                            ]
-                        ],
-                    )
-            elif res.get("reply"):
-                t_buttons = None
-                h1 = res.get("hitl_1_proposal")
-                if isinstance(h1, dict) and h1.get("task_id"):
-                    tid = str(h1["task_id"])
-                    t_buttons = [
-                        [
-                            {"text": "Duyệt chạy xuất hồ sơ", "callback_data": sign_callback_payload("h", tid, "ok", secret=self.config.hmac_secret)},
-                            {"text": "Hủy kế hoạch", "callback_data": sign_callback_payload("h", tid, "no", secret=self.config.hmac_secret)},
-                        ]
-                    ]
-                await self.send_text(chat_id, str(res["reply"]), buttons=t_buttons)
-                await self._dispatch_chat_artifacts(chat_id, res.get("artifacts"))
+            res, _ = await self._run_with_typing(
+                chat_id,
+                uid,
+                "text handling",
+                "Xin lỗi, bot gặp lỗi khi xử lý yêu cầu. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
+                lambda: asyncio.to_thread(self.handle_incoming_text, uid, text),
+            )
+            assert res is not None
+            await self._deliver_response_payload(chat_id, res)
             return res
 
     async def _sleep_or_stop(self, seconds: float) -> None:
@@ -628,6 +700,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
     def start_background_polling(self) -> None:
         if self._poll_task is None or self._poll_task.done():
             self._stop_event.clear()
+            asyncio.create_task(self._register_bot_commands())
             self._poll_task = asyncio.create_task(self._polling_loop())
 
     async def stop(self) -> None:

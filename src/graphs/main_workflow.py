@@ -23,9 +23,10 @@ from src.agents.sub_agent_runner import (
     run_sequential_bounded_research_node,
     run_sub_agent_worker_node,
 )
+from src.core.live_graph_bus import trace_live_node
 from src.core.llm_router import get_gemini_router, token_budget_scope
 from src.core.state import CompanyProfile, HandoffMessage, ISOAgentGraphState, MasterDocumentPlan
-from src.core.telemetry import record_trace_event
+from src.core.telemetry import emit_agent_flow, record_trace_event
 from src.knowledge.memory import ClientMemoryStore
 from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
 from src.protocols.mcp_client import DriveMCPClient
@@ -104,16 +105,16 @@ def build_iso_workflow_graph(checkpointer: Any | None = None) -> Any:
     """Lắp ghép đồ thị đa tác nhân hoàn chỉnh trên LangGraph StateGraph (tích hợp Bounded Dynamic Sub-Agents `Send()`)."""
     builder = StateGraph(ISOAgentGraphState)
 
-    builder.add_node("intake", run_intake_agent)
-    builder.add_node("boss", run_boss_agent)
-    builder.add_node("drive_router", run_drive_rag_router_agent)
+    builder.add_node("intake", trace_live_node("intake")(run_intake_agent))
+    builder.add_node("boss", trace_live_node("boss", edge_from="intake")(run_boss_agent))
+    builder.add_node("drive_router", trace_live_node("drive_router", edge_from="hitl_1")(run_drive_rag_router_agent))
     builder.add_node("sub_agent_worker", run_sub_agent_worker_node)
     builder.add_node("sequential_research", run_sequential_bounded_research_node)
     builder.add_node("research_aggregator", run_research_aggregator_node)
-    builder.add_node("specialists", run_specialist_agents)
-    builder.add_node("formatter", run_formatter_agent)
-    builder.add_node("qa_critic", run_qa_critic_agent)
-    builder.add_node("finalize", _run_finalize_node)
+    builder.add_node("specialists", trace_live_node("specialist", edge_from="sub_agent_2")(run_specialist_agents))
+    builder.add_node("formatter", trace_live_node("formatter", edge_from="specialist")(run_formatter_agent))
+    builder.add_node("qa_critic", trace_live_node("qa_critic", edge_from="formatter")(run_qa_critic_agent))
+    builder.add_node("finalize", trace_live_node("hitl_2", edge_from="qa_critic")(_run_finalize_node))
 
     builder.add_conditional_edges(START, _route_start, {"intake": "intake", "drive_router": "drive_router"})
     builder.add_conditional_edges("intake", _after_intake, {"boss": "boss", END: END})
@@ -232,6 +233,14 @@ class ISOAgentOrchestrator:
         # Ghi mốc HITL #1 vào lịch sử trò chuyện để trợ lý luôn nhớ ngữ cảnh
         plan: MasterDocumentPlan | None = result.get("master_plan")
         if plan is not None:
+            emit_agent_flow(
+                tid,
+                "hitl_1",
+                "hitl_paused",
+                edge_from="boss",
+                edge_to="hitl_1",
+                meta={"docs_count": len(plan.documents)},
+            )
             self.store.append_message(
                 sid,
                 role="assistant",
@@ -288,10 +297,19 @@ class ISOAgentOrchestrator:
         u_snap = self._snapshot_token_usage()
         sid, base = self._resolve_task_state(task_id, updated_state=updated_state)
         base["hitl_1_approved"] = True
+        emit_agent_flow(task_id, "hitl_1", "done", meta={"approved": True})
         config = {"configurable": {"thread_id": f"{task_id}-exec"}}
         with token_budget_scope(get_gemini_router().max_budget_tokens):
             result = dict(self.graph.invoke(base, config=config))
         result["session_id"] = sid
+        emit_agent_flow(
+            task_id,
+            "hitl_2",
+            "hitl_paused" if result.get("rendered_files") else "done",
+            edge_from="qa_critic",
+            edge_to="hitl_2",
+            meta={"rendered_count": len(result.get("rendered_files") or {}), "qa_passed_all": bool(result.get("qa_passed_all"))},
+        )
 
         self._sessions[task_id] = result
         self._persist_artifacts_to_db(sid, result)
@@ -344,6 +362,7 @@ class ISOAgentOrchestrator:
         sub_plan.documents = [target_doc]
 
         # Tái sử dụng kết quả Bounded Dynamic Sub-Agents nếu đã chạy 1 lần ở tài liệu đầu tiên (trong scope ngân sách riêng)
+        emit_agent_flow(task_id, "hitl_1", "done", meta={"approved": True, "doc_code": doc_code})
         with token_budget_scope(get_gemini_router().max_budget_tokens):
             if not base.get("sub_agent_findings") and base.get("sub_tasks"):
                 seq_upd = run_sequential_bounded_research_node(base)  # type: ignore[arg-type]
@@ -369,18 +388,41 @@ class ISOAgentOrchestrator:
             }
 
             # 1. Drive/RAG router -> 2. Specialist -> 3. Formatter -> 4. QA (tối đa 3 vòng)
+            emit_agent_flow(task_id, "drive_router", "running", edge_from="hitl_1", edge_to="drive_router", meta={"doc_code": doc_code})
             upd_route = run_drive_rag_router_agent(sub_state)
             sub_state.update(upd_route)  # type: ignore[arg-type]
+            emit_agent_flow(task_id, "drive_router", "done", meta={"doc_code": doc_code})
 
-            for _ in range(3):
+            for attempt in range(3):
+                emit_agent_flow(
+                    task_id,
+                    "specialist",
+                    "running",
+                    edge_from="qa_critic" if attempt > 0 else "drive_router",
+                    edge_to="specialist",
+                    meta={"doc_code": doc_code, "retry": f"{attempt}/3" if attempt > 0 else "0"},
+                )
                 upd_spec = run_specialist_agents(sub_state)
                 sub_state.update(upd_spec)  # type: ignore[arg-type]
+                emit_agent_flow(task_id, "specialist", "done", meta={"doc_code": doc_code})
+
+                emit_agent_flow(task_id, "formatter", "running", edge_from="specialist", edge_to="formatter", meta={"doc_code": doc_code})
                 upd_fmt = run_formatter_agent(sub_state)
                 sub_state.update(upd_fmt)  # type: ignore[arg-type]
+                emit_agent_flow(task_id, "formatter", "done", meta={"doc_code": doc_code})
+
+                emit_agent_flow(task_id, "qa_critic", "running", edge_from="formatter", edge_to="qa_critic", meta={"doc_code": doc_code})
                 upd_qa = run_qa_critic_agent(sub_state)
                 sub_state.update(upd_qa)  # type: ignore[arg-type]
                 if sub_state.get("qa_passed_all"):
+                    emit_agent_flow(task_id, "qa_critic", "done", meta={"doc_code": doc_code, "passed": True})
                     break
+                emit_agent_flow(
+                    task_id,
+                    "qa_critic",
+                    "error",
+                    meta={"doc_code": doc_code, "passed": False, "retry": f"{attempt + 1}/3"},
+                )
 
         # Hợp nhất kết quả 1 tài liệu vào state tổng của phiên và lưu bền vững vào DB
         base.setdefault("template_contexts", {}).update(sub_state.get("template_contexts", {}))
@@ -402,6 +444,15 @@ class ISOAgentOrchestrator:
         self._sessions[task_id] = base
         self._persist_artifacts_to_db(sid, sub_state)  # type: ignore[arg-type]
         self.store.save_workflow_state(sid, base)
+        all_done_now = done_codes.issuperset(all_codes)
+        emit_agent_flow(
+            task_id,
+            "hitl_2",
+            "done" if all_done_now else "hitl_paused",
+            edge_from="qa_critic",
+            edge_to="hitl_2",
+            meta={"doc_code": doc_code, "completed": len(done_codes), "total": len(all_codes)},
+        )
 
         # Đồng bộ lịch sử dự án vào `client_projects` (khớp với nhánh batch `_run_finalize_node`)
         try:

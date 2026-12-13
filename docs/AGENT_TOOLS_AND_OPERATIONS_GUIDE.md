@@ -2,18 +2,18 @@
 
 Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tích hợp, kiểm định và mở rộng** toàn bộ hệ thống Multi-Agent AI (`iso-agent-platform`, **Blueprint v3.0 Hybrid — Self-Evolving Agentic System**).
 
-> **Cập nhật Self-Evolving v0.4 + Chat Rich Output v2:** hệ thống hiện có **16 module Agent** (`src/agents/`), **20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`)**, **15 Chat Tools**, **10 builtin ISO Python Tools**, **77 FastAPI endpoints** *(gồm SSE Streaming & tải Chat Artifacts)*, **22 bảng DB** *(20 chính + 2 FTS5)*, **18 loại sự kiện JSONL Telemetry v2**, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio**.
+> **Cập nhật Self-Evolving v0.4 + Chat Rich Output v2 + HITL #3 + Live Agents:** hệ thống hiện có **18 module Agent** (`src/agents/`), **20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`)**, **15 Chat Tools**, **10 builtin ISO Python Tools**, **83 FastAPI endpoints** *(gồm HITL #3 Forms, Live Topology SSE, Streaming & tải Chat Artifacts)*, **25 bảng DB** *(23 chính + 2 FTS5)*, **20+ loại sự kiện JSONL Telemetry v2**, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio**.
 
 ---
 
 ## Mục Lục
 
 1. [Kiến Trúc 6 Lớp & Luồng Phối Hợp Agents](#1-kiến-trúc-6-lớp--luồng-phối-hợp-agents)
-2. [Danh Mục 16 Module Agents & 20 Markdown Skills (`SK-01` → `SK-20`)](#2-danh-mục-16-module-agents--20-markdown-skills-sk-01--sk-20)
+2. [Danh Mục 18 Module Agents & 20 Markdown Skills (`SK-01` → `SK-20`)](#2-danh-mục-18-module-agents--20-markdown-skills-sk-01--sk-20)
 3. [15 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)](#3-15-công-cụ-tự-chủ-cho-gemini-chat-sk-11-native-function-calling)
 4. [Self-Growing Python Tool Vault v2 & Sandbox (`SK-16`, `SK-19`)](#4-self-growing-python-tool-vault-v2--sandbox-sk-16-sk-19)
 5. [Công Cụ Nội Bộ Luồng Workflow, RAG, OCR & Xuất Word](#5-công-cụ-nội-bộ-luồng-workflow-rag-ocr--xuất-word)
-6. [Bảng Đầy Đủ 61 API Endpoints (`api/main.py` & A2A)](#6-bảng-đầy-đủ-61-api-endpoints-apimainpy--a2a)
+6. [Bảng Đầy Đủ 83 API Endpoints (`api/main.py` & A2A)](#6-bảng-đầy-đủ-83-api-endpoints-apimainpy--a2a)
 7. [Bảng Đầy Đủ 6 CLI Scripts & RAG Eval Harness](#7-bảng-đầy-đủ-6-cli-scripts--rag-eval-harness)
 8. [Vận Hành Telegram Gateway & Xác Thực HMAC](#8-vận-hành-telegram-gateway--xác-thực-hmac)
 9. [Giám Sát (JSONL Telemetry + Langfuse OTLP/HTTP) & CI/CD](#9-giám-sát-jsonl-telemetry--langfuse-otlphttp--cicd)
@@ -33,7 +33,7 @@ flowchart TB
     end
 
     subgraph L2["Lớp 2 — Multi-Agent Orchestration (LangGraph)"]
-        CHAT["chat_memory_agent (SK-11)\nMulti-turn + 13 Native Tools"]
+        CHAT["chat_memory_agent (SK-11)\nMulti-turn + 15 Native Tools"]
         ING["intake_agent (SK-01)"] --> BOSS["boss_agent (SK-03)\nMaster Plan IMS"]
         BOSS --> HITL1{{"HITL #1\nNgười dùng duyệt"}}
         HITL1 -->|Duyệt| DR["drive_router_agent (SK-02, SK-04)"]
@@ -84,9 +84,9 @@ flowchart TB
 
 ---
 
-## 2. Danh Mục 16 Module Agents & 20 Markdown Skills (`SK-01` → `SK-20`)
+## 2. Danh Mục 18 Module Agents & 20 Markdown Skills (`SK-01` → `SK-20`)
 
-### 2.1. 16 Module Agent (`src/agents/`)
+### 2.1. 18 Module Agent (`src/agents/`)
 
 | # | Tệp Python (`src/agents/`) | Skills sử dụng | Trách nhiệm cốt lõi |
 | :-: | :--- | :---: | :--- |
@@ -106,6 +106,8 @@ flowchart TB
 | 14 | `python_tool_optimizer_agent.py` | `SK-19` | Tối ưu hóa & tự sửa lỗi `python_tool_vault`: 5 tool nội bộ (`opt_*`), trần `≤ 2` lượt/tool/ngày, benchmark **Champion vs Challenger** `N=5`, đẩy `tool_upgrade` (`TUP-*`) qua `SK-18` chờ duyệt tay |
 | 15 | `skill_evolution_engine.py` | `SK-15` | Động cơ tiến hóa Skill có cổng kiểm định: gom cụm lỗi `>= 2` Jaccard bigram, **Shadow A/B Replay** (21 ca `evals/skill_shadow_cases.yaml`), **Skill Compaction** (`>= 4` patch / `> 150` dòng), **Scorecard per-task & per-round** |
 | 16 | `code_advisor_agent.py` | `SK-20` | **CHỈ ĐỌC TUYỆT ĐỐI (`0` ghi file, chặn `.env`):** 5 tool nội bộ (`adv_*`), 4 bộ phân tích stdlib (AST chất lượng code, điểm nóng trace, parity cấu hình/tài liệu, ngân sách `< 120 MB` Vercel), lưu `code_improvement_proposals` |
+| 17 | `secretary_reporter_agent.py` | — | Báo cáo Tầng 3 Thư ký: tổng hợp digest định kỳ, `architecture-tiers`, triage đề xuất |
+| 18 | `form_builder_agent.py` | — | Trích xuất bản nháp biểu mẫu vận hành **HITL #3** từ `DocumentAST` / `.docx` Clone đã đạt QA, kiểm SHA-256 nguồn |
 
 ### 2.2. 20 Markdown Skills (`skills/01..20-*.md`, `version: "1.0.0"`)
 
@@ -240,7 +242,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 
 ---
 
-## 6. Bảng Đầy Đủ 61 API Endpoints (`api/main.py` & A2A)
+## 6. Bảng Đầy Đủ 83 API Endpoints (`api/main.py` & A2A)
 
 > Nếu bật `ACCESS_PASSWORD` trong `.env`, gửi header `X-Access-Password: <mat_khau>` cho các API `/api/v1/*`.
 
@@ -310,7 +312,9 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | | `GET /api/v1/learning/web-registry` | Xem lịch sử URL đã xử lý từ `web_crawl_registry` (`?limit=50&source_id=&status=`) |
 | | `POST /api/v1/learning/web-ingest` | Tiếp nhận lô tài liệu (`≤ 50`) từ `services/crawler-worker/` (kiểm `X-Worker-Token` nếu bật + allowlist + SSRF + `SK-18` → `knowledge_staging_buffer`) |
 | | `POST /api/v1/learning/web-ingest-file` | Tiếp nhận tệp đính kèm (`.pdf`/`.docx`/`.xlsx`/`.md`/`.txt`) từ `services/crawler-worker/` (kiểm `X-Worker-Token` + allowlist + khử trùng SHA-256 → `SK-14`/`SK-13` OCR/Markdown → `SK-18` → `knowledge_staging_buffer`) |
-| **Web SPA tĩnh** | `GET /`, `/styles.css`, `/app.js`, `/config.js` | Phục vụ giao diện Web App từ `public/` khi chạy local/Docker |
+| **Live Agents Topology** | `GET /api/v1/topology/{task_id}` | Ảnh chụp sự kiện Live Topology cho REST fallback / khi tải lại trang |
+| | `GET /api/v1/stream/{task_id}/topology` | SSE stream trực tiếp dòng chảy sơ đồ Multi-Agent (`?once=true` trả snapshot 1 lần) |
+| **Web SPA tĩnh** | `GET /`, `/styles.css`, `/app.js`, `/config.js`, `/live_topology.js`, `/live_topology.css` | Phục vụ giao diện Web App từ `public/` khi chạy local/Docker |
 
 ---
 
@@ -340,15 +344,18 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
    - Tự giữ trạng thái `typing...` mỗi `4.5s` trong lúc LLM suy luận.
    - Đồng bộ chung DB phiên (`session_id = TG-<user_id>`) với Web SPA.
 
-**Lệnh & thao tác hỗ trợ:**
-- `/start`, `/help` — Hướng dẫn nhanh.
-- `/stats` — Thống kê 7 kho RAG.
+**Lệnh & giao diện tương tác hỗ trợ (`api/gateways/telegram_ui.py` & `api/gateways/telegram_actions.py`):**
+- `/menu`, `/start`, `/help` — Mở thẻ điều khiển đóng khung HTML + 6 nút chức năng chính (tự đăng ký menu `/` qua `setMyCommands`).
+- `/projects` (`/hoso`) — Chọn riêng từng đợt xây dựng theo **Công ty · Thời gian · Hệ thống ISO**; hỗ trợ tải từng file `.docx` hoặc xuất `.zip` trọn bộ *(gồm cả biểu mẫu HITL #3 đã duyệt)*.
+- `/forms` (`/bieumau`) — Trích xuất, xem chi tiết, duyệt/từ chối biểu mẫu HITL #3 và nhận ngay cả `.docx` & `.xlsx`.
+- `/research` (`/nghiencuu`) — Xem bảng giám sát Nghiên cứu, Web Allowlist, RAG, `SK-18` và kích hoạt ngay `1` lượt nghiên cứu hoặc quét `SK-18`.
+- `/stats` — Thống kê 7 kho RAG trong thẻ đóng khung.
 - `/memory`, `/memory del <số>`, `/memory clear` — Quản lý trí nhớ dài hạn cá nhân.
 - `/import` *(caption khi gửi file `.md`/`.docx`/`.txt`/`.xlsx`/`.pdf`)* — Nạp thẳng vào RAG (có thể chỉ định `/import kb_vietnam_laws`).
 - Gửi file **không có `/import`** → hỏi đáp ngay trên nội dung file đó.
 - Gửi **Voice Note** → Gemini Audio phiên âm → trả lời tự động.
 - `/digest` → duyệt nút inline HMAC cho các `skill_patch` chờ duyệt.
-- Nút inline `[Duyệt chạy xuất hồ sơ]` / `[Hủy kế hoạch]` → tự hiện khi AI gọi `propose_iso_plan_hitl1`.
+- **Đề xuất Next-Step & HITL #1:** Câu trả lời chat tự kèm nút Next-Step ngữ cảnh (`Xuất Word .docx`, `Vẽ biểu đồ`, `Phân tích sâu`, `Biểu mẫu`) và tự gắn `[Duyệt chạy xuất hồ sơ]` / `[Hủy kế hoạch]` khi gọi `propose_iso_plan_hitl1`.
 
 ---
 
