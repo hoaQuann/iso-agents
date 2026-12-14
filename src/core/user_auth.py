@@ -1,0 +1,522 @@
+"""Xác thực tài khoản đa người dùng (RBAC Admin vs Member), ký session token & cô lập dữ liệu sở hữu."""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+from datetime import datetime
+import hashlib
+import hmac
+import json
+import logging
+import re
+import secrets
+import time
+from typing import Any
+from uuid import uuid4
+
+from src.core.settings import PlatformSettings, get_settings
+from src.knowledge.db_adapter import DualDatabaseAdapter
+
+logger = logging.getLogger("iso_agent.user_auth")
+
+_USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,40}$")
+_VALID_ROLES = {"admin", "member"}
+_TOKEN_PREFIX = "iso1."
+_PBKDF2_ROUNDS = 210_000
+
+
+@dataclass(frozen=True)
+class AuthPrincipal:
+    """Thông tin định danh & phạm vi sở hữu dữ liệu của người dùng đang thao tác."""
+
+    user_id: str
+    username: str
+    display_name: str
+    role: str
+    telegram_user_id: str
+    owner_keys: frozenset[str]
+    primary_owner_id: str
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
+
+ADMIN_PRINCIPAL = AuthPrincipal(
+    user_id="admin",
+    username="admin",
+    display_name="Quản trị viên",
+    role="admin",
+    telegram_user_id="",
+    owner_keys=frozenset({"admin"}),
+    primary_owner_id="admin",
+)
+
+
+def hash_password(plain: str) -> str:
+    """Băm mật khẩu an toàn bằng PBKDF2-SHA256 kèm salt ngẫu nhiên 16 byte."""
+    raw = str(plain or "")
+    if len(raw) < 6:
+        raise ValueError("Mật khẩu phải có ít nhất 6 ký tự.")
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", raw.encode("utf-8"), bytes.fromhex(salt), _PBKDF2_ROUNDS)
+    return f"pbkdf2_sha256${_PBKDF2_ROUNDS}${salt}${dk.hex()}"
+
+
+def verify_password(plain: str, stored_hash: str) -> bool:
+    """Kiểm tra mật khẩu thô khớp với chuỗi băm PBKDF2-SHA256 theo thời gian hằng số."""
+    parts = str(stored_hash or "").split("$")
+    if len(parts) != 4 or parts[0] != "pbkdf2_sha256":
+        return False
+    try:
+        rounds = int(parts[1])
+        salt_bytes = bytes.fromhex(parts[2])
+        expected_hex = parts[3]
+    except ValueError:
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", str(plain or "").encode("utf-8"), salt_bytes, max(10_000, rounds))
+    return hmac.compare_digest(dk.hex(), expected_hex)
+
+
+def _normalize_tg_id(tg_id: str | int | None) -> str:
+    clean = str(tg_id or "").strip()
+    if clean and not re.fullmatch(r"\d{3,20}", clean):
+        raise ValueError("Telegram User ID chỉ được chứa chữ số (3–20 ký tự).")
+    return clean
+
+
+class UserAuthStore:
+    """Kho tài khoản `platform_users` (chạy đồng nhất cả SQLite lẫn PostgreSQL)."""
+
+    def __init__(self, adapter: DualDatabaseAdapter | None = None) -> None:
+        self.db = adapter or DualDatabaseAdapter()
+        self._init_db()
+
+    def _init_db(self) -> None:
+        with self.db.connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS platform_users (
+                    user_id TEXT PRIMARY KEY,
+                    username TEXT NOT NULL UNIQUE,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'member',
+                    telegram_user_id TEXT NOT NULL DEFAULT '',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_platform_users_tg ON platform_users(telegram_user_id)")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gateway_kv_state (
+                    kv_key TEXT PRIMARY KEY,
+                    kv_value TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+
+    @staticmethod
+    def _row_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+        return {
+            "user_id": str(row[0]),
+            "username": str(row[1]),
+            "display_name": str(row[2] or ""),
+            "role": str(row[3] or "member"),
+            "telegram_user_id": str(row[4] or ""),
+            "is_active": bool(row[5]),
+            "created_at": str(row[6] or ""),
+            "updated_at": str(row[7] or ""),
+        }
+
+    @staticmethod
+    def to_principal(user_row: dict[str, Any]) -> AuthPrincipal:
+        uid = str(user_row["user_id"])
+        tg_id = str(user_row.get("telegram_user_id") or "").strip()
+        keys = {uid}
+        if tg_id:
+            keys.update({f"tg:{tg_id}", f"TG-{tg_id}"})
+        primary = f"tg:{tg_id}" if tg_id else uid
+        return AuthPrincipal(
+            user_id=uid,
+            username=str(user_row["username"]),
+            display_name=str(user_row.get("display_name") or user_row["username"]),
+            role="admin" if user_row.get("role") == "admin" else "member",
+            telegram_user_id=tg_id,
+            owner_keys=frozenset(keys),
+            primary_owner_id=primary,
+        )
+
+    def has_any_users(self) -> bool:
+        row = self.db.fetchone("SELECT 1 FROM platform_users LIMIT 1")
+        return row is not None
+
+    def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
+        row = self.db.fetchone(
+            """
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at
+            FROM platform_users WHERE user_id = ?
+            """,
+            (str(user_id).strip(),),
+        )
+        return self._row_to_dict(row) if row else None
+
+    def get_user_by_username(self, username: str) -> dict[str, Any] | None:
+        row = self.db.fetchone(
+            """
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at
+            FROM platform_users WHERE LOWER(username) = LOWER(?)
+            """,
+            (str(username or "").strip(),),
+        )
+        return self._row_to_dict(row) if row else None
+
+    def get_user_by_telegram_id(self, tg_id: str | int) -> dict[str, Any] | None:
+        clean_tg = str(tg_id or "").strip()
+        if not clean_tg:
+            return None
+        row = self.db.fetchone(
+            """
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at
+            FROM platform_users WHERE telegram_user_id = ?
+            ORDER BY updated_at DESC LIMIT 1
+            """,
+            (clean_tg,),
+        )
+        return self._row_to_dict(row) if row else None
+
+    def list_users(self) -> list[dict[str, Any]]:
+        rows = self.db.fetchall(
+            """
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at
+            FROM platform_users
+            ORDER BY role ASC, username ASC
+            """
+        )
+        return [self._row_to_dict(r) for r in rows]
+
+    def list_active_telegram_ids(self) -> set[str]:
+        rows = self.db.fetchall(
+            "SELECT telegram_user_id FROM platform_users WHERE is_active = 1 AND telegram_user_id != ''"
+        )
+        return {str(r[0]).strip() for r in rows if str(r[0] or "").strip()}
+
+    def create_user(
+        self,
+        *,
+        username: str,
+        password: str,
+        display_name: str = "",
+        role: str = "member",
+        telegram_user_id: str | int = "",
+        is_active: bool = True,
+    ) -> dict[str, Any]:
+        uname = str(username or "").strip()
+        if not _USERNAME_RE.fullmatch(uname):
+            raise ValueError("Username chỉ gồm chữ, số, `.`, `_`, `-` (3–40 ký tự).")
+        clean_role = str(role or "member").strip().lower()
+        if clean_role not in _VALID_ROLES:
+            raise ValueError("Vai trò phải là `admin` hoặc `member`.")
+        clean_tg = _normalize_tg_id(telegram_user_id)
+        if self.get_user_by_username(uname) is not None:
+            raise ValueError(f"Tên đăng nhập `{uname}` đã tồn tại.")
+        if clean_tg and self.get_user_by_telegram_id(clean_tg) is not None:
+            raise ValueError(f"Telegram ID `{clean_tg}` đã được gắn cho tài khoản khác.")
+
+        pw_hash = hash_password(password)
+        uid = f"USR-{uuid4().hex[:10].upper()}"
+        now = datetime.now().isoformat(timespec="seconds")
+        self.db.execute(
+            """
+            INSERT INTO platform_users
+            (user_id, username, display_name, password_hash, role, telegram_user_id, is_active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (uid, uname, str(display_name or uname).strip(), pw_hash, clean_role, clean_tg, 1 if is_active else 0, now, now),
+        )
+        created = self.get_user_by_id(uid)
+        assert created is not None
+        return created
+
+    def update_user(
+        self,
+        user_id: str,
+        *,
+        display_name: str | None = None,
+        role: str | None = None,
+        telegram_user_id: str | int | None = None,
+        is_active: bool | None = None,
+        new_password: str | None = None,
+    ) -> dict[str, Any] | None:
+        row = self.db.fetchone(
+            """
+            SELECT display_name, role, telegram_user_id, is_active, password_hash
+            FROM platform_users WHERE user_id = ?
+            """,
+            (user_id,),
+        )
+        if row is None:
+            return None
+        cur_name, cur_role, cur_tg, cur_active, cur_hash = row
+        next_name = (str(display_name).strip() or existing["username"]) if display_name is not None else str(cur_name or "")
+        next_role = str(cur_role or "member")
+        if role is not None:
+            clean_role = str(role).strip().lower()
+            if clean_role not in _VALID_ROLES:
+                raise ValueError("Vai trò phải là `admin` hoặc `member`.")
+            next_role = clean_role
+        next_tg = str(cur_tg or "")
+        if telegram_user_id is not None:
+            next_tg = _normalize_tg_id(telegram_user_id)
+            if next_tg:
+                other = self.get_user_by_telegram_id(next_tg)
+                if other is not None and other["user_id"] != user_id:
+                    raise ValueError(f"Telegram ID `{next_tg}` đã thuộc về tài khoản `{other['username']}`.")
+        next_active = (1 if is_active else 0) if is_active is not None else int(cur_active or 0)
+        next_hash = hash_password(new_password) if new_password else str(cur_hash or "")
+        now = datetime.now().isoformat(timespec="seconds")
+        self.db.execute(
+            """
+            UPDATE platform_users
+            SET display_name = ?, role = ?, telegram_user_id = ?, is_active = ?, password_hash = ?, updated_at = ?
+            WHERE user_id = ?
+            """,
+            (next_name, next_role, next_tg, next_active, next_hash, now, user_id),
+        )
+        return self.get_user_by_id(user_id)
+
+    def delete_user(self, user_id: str) -> bool:
+        if self.get_user_by_id(user_id) is None:
+            return False
+        self.db.execute("DELETE FROM platform_users WHERE user_id = ?", (str(user_id).strip(),))
+        return True
+
+    def authenticate(
+        self,
+        username: str,
+        password: str,
+        *,
+        settings: PlatformSettings | None = None,
+    ) -> AuthPrincipal | None:
+        uname = str(username or "").strip()
+        pw = str(password or "")
+        if not uname or not pw:
+            return None
+        row = self.db.fetchone(
+            """
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, password_hash
+            FROM platform_users WHERE LOWER(username) = LOWER(?)
+            """,
+            (uname,),
+        )
+        if row is not None:
+            user_dict = self._row_to_dict(row[:8])
+            if not user_dict["is_active"]:
+                return None
+            if not verify_password(pw, str(row[8] or "")):
+                return None
+            return self.to_principal(user_dict)
+
+        cfg = settings or get_settings()
+        env_pw = (cfg.access_password or "").strip()
+        env_admin = (cfg.admin_username or "admin").strip() or "admin"
+        if env_pw and uname.lower() == env_admin.lower() and hmac.compare_digest(pw.encode("utf-8"), env_pw.encode("utf-8")):
+            return AuthPrincipal(
+                user_id="admin",
+                username=env_admin,
+                display_name="Quản trị viên",
+                role="admin",
+                telegram_user_id="",
+                owner_keys=frozenset({"admin"}),
+                primary_owner_id="admin",
+            )
+        return None
+
+    def resolve_telegram_principal(
+        self,
+        tg_user_id: str | int,
+        *,
+        admin_ids: set[str],
+        allowed_ids: set[str],
+    ) -> AuthPrincipal | None:
+        uid = str(tg_user_id or "").strip()
+        if not uid:
+            return None
+        db_user = self.get_user_by_telegram_id(uid)
+        if db_user is not None and not db_user["is_active"]:
+            return None
+        is_admin = (uid in admin_ids) or (db_user is not None and db_user["role"] == "admin")
+        is_allowed = is_admin or (uid in allowed_ids) or (db_user is not None and bool(db_user["is_active"]))
+        if not is_allowed:
+            return None
+        keys = {f"tg:{uid}", f"TG-{uid}"}
+        username = f"tg_{uid}"
+        display_name = f"Telegram {uid}"
+        user_id = f"tg:{uid}"
+        if db_user is not None:
+            keys.add(db_user["user_id"])
+            username = db_user["username"]
+            display_name = db_user["display_name"] or username
+            user_id = db_user["user_id"]
+        if is_admin:
+            keys.add("admin")
+        return AuthPrincipal(
+            user_id=user_id,
+            username=username,
+            display_name=display_name,
+            role="admin" if is_admin else "member",
+            telegram_user_id=uid,
+            owner_keys=frozenset(keys),
+            primary_owner_id=f"tg:{uid}",
+        )
+
+
+def get_session_signing_secret(adapter: DualDatabaseAdapter | None = None) -> str:
+    """Lấy hoặc tự sinh khóa ký Session Token và lưu bền trong `gateway_kv_state`."""
+    s = get_settings()
+    for raw in (s.gateway_hmac_secret, s.access_password):
+        if raw and raw.strip():
+            return hashlib.sha256(f"iso-session-key:{raw.strip()}".encode("utf-8")).hexdigest()
+
+    db = adapter or DualDatabaseAdapter()
+    try:
+        with db.connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS gateway_kv_state (
+                    kv_key TEXT PRIMARY KEY,
+                    kv_value TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            cur.execute(db._adapt_sql("SELECT kv_value FROM gateway_kv_state WHERE kv_key = ?"), ("auth_signing_secret",))
+            row = cur.fetchone()
+            if row and str(row[0] or "").strip():
+                return str(row[0]).strip()
+            new_secret = secrets.token_hex(32)
+            now = datetime.now().isoformat(timespec="seconds")
+            cur.execute(
+                db._adapt_sql("INSERT INTO gateway_kv_state (kv_key, kv_value, updated_at) VALUES (?, ?, ?)"),
+                ("auth_signing_secret", new_secret, now),
+            )
+            return new_secret
+    except Exception as exc:
+        logger.warning("Không đọc/lưu được auth_signing_secret trong DB, dùng ephemeral fallback: %s", exc)
+        return hashlib.sha256(str(s.sqlite_db_path).encode("utf-8")).hexdigest()
+
+
+def issue_session_token(
+    principal: AuthPrincipal,
+    *,
+    secret: str,
+    ttl_seconds: int = 7 * 86400,
+    now_ts: int | None = None,
+) -> str:
+    """Ký Session Token dạng `iso1.<b64url_json>.<hmac_hex32>` cho đăng nhập Web SPA."""
+    now = int(now_ts if now_ts is not None else time.time())
+    payload = {
+        "uid": principal.user_id,
+        "uname": principal.username,
+        "role": principal.role,
+        "tg": principal.telegram_user_id,
+        "exp": now + max(300, int(ttl_seconds)),
+    }
+    raw_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw_json).decode("ascii").rstrip("=")
+    sig = hmac.new(secret.encode("utf-8"), b64.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return f"{_TOKEN_PREFIX}{b64}.{sig}"
+
+
+def verify_session_token(
+    token: str,
+    *,
+    secret: str,
+    store: UserAuthStore,
+    now_ts: int | None = None,
+) -> AuthPrincipal | None:
+    """Xác thực HMAC & hạn token; đối chiếu lại DB với user thường để thu hồi tức thì khi khóa."""
+    raw = str(token or "").strip()
+    if not raw.startswith(_TOKEN_PREFIX):
+        return None
+    body = raw[len(_TOKEN_PREFIX) :]
+    if "." not in body:
+        return None
+    b64, supplied_sig = body.rsplit(".", 1)
+    expected_sig = hmac.new(secret.encode("utf-8"), b64.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    if not hmac.compare_digest(supplied_sig, expected_sig):
+        return None
+    try:
+        padded = b64 + "=" * (-len(b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+    except Exception as exc:
+        logger.debug("Token payload không hợp lệ: %s", exc)
+        return None
+    now = int(now_ts if now_ts is not None else time.time())
+    if int(payload.get("exp") or 0) < now:
+        return None
+    uid = str(payload.get("uid") or "").strip()
+    if not uid:
+        return None
+    if uid == "admin":
+        uname = str(payload.get("uname") or "admin")
+        return AuthPrincipal(
+            user_id="admin",
+            username=uname,
+            display_name="Quản trị viên",
+            role="admin",
+            telegram_user_id="",
+            owner_keys=frozenset({"admin"}),
+            primary_owner_id="admin",
+        )
+    row = store.get_user_by_id(uid)
+    if row is None or not row["is_active"]:
+        return None
+    return store.to_principal(row)
+
+
+_MEMBER_ANY_PATHS = {
+    "/api/v1/auth/status",
+    "/api/v1/auth/login",
+    "/api/v1/auth/logout",
+    "/api/v1/auth/me",
+    "/api/v1/auth/change-password",
+}
+_MEMBER_GET_PATHS = {"/api/v1/rag/buckets", "/api/v1/memory/clients", "/api/v1/projects"}
+_MEMBER_POST_PATHS = {"/api/v1/upload/org-pdf", "/api/v1/upload/flowchart-image", "/api/v1/upload/trainees", "/api/v1/plan"}
+_MEMBER_GET_PREFIXES = ("/api/v1/stream/", "/api/v1/topology/", "/api/v1/download/")
+
+
+def is_member_route_allowed(method: str, path: str) -> bool:
+    """Fail-Closed Allowlist: Member chỉ được dùng Auth + Tab 1 + Tab 2; khóa hoàn toàn Tab 3/Admin/Swagger."""
+    m = str(method or "GET").upper()
+    p = str(path or "").rstrip("/") or "/"
+    if p in _MEMBER_ANY_PATHS or p == "/api/v1/conversations" or p.startswith("/api/v1/conversations/") or p.startswith("/api/v1/forms/"):
+        return True
+    if m == "GET" and (p in _MEMBER_GET_PATHS or p.startswith(_MEMBER_GET_PREFIXES) or (p.startswith("/api/v1/chat-artifacts/") and p.endswith("/download"))):
+        return True
+    if m == "POST" and (p in _MEMBER_POST_PATHS or p.startswith("/api/v1/execute/")):
+        return True
+    return False
+
+
+_STORE_SINGLETON: UserAuthStore | None = None
+
+
+def get_user_auth_store() -> UserAuthStore:
+    global _STORE_SINGLETON
+    if _STORE_SINGLETON is None:
+        _STORE_SINGLETON = UserAuthStore()
+    return _STORE_SINGLETON
+
+
+def reset_user_auth_store() -> None:
+    global _STORE_SINGLETON
+    _STORE_SINGLETON = None

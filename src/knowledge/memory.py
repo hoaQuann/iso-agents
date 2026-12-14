@@ -42,6 +42,7 @@ class ClientMemoryStore:
             )
             """
         )
+        self.db.ensure_column("client_projects", "owner_id", "TEXT NOT NULL DEFAULT 'admin'")
 
     def save_project(
         self,
@@ -50,17 +51,24 @@ class ClientMemoryStore:
         *,
         status: str,
         output_dir: str = "",
+        owner_id: str = "admin",
     ) -> None:
         now = datetime.now().isoformat(timespec="seconds")
+        clean_owner = (owner_id or "admin").strip() or "admin"
         self.db.execute(
             """
             INSERT INTO client_projects
-            (task_id, company_name, tax_code, profile_json, status, output_dir, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (task_id, company_name, tax_code, profile_json, status, output_dir, owner_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(task_id) DO UPDATE SET
                 profile_json = excluded.profile_json,
                 status = excluded.status,
                 output_dir = excluded.output_dir,
+                owner_id = CASE
+                    WHEN excluded.owner_id != '' AND excluded.owner_id != 'admin' THEN excluded.owner_id
+                    WHEN client_projects.owner_id = '' THEN 'admin'
+                    ELSE client_projects.owner_id
+                END,
                 updated_at = excluded.updated_at
             """,
             (
@@ -70,19 +78,40 @@ class ClientMemoryStore:
                 profile.model_dump_json(),
                 status,
                 output_dir,
+                clean_owner,
                 now,
                 now,
             ),
         )
 
-    def list_recent_projects(self, limit: int = 20) -> list[dict[str, Any]]:
-        rows = self.db.fetchall(
-            """
-            SELECT task_id, company_name, tax_code, status, output_dir, created_at, updated_at
-            FROM client_projects ORDER BY updated_at DESC LIMIT ?
-            """,
-            (limit,),
-        )
+    def list_recent_projects(
+        self,
+        limit: int = 20,
+        *,
+        owner_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        if owner_ids is not None:
+            clean_ids = sorted({str(x).strip() for x in owner_ids if str(x).strip()})
+            if not clean_ids:
+                return []
+            placeholders = ", ".join(["?"] * len(clean_ids))
+            rows = self.db.fetchall(
+                f"""
+                SELECT task_id, company_name, tax_code, status, output_dir, created_at, updated_at, owner_id
+                FROM client_projects
+                WHERE owner_id IN ({placeholders})
+                ORDER BY updated_at DESC LIMIT ?
+                """,
+                (*clean_ids, limit),
+            )
+        else:
+            rows = self.db.fetchall(
+                """
+                SELECT task_id, company_name, tax_code, status, output_dir, created_at, updated_at, owner_id
+                FROM client_projects ORDER BY updated_at DESC LIMIT ?
+                """,
+                (limit,),
+            )
         return [
             {
                 "task_id": r[0],
@@ -92,6 +121,7 @@ class ClientMemoryStore:
                 "output_dir": r[4],
                 "created_at": r[5],
                 "updated_at": r[6],
+                "owner_id": r[7] or "admin",
             }
             for r in rows
         ]

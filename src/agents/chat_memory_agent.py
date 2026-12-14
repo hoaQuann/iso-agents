@@ -319,6 +319,8 @@ def _build_chat_tools(
     llm_router: GeminiRouter | None = None,
     long_term_facts: list[str] | None = None,
     progress_cb: Any = None,
+    user_role: str = "admin",
+    owner_id: str = "",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Khai báo 15 công cụ tự chủ an toàn (RAG, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19, Biểu đồ PNG & Xuất Word .docx) cho Gemini Native Function Calling."""
     valid_buckets = list(rag_engine.list_buckets().keys())
@@ -807,8 +809,9 @@ def _build_chat_tools(
         except Exception as exc:
             return {"ok": False, "error": f"Hồ sơ doanh nghiệp chưa hợp lệ: {str(exc)[:240]}"}
 
+        eff_owner = (owner_id or (f"tg:{session_id[3:].strip()}" if session_id.startswith("TG-") else "admin")).strip()
         orch = ISOAgentOrchestrator(web_store=mem)
-        res = orch.create_plan_hitl1(prof, session_id=session_id or client_key)
+        res = orch.create_plan_hitl1(prof, session_id=session_id or client_key, owner_id=eff_owner)
         mp = res.get("master_plan")
         docs = mp.documents if mp is not None else []
         summary_vi = mp.summary_vi if mp is not None else ""
@@ -1207,6 +1210,10 @@ def _build_chat_tools(
         "render_chart_artifact": _tool_render_chart_artifact,
         "export_chat_docx": _tool_export_chat_docx,
     }
+    if str(user_role or "admin").strip().lower() != "admin":
+        admin_only = {"review_learning_governance", "optimize_or_repair_python_tool", "register_python_tool"}
+        declarations = [d for d in declarations if d.get("name") not in admin_only]
+        handlers = {k: v for k, v in handlers.items() if k not in admin_only}
     return declarations, handlers
 
 
@@ -1360,6 +1367,8 @@ def run_chat_with_memory(
     rag: PartitionedAgenticRAG | None = None,
     staging: KnowledgeStagingStore | None = None,
     router: GeminiRouter | None = None,
+    user_role: str = "admin",
+    owner_id: str = "",
 ) -> dict[str, Any]:
     """Xử lý 1 lượt trò chuyện có đầy đủ trí nhớ phiên (DB), trí nhớ dài hạn, 7 kho RAG, biểu đồ, xuất Word và Native Tool-Calling."""
     t_start = time.perf_counter()
@@ -1378,7 +1387,7 @@ def run_chat_with_memory(
     emit_agent_flow(session_id, "gateway", "done", view="chat_research", meta={"channel": "telegram" if session_id.startswith("TG-") else "web"})
     emit_agent_flow(session_id, "chat_memory", "running", view="chat_research", edge_from="gateway", edge_to="chat_memory", meta={"depth": depth_key})
     clean_msg = normalize_tcvn6909(sanitize_prompt_input(user_message.strip()))
-    ses_meta = mem.ensure_session(session_id)
+    ses_meta = mem.ensure_session(session_id, owner_id=(owner_id or None))
 
     # Đọc trạng thái workflow nhẹ (tránh giải mã/validate hàng chục DocumentAST ở mỗi lượt chat)
     ctx_loader = getattr(mem, "load_chat_workflow_context", None)
@@ -1652,6 +1661,8 @@ def run_chat_with_memory(
                     llm_router=llm,
                     long_term_facts=long_term_facts,
                     progress_cb=progress_cb,
+                    user_role=user_role,
+                    owner_id=owner_id,
                 )
                 raw_reply, tool_trace = llm.generate_chat_with_tools(
                     chat_turns,

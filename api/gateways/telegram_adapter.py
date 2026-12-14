@@ -15,6 +15,8 @@ from api.gateways.base_gateway import (
     BaseMessagingGateway,
     GatewayRuntimeConfig,
     ensure_gateway_allowed_users,
+    parse_allowed_user_ids,
+    resolve_admin_user_ids,
     sign_callback_payload,
 )
 from src.core.settings import get_settings
@@ -163,6 +165,8 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         """Khởi tạo từ `.env` với kiểm định Fail-Closed bắt buộc trên `GATEWAY_ALLOWED_USER_IDS`."""
         s = get_settings()
         allowed = ensure_gateway_allowed_users(s.gateway_allowed_user_ids)
+        admins = resolve_admin_user_ids(s.gateway_admin_user_ids, allowed)
+        allowed = allowed | admins
         token = (s.telegram_bot_token or "").strip()
         if not token:
             raise RuntimeError("Thiếu `TELEGRAM_BOT_TOKEN` trong `.env` khi bật `ENABLE_GATEWAY=true`.")
@@ -171,6 +175,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             enabled=True,
             bot_token=token,
             allowed_user_ids=allowed,
+            admin_user_ids=admins,
             hmac_secret=secret,
         )
         return cls(cfg, **kwargs)

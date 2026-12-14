@@ -29,6 +29,10 @@
       </div>
 
       <div class="sidebar-footer">
+        <div id="currentUserBox" class="user-session-box hidden">
+          <div id="currentUserLabel" class="hint-text" style="margin: 0; font-weight: 600;"></div>
+          <button type="button" id="btnLogout" class="btn btn-secondary btn-sm">Đăng xuất</button>
+        </div>
         <div id="healthBadges" class="status-stack">
           <span class="pill pill-muted">Đang kiểm tra kết nối...</span>
         </div>
@@ -335,6 +339,27 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
       <!-- TAB 3: GOOGLE DRIVE TREE -> 7 KHO RAG & BỘ NHỚ TẠM 7 NGÀY -->
       <section id="tab-knowledge" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnKnowledge" tabindex="0">
         <div class="builder-scroll">
+          <!-- CARD ADMIN: QUẢN LÝ TÀI KHOẢN & PHÂN QUYỀN TELEGRAM / WEB (USERNAME + PASSWORD) -->
+          <div class="card" id="adminUsersCard">
+            <div class="sub-box-header">
+              <div>
+                <h3>Quản Lý Tài Khoản &amp; Phân Quyền (Web + Telegram)</h3>
+                <p class="hint-text" style="margin: 2px 0 0;">Tạo tài khoản <code>username + password</code> riêng cho từng người, gắn <strong>Telegram User ID</strong> để đồng bộ chung kho doanh nghiệp và giới hạn <strong>User thường chỉ dùng Tab 1 &amp; Tab 2</strong>.</p>
+              </div>
+              <button type="button" id="btnRefreshUsers" class="btn btn-secondary btn-sm">Làm mới danh sách</button>
+            </div>
+            <form id="createUserForm" class="grid-3" style="margin-bottom: 12px; align-items: end;">
+              <div class="field"><label for="newUserName">Username *</label><input id="newUserName" type="text" placeholder="vd: khachhang_a" required /></div>
+              <div class="field"><label for="newUserPass">Mật khẩu (≥ 6 ký tự) *</label><input id="newUserPass" type="password" placeholder="Nhập mật khẩu" required /></div>
+              <div class="field"><label for="newUserDisplay">Tên hiển thị</label><input id="newUserDisplay" type="text" placeholder="VD: Công ty ABC / Anh Minh" /></div>
+              <div class="field"><label for="newUserTgId">Telegram User ID (tùy chọn)</label><input id="newUserTgId" type="text" placeholder="VD: 123456789" /></div>
+              <div class="field"><label for="newUserRole">Vai trò</label><select id="newUserRole"><option value="member">Member (Chỉ Tab 1 &amp; 2 + Hồ sơ riêng)</option><option value="admin">Admin (Toàn quyền kể cả Tab 3)</option></select></div>
+              <div class="field"><button type="submit" class="btn btn-primary">+ Tạo tài khoản</button></div>
+            </form>
+            <div id="adminUserStatus" class="hint-text"></div>
+            <div id="adminUsersTableWrap"></div>
+          </div>
+
           <!-- CARD A: DUYỆT TAY THẦM LẶNG ĐỀ XUẤT VÁ SKILL (TRÍ NHỚ CHAT TỰ LƯU DÀI HẠN) -->
           <div class="card" id="stagingReviewCard">
             <div class="sub-box-header">
@@ -724,8 +749,25 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
     </main>
   </div>
 
+  <div id="loginModal" class="auth-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+    <div class="auth-modal-card card">
+      <h3 id="loginModalTitle">Đăng nhập ISO Agent Platform</h3>
+      <p class="hint-text">Nhập <strong>Username &amp; Mật khẩu</strong> được cấp. Tài khoản thường chỉ xem được doanh nghiệp của mình ở Tab 1 &amp; Tab 2.</p>
+      <form id="loginForm" class="field">
+        <label for="loginUsername">Tên đăng nhập (Username)</label>
+        <input id="loginUsername" type="text" autocomplete="username" placeholder="admin hoặc username của bạn" required />
+        <label for="loginPassword" style="margin-top: 8px;">Mật khẩu</label>
+        <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu" required />
+        <div id="loginErrorText" class="hint-text" style="color: #f87171; min-height: 18px; margin-top: 6px;"></div>
+        <div class="action-bar" style="margin-top: 10px;">
+          <button type="submit" id="btnLoginSubmit" class="btn btn-primary full-width">Đăng nhập</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script src="/config.js"></script>
-  <script src="/app.js?v=enterprise-dark-5"></script>
-  <script src="/live_topology.js?v=live-topo-1" defer></script>
+  <script src="/app.js?v=enterprise-dark-6"></script>
+  <script src="/live_topology.js?v=live-topo-2" defer></script>
 </body>
 </html>

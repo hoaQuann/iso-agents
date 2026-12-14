@@ -90,12 +90,17 @@ def _handle_menu_cb(
     action: str,
     store: PersistentWebMemoryStore,
     secret: str,
+    *,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
 ) -> dict[str, Any]:
+    if entity_id in {"rsrc", "stat", "dgst"} and not is_admin:
+        return {"ok": False, "error": "⛔ Chức năng Tab 3 (Nghiên cứu, 7 Kho RAG & Staging) chỉ dành cho Quản trị viên."}
     if entity_id == "blds" and action.startswith("p"):
         page = int(action[1:]) if action[1:].isdigit() else 0
-        return render_bundles_list(user_id, store, secret, page=page, edit_message=True)
+        return render_bundles_list(user_id, store, secret, page=page, edit_message=True, is_admin=is_admin, owner_ids=owner_ids)
     if entity_id == "newd":
-        return render_new_doc_guide(user_id, store, secret, edit_message=True)
+        return render_new_doc_guide(user_id, store, secret, edit_message=True, owner_ids=owner_ids)
     if entity_id == "rsrc":
         return render_research_monitor(store, secret, selected_task_id=get_selected_task(user_id, store), edit_message=True)
     if entity_id == "stat":
@@ -114,14 +119,16 @@ def _handle_menu_cb(
         return {"ok": True, "digest": digest, "message": digest["digest_markdown"]}
     if action == "frm":
         tid = entity_id if entity_id != "none" else get_selected_task(user_id, store)
+        if tid and not store.can_access_task(tid, owner_ids):
+            tid = ""
         if not tid:
-            bundles = store.list_document_bundles(limit=1)
+            bundles = store.list_document_bundles(limit=1, owner_ids=owner_ids)
             tid = bundles[0]["task_id"] if bundles else ""
         if tid:
             set_selected_task(user_id, tid, store)
             return render_forms_page(tid, store, secret, page=0, edit_message=True)
-        return render_bundles_list(user_id, store, secret, page=0, edit_message=True)
-    return render_home_menu(user_id, store, secret, edit_message=True)
+        return render_bundles_list(user_id, store, secret, page=0, edit_message=True, is_admin=is_admin, owner_ids=owner_ids)
+    return render_home_menu(user_id, store, secret, edit_message=True, is_admin=is_admin, owner_ids=owner_ids)
 
 
 def _generate_forms_for_task(task_id: str, store: PersistentWebMemoryStore, secret: str) -> dict[str, Any]:
@@ -189,10 +196,15 @@ def _handle_project_cb(
     action: str,
     store: PersistentWebMemoryStore,
     secret: str,
+    *,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
 ) -> dict[str, Any]:
+    if not store.can_access_task(task_id, owner_ids):
+        return {"ok": False, "error": "⛔ Bạn không có quyền truy cập hồ sơ của người dùng khác."}
     set_selected_task(user_id, task_id, store)
     if action == "sel":
-        return render_bundle_detail(user_id, task_id, store, secret, edit_message=True)
+        return render_bundle_detail(user_id, task_id, store, secret, edit_message=True, is_admin=is_admin, owner_ids=owner_ids)
     if action.startswith("d") and action[1:].isdigit():
         return render_docs_page(task_id, store, secret, page=int(action[1:]), edit_message=True)
     if action.startswith("f") and action[1:].isdigit():
@@ -202,7 +214,7 @@ def _handle_project_cb(
     if action == "zip":
         return _export_task_zip(task_id, store, secret)
     if action == "ask":
-        bundle = _find_bundle(task_id, store) or {}
+        bundle = _find_bundle(task_id, store, owner_ids=owner_ids) or {}
         cname = bundle.get("company_name") or task_id
         msg = frame_box(
             f"CHẾ ĐỘ HỎI ĐÁP THEO BỘ HỒ SƠ • {task_id}",
@@ -217,18 +229,22 @@ def _handle_project_cb(
             "parse_mode": "HTML",
             "buttons": [[_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]],
         }
-    return render_bundle_detail(user_id, task_id, store, secret, edit_message=True)
+    return render_bundle_detail(user_id, task_id, store, secret, edit_message=True, is_admin=is_admin, owner_ids=owner_ids)
 
 
 def _handle_doc_dl_cb(
     task_and_idx: str,
     store: PersistentWebMemoryStore,
     secret: str,
+    *,
+    owner_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     parts = task_and_idx.split("|", 1)
     if len(parts) != 2 or not parts[1].isdigit():
         return {"ok": False, "error": "Tham chiếu tài liệu không hợp lệ."}
     tid, idx = parts[0], int(parts[1])
+    if not store.can_access_task(tid, owner_ids):
+        return {"ok": False, "error": "⛔ Bạn không có quyền tải tài liệu từ hồ sơ của người dùng khác."}
     docs = store.list_generated_docs(tid)
     if idx < 0 or idx >= len(docs):
         return {"ok": False, "error": "Không tìm thấy tài liệu ở vị trí đã chọn."}
@@ -305,10 +321,14 @@ def _handle_form_cb(
     action: str,
     store: PersistentWebMemoryStore,
     secret: str,
+    *,
+    owner_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     form = store.get_operational_form_by_id(form_id)
     if form is None:
         return {"ok": False, "error": f"Không tìm thấy biểu mẫu `{form_id}`."}
+    if not store.can_access_task(form.task_id, owner_ids):
+        return {"ok": False, "error": "⛔ Bạn không có quyền truy cập biểu mẫu của người dùng khác."}
     if action == "vw":
         return render_form_detail(form, secret, edit_message=True)
     if action in ("ok", "no"):
@@ -374,12 +394,16 @@ def _handle_next_cb(
     entity_id: str,
     store: PersistentWebMemoryStore,
     secret: str,
+    *,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
+    owner_id: str = "",
 ) -> dict[str, Any]:
     from src.agents.chat_memory_agent import run_chat_with_memory
 
     session_id = f"TG-{str(user_id).strip()}"
     topic = get_last_topic(user_id, store) or "Quản lý chất lượng theo tiêu chuẩn ISO 9001:2026"
-    ctx_prefix = build_selected_task_context_prefix(user_id, store)
+    ctx_prefix = build_selected_task_context_prefix(user_id, store, owner_ids=owner_ids)
     depth = "standard"
 
     if entity_id == "docx":
@@ -392,7 +416,7 @@ def _handle_next_cb(
     elif entity_id == "tpl":
         prompt = "Hãy gọi tool kiểm tra cây thư mục Google Drive hiện có và liệt kê ngắn gọn các file mẫu chính sẵn sàng điền."
     else:
-        return render_home_menu(user_id, store, secret, edit_message=False)
+        return render_home_menu(user_id, store, secret, edit_message=False, is_admin=is_admin, owner_ids=owner_ids)
 
     full_prompt = f"{ctx_prefix}\n\n{prompt}" if ctx_prefix else prompt
     res = run_chat_with_memory(
@@ -402,6 +426,8 @@ def _handle_next_cb(
         store=store,
         staging=gateway._get_staging(),
         router=gateway._router,
+        user_role="admin" if is_admin else "member",
+        owner_id=owner_id or f"tg:{str(user_id).strip()}",
     )
     html_reply = markdown_to_telegram_html(res["assistant_message"]["content"])
     artifacts = res.get("artifacts", [])
@@ -410,7 +436,14 @@ def _handle_next_cb(
         "message": html_reply,
         "parse_mode": "HTML",
         "artifacts": artifacts,
-        "buttons": build_chat_next_step_buttons(user_id, artifacts=artifacts, store=store, secret=secret),
+        "buttons": build_chat_next_step_buttons(
+            user_id,
+            artifacts=artifacts,
+            store=store,
+            secret=secret,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+        ),
     }
 
 
@@ -422,20 +455,27 @@ def handle_interactive_callback(
     action: str,
     *,
     store: PersistentWebMemoryStore | None = None,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
+    owner_id: str = "",
 ) -> dict[str, Any]:
     """Điều phối mọi nút bấm tương tác Telegram (`m`, `p`, `d`, `f`, `r`, `n`)."""
     st = store or get_web_memory_store()
     secret = gateway.config.hmac_secret
     if kind == "m":
-        return _handle_menu_cb(gateway, user_id, entity_id, action, st, secret)
+        return _handle_menu_cb(gateway, user_id, entity_id, action, st, secret, is_admin=is_admin, owner_ids=owner_ids)
     if kind == "p":
-        return _handle_project_cb(user_id, entity_id, action, st, secret)
+        return _handle_project_cb(user_id, entity_id, action, st, secret, is_admin=is_admin, owner_ids=owner_ids)
     if kind == "d":
-        return _handle_doc_dl_cb(entity_id, st, secret)
+        return _handle_doc_dl_cb(entity_id, st, secret, owner_ids=owner_ids)
     if kind == "f":
-        return _handle_form_cb(entity_id, action, st, secret)
+        return _handle_form_cb(entity_id, action, st, secret, owner_ids=owner_ids)
     if kind == "r":
+        if not is_admin:
+            return {"ok": False, "error": "⛔ Chỉ Quản trị viên mới được giám sát và kích hoạt Nghiên cứu sâu / SK-18."}
         return _handle_research_cb(user_id, entity_id, st, secret)
     if kind == "n":
-        return _handle_next_cb(gateway, user_id, entity_id, st, secret)
+        return _handle_next_cb(
+            gateway, user_id, entity_id, st, secret, is_admin=is_admin, owner_ids=owner_ids, owner_id=owner_id
+        )
     return {"ok": False, "error": f"Loại thao tác '{kind}' không được hỗ trợ."}

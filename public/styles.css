@@ -1448,3 +1448,37 @@ html[data-theme="dark"] ::-webkit-scrollbar-thumb:hover { background: #4b6884; }
     animation-duration: 0.01ms !important;
   }
 }
+
+.user-session-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: var(--surface-2, rgba(30, 41, 59, 0.55));
+  border: 1px solid var(--border, rgba(148, 163, 184, 0.2));
+}
+
+.auth-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(2, 6, 23, 0.78);
+  backdrop-filter: blur(6px);
+}
+
+.auth-modal-backdrop.hidden {
+  display: none;
+}
+
+.auth-modal-card {
+  width: 100%;
+  max-width: 420px;
+  margin: 0;
+}

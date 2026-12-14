@@ -39,6 +39,12 @@ def parse_allowed_user_ids(raw: str) -> set[str]:
     return set(items)
 
 
+def resolve_admin_user_ids(raw_admin_ids: str, allowed_ids: set[str]) -> set[str]:
+    """Xác định danh sách Telegram Admin ID; nếu bỏ trống `GATEWAY_ADMIN_USER_IDS`, tương thích ngược coi allowlist là admin."""
+    explicit = parse_allowed_user_ids(raw_admin_ids)
+    return explicit if explicit else set(allowed_ids)
+
+
 def ensure_gateway_allowed_users(raw_allowed_ids: str) -> set[str]:
     """Rào chắn Fail-Closed bắt buộc: Từ chối khởi động Gateway nếu danh sách trắng người dùng rỗng!"""
     allowed = parse_allowed_user_ids(raw_allowed_ids)
@@ -115,6 +121,10 @@ class GatewayRuntimeConfig:
     bot_token: str = ""
     allowed_user_ids: set[str] = field(default_factory=set)
     hmac_secret: str = ""
+    admin_user_ids: set[str] = field(default_factory=set)
+
+    def effective_admin_ids(self) -> set[str]:
+        return set(self.admin_user_ids) if self.admin_user_ids else set(self.allowed_user_ids)
 
 
 class BaseMessagingGateway(ABC):
@@ -135,8 +145,31 @@ class BaseMessagingGateway(ABC):
         self._staging = staging_store
         self._router = router
 
+    def get_user_principal(self, user_id: str | int):
+        from src.core.user_auth import get_user_auth_store
+
+        return get_user_auth_store().resolve_telegram_principal(
+            user_id,
+            admin_ids=self.config.effective_admin_ids(),
+            allowed_ids=self.config.allowed_user_ids,
+        )
+
     def is_user_allowed(self, user_id: str | int) -> bool:
-        return str(user_id).strip() in self.config.allowed_user_ids
+        return self.get_user_principal(user_id) is not None
+
+    def is_user_admin(self, user_id: str | int) -> bool:
+        principal = self.get_user_principal(user_id)
+        return bool(principal is not None and principal.is_admin)
+
+    def owner_filter_for(self, user_id: str | int) -> set[str] | None:
+        principal = self.get_user_principal(user_id)
+        if principal is None:
+            return set()
+        return None if principal.is_admin else set(principal.owner_keys)
+
+    def _admin_recipients(self) -> list[str]:
+        admin_ids = set(self.config.effective_admin_ids())
+        return sorted(uid for uid in self.config.allowed_user_ids if uid in admin_ids) or sorted(admin_ids)
 
     def _get_orchestrator(self) -> ISOAgentOrchestrator:
         return self._orchestrator or get_orchestrator()
@@ -170,22 +203,57 @@ class BaseMessagingGateway(ABC):
         lines = [f"Trí nhớ dài hạn đã lưu ({len(facts)} mục):", *[f"{i}. {it[:180]}" for i, it in enumerate(facts, start=1)], "\nĐể xóa 1 mục: `/memory del <số>` • Xóa tất cả: `/memory clear`"]
         return {"allowed": True, "session_id": session_id, "reply": "\n".join(lines)}
 
-    def _dispatch_slash_command(self, user_id: str | int, session_id: str, clean: str) -> dict[str, Any] | None:
+    def _dispatch_slash_command(
+        self,
+        user_id: str | int,
+        session_id: str,
+        clean: str,
+        *,
+        is_admin: bool = True,
+        owner_ids: set[str] | None = None,
+    ) -> dict[str, Any] | None:
         cmd = clean.lower().split()[0] if clean else ""
         if cmd in ("/start", "/help", "/menu"):
             from api.gateways.telegram_ui import render_home_menu
 
-            return render_home_menu(user_id, get_web_memory_store(), self.config.hmac_secret)
+            return render_home_menu(user_id, get_web_memory_store(), self.config.hmac_secret, is_admin=is_admin, owner_ids=owner_ids)
         if cmd in ("/projects", "/hoso", "/duan"):
             from api.gateways.telegram_ui import render_bundles_list
 
-            return render_bundles_list(user_id, get_web_memory_store(), self.config.hmac_secret, page=0)
+            return render_bundles_list(user_id, get_web_memory_store(), self.config.hmac_secret, page=0, is_admin=is_admin, owner_ids=owner_ids)
         if cmd in ("/forms", "/bieumau"):
             from api.gateways.telegram_ui import get_selected_task, render_bundles_list, render_forms_page
 
             st = get_web_memory_store()
-            tid = get_selected_task(user_id, st) or ((st.list_document_bundles(limit=1) or [{}])[0].get("task_id", ""))
-            return render_forms_page(tid, st, self.config.hmac_secret, page=0, edit_message=False) if tid else render_bundles_list(user_id, st, self.config.hmac_secret, page=0)
+            tid = get_selected_task(user_id, st)
+            if tid and not st.can_access_task(tid, owner_ids):
+                tid = ""
+            if not tid:
+                tid = (st.list_document_bundles(limit=1, owner_ids=owner_ids) or [{}])[0].get("task_id", "")
+            return (
+                render_forms_page(tid, st, self.config.hmac_secret, page=0, edit_message=False)
+                if tid
+                else render_bundles_list(user_id, st, self.config.hmac_secret, page=0, is_admin=is_admin, owner_ids=owner_ids)
+            )
+        if cmd in ("/research", "/nghiencuu", "/stats", "/import", "/digest") and not is_admin:
+            from api.gateways.telegram_ui import _signed_btn, frame_box
+
+            msg = frame_box(
+                "CHỨC NĂNG DÀNH RIÊNG CHO QUẢN TRỊ VIÊN",
+                [
+                    "Lệnh <code>" + cmd + "</code> thuộc khu vực quản trị (Tab 3: Nạp RAG, Nghiên cứu sâu, Kiểm tra mã & Staging).",
+                    "Tài khoản của bạn được phép hỏi đáp kiến thức ISO, xây dựng bộ tài liệu doanh nghiệp riêng và duyệt biểu mẫu HITL #3 của mình.",
+                ],
+            )
+            return {
+                "allowed": True,
+                "ok": True,
+                "session_id": session_id,
+                "reply": msg,
+                "message": msg,
+                "parse_mode": "HTML",
+                "buttons": [[_signed_btn("🏠 Menu chính", "m", "home", "go", secret=self.config.hmac_secret)]],
+            }
         if cmd in ("/research", "/nghiencuu"):
             from api.gateways.telegram_ui import get_selected_task, render_research_monitor
 
@@ -219,12 +287,16 @@ class BaseMessagingGateway(ABC):
 
     def handle_incoming_text(self, user_id: str | int, text: str) -> dict[str, Any]:
         """Xử lý tin nhắn văn bản từ người dùng trong danh sách trắng, đồng bộ chung DB phiên với Web SPA."""
-        if not self.is_user_allowed(user_id):
+        principal = self.get_user_principal(user_id)
+        if principal is None:
             return {"allowed": False, "reply": ""}
+        owner_ids = None if principal.is_admin else set(principal.owner_keys)
 
         session_id = f"TG-{str(user_id).strip()}"
         clean = (text or "").strip()
-        cmd_res = self._dispatch_slash_command(user_id, session_id, clean)
+        cmd_res = self._dispatch_slash_command(
+            user_id, session_id, clean, is_admin=principal.is_admin, owner_ids=owner_ids
+        )
         if cmd_res is not None:
             return cmd_res
 
@@ -236,8 +308,9 @@ class BaseMessagingGateway(ABC):
         )
 
         st = get_web_memory_store()
+        st.ensure_session(session_id, owner_id=principal.primary_owner_id)
         set_last_topic(user_id, clean, st)
-        ctx_prefix = build_selected_task_context_prefix(user_id, st)
+        ctx_prefix = build_selected_task_context_prefix(user_id, st, owner_ids=owner_ids)
         prompt_text = f"{ctx_prefix}\n\n{clean}" if ctx_prefix else clean
 
         res = run_chat_with_memory(
@@ -246,6 +319,8 @@ class BaseMessagingGateway(ABC):
             store=st,
             staging=self._get_staging(),
             router=self._router,
+            user_role=principal.role,
+            owner_id=principal.primary_owner_id,
         )
         artifacts = res.get("artifacts", [])
         out: dict[str, Any] = {
@@ -260,6 +335,8 @@ class BaseMessagingGateway(ABC):
                 artifacts=artifacts,
                 store=st,
                 secret=self.config.hmac_secret,
+                is_admin=principal.is_admin,
+                owner_ids=owner_ids,
             ),
         }
         if res.get("hitl_1_proposal"):
@@ -366,7 +443,8 @@ class BaseMessagingGateway(ABC):
         store: PersistentWebMemoryStore | None = None,
     ) -> dict[str, Any]:
         """P1.5: Xử lý tệp đính kèm (.md/.docx/.txt/.xlsx/.pdf) gửi qua Telegram."""
-        if not self.is_user_allowed(user_id):
+        principal = self.get_user_principal(user_id)
+        if principal is None:
             return {"allowed": False, "reply": ""}
         if not file_bytes:
             return {"allowed": True, "reply": "Tệp gửi lên bị rỗng."}
@@ -378,12 +456,20 @@ class BaseMessagingGateway(ABC):
         if suffix not in {".md", ".docx", ".txt", ".xlsx", ".pdf"}:
             return {"allowed": True, "reply": f"Chưa hỗ trợ định dạng `{suffix}`. Hãy gửi `.md`, `.docx`, `.txt`, `.xlsx` hoặc `.pdf`."}
 
+        cap = (caption or "").strip()
+        wants_import = cap.lower().startswith("/import") or ("nạp kho" in cap.lower()) or ("nap kho" in cap.lower())
+        if wants_import and not principal.is_admin:
+            return {
+                "allowed": True,
+                "imported": False,
+                "reply": "⛔ Chức năng nạp tài liệu vào 7 Kho RAG (`/import` / Tab 3) chỉ dành cho Quản trị viên.",
+            }
+
         raw_text, engine = self._extract_attachment_text(file_bytes, safe_leaf, suffix)
         if not raw_text.strip():
             return {"allowed": True, "reply": f"Không trích xuất được nội dung chữ từ `{safe_leaf}`."}
 
-        cap = (caption or "").strip()
-        if cap.lower().startswith("/import") or ("nạp kho" in cap.lower()) or ("nap kho" in cap.lower()):
+        if wants_import:
             return self._import_attachment_to_rag(raw_text, safe_leaf, cap, engine, save_copy)
 
         question = cap or f"Hãy tóm tắt ngắn gọn các ý chính trong tệp `{safe_leaf}` giúp tôi."
@@ -395,6 +481,8 @@ class BaseMessagingGateway(ABC):
             store=store,
             staging=self._get_staging(),
             router=self._router,
+            user_role=principal.role,
+            owner_id=principal.primary_owner_id,
         )
         return {
             "allowed": True,
@@ -412,8 +500,10 @@ class BaseMessagingGateway(ABC):
         now_ts: int | None = None,
     ) -> dict[str, Any]:
         """Xác thực Allowlist + chữ ký HMAC-SHA256 rồi thực thi lệnh duyệt HITL #1 hoặc Staging 7 ngày."""
-        if not self.is_user_allowed(user_id):
+        principal = self.get_user_principal(user_id)
+        if principal is None:
             return {"ok": False, "error": "Người dùng không thuộc danh sách trắng (GATEWAY_ALLOWED_USER_IDS)."}
+        owner_ids = None if principal.is_admin else set(principal.owner_keys)
 
         valid, payload, err = verify_callback_payload(
             callback_data,
@@ -430,9 +520,20 @@ class BaseMessagingGateway(ABC):
         if kind in {"m", "p", "d", "f", "r", "n"}:
             from api.gateways.telegram_actions import handle_interactive_callback
 
-            return handle_interactive_callback(self, user_id, kind, entity_id, action)
+            return handle_interactive_callback(
+                self,
+                user_id,
+                kind,
+                entity_id,
+                action,
+                is_admin=principal.is_admin,
+                owner_ids=owner_ids,
+                owner_id=principal.primary_owner_id,
+            )
 
         if kind == "s":
+            if not principal.is_admin:
+                return {"ok": False, "error": "⛔ Chỉ Quản trị viên mới được duyệt Hàng chờ Tự học (Staging / Tab 3)."}
             decision = "approve" if action == "ok" else "reject"
             rev = self._get_staging().review_candidates(
                 [{"candidate_id": entity_id, "decision": decision}],
@@ -449,6 +550,8 @@ class BaseMessagingGateway(ABC):
             }
 
         if kind == "h":
+            if not get_web_memory_store().can_access_task(entity_id, owner_ids):
+                return {"ok": False, "error": "⛔ Bạn không có quyền thực thi kế hoạch HITL #1 của người dùng khác."}
             if action == "ok":
                 res = self._get_orchestrator().approve_and_execute(entity_id)
                 return {
@@ -496,7 +599,7 @@ class BaseMessagingGateway(ABC):
                 f"\n[SK-18: {gov.get('governance_score')}/100 • tự chặn {gov.get('rejected_count', 0)} "
                 f"(poisoning: {gov.get('poisoning_blocked_count', 0)}) • khuyến nghị duyệt {gov.get('recommended_count', 0)}]"
             )
-        for uid in sorted(self.config.allowed_user_ids):
+        for uid in self._admin_recipients():
             header = (
                 f"[NHẮC DUYỆT STAGING 48H] Có {len(urgent)}/{digest.get('total_pending', len(urgent))} mục "
                 f"trong Bộ nhớ tạm 7 ngày sắp hết hạn:{gov_line}"
@@ -523,7 +626,14 @@ class BaseMessagingGateway(ABC):
                     sent_count += 1
         return sent_count
 
-    async def notify_hitl1_plan(self, task_id: str, summary_vi: str, doc_count: int) -> int:
+    async def notify_hitl1_plan(
+        self,
+        task_id: str,
+        summary_vi: str,
+        doc_count: int,
+        *,
+        target_user_id: str | None = None,
+    ) -> int:
         """Gửi thông báo kế hoạch HITL #1 kèm nút [Duyệt chạy] / [Hủy] ký HMAC về điện thoại."""
         ok_tok = sign_callback_payload("h", task_id, "ok", secret=self.config.hmac_secret)
         no_tok = sign_callback_payload("h", task_id, "no", secret=self.config.hmac_secret)
@@ -534,8 +644,9 @@ class BaseMessagingGateway(ABC):
             ]
         ]
         msg = f"[HITL #1 — `{task_id}`]\nSố tài liệu dự kiến: {doc_count}\n{summary_vi[:700]}"
+        recipients = [str(target_user_id).strip()] if target_user_id else self._admin_recipients()
         sent = 0
-        for uid in sorted(self.config.allowed_user_ids):
+        for uid in recipients:
             if await self.send_text(uid, msg, buttons=buttons):
                 sent += 1
         return sent

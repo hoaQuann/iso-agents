@@ -244,7 +244,7 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 
 ## 6. Bảng Đầy Đủ 83 API Endpoints (`api/main.py` & A2A)
 
-> Nếu bật `ACCESS_PASSWORD` trong `.env`, gửi header `X-Access-Password: <mat_khau>` cho các API `/api/v1/*`.
+> **Bảo mật & Phân quyền (`src/core/user_auth.py` + `api/auth_routes.py`):** Hỗ trợ đăng nhập **Username + Mật khẩu** (`POST /api/v1/auth/login`) hoặc `ACCESS_PASSWORD` qua header `Authorization: Bearer <token>` / `X-Access-Password`. Quản trị viên (`role=admin`) truy cập toàn bộ 4 tab & quản lý user tại `/api/v1/admin/users`; user thường (`role=member`) chỉ thấy dữ liệu doanh nghiệp thuộc `owner_id` của mình tại Tab 1 & Tab 2, bị chặn `403` với Tab 3/Admin/Swagger.
 
 | Nhóm | Method & Đường dẫn | Chức năng |
 | :--- | :--- | :--- |
@@ -335,10 +335,10 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 ## 8. Vận Hành Telegram Gateway & Xác Thực HMAC
 
 1. Tạo bot qua `@BotFather` → lấy `TELEGRAM_BOT_TOKEN`.
-2. Lấy Telegram User ID của bạn qua `@userinfobot` → điền vào `GATEWAY_ALLOWED_USER_IDS` *(nhiều người cách nhau bằng dấu phẩy; **Fail-Closed**: nếu bật `ENABLE_GATEWAY=true` mà bỏ trống danh sách này, server từ chối khởi động!)*.
+2. Lấy Telegram User ID qua `@userinfobot` → điền danh sách được phép chat vào `GATEWAY_ALLOWED_USER_IDS` và ID quản trị viên vào `GATEWAY_ADMIN_USER_IDS` *(người dùng ngoài danh sách Admin chỉ chat hỏi đáp ISO, lập/tải hồ sơ doanh nghiệp & HITL #3 của riêng mình; bị chặn `/import`, `/research`, `/stats`, `/digest` & Staging)*.
 3. Tạo chuỗi bí mật bất kỳ (≥ 24 ký tự) cho `GATEWAY_HMAC_SECRET` (dùng ký số HMAC-SHA256 cho nút inline `≤ 64 bytes`, chống giả mạo & hết hạn TTL).
 4. Đặt `ENABLE_GATEWAY=true` trong `.env` và khởi động lại backend.
-5. **Cơ chế an toàn & bền vững:**
+5. **Cơ chế an toàn, phân quyền & bền vững:**
    - Polling offset lưu bền vào bảng `gateway_kv_state` (không lặp tin nhắn cũ khi restart).
    - `asyncio.Lock` riêng theo từng `chat_id` (xử lý tuần tự đúng thứ tự lượt hỏi).
    - Tự giữ trạng thái `typing...` mỗi `4.5s` trong lúc LLM suy luận.
@@ -433,7 +433,7 @@ Chạy tự động trên `push` / `pull_request` nhánh `main` (Python 3.12 + `
 | | `OLLAMA_MODEL_VISION` | *(trống)* | Tùy chọn model vision local (VD `qwen2.5vl:3b`) |
 | | `OLLAMA_MODEL_EMBEDDING` | `bge-m3` | 1024 chiều, tối ưu tiếng Việt |
 | | `OLLAMA_NUM_CTX` / `_KEEP_ALIVE` | `4096` / `15m` | `HardwareProfiler` tự điều chỉnh theo VRAM |
-| **Bảo mật & Quota** | `ACCESS_PASSWORD` | *(trống)* | Mã khóa tùy chọn cho Web/API qua Cloudflare Tunnel |
+| **Bảo mật & Quota** | `ACCESS_PASSWORD` / `ADMIN_USERNAME` | *(trống)* / `admin` | Mật khẩu & username tài khoản Quản trị mặc định cho Web/API |
 | | `CORS_ALLOW_ORIGINS` | `*` | Danh sách domain cách nhau bằng dấu phẩy |
 | | `MAX_UPLOAD_SIZE_MB` | `30` | Vượt trần trả HTTP `413` |
 | | `DAILY_TOKEN_BUDGET` | `4000000` | Trần token/ngày tự reset (mỗi run vẫn có trần riêng `400k`) |
@@ -441,7 +441,8 @@ Chạy tự động trên `push` / `pull_request` nhánh `main` (Python 3.12 + `
 | | `ENABLE_PROACTIVE_STAGING_REMINDERS` | `false` | Tắt spam nhắc duyệt 48h (giữ duyệt tay thầm lặng `skill_patch`) |
 | **Telegram** | `ENABLE_GATEWAY` | `false` | Bật/tắt Telegram bot polling |
 | | `TELEGRAM_BOT_TOKEN` | *(trống)* | Token từ `@BotFather` |
-| | `GATEWAY_ALLOWED_USER_IDS` | *(trống)* | **Bắt buộc** khi bật Gateway (Fail-Closed) |
+| | `GATEWAY_ALLOWED_USER_IDS` | *(trống)* | **Bắt buộc** khi bật Gateway (Fail-Closed danh sách trắng) |
+| | `GATEWAY_ADMIN_USER_IDS` | *(trống)* | Danh sách Telegram ID Admin (thấy hết + dùng được Tab 3/Nghiên cứu) |
 | | `GATEWAY_HMAC_SECRET` | *(trống)* | Khóa ký HMAC nút inline |
 | **Sandbox** | `SANDBOX_PREFER_DOCKER` | `false` | `false` = Subprocess AST nhẹ; `true` = Docker hardened |
 | | `SANDBOX_TIMEOUT_SECONDS` | `10.0` | Timeout tối đa mỗi lần chạy |

@@ -5004,7 +5004,8 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
         )
         assert se_resp.status_code == 200 and se_resp.json()["passed_gate"] is True
         cp_resp = client.post("/api/v1/learning/skills/SK-05/compact", json={"force": False, "stage_to_hitl": False})
-        assert cp_resp.status_code == 200 and cp_resp.json()["decision"] == "not_needed"
+        expected_cp = "ready_preview" if inspect_skill_file_stats("SK-05")["needs_compaction"] else "not_needed"
+        assert cp_resp.status_code == 200 and cp_resp.json()["decision"] == expected_cp
         rb_bad = client.post(
             "/api/v1/learning/skills/SK-05/rollback",
             json={"backup_filename": "../secret.md"},
@@ -7091,7 +7092,11 @@ def test_wave3_p2_polish_and_hardening_regressions(tmp_path: Path, monkeypatch) 
         rows.append({"ts": f"{today_str}T09:01:0{r_i}", "event": "qa_critic", "task_id": "T-W3", "doc_code": "QT-04", "qa_passed_all": False, "retry_count": r_i, "latency_ms": 100, "total_tokens": 0})
     rows.append({"ts": f"{today_str}T09:01:05", "event": "qa_critic", "task_id": "T-W3", "doc_code": "QT-04", "qa_passed_all": True, "retry_count": 3, "latency_ms": 100, "total_tokens": 400})
     (trace_dir_w3 / f"{today_str}.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-    sc_res = compute_skill_scorecards(db=sc_db, trace_dir=trace_dir_w3, save_snapshot=False, emit_trace=False)
+    skills_w3 = tmp_path / "skills_w3"
+    skills_w3.mkdir(parents=True, exist_ok=True)
+    raw_sk05 = Path("skills/05-iso-document-tailoring.md").read_text(encoding="utf-8").split("\n### [Skill Patch")[0].rstrip() + "\n"
+    (skills_w3 / "05-iso-document-tailoring.md").write_text(raw_sk05, encoding="utf-8")
+    sc_res = compute_skill_scorecards(db=sc_db, skills_dir=skills_w3, trace_dir=trace_dir_w3, save_snapshot=False, emit_trace=False)
     sk05 = next(c for c in sc_res["skills"] if c["skill_id"] == "SK-05")
     assert sk05["first_pass_qa_rate_per_doc"] == 0.75
     assert sk05["first_pass_qa_rate_per_round"] < 0.70
@@ -8138,6 +8143,162 @@ def test_telegram_interactive_bundles_hitl3_research_zip_and_next_steps(
     assert "sendDocument" in endpoints_hit
     assert "sendMessage" in endpoints_hit
     get_settings.cache_clear()
+
+
+def test_rbac_multi_user_telegram_and_web_tenant_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng RBAC đa người dùng (Admin vs Member Whitelist + Username/Password Web + Đồng bộ sở hữu Telegram↔Web)."""
+    from fastapi.testclient import TestClient
+
+    import api.gateways.base_gateway as bg_mod
+    import api.gateways.telegram_actions as ta_mod
+    import api.gateways.telegram_ui as ui_mod
+    import api.main as api_main
+    import src.core.user_auth as ua_mod
+    import src.knowledge.persistent_store as ps_mod
+    from api.gateways.base_gateway import BaseMessagingGateway, GatewayRuntimeConfig, sign_callback_payload
+    from src.agents.chat_memory_agent import _build_chat_tools
+    from src.core.settings import get_settings
+    from src.knowledge.memory import ClientMemoryStore
+    from src.knowledge.rag_pipeline import PartitionedAgenticRAG
+
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    monkeypatch.setenv("ACCESS_PASSWORD", "admin-master-secret")
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("GATEWAY_ADMIN_USER_IDS", "1001")
+    monkeypatch.setenv("GATEWAY_ALLOWED_USER_IDS", "1001,2002,3003")
+    get_settings.cache_clear()
+
+    db = DualDatabaseAdapter(sqlite_path=tmp_path / "rbac.db")
+    ClientMemoryStore(db=db)
+    store = PersistentWebMemoryStore(adapter=db)
+    auth_store = ua_mod.UserAuthStore(adapter=db)
+
+    monkeypatch.setattr(ps_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(bg_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ui_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ta_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(api_main, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ua_mod, "_STORE_SINGLETON", auth_store)
+    monkeypatch.setattr(api_main, "get_user_auth_store", lambda: auth_store)
+
+    # Seed 2 bộ hồ sơ của User A (2002) & User B (3003) + 1 hồ sơ lịch sử Admin
+    doc_a = tmp_path / "QT-A.docx"
+    doc_b = tmp_path / "QT-B.docx"
+    doc_adm = tmp_path / "QT-ADM.docx"
+    for p, title in ((doc_a, "Tài liệu Công ty A"), (doc_b, "Tài liệu Công ty B"), (doc_adm, "Tài liệu Admin")):
+        d = Document()
+        d.add_paragraph(title)
+        d.save(p)
+
+    store.create_session(session_id="TG-2002", title="Công ty Alpha", owner_id="tg:2002")
+    store.save_generated_docx(session_id="TG-2002", task_id="ISO-AAA-01", doc_code="QT-A", file_path=doc_a, subfolder="ISO_9001_2026", owner_id="tg:2002")
+    store.create_session(session_id="TG-3003", title="Công ty Beta", owner_id="tg:3003")
+    store.save_generated_docx(session_id="TG-3003", task_id="ISO-BBB-01", doc_code="QT-B", file_path=doc_b, subfolder="ISO_14001_2015", owner_id="tg:3003")
+    store.create_session(session_id="SES-ADM", title="Công ty Admin", owner_id="admin")
+    store.save_generated_docx(session_id="SES-ADM", task_id="ISO-ADM-01", doc_code="QT-ADM", file_path=doc_adm, subfolder="ISO_9001_2015", owner_id="admin")
+
+    # 1) Telegram RBAC & cô lập từng doanh nghiệp
+    class _MockRbacGW(BaseMessagingGateway):
+        async def send_text(self, chat_id: str, text: str, *, buttons=None, parse_mode=None) -> bool:
+            return True
+
+    sec = "rbac-hmac-secret-2026"
+    gw = _MockRbacGW(
+        GatewayRuntimeConfig(
+            enabled=True,
+            bot_token="123:mock",
+            allowed_user_ids={"1001", "2002", "3003"},
+            admin_user_ids={"1001"},
+            hmac_secret=sec,
+        )
+    )
+    assert gw.handle_incoming_text("9999", "/menu")["allowed"] is False
+
+    admin_menu = gw.handle_incoming_text("1001", "/menu")
+    assert "3 đợt hồ sơ" in admin_menu["message"]
+    assert any("Nghiên cứu" in b["text"] for r in admin_menu["buttons"] for b in r)
+
+    user_a_menu = gw.handle_incoming_text("2002", "/menu")
+    assert "1 đợt hồ sơ" in user_a_menu["message"]
+    assert "Công ty Alpha" in user_a_menu["message"]
+    assert "Công ty Beta" not in user_a_menu["message"]
+    assert not any("Nghiên cứu" in b["text"] or "Staging" in b["text"] or "7 Kho" in b["text"] for r in user_a_menu["buttons"] for b in r)
+
+    # Member bị chặn mọi lệnh & callback thuộc Tab 3 hoặc hồ sơ người khác
+    assert "quản trị viên" in gw.handle_incoming_text("2002", "/research")["reply"].lower()
+    assert "quản trị viên" in gw.handle_incoming_text("2002", "/import")["reply"].lower()
+    doc_imp = gw.handle_incoming_document("2002", b"# ISO test\nNoi dung", "test.md", caption="/import kb_iso_standards")
+    assert doc_imp["imported"] is False and "quản trị viên" in doc_imp["reply"].lower()
+
+    cross_dl = gw.handle_signed_callback("2002", sign_callback_payload("p", "ISO-BBB-01", "sel", secret=sec))
+    assert cross_dl["ok"] is False and "quyền" in cross_dl["error"].lower()
+    cross_stg = gw.handle_signed_callback("2002", sign_callback_payload("s", "STG-XYZ", "ok", secret=sec))
+    assert cross_stg["ok"] is False and "quản trị viên" in cross_stg["error"].lower()
+
+    own_dl = gw.handle_signed_callback("2002", sign_callback_payload("d", "ISO-AAA-01|0", "dl", secret=sec))
+    assert own_dl["ok"] is True and own_dl["documents_to_send"][0][1][:2] == b"PK"
+
+    # Member bị lọc bỏ 3 chat tools quản trị khỏi `_build_chat_tools`
+    rag = PartitionedAgenticRAG(db=db)
+    decls_mem, _ = _build_chat_tools(
+        rag_engine=rag, mem=store, client_key="TG-2002", session_id="TG-2002", rag_dicts_acc=[], routed_buckets_acc=[], user_role="member"
+    )
+    assert not ({"review_learning_governance", "optimize_or_repair_python_tool", "register_python_tool"} & {d["name"] for d in decls_mem})
+
+    # 2) Web API: Admin login -> tạo tài khoản Username+Password cho 2002 -> Member login & cô lập hoàn toàn Tab 3 + doanh nghiệp
+    client = TestClient(api_main.app)
+    assert client.get("/api/v1/conversations").status_code == 401
+
+    adm_login = client.post("/api/v1/auth/login", json={"username": "admin", "password": "admin-master-secret"})
+    assert adm_login.status_code == 200 and adm_login.json()["user"]["role"] == "admin"
+    adm_hdr = {"Authorization": f"Bearer {adm_login.json()['token']}"}
+
+    created = client.post(
+        "/api/v1/admin/users",
+        headers=adm_hdr,
+        json={"username": "alpha_user", "password": "AlphaPass!123", "display_name": "Công ty Alpha", "role": "member", "telegram_user_id": "2002"},
+    )
+    assert created.status_code == 200
+    uid_alpha = created.json()["user"]["user_id"]
+
+    mem_login = client.post("/api/v1/auth/login", json={"username": "alpha_user", "password": "AlphaPass!123"})
+    assert mem_login.status_code == 200 and mem_login.json()["user"]["role"] == "member"
+    mem_tok = mem_login.json()["token"]
+    mem_hdr = {"Authorization": f"Bearer {mem_tok}"}
+
+    # Tab 1 & Tab 2: Member chỉ thấy đúng phiên/doanh nghiệp của TG-2002 & tải file của mình
+    convs = client.get("/api/v1/conversations", headers=mem_hdr)
+    assert convs.status_code == 200 and [c["session_id"] for c in convs.json()] == ["TG-2002"]
+    assert client.get("/api/v1/conversations/TG-3003", headers=mem_hdr).status_code == 403
+    assert client.get("/api/v1/download/ISO-BBB-01/bundle.zip", headers=mem_hdr).status_code == 403
+    assert client.get("/api/v1/download/ISO-AAA-01/bundle.zip", headers=mem_hdr).status_code == 200
+
+    # Tab 3 & Admin routes bị khóa cứng 403 với Member, trong khi Admin truy cập 200
+    for method, path in (
+        ("GET", "/api/v1/drive/tree"),
+        ("GET", "/api/v1/staging/digest"),
+        ("GET", "/api/v1/learning/code-advisor/proposals"),
+        ("GET", "/api/v1/deep-research/questions"),
+        ("POST", "/api/v1/rag/search"),
+        ("GET", "/api/v1/admin/users"),
+    ):
+        resp_m = client.request(method, path, headers=mem_hdr, json={} if method == "POST" else None)
+        assert resp_m.status_code == 403, f"Expected 403 for member on {method} {path}, got {resp_m.status_code}"
+
+    assert client.get("/api/v1/drive/tree", headers=adm_hdr).status_code == 200
+    assert len(client.get("/api/v1/conversations", headers=adm_hdr).json()) >= 3
+
+    # Khóa tài khoản `is_active=False` -> thu hồi tức thì cả Token Web lẫn quyền Telegram
+    lock_res = client.patch(f"/api/v1/admin/users/{uid_alpha}", headers=adm_hdr, json={"is_active": False})
+    assert lock_res.status_code == 200
+    assert client.get("/api/v1/conversations", headers=mem_hdr).status_code == 401
+    assert gw.is_user_allowed("2002") is False
+
+    get_settings.cache_clear()
+
 
 
 

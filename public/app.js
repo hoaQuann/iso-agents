@@ -89,6 +89,70 @@ function getAccessPassword() {
   return sessionStorage.getItem("iso_access_pw") || "";
 }
 
+function getAuthToken() {
+  return sessionStorage.getItem("iso_auth_token") || "";
+}
+
+function applyAuthHeaders(headers) {
+  const tok = getAuthToken();
+  if (tok && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${tok}`);
+    return;
+  }
+  const pw = getAccessPassword();
+  if (pw && !headers.has("X-Access-Password")) {
+    headers.set("X-Access-Password", pw);
+  }
+}
+
+let _loginWaiters = [];
+let _currentPrincipal = null;
+
+function openLoginModal(message = "") {
+  const modal = document.getElementById("loginModal");
+  const errEl = document.getElementById("loginErrorText");
+  if (errEl) errEl.textContent = message || "";
+  if (modal) modal.classList.remove("hidden");
+  document.getElementById("loginUsername")?.focus();
+  return new Promise((resolve) => {
+    _loginWaiters.push(resolve);
+  });
+}
+
+function resolveLoginWaiters(ok) {
+  const pending = _loginWaiters.splice(0);
+  pending.forEach((fn) => fn(ok));
+}
+
+function applyPrincipalUi(user) {
+  _currentPrincipal = user || null;
+  const isAdmin = !user || user.role === "admin" || user.is_admin === true;
+  document.getElementById("tabBtnKnowledge")?.classList.toggle("hidden", !isAdmin);
+  document.getElementById("tab-knowledge")?.classList.toggle("hidden", !isAdmin);
+  document.getElementById("tabBtnSkills")?.classList.toggle("hidden", !isAdmin);
+  document.getElementById("tab-skills")?.classList.toggle("hidden", !isAdmin);
+  if (!isAdmin) {
+    document.getElementById("stagingAlertBanner")?.classList.add("hidden");
+  }
+  document.querySelector(".backend-config-box")?.classList.toggle("hidden", !isAdmin);
+
+  const userBox = document.getElementById("currentUserBox");
+  const userLbl = document.getElementById("currentUserLabel");
+  if (userBox && userLbl) {
+    if (user && (getAuthToken() || getAccessPassword())) {
+      const roleTag = isAdmin ? "Admin" : "Member";
+      userLbl.textContent = `${user.display_name || user.username} (${roleTag})`;
+      userBox.classList.remove("hidden");
+    } else {
+      userBox.classList.add("hidden");
+    }
+  }
+  const activeTab = document.querySelector(".tab-btn.active")?.dataset?.tab || "";
+  if (!isAdmin && ["knowledge", "skills"].includes(activeTab)) {
+    document.getElementById("tabBtnChat")?.click();
+  }
+}
+
 function apiUrl(path) {
   const base = getApiBase();
   return base ? `${base}${path}` : path;
@@ -124,14 +188,12 @@ async function downloadProtectedFile(path, fallbackFilename = "download", trigge
   }
   try {
     const headers = new Headers();
-    const pw = getAccessPassword();
-    if (pw) headers.set("X-Access-Password", pw);
+    applyAuthHeaders(headers);
     let res = await fetch(apiUrl(path), { method: "GET", headers });
     if (res.status === 401) {
-      const entered = window.prompt("Hệ thống đang bật mã bảo vệ Cloudflare Tunnel. Vui lòng nhập mã truy cập (ACCESS_PASSWORD):");
-      if (entered !== null && entered.trim()) {
-        sessionStorage.setItem("iso_access_pw", entered.trim());
-        headers.set("X-Access-Password", entered.trim());
+      const ok = await openLoginModal("Phiên đăng nhập hết hạn hoặc chưa đăng nhập.");
+      if (ok) {
+        applyAuthHeaders(headers);
         res = await fetch(apiUrl(path), { method: "GET", headers });
       }
     }
@@ -168,17 +230,14 @@ async function downloadProtectedFile(path, fallbackFilename = "download", trigge
 
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
-  const pw = getAccessPassword();
-  if (pw && !headers.has("X-Access-Password")) {
-    headers.set("X-Access-Password", pw);
-  }
+  applyAuthHeaders(headers);
   let res = await fetch(apiUrl(path), { ...options, headers });
   if (res.status === 401) {
-    const entered = window.prompt("Hệ thống đang bật mã bảo vệ Cloudflare Tunnel. Vui lòng nhập mã truy cập (ACCESS_PASSWORD):");
-    if (entered !== null && entered.trim()) {
-      sessionStorage.setItem("iso_access_pw", entered.trim());
-      headers.set("X-Access-Password", entered.trim());
-      res = await fetch(apiUrl(path), { ...options, headers });
+    const ok = await openLoginModal("Vui lòng đăng nhập để tiếp tục.");
+    if (ok) {
+      const retryHeaders = new Headers(options.headers || {});
+      applyAuthHeaders(retryHeaders);
+      res = await fetch(apiUrl(path), { ...options, headers: retryHeaders });
     }
   }
   if (!res.ok) {
@@ -258,7 +317,9 @@ async function loadHealth(retryOnWake = true) {
     try {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 25000);
-      const res = await fetch(apiUrl("/health"), { signal: ctrl.signal });
+      const hdrs = new Headers();
+      applyAuthHeaders(hdrs);
+      const res = await fetch(apiUrl("/health"), { signal: ctrl.signal, headers: hdrs });
       clearTimeout(timer);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const h = await res.json();
@@ -645,8 +706,7 @@ async function hydrateChatVisuals(wrap) {
     const path = img.dataset.artPath;
     try {
       const headers = new Headers();
-      const pw = getAccessPassword();
-      if (pw) headers.set("X-Access-Password", pw);
+      applyAuthHeaders(headers);
       const res = await fetch(apiUrl(path), { headers });
       if (!res.ok) return;
       const blob = await res.blob();
@@ -887,8 +947,7 @@ async function sendChatMessage(e) {
     };
 
     const headers = new Headers({ "Content-Type": "application/json" });
-    const pw = getAccessPassword();
-    if (pw) headers.set("X-Access-Password", pw);
+    applyAuthHeaders(headers);
 
     let streamCompleted = false;
     window.ISOLiveTopology?.connect(state.activeSessionId, { view: "chat_research", autoOpen: false });
@@ -1342,29 +1401,12 @@ async function submitOperationalFormReview(button) {
 
 let cachedBucketEntries = [];
 
-async function loadKnowledgeTab() {
-  const [tree, bucketsInfo] = await Promise.all([api("/api/v1/drive/tree"), api("/api/v1/rag/buckets")]);
-  document.getElementById("driveMeta").textContent = `Chế độ: ${tree.mode} • Tổng số nút: ${tree.total_nodes}`;
-  document.getElementById("driveTreePre").textContent = tree.ascii_tree || "(Trống)";
-
-  const sel = document.getElementById("ragUploadBucket");
-  const syncSel = document.getElementById("driveSyncBucketOverride");
+async function loadChatBucketChips() {
+  const bucketsInfo = await api("/api/v1/rag/buckets");
   const chips = document.getElementById("chatBucketChips");
   const entries = Object.entries(bucketsInfo.buckets || {});
   cachedBucketEntries = entries;
-
-  sel.innerHTML = entries
-    .map(([id, info]) => `<option value="${id}">${id} — ${escapeHtml(info.name)} (${(bucketsInfo.stats || {})[id] || 0} chunks)</option>`)
-    .join("");
-
-  if (syncSel) {
-    syncSel.innerHTML =
-      `<option value="">Tự động phân loại khoa học vào 7 kho (Khuyên dùng)</option>` +
-      entries
-        .map(([id, info]) => `<option value="${id}">Ép nạp toàn bộ vào: ${id} — ${escapeHtml(info.name)}</option>`)
-        .join("");
-  }
-
+  if (!chips) return bucketsInfo;
   chips.innerHTML = "";
   for (const [id] of entries) {
     const btn = document.createElement("button");
@@ -1382,8 +1424,63 @@ async function loadKnowledgeTab() {
     };
     chips.appendChild(btn);
   }
+  return bucketsInfo;
+}
+
+async function loadAdminUsersTable() {
+  const wrap = document.getElementById("adminUsersTableWrap");
+  if (!wrap) return;
+  try {
+    const data = await api("/api/v1/admin/users");
+    const users = data.users || [];
+    if (!users.length) {
+      wrap.innerHTML = `<p class="hint-text">Chưa có tài khoản riêng trong DB (đang dùng tài khoản Admin mặc định <code>${escapeHtml(data.env_admin_username || "admin")}</code>).</p>`;
+      return;
+    }
+    const rows = users.map((u) => {
+      const toggleTxt = u.is_active ? "Khóa" : "Mở khóa";
+      return `<tr>
+        <td><code>${escapeHtml(u.username)}</code></td>
+        <td>${escapeHtml(u.display_name || "—")}</td>
+        <td><span class="pill ${u.role === "admin" ? "pill-warn" : "pill-ok"}">${escapeHtml(u.role)}</span></td>
+        <td><code>${escapeHtml(u.telegram_user_id || "—")}</code></td>
+        <td>${u.is_active ? "Hoạt động" : "Đã khóa"}</td>
+        <td>
+          <button type="button" class="btn btn-secondary btn-sm btn-usr-toggle" data-uid="${escapeHtml(u.user_id)}" data-active="${u.is_active ? "1" : "0"}">${toggleTxt}</button>
+          <button type="button" class="btn btn-secondary btn-sm btn-usr-del" data-uid="${escapeHtml(u.user_id)}">Xóa</button>
+        </td>
+      </tr>`;
+    }).join("");
+    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Username</th><th>Tên hiển thị</th><th>Vai trò</th><th>Telegram ID</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>${rows}</tbody></table>`;
+  } catch (err) {
+    wrap.innerHTML = `<p class="hint-text">Không tải được danh sách người dùng: ${escapeHtml(err?.message || err)}</p>`;
+  }
+}
+
+async function loadKnowledgeTab() {
+  if (_currentPrincipal && _currentPrincipal.role !== "admin" && !_currentPrincipal.is_admin) return;
+  const [tree, bucketsInfo] = await Promise.all([api("/api/v1/drive/tree"), loadChatBucketChips()]);
+  document.getElementById("driveMeta").textContent = `Chế độ: ${tree.mode} • Tổng số nút: ${tree.total_nodes}`;
+  document.getElementById("driveTreePre").textContent = tree.ascii_tree || "(Trống)";
+
+  const sel = document.getElementById("ragUploadBucket");
+  const syncSel = document.getElementById("driveSyncBucketOverride");
+  const entries = Object.entries(bucketsInfo.buckets || {});
+
+  sel.innerHTML = entries
+    .map(([id, info]) => `<option value="${id}">${id} — ${escapeHtml(info.name)} (${(bucketsInfo.stats || {})[id] || 0} chunks)</option>`)
+    .join("");
+
+  if (syncSel) {
+    syncSel.innerHTML =
+      `<option value="">Tự động phân loại khoa học vào 7 kho (Khuyên dùng)</option>` +
+      entries
+        .map(([id, info]) => `<option value="${id}">Ép nạp toàn bộ vào: ${id} — ${escapeHtml(info.name)}</option>`)
+        .join("");
+  }
 
   await Promise.allSettled([
+    loadAdminUsersTable(),
     loadStagingDigest(),
     loadLearningGovernorHub(),
     loadSkillScorecard(),
@@ -3082,17 +3179,132 @@ document.addEventListener("DOMContentLoaded", async () => {
     };
   }
 
-  const healthy = await loadHealth();
-  if (healthy) {
-    const bootResults = await Promise.allSettled([
-      loadKnowledgeTab(),
-      refreshSessionList(),
-      loadSecretaryOpsWidget(),
-      loadDeepResearchQueue(),
-      loadResearchQuestionsQueue(),
-    ]);
+  const loginForm = document.getElementById("loginForm");
+  if (loginForm) {
+    loginForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const errEl = document.getElementById("loginErrorText");
+      const btn = document.getElementById("btnLoginSubmit");
+      const username = (document.getElementById("loginUsername")?.value || "").trim();
+      const password = document.getElementById("loginPassword")?.value || "";
+      if (errEl) errEl.textContent = "";
+      if (btn) btn.disabled = true;
+      try {
+        const res = await fetch(apiUrl("/api/v1/auth/login"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          if (errEl) errEl.textContent = data?.detail || "Đăng nhập thất bại.";
+          return;
+        }
+        sessionStorage.setItem("iso_auth_token", data.token);
+        sessionStorage.removeItem("iso_access_pw");
+        document.getElementById("loginModal")?.classList.add("hidden");
+        document.getElementById("loginPassword").value = "";
+        applyPrincipalUi(data.user);
+        resolveLoginWaiters(true);
+      } catch (err) {
+        if (errEl) errEl.textContent = err?.message || "Lỗi kết nối máy chủ.";
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    };
+  }
+
+  document.getElementById("btnLogout")?.addEventListener("click", async () => {
+    sessionStorage.removeItem("iso_auth_token");
+    sessionStorage.removeItem("iso_access_pw");
+    _currentPrincipal = null;
+    applyPrincipalUi(null);
+    const ok = await openLoginModal("Bạn đã đăng xuất.");
+    if (ok) window.location.reload();
+  });
+
+  document.getElementById("btnRefreshUsers")?.addEventListener("click", loadAdminUsersTable);
+  const createUserForm = document.getElementById("createUserForm");
+  if (createUserForm) {
+    createUserForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const stEl = document.getElementById("adminUserStatus");
+      try {
+        await api("/api/v1/admin/users", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: document.getElementById("newUserName").value.trim(),
+            password: document.getElementById("newUserPass").value,
+            display_name: document.getElementById("newUserDisplay").value.trim(),
+            telegram_user_id: document.getElementById("newUserTgId").value.trim(),
+            role: document.getElementById("newUserRole").value,
+          }),
+        });
+        createUserForm.reset();
+        if (stEl) stEl.textContent = "Đã tạo tài khoản thành công.";
+        await loadAdminUsersTable();
+      } catch (err) {
+        if (stEl) stEl.textContent = `Lỗi: ${err?.message || err}`;
+      }
+    };
+  }
+  document.getElementById("adminUsersTableWrap")?.addEventListener("click", async (e) => {
+    const toggleBtn = e.target.closest(".btn-usr-toggle");
+    if (toggleBtn) {
+      const active = toggleBtn.dataset.active === "1";
+      await api(`/api/v1/admin/users/${encodeURIComponent(toggleBtn.dataset.uid)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_active: !active }),
+      });
+      await loadAdminUsersTable();
+      return;
+    }
+    const delBtn = e.target.closest(".btn-usr-del");
+    if (delBtn && window.confirm("Xóa tài khoản này? Dữ liệu hồ sơ cũ trong DB vẫn được giữ nguyên.")) {
+      await api(`/api/v1/admin/users/${encodeURIComponent(delBtn.dataset.uid)}`, { method: "DELETE" });
+      await loadAdminUsersTable();
+    }
+  });
+
+  async function bootstrapAuthAndWorkspace() {
+    try {
+      const stRes = await fetch(apiUrl("/api/v1/auth/status"));
+      const stData = stRes.ok ? await stRes.json() : { auth_required: false };
+      if (stData.auth_required) {
+        const hdrs = new Headers();
+        applyAuthHeaders(hdrs);
+        let meRes = await fetch(apiUrl("/api/v1/auth/me"), { headers: hdrs });
+        if (meRes.status === 401) {
+          const ok = await openLoginModal("");
+          if (!ok) return;
+          const retryHdrs = new Headers();
+          applyAuthHeaders(retryHdrs);
+          meRes = await fetch(apiUrl("/api/v1/auth/me"), { headers: retryHdrs });
+        }
+        if (meRes.ok) {
+          const meData = await meRes.json();
+          applyPrincipalUi(meData.user);
+        }
+      } else {
+        applyPrincipalUi({ role: "admin", is_admin: true });
+      }
+    } catch (_) {
+      applyPrincipalUi({ role: "admin", is_admin: true });
+    }
+
+    const healthy = await loadHealth();
+    if (!healthy) return;
+    const isAdmin = !_currentPrincipal || _currentPrincipal.role === "admin" || _currentPrincipal.is_admin === true;
+    const tasks = isAdmin
+      ? [loadKnowledgeTab(), refreshSessionList(), loadSecretaryOpsWidget(), loadDeepResearchQueue(), loadResearchQuestionsQueue()]
+      : [loadChatBucketChips(), refreshSessionList()];
+    const bootResults = await Promise.allSettled(tasks);
     bootResults.forEach((r) => {
       if (r.status === "rejected") console.warn("Lỗi khởi nạp tab lúc boot:", r.reason);
     });
   }
+
+  await bootstrapAuthAndWorkspace();
 });

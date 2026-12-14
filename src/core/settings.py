@@ -70,6 +70,7 @@ class PlatformSettings(BaseSettings):
 
     # Bảo mật tùy chọn khi chia sẻ Web Local qua Cloudflare Tunnel (để trống = mở tự do)
     access_password: str = Field(default="", alias="ACCESS_PASSWORD")
+    admin_username: str = Field(default="admin", alias="ADMIN_USERNAME")
     # Danh sách CORS origins (phân tách bằng dấu phẩy; mặc định "*" để tương thích Quick Tunnel local)
     cors_allow_origins: str = Field(default="*", alias="CORS_ALLOW_ORIGINS")
     # Giới hạn dung lượng file upload API (MB) chống cạn RAM/đĩa
@@ -81,6 +82,7 @@ class PlatformSettings(BaseSettings):
     enable_gateway: bool = Field(default=False, alias="ENABLE_GATEWAY")
     telegram_bot_token: str = Field(default="", alias="TELEGRAM_BOT_TOKEN")
     gateway_allowed_user_ids: str = Field(default="", alias="GATEWAY_ALLOWED_USER_IDS")
+    gateway_admin_user_ids: str = Field(default="", alias="GATEWAY_ADMIN_USER_IDS")
     gateway_hmac_secret: str = Field(default="", alias="GATEWAY_HMAC_SECRET")
     cron_digest_hour: int = Field(default=8, alias="CRON_DIGEST_HOUR")
     cron_digest_minute: int = Field(default=30, alias="CRON_DIGEST_MINUTE")

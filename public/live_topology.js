@@ -24,8 +24,13 @@
   function buildAuthHeaders() {
     const headers = {};
     try {
-      const pw = sessionStorage.getItem("iso_access_pw");
-      if (pw) headers["X-Access-Password"] = pw;
+      const tok = sessionStorage.getItem("iso_auth_token");
+      if (tok) {
+        headers["Authorization"] = `Bearer ${tok}`;
+      } else {
+        const pw = sessionStorage.getItem("iso_access_pw");
+        if (pw) headers["X-Access-Password"] = pw;
+      }
     } catch (_) {
       // Bỏ qua nếu sessionStorage bị khóa
     }

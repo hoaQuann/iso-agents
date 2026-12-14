@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
+from api.auth_routes import auth_router
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
@@ -31,6 +32,14 @@ from src.core.settings import PROJECT_ROOT, get_settings
 from src.core.skill_loader import get_skill_registry
 from src.core.state import CompanyProfile, OperationalFormDraft, OperationalFormField
 from src.core.telemetry import emit_agent_flow
+from src.core.user_auth import (
+    ADMIN_PRINCIPAL,
+    AuthPrincipal,
+    get_session_signing_secret,
+    get_user_auth_store,
+    is_member_route_allowed,
+    verify_session_token,
+)
 from src.formatting.operational_form_renderer import (
     render_operational_form_docx,
     render_operational_form_xlsx,
@@ -120,6 +129,7 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Content-Disposition"],
 )
+app.include_router(auth_router)
 
 
 def _safe_upload_target(
@@ -170,21 +180,92 @@ def _constant_time_secret_match(supplied: str, expected: str) -> bool:
     return secrets.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
+def _resolve_request_principal(request: Request) -> AuthPrincipal | None:
+    expected_pw = (get_settings().access_password or "").strip()
+    bearer = _extract_bearer_token(request.headers.get("Authorization"))
+    if bearer.startswith("iso1."):
+        store = get_user_auth_store()
+        p = verify_session_token(bearer, secret=get_session_signing_secret(store.db), store=store)
+        if p is not None:
+            return p
+    supplied = (request.headers.get("X-Access-Password") or "").strip() or bearer
+    if expected_pw and supplied and _constant_time_secret_match(supplied, expected_pw):
+        return AuthPrincipal(
+            user_id="admin",
+            username=(get_settings().admin_username or "admin").strip() or "admin",
+            display_name="Quản trị viên",
+            role="admin",
+            telegram_user_id="",
+            owner_keys=frozenset({"admin"}),
+            primary_owner_id="admin",
+        )
+    return None
+
+
+def _req_principal(request: Request) -> AuthPrincipal:
+    p = getattr(request.state, "principal", None)
+    return p if isinstance(p, AuthPrincipal) else ADMIN_PRINCIPAL
+
+
+def _req_owner_ids(request: Request) -> set[str] | None:
+    p = _req_principal(request)
+    return None if p.is_admin else set(p.owner_keys)
+
+
+def _require_session_access(session_id: str, request: Request) -> None:
+    owner_ids = _req_owner_ids(request)
+    if owner_ids is None:
+        return
+    store = get_web_memory_store()
+    if store.get_session(session_id) is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy phiên '{session_id}'.")
+    if not store.can_access_session(session_id, owner_ids):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập phiên của người dùng khác.")
+
+
+def _require_task_access(task_id: str, request: Request) -> None:
+    owner_ids = _req_owner_ids(request)
+    if owner_ids is None:
+        return
+    if not get_web_memory_store().can_access_task(task_id, owner_ids):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền truy cập hồ sơ của người dùng khác.")
+
+
+def _require_topology_access(entity_id: str, request: Request) -> None:
+    owner_ids = _req_owner_ids(request)
+    if owner_ids is None:
+        return
+    st = get_web_memory_store()
+    if not (st.can_access_task(entity_id, owner_ids) or st.can_access_session(entity_id, owner_ids)):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền xem topology của người dùng khác.")
+
+
 @app.middleware("http")
 async def optional_access_password_guard(request: Request, call_next: Any) -> Any:
-    """Bảo vệ nhẹ `/api/v1/*` và `/docs`, `/redoc`, `/openapi.json` bằng mã truy cập chung khi chia sẻ qua Cloudflare Tunnel (chỉ nhận header `X-Access-Password` / `Authorization: Bearer`; không nhận `?pw=` trên URL)."""
+    """Bảo vệ `/api/v1/*` & `/docs` bằng RBAC đa người dùng (`iso1.*` Bearer) hoặc `ACCESS_PASSWORD`."""
     expected_pw = (get_settings().access_password or "").strip()
+    auth_required = bool(expected_pw) or get_user_auth_store().has_any_users()
     path = request.url.path
+    if path in ("/api/v1/auth/status", "/api/v1/auth/login", "/api/v1/auth/logout"):
+        return await call_next(request)
+
+    principal = _resolve_request_principal(request)
+    if principal is not None:
+        request.state.principal = principal
+    elif not auth_required:
+        request.state.principal = ADMIN_PRINCIPAL
+
     is_protected = path.startswith("/api/v1/") or path in ("/docs", "/redoc", "/openapi.json")
-    if expected_pw and is_protected and request.method != "OPTIONS":
-        supplied = (
-            (request.headers.get("X-Access-Password") or "").strip()
-            or _extract_bearer_token(request.headers.get("Authorization"))
-        )
-        if not supplied or not _constant_time_secret_match(supplied, expected_pw):
+    if auth_required and is_protected and request.method != "OPTIONS":
+        if principal is None:
             return JSONResponse(
                 status_code=401,
-                content={"detail": "Cần nhập đúng mã truy cập (ACCESS_PASSWORD) để sử dụng hệ thống ISO AI."},
+                content={"detail": "Cần đăng nhập (Tên đăng nhập + Mật khẩu hoặc mã ACCESS_PASSWORD) để sử dụng hệ thống ISO AI."},
+            )
+        if not principal.is_admin and not is_member_route_allowed(request.method, path):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Chỉ Quản trị viên (Admin) mới được phép truy cập Tab 3 / chức năng quản trị."},
             )
     return await call_next(request)
 
@@ -272,13 +353,10 @@ class RunPythonToolRequest(BaseModel):
 
 
 def _is_health_request_authenticated_or_local(request: Request, expected_pw: str) -> bool:
-    if not expected_pw:
+    auth_required = bool(expected_pw) or get_user_auth_store().has_any_users()
+    if not auth_required:
         return True
-    supplied = (
-        (request.headers.get("X-Access-Password") or "").strip()
-        or _extract_bearer_token(request.headers.get("Authorization"))
-    )
-    if supplied and _constant_time_secret_match(supplied, expected_pw):
+    if _resolve_request_principal(request) is not None:
         return True
     proxied = bool(request.headers.get("CF-Connecting-IP") or request.headers.get("X-Forwarded-For"))
     if proxied:
@@ -345,7 +423,7 @@ def health(request: Request) -> dict[str, Any]:
         "proactive_staging_reminders": settings.enable_proactive_staging_reminders,
         "auto_learning_governor_enabled": settings.enable_auto_learning_governor,
         "skills_count": len(get_skill_registry().list_all()),
-        "auth_required": bool((settings.access_password or "").strip()),
+        "auth_required": bool((settings.access_password or "").strip()) or get_user_auth_store().has_any_users(),
         "storage_mode": settings.storage_mode,
         "storage_label": (
             "Supabase / PostgreSQL Cloud"
@@ -395,23 +473,25 @@ def list_skills() -> list[dict[str, Any]]:
 
 
 @app.get("/api/v1/conversations")
-def list_conversations(limit: int = 30) -> list[dict[str, Any]]:
-    """Liệt kê toàn bộ các phiên trò chuyện đã lưu bền vững (PostgreSQL trên Vercel / SQLite local)."""
-    return get_web_memory_store().list_sessions(limit=limit)
+def list_conversations(request: Request, limit: int = 30) -> list[dict[str, Any]]:
+    """Liệt kê các phiên trò chuyện đã lưu bền vững thuộc quyền truy cập của người dùng hiện tại."""
+    return get_web_memory_store().list_sessions(limit=limit, owner_ids=_req_owner_ids(request))
 
 
 @app.post("/api/v1/conversations")
-def create_conversation(req: CreateConversationRequest) -> dict[str, Any]:
+def create_conversation(req: CreateConversationRequest, request: Request) -> dict[str, Any]:
     return get_web_memory_store().create_session(
         title=req.title,
         company_name=req.company_name,
         tax_code=req.tax_code,
+        owner_id=_req_principal(request).primary_owner_id,
     )
 
 
 @app.get("/api/v1/conversations/{session_id}")
-def get_conversation_detail(session_id: str) -> dict[str, Any]:
+def get_conversation_detail(session_id: str, request: Request) -> dict[str, Any]:
     """Khôi phục trọn vẹn phiên: lịch sử trò chuyện, trạng thái HITL, hồ sơ công ty và danh sách file Word đã xuất."""
+    _require_session_access(session_id, request)
     store = get_web_memory_store()
     ses = store.get_session(session_id)
     if ses is None:
@@ -429,7 +509,8 @@ def get_conversation_detail(session_id: str) -> dict[str, Any]:
 
 
 @app.patch("/api/v1/conversations/{session_id}")
-def rename_conversation(session_id: str, req: RenameConversationRequest) -> dict[str, Any]:
+def rename_conversation(session_id: str, req: RenameConversationRequest, request: Request) -> dict[str, Any]:
+    _require_session_access(session_id, request)
     store = get_web_memory_store()
     if store.get_session(session_id) is None:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy phiên '{session_id}'.")
@@ -438,29 +519,36 @@ def rename_conversation(session_id: str, req: RenameConversationRequest) -> dict
 
 
 @app.delete("/api/v1/conversations/{session_id}")
-def delete_conversation(session_id: str) -> dict[str, Any]:
+def delete_conversation(session_id: str, request: Request) -> dict[str, Any]:
+    _require_session_access(session_id, request)
     get_web_memory_store().delete_session(session_id)
     return {"status": "deleted", "session_id": session_id}
 
 
 @app.post("/api/v1/conversations/{session_id}/chat")
-def chat_in_conversation(session_id: str, req: ChatRequest) -> dict[str, Any]:
+def chat_in_conversation(session_id: str, req: ChatRequest, request: Request) -> dict[str, Any]:
     """Trò chuyện với ISO Agent có trí nhớ dài hạn + truy xuất 7 kho RAG phân luồng + Native Tools."""
     if not req.message.strip():
         raise HTTPException(status_code=400, detail="Nội dung tin nhắn không được để trống.")
+    _require_session_access(session_id, request)
+    p = _req_principal(request)
     return run_chat_with_memory(
         session_id=session_id,
         user_message=req.message,
         selected_buckets=req.buckets,
         response_depth=req.response_depth,
+        user_role=p.role,
+        owner_id=p.primary_owner_id,
     )
 
 
 @app.post("/api/v1/conversations/{session_id}/chat/stream")
-async def stream_chat_in_conversation(session_id: str, req: ChatRequest) -> EventSourceResponse:
+async def stream_chat_in_conversation(session_id: str, req: ChatRequest, request: Request) -> EventSourceResponse:
     """SSE Streaming cho Chat Tab 1: phát trạng thái công cụ, artifact tức thì và câu trả lời theo thời gian thực."""
     if not req.message.strip():
         raise HTTPException(status_code=400, detail="Nội dung tin nhắn không được để trống.")
+    _require_session_access(session_id, request)
+    p = _req_principal(request)
 
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -476,6 +564,8 @@ async def stream_chat_in_conversation(session_id: str, req: ChatRequest) -> Even
                 selected_buckets=req.buckets,
                 response_depth=req.response_depth,
                 progress_cb=_progress_cb,
+                user_role=p.role,
+                owner_id=p.primary_owner_id,
             )
             loop.call_soon_threadsafe(queue.put_nowait, ("_final", res))
         except Exception as exc:
@@ -518,8 +608,8 @@ async def stream_chat_in_conversation(session_id: str, req: ChatRequest) -> Even
 
 
 @app.get("/api/v1/memory/clients")
-def list_client_long_term_memory(q: str = "", limit: int = 15) -> list[dict[str, Any]]:
-    return get_web_memory_store().get_client_memory(query_key=q, limit=limit)
+def list_client_long_term_memory(request: Request, q: str = "", limit: int = 15) -> list[dict[str, Any]]:
+    return get_web_memory_store().get_client_memory(query_key=q, limit=limit, owner_ids=_req_owner_ids(request))
 
 
 # ==============================================================================
@@ -951,13 +1041,20 @@ async def upload_trainees(file: UploadFile = File(...)) -> dict[str, Any]:
 
 
 @app.post("/api/v1/plan")
-def create_plan(req: PlanRequest) -> dict[str, Any]:
+def create_plan(req: PlanRequest, request: Request) -> dict[str, Any]:
     """Pha 1: Chạy Intake + Boss Agent lập kế hoạch tích hợp IMS & dừng tại HITL #1 (lưu vào DB)."""
+    p = _req_principal(request)
+    owner_ids = _req_owner_ids(request)
+    if req.session_id and owner_ids is not None:
+        st = get_web_memory_store()
+        if st.get_session(req.session_id) is not None and not st.can_access_session(req.session_id, owner_ids):
+            raise HTTPException(status_code=403, detail="Bạn không có quyền tạo kế hoạch vào phiên của người dùng khác.")
     orch = get_orchestrator()
     res = orch.create_plan_hitl1(
         req.profile,
         session_id=req.session_id,
         hitl_1_feedback=req.hitl_1_feedback,
+        owner_id=p.primary_owner_id,
     )
     return {
         "task_id": res["task_id"],
@@ -971,8 +1068,9 @@ def create_plan(req: PlanRequest) -> dict[str, Any]:
 
 
 @app.post("/api/v1/execute/{task_id}")
-def approve_and_execute(task_id: str) -> dict[str, Any]:
+def approve_and_execute(task_id: str, request: Request) -> dict[str, Any]:
     """Pha 2 (Batch): Phê duyệt HITL #1 & xuất toàn bộ bộ hồ sơ."""
+    _require_task_access(task_id, request)
     orch = get_orchestrator()
     try:
         res = orch.approve_and_execute(task_id)
@@ -994,8 +1092,9 @@ def approve_and_execute(task_id: str) -> dict[str, Any]:
 
 
 @app.post("/api/v1/execute/{task_id}/doc/{doc_code}")
-def execute_single_doc_vercel_safe(task_id: str, doc_code: str) -> dict[str, Any]:
+def execute_single_doc_vercel_safe(task_id: str, doc_code: str, request: Request) -> dict[str, Any]:
     """Pha 2 (Chống Timeout Vercel): Xuất từng mã tài liệu 1 và lưu trực tiếp vào PostgreSQL/SQLite."""
+    _require_task_access(task_id, request)
     orch = get_orchestrator()
     try:
         return orch.execute_single_document(task_id, doc_code)
@@ -1011,14 +1110,16 @@ def _load_task_workflow(task_id: str) -> dict[str, Any]:
 
 
 @app.get("/api/v1/forms/{task_id}")
-def list_operational_forms(task_id: str) -> dict[str, Any]:
+def list_operational_forms(task_id: str, request: Request) -> dict[str, Any]:
+    _require_task_access(task_id, request)
     _load_task_workflow(task_id)
     forms = get_web_memory_store().list_operational_forms(task_id)
     return {"task_id": task_id, "forms": [form.model_dump(mode="json") for form in forms]}
 
 
 @app.post("/api/v1/forms/{task_id}/drafts")
-def create_operational_form_drafts(task_id: str) -> dict[str, Any]:
+def create_operational_form_drafts(task_id: str, request: Request) -> dict[str, Any]:
+    _require_task_access(task_id, request)
     workflow_state = _load_task_workflow(task_id)
     store = get_web_memory_store()
     session_id = str(workflow_state.get("session_id") or f"SES-{task_id}")
@@ -1051,7 +1152,9 @@ def review_operational_form(
     task_id: str,
     form_id: str,
     req: OperationalFormReviewRequest,
+    request: Request,
 ) -> dict[str, Any]:
+    _require_task_access(task_id, request)
     store = get_web_memory_store()
     form = store.get_operational_form(task_id, form_id)
     if form is None:
@@ -1140,7 +1243,8 @@ def review_operational_form(
 
 
 @app.get("/api/v1/forms/{task_id}/{form_id}/download/{file_format}")
-def download_operational_form(task_id: str, form_id: str, file_format: Literal["docx", "xlsx"]) -> Response:
+def download_operational_form(task_id: str, form_id: str, file_format: Literal["docx", "xlsx"], request: Request) -> Response:
+    _require_task_access(task_id, request)
     store = get_web_memory_store()
     form = store.get_operational_form(task_id, form_id)
     if form is None:
@@ -1165,7 +1269,8 @@ def download_operational_form(task_id: str, form_id: str, file_format: Literal["
 
 
 @app.get("/api/v1/stream/{task_id}")
-async def stream_task_events(task_id: str) -> EventSourceResponse:
+async def stream_task_events(task_id: str, request: Request) -> EventSourceResponse:
+    _require_task_access(task_id, request)
     orch = get_orchestrator()
     session = orch.get_session(task_id)
     if not session:
@@ -1181,8 +1286,9 @@ async def stream_task_events(task_id: str) -> EventSourceResponse:
 
 
 @app.get("/api/v1/download/{task_id}/doc/{doc_code}")
-def download_single_docx(task_id: str, doc_code: str) -> Response:
+def download_single_docx(task_id: str, doc_code: str, request: Request) -> Response:
     """Tải 1 file Word (.docx) trực tiếp từ DB bền vững (hoạt động kể cả sau khi Vercel /tmp bị xóa)."""
+    _require_task_access(task_id, request)
     item = get_web_memory_store().get_generated_docx_bytes(task_id, doc_code)
     if item is None:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy file '{doc_code}' cho task '{task_id}'.")
@@ -1196,11 +1302,15 @@ def download_single_docx(task_id: str, doc_code: str) -> Response:
 
 
 @app.get("/api/v1/chat-artifacts/{artifact_id}/download")
-def download_chat_artifact(artifact_id: str) -> Response:
-    """Tải trực tiếp tệp Word (.docx) hoặc ảnh biểu đồ PNG sinh từ Chat Tab 1 (bảo vệ qua `ACCESS_PASSWORD`)."""
-    item = get_web_memory_store().get_chat_artifact(artifact_id)
+def download_chat_artifact(artifact_id: str, request: Request) -> Response:
+    """Tải trực tiếp tệp Word (.docx) hoặc ảnh biểu đồ PNG sinh từ Chat Tab 1."""
+    store = get_web_memory_store()
+    item = store.get_chat_artifact(artifact_id)
     if item is None:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy artifact '{artifact_id}'.")
+    owner_ids = _req_owner_ids(request)
+    if owner_ids is not None and not store.can_access_artifact(artifact_id, owner_ids):
+        raise HTTPException(status_code=403, detail="Bạn không có quyền tải tệp của người dùng khác.")
     raw = bytes(item.get("artifact_bytes") or b"")
     if not raw and item.get("file_path"):
         art_root = (get_settings().resolved_output_dir / "chat_artifacts").resolve()
@@ -1220,8 +1330,9 @@ def download_chat_artifact(artifact_id: str) -> Response:
 
 
 @app.get("/api/v1/download/{task_id}/bundle.zip")
-def download_zip_bundle(task_id: str) -> StreamingResponse:
+def download_zip_bundle(task_id: str, request: Request) -> StreamingResponse:
     """Nén toàn bộ file .docx từ DB bền vững (hoặc đĩa cục bộ) thành 1 file ZIP."""
+    _require_task_access(task_id, request)
     db_files = get_web_memory_store().get_all_generated_docx_for_task(task_id)
     buf = BytesIO()
 
@@ -2110,8 +2221,8 @@ def api_deep_research_autonomous_run(req: AutonomousResearchRunRequest) -> dict[
 
 
 @app.get("/api/v1/projects")
-def list_recent_projects() -> list[dict[str, Any]]:
-    return ClientMemoryStore().list_recent_projects(limit=20)
+def list_recent_projects(request: Request) -> list[dict[str, Any]]:
+    return ClientMemoryStore(db=get_web_memory_store().db).list_recent_projects(limit=20, owner_ids=_req_owner_ids(request))
 
 
 # Phục vụ giao diện Web App tĩnh (public/) khi chạy local qua uvicorn (trên Vercel do CDN phục vụ trực tiếp)
@@ -2145,8 +2256,9 @@ if _PUBLIC_DIR.exists():
 
 
 @app.get("/api/v1/topology/{task_id}")
-async def get_task_topology_snapshot(task_id: str) -> dict[str, Any]:
+async def get_task_topology_snapshot(task_id: str, request: Request) -> dict[str, Any]:
     """Lấy ảnh chụp lịch sử sự kiện Live Topology (dùng khi F5 hoặc fallback serverless)."""
+    _require_topology_access(task_id, request)
     return {
         "task_id": task_id,
         "events": live_graph_bus.get_snapshot(task_id),
@@ -2156,6 +2268,7 @@ async def get_task_topology_snapshot(task_id: str) -> dict[str, Any]:
 @app.get("/api/v1/stream/{task_id}/topology")
 async def stream_task_topology(task_id: str, request: Request, once: bool = False) -> StreamingResponse:
     """Endpoint SSE phát trực tiếp dòng chảy sơ đồ Live Agent Topology (có heartbeat giữ kết nối)."""
+    _require_topology_access(task_id, request)
 
     async def event_generator() -> AsyncIterator[str]:
         if once:

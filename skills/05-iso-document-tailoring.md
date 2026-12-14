@@ -51,3 +51,12 @@ Bạn là **ISO / IMS Documentation Specialist Agent**. Dựa trên file mẫu l
 
 ### [Skill Patch — Negative Constraints | 2026-12-10 | SKP-3E528B7E]
 - **Bài học từ QA Critic (×5 cụm `SFC-51E15FCF`, sửa đạt sau 1 vòng):** Kiểm tra bắt buộc trước khi bàn giao để ngăn lặp lại lỗi: *[BM-HT-01-01] Phát hiện còn sót tên doanh nghiệp mẫu cũ: '[X]'. ; [BM-HT-01-01] Phát hiện còn sót tên doanh nghiệp mẫu cũ: '[Y]'.*.
+
+### [Skill Patch — Negative Constraints | 2026-12-14 | SKP-AB24FEC3]
+- TUYỆT ĐỐI KHÔNG để lại các placeholder định danh doanh nghiệp cũ như '[X]', '[Y]' hoặc các biến thể tương tự trong văn bản chuẩn hóa theo TCVN 6909:2001.
+
+### [Skill Patch — Negative Constraints | 2026-12-14 | SKP-B62D8CDC]
+- TUYET DOI KHONG de sot ten bo phan hoac doanh nghiep mau cu (nhu Bo phan san xuat) khi xu ly bieu mau van ban phat hanh.
+
+### [Skill Patch — Negative Constraints | 2026-12-14 | SKP-8055FC62]
+- TUYET DOI KHONG su dung hoac de lai bat ky ten rieng, ma so thue hay du lieu mau cu cua doanh nghiep (vi du: ten cu nhu Minh Phat) trong ban tai lieu hoan thien.

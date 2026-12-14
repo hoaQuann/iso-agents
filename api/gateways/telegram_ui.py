@@ -134,10 +134,15 @@ def set_last_topic(user_id: str | int, topic: str, store: PersistentWebMemorySto
     st.set_kv(f"{_KV_TOPIC_PREFIX}{str(user_id).strip()}", clean[:300])
 
 
-def _find_bundle(task_id: str, store: PersistentWebMemoryStore) -> dict[str, Any] | None:
+def _find_bundle(
+    task_id: str,
+    store: PersistentWebMemoryStore,
+    *,
+    owner_ids: set[str] | None = None,
+) -> dict[str, Any] | None:
     if not task_id:
         return None
-    for item in store.list_document_bundles(limit=50):
+    for item in store.list_document_bundles(limit=200, owner_ids=owner_ids):
         if item["task_id"] == task_id:
             return item
     return None
@@ -152,21 +157,21 @@ def _short_company(name: str, max_len: int = 22) -> str:
 def build_selected_task_context_prefix(
     user_id: str | int,
     store: PersistentWebMemoryStore | None = None,
+    *,
+    owner_ids: set[str] | None = None,
 ) -> str:
     st = store or get_web_memory_store()
     tid = get_selected_task(user_id, st)
     if not tid:
         return ""
-    bundle = _find_bundle(tid, st)
+    bundle = _find_bundle(tid, st, owner_ids=owner_ids)
     if bundle is None:
         return ""
     sys_txt = ", ".join(bundle.get("systems") or ["ISO"])
     ts_txt = format_vn_datetime(bundle.get("built_at", ""))
     return (
-        f"[Ngữ cảnh bộ hồ sơ đang chọn trên Telegram: `{tid}` | "
-        f"Công ty: {bundle.get('company_name') or 'N/A'} | "
-        f"Hệ thống: {sys_txt} | Thời gian: {ts_txt} | "
-        f"{bundle.get('doc_count', 0)} tài liệu Word, {bundle.get('form_count', 0)} biểu mẫu HITL #3]"
+        f"[Ngữ cảnh bộ hồ sơ đang chọn trên Telegram: `{tid}` | Công ty: {bundle.get('company_name') or 'N/A'} | "
+        f"Hệ thống: {sys_txt} | Thời gian: {ts_txt} | {bundle.get('doc_count', 0)} tài liệu Word, {bundle.get('form_count', 0)} biểu mẫu HITL #3]"
     )
 
 
@@ -176,63 +181,48 @@ def render_home_menu(
     secret: str,
     *,
     edit_message: bool = False,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    bundles = store.list_document_bundles(limit=20)
+    bundles = store.list_document_bundles(limit=20, owner_ids=owner_ids)
     selected_tid = get_selected_task(user_id, store)
-    selected = _find_bundle(selected_tid, store) or (bundles[0] if bundles else None)
-    if selected and not selected_tid:
+    selected = _find_bundle(selected_tid, store, owner_ids=owner_ids) or (bundles[0] if bundles else None)
+    if selected and selected["task_id"] != selected_tid:
         selected_tid = selected["task_id"]
         set_selected_task(user_id, selected_tid, store)
+    elif not selected:
+        selected_tid = ""
 
+    scope_label = "Toàn hệ thống (Admin)" if is_admin else "Hồ sơ doanh nghiệp của bạn"
     lines = [
         "Chào bạn! ISO Agent Platform (v3.0 Hybrid) đã kết nối trực tiếp với máy của bạn.",
-        f"Tổng số đợt xây dựng hồ sơ đã lưu: <b>{len(bundles)} đợt</b>",
+        f"Phạm vi ({scope_label}): <b>{len(bundles)} đợt hồ sơ</b>",
     ]
     if selected:
         sys_txt = ", ".join(selected.get("systems") or ["Chưa rõ chuẩn"])
-        lines.extend(
-            [
-                "",
-                f"📌 <b>Đang chọn:</b> <code>{escape_tg_html(selected['task_id'])}</code>",
-                f"🏢 <b>Công ty:</b> {escape_tg_html(selected.get('company_name') or 'Chưa đặt tên')}",
-                f"📅 <b>Thời gian:</b> {escape_tg_html(format_vn_datetime(selected.get('built_at', '')))}",
-                f"🏷️ <b>Hệ thống:</b> {escape_tg_html(sys_txt)}",
-                (
-                    f"📄 <b>Tài liệu:</b> {selected.get('doc_count', 0)} file "
-                    f"(QA đạt {selected.get('qa_passed_count', 0)})  •  "
-                    f"📋 <b>Biểu mẫu:</b> {selected.get('form_count', 0)}"
-                ),
-            ]
-        )
-    else:
-        lines.append("Chưa có bộ hồ sơ ISO nào. Hãy tạo trực tiếp hoặc gửi câu hỏi!")
-
-    lines.extend(
-        [
+        lines.extend([
             "",
-            "• Gõ câu hỏi bất kỳ hoặc gửi Voice/tệp <code>/import</code>.",
-            "• Bấm các ô bên dưới để duyệt hồ sơ, xuất Word/ZIP hoặc giám sát AI.",
-        ]
-    )
+            f"📌 <b>Đang chọn:</b> <code>{escape_tg_html(selected['task_id'])}</code>",
+            f"🏢 <b>Công ty:</b> {escape_tg_html(selected.get('company_name') or 'Chưa đặt tên')}",
+            f"📅 <b>Thời gian:</b> {escape_tg_html(format_vn_datetime(selected.get('built_at', '')))}",
+            f"🏷️ <b>Hệ thống:</b> {escape_tg_html(sys_txt)}",
+            f"📄 <b>Tài liệu:</b> {selected.get('doc_count', 0)} file (QA đạt {selected.get('qa_passed_count', 0)})  •  📋 <b>Biểu mẫu:</b> {selected.get('form_count', 0)}",
+        ])
+    else:
+        lines.append("Chưa có bộ hồ sơ ISO nào thuộc tài khoản của bạn. Hãy hỏi đáp hoặc lập kế hoạch mới!")
+
+    hint = "• Gõ câu hỏi bất kỳ hoặc gửi Voice/tệp <code>/import</code>." if is_admin else "• Gõ câu hỏi kiến thức ISO hoặc mô tả doanh nghiệp để lập hồ sơ & xuất Word."
+    lines.extend(["", hint, "• Bấm các ô bên dưới để duyệt hồ sơ, xuất Word/ZIP hoặc biểu mẫu HITL #3."])
 
     msg = frame_box("ISO AGENT PLATFORM — TRẠM ĐIỀU HÀNH TELEGRAM", lines, footer="Chọn chức năng bên dưới")
     form_target = selected_tid if selected_tid else "none"
-    buttons = _clean_rows(
-        [
-            [
-                _signed_btn(f"📚 Kho Hồ sơ ({len(bundles)})", "m", "blds", "p0", secret=secret),
-                _signed_btn("📋 Biểu mẫu HITL #3", "m", form_target, "frm", secret=secret),
-            ],
-            [
-                _signed_btn("📝 Tạo tài liệu mới", "m", "newd", "go", secret=secret),
-                _signed_btn("🔬 Giám sát Nghiên cứu", "m", "rsrc", "go", secret=secret),
-            ],
-            [
-                _signed_btn("📥 Duyệt Tự học (Staging)", "m", "dgst", "go", secret=secret),
-                _signed_btn("📊 7 Kho Tri thức RAG", "m", "stat", "go", secret=secret),
-            ],
-        ]
-    )
+    rows: list[list[dict[str, str] | None]] = [
+        [_signed_btn(f"📚 Kho Hồ sơ ({len(bundles)})", "m", "blds", "p0", secret=secret), _signed_btn("📋 Biểu mẫu HITL #3", "m", form_target, "frm", secret=secret)],
+        [_signed_btn("📝 Tạo tài liệu mới", "m", "newd", "go", secret=secret)],
+    ]
+    if is_admin:
+        rows[1].append(_signed_btn("🔬 Giám sát Nghiên cứu", "m", "rsrc", "go", secret=secret))
+        rows.append([_signed_btn("📥 Duyệt Tự học (Staging)", "m", "dgst", "go", secret=secret), _signed_btn("📊 7 Kho Tri thức RAG", "m", "stat", "go", secret=secret)])
     return {
         "ok": True,
         "allowed": True,
@@ -240,7 +230,7 @@ def render_home_menu(
         "reply": msg,
         "message": msg,
         "parse_mode": "HTML",
-        "buttons": buttons,
+        "buttons": _clean_rows(rows),
         "edit_message": edit_message,
     }
 
@@ -295,8 +285,10 @@ def render_bundles_list(
     *,
     page: int = 0,
     edit_message: bool = False,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    bundles = store.list_document_bundles(limit=30)
+    bundles = store.list_document_bundles(limit=30, owner_ids=owner_ids)
     per_page = 5
     total_pages = max(1, (len(bundles) + per_page - 1) // per_page)
     cur_page = max(0, min(int(page), total_pages - 1))
@@ -368,10 +360,12 @@ def render_bundle_detail(
     secret: str,
     *,
     edit_message: bool = True,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
 ) -> dict[str, Any]:
-    bundle = _find_bundle(task_id, store)
+    bundle = _find_bundle(task_id, store, owner_ids=owner_ids)
     if bundle is None:
-        return render_bundles_list(user_id, store, secret, edit_message=edit_message)
+        return render_bundles_list(user_id, store, secret, edit_message=edit_message, is_admin=is_admin, owner_ids=owner_ids)
 
     set_selected_task(user_id, task_id, store)
     sys_txt = ", ".join(bundle.get("systems") or ["ISO"])
@@ -735,8 +729,11 @@ def render_new_doc_guide(
     secret: str,
     *,
     edit_message: bool = True,
+    owner_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     tid = get_selected_task(user_id, store)
+    if tid and _find_bundle(tid, store, owner_ids=owner_ids) is None:
+        tid = ""
     lines = [
         "Bạn có <b>3 cách</b> tạo tài liệu & biểu mẫu trực tiếp ngay trên Telegram:",
         "",
@@ -744,10 +741,7 @@ def render_new_doc_guide(
         "2️⃣ <b>Lập kế hoạch trọn bộ hồ sơ (HITL #1):</b> Nhắn <i>\"Lập kế hoạch bộ hồ sơ ISO 9001 cho Công ty [Tên], MST [Mã], ngành [Lĩnh vực]\"</i> → bot trả nút <b>Duyệt chạy</b>.",
         "3️⃣ <b>Tạo Biểu mẫu vận hành (HITL #3):</b> Rút tự động từ các tài liệu QA đạt của đợt hồ sơ đang chọn.",
     ]
-    row1 = [
-        _signed_btn("📄 Xuất Word chủ đề vừa hỏi", "n", "docx", "go", secret=secret),
-        _signed_btn("🗂️ Xem mẫu Drive", "n", "tpl", "go", secret=secret),
-    ]
+    row1 = [_signed_btn("📄 Xuất Word chủ đề vừa hỏi", "n", "docx", "go", secret=secret), _signed_btn("🗂️ Xem mẫu Drive", "n", "tpl", "go", secret=secret)]
     rows = [row1]
     if tid:
         rows.append([_signed_btn(f"✨ Tạo biểu mẫu ({tid})", "p", tid, "fgen", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)])
@@ -755,13 +749,7 @@ def render_new_doc_guide(
         rows.append([_signed_btn("📚 Chọn đợt hồ sơ", "m", "blds", "p0", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)])
 
     msg = frame_box("TRỢ LÝ TẠO TÀI LIỆU & BIỂU MẪU", lines, footer="Hoặc nhập tin nhắn mô tả yêu cầu của bạn ngay")
-    return {
-        "ok": True,
-        "message": msg,
-        "parse_mode": "HTML",
-        "buttons": rows,
-        "edit_message": edit_message,
-    }
+    return {"ok": True, "message": msg, "parse_mode": "HTML", "buttons": rows, "edit_message": edit_message}
 
 
 def build_chat_next_step_buttons(
@@ -770,6 +758,8 @@ def build_chat_next_step_buttons(
     artifacts: list[dict[str, Any]] | None = None,
     store: PersistentWebMemoryStore | None = None,
     secret: str,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
 ) -> list[list[dict[str, str]]]:
     """Đề xuất nút Next-Step ngữ cảnh ngay dưới câu trả lời chat."""
     st = store or get_web_memory_store()
@@ -783,6 +773,8 @@ def build_chat_next_step_buttons(
         row1.append(_signed_btn("🔍 Phân tích chuyên sâu", "n", "deep", "go", secret=secret))
 
     tid = get_selected_task(user_id, st)
+    if tid and _find_bundle(tid, st, owner_ids=owner_ids) is None:
+        tid = ""
     row2: list[dict[str, str]] = []
     if len(row1) >= 2 and all(b["text"] != "🔍 Phân tích chuyên sâu" for b in row1):
         row2.append(_signed_btn("🔍 Phân tích sâu", "n", "deep", "go", secret=secret))
@@ -790,5 +782,6 @@ def build_chat_next_step_buttons(
         row2.append(_signed_btn(f"📋 Biểu mẫu ({tid})", "p", tid, "f0", secret=secret))
     else:
         row2.append(_signed_btn("📚 Chọn bộ hồ sơ", "m", "blds", "p0", secret=secret))
-    row2.append(_signed_btn("🔬 Nghiên cứu & Menu", "m", "home", "go", secret=secret))
+    home_lbl = "🔬 Nghiên cứu & Menu" if is_admin else "🏠 Menu chính"
+    row2.append(_signed_btn(home_lbl, "m", "home", "go", secret=secret))
     return [r for r in _clean_rows([row1, row2[:3]])]

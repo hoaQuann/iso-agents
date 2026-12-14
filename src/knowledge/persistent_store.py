@@ -183,6 +183,9 @@ class PersistentWebMemoryStore:
 
         # Migration tương thích ngược (giữ nguyên toàn bộ dữ liệu cũ trong data/iso_agent.db / Supabase)
         self.db.ensure_column("conversation_messages", "client_key", "TEXT NOT NULL DEFAULT ''")
+        self.db.ensure_column("conversations", "owner_id", "TEXT NOT NULL DEFAULT 'admin'")
+        self.db.ensure_column("generated_documents", "owner_id", "TEXT NOT NULL DEFAULT 'admin'")
+        self.db.ensure_column("operational_forms", "owner_id", "TEXT NOT NULL DEFAULT 'admin'")
         self._init_cold_fts_index()
 
     def _init_cold_fts_index(self) -> None:
@@ -250,6 +253,24 @@ class PersistentWebMemoryStore:
     # 1. QUẢN LÝ PHIÊN TRÒ CHUYỆN (CONVERSATION SESSIONS)
     # ==========================================================================
 
+    @staticmethod
+    def _infer_owner_id(session_id: str, owner_id: str | None = None) -> str:
+        clean = (owner_id or "").strip()
+        if clean:
+            return clean
+        sid = str(session_id or "").strip()
+        if sid.startswith("TG-") and sid[3:].strip():
+            return f"tg:{sid[3:].strip()}"
+        return "admin"
+
+    @classmethod
+    def _effective_owner_id(cls, raw_owner: Any, session_id: str) -> str:
+        val = str(raw_owner or "").strip()
+        if val and val != "admin":
+            return val
+        inferred = cls._infer_owner_id(session_id, None)
+        return inferred if inferred != "admin" else (val or "admin")
+
     def create_session(
         self,
         *,
@@ -257,34 +278,43 @@ class PersistentWebMemoryStore:
         title: str = "Phiên tư vấn ISO mới",
         company_name: str = "",
         tax_code: str = "",
+        owner_id: str | None = None,
     ) -> dict[str, Any]:
         sid = session_id or f"SES-{uuid4().hex[:10].upper()}"
+        eff_owner = self._infer_owner_id(sid, owner_id)
         now = datetime.now().isoformat(timespec="seconds")
         self.db.execute(
             """
             INSERT INTO conversations
-            (session_id, title, company_name, tax_code, active_task_id, status, workflow_state_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, '', 'active', '{}', ?, ?)
+            (session_id, title, company_name, tax_code, active_task_id, status, workflow_state_json, owner_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, '', 'active', '{}', ?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 title = excluded.title,
                 company_name = CASE WHEN excluded.company_name <> '' THEN excluded.company_name ELSE conversations.company_name END,
                 tax_code = CASE WHEN excluded.tax_code <> '' THEN excluded.tax_code ELSE conversations.tax_code END,
+                owner_id = CASE WHEN conversations.owner_id IN ('', 'admin') AND excluded.owner_id != 'admin' THEN excluded.owner_id ELSE conversations.owner_id END,
                 updated_at = excluded.updated_at
             """,
-            (sid, title, company_name, tax_code, now, now),
+            (sid, title, company_name, tax_code, eff_owner, now, now),
         )
-        return self.get_session(sid) or {"session_id": sid, "title": title}
+        return self.get_session(sid) or {"session_id": sid, "title": title, "owner_id": eff_owner}
 
-    def ensure_session(self, session_id: str, title: str = "Phiên tư vấn ISO") -> dict[str, Any]:
+    def ensure_session(
+        self,
+        session_id: str,
+        title: str = "Phiên tư vấn ISO",
+        *,
+        owner_id: str | None = None,
+    ) -> dict[str, Any]:
         existing = self.get_session(session_id)
         if existing is not None:
             return existing
-        return self.create_session(session_id=session_id, title=title)
+        return self.create_session(session_id=session_id, title=title, owner_id=owner_id)
 
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         row = self.db.fetchone(
             """
-            SELECT session_id, title, company_name, tax_code, active_task_id, status, workflow_state_json, created_at, updated_at
+            SELECT session_id, title, company_name, tax_code, active_task_id, status, workflow_state_json, created_at, updated_at, owner_id
             FROM conversations WHERE session_id = ?
             """,
             (session_id,),
@@ -301,17 +331,23 @@ class PersistentWebMemoryStore:
             "workflow_state": json.loads(row[6] or "{}"),
             "created_at": row[7],
             "updated_at": row[8],
+            "owner_id": self._effective_owner_id(row[9], str(row[0])),
         }
 
-    def list_sessions(self, limit: int = 30) -> list[dict[str, Any]]:
+    def list_sessions(
+        self,
+        limit: int = 30,
+        *,
+        owner_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
         rows = self.db.fetchall(
             """
-            SELECT session_id, title, company_name, tax_code, active_task_id, status, created_at, updated_at
+            SELECT session_id, title, company_name, tax_code, active_task_id, status, created_at, updated_at, owner_id
             FROM conversations ORDER BY updated_at DESC LIMIT ?
             """,
-            (limit,),
+            (limit if owner_ids is None else max(limit * 4, 200),),
         )
-        return [
+        items = [
             {
                 "session_id": r[0],
                 "title": r[1],
@@ -321,9 +357,14 @@ class PersistentWebMemoryStore:
                 "status": r[5],
                 "created_at": r[6],
                 "updated_at": r[7],
+                "owner_id": self._effective_owner_id(r[8], str(r[0])),
             }
             for r in rows
         ]
+        if owner_ids is not None:
+            allowed = {str(x).strip() for x in owner_ids if str(x).strip()}
+            items = [it for it in items if it["owner_id"] in allowed or it["session_id"] in allowed]
+        return items[:limit]
 
     def rename_session(self, session_id: str, new_title: str) -> None:
         now = datetime.now().isoformat(timespec="seconds")
@@ -833,7 +874,14 @@ class PersistentWebMemoryStore:
             ),
         )
 
-    def get_client_memory(self, query_key: str = "", limit: int = 10) -> list[dict[str, Any]]:
+    def get_client_memory(
+        self,
+        query_key: str = "",
+        limit: int = 10,
+        *,
+        owner_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        fetch_lim = limit if owner_ids is None else max(limit * 4, 100)
         if query_key.strip():
             like_q = f"%{query_key.strip()}%"
             rows = self.db.fetchall(
@@ -843,7 +891,7 @@ class PersistentWebMemoryStore:
                 WHERE company_name LIKE ? OR tax_code LIKE ?
                 ORDER BY updated_at DESC LIMIT ?
                 """,
-                (like_q, like_q, limit),
+                (like_q, like_q, fetch_lim),
             )
         else:
             rows = self.db.fetchall(
@@ -852,9 +900,9 @@ class PersistentWebMemoryStore:
                 FROM client_long_term_memory
                 ORDER BY updated_at DESC LIMIT ?
                 """,
-                (limit,),
+                (fetch_lim,),
             )
-        return [
+        items = [
             {
                 "memory_key": r[0],
                 "company_name": r[1],
@@ -865,6 +913,21 @@ class PersistentWebMemoryStore:
             }
             for r in rows
         ]
+        if owner_ids is None:
+            return items[:limit]
+        allowed = {str(x).strip() for x in owner_ids if str(x).strip()}
+        if not allowed:
+            return []
+        owned_sessions = self.list_sessions(limit=200, owner_ids=allowed)
+        owned_keys = set(allowed)
+        for s in owned_sessions:
+            owned_keys.add(str(s.get("session_id") or ""))
+            if str(s.get("tax_code") or "").strip():
+                owned_keys.add(str(s["tax_code"]).strip())
+        for b in self.list_document_bundles(limit=200, owner_ids=allowed):
+            if str(b.get("tax_code") or "").strip():
+                owned_keys.add(str(b["tax_code"]).strip())
+        return [it for it in items if it["memory_key"] in owned_keys or it["tax_code"] in owned_keys][:limit]
 
     def replace_client_memory_facts(
         self,
@@ -978,21 +1041,24 @@ class PersistentWebMemoryStore:
         file_path: str | Path,
         subfolder: str = "",
         qa_passed: bool = True,
+        owner_id: str | None = None,
     ) -> str:
         p = Path(file_path)
         raw_bytes = p.read_bytes()
         artifact_id = f"{task_id}__{doc_code}"
         now = datetime.now().isoformat(timespec="seconds")
+        eff_owner = self._infer_owner_id(session_id, owner_id)
         self.db.execute(
             """
             INSERT INTO generated_documents
-            (artifact_id, session_id, task_id, doc_code, file_name, subfolder, qa_passed, docx_bytes, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (artifact_id, session_id, task_id, doc_code, file_name, subfolder, qa_passed, docx_bytes, owner_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(artifact_id) DO UPDATE SET
                 file_name = excluded.file_name,
                 subfolder = excluded.subfolder,
                 qa_passed = excluded.qa_passed,
                 docx_bytes = excluded.docx_bytes,
+                owner_id = CASE WHEN excluded.owner_id != 'admin' THEN excluded.owner_id ELSE generated_documents.owner_id END,
                 created_at = excluded.created_at
             """,
             (
@@ -1004,6 +1070,7 @@ class PersistentWebMemoryStore:
                 subfolder,
                 1 if qa_passed else 0,
                 self.db.wrap_bytes(raw_bytes),
+                eff_owner,
                 now,
             ),
         )
@@ -1056,13 +1123,23 @@ class PersistentWebMemoryStore:
         )
         return [(str(r[0]), str(r[1]), bytes(r[2])) for r in rows]
 
-    def create_operational_form_draft(self, form: OperationalFormDraft) -> OperationalFormDraft:
+    def create_operational_form_draft(
+        self,
+        form: OperationalFormDraft,
+        *,
+        owner_id: str | None = None,
+    ) -> OperationalFormDraft:
         payload = json.dumps(form.model_dump(mode="json"), ensure_ascii=False)
+        eff_owner = self._infer_owner_id(form.session_id, owner_id)
+        if eff_owner == "admin" and not (owner_id or "").strip():
+            ses = self.get_session(form.session_id)
+            if ses and str(ses.get("owner_id") or "").strip():
+                eff_owner = str(ses["owner_id"]).strip()
         self.db.execute(
             """
             INSERT INTO operational_forms
-            (form_id, session_id, task_id, status, form_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (form_id, session_id, task_id, status, form_json, owner_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(form_id) DO NOTHING
             """,
             (
@@ -1071,6 +1148,7 @@ class PersistentWebMemoryStore:
                 form.task_id,
                 form.status,
                 payload,
+                eff_owner,
                 form.created_at,
                 form.updated_at,
             ),
@@ -1195,139 +1273,195 @@ class PersistentWebMemoryStore:
             return f"{prefix} {num}:{yr}" if yr else f"{prefix} {num}"
         return root
 
-    def list_document_bundles(self, *, limit: int = 30) -> list[dict[str, Any]]:
-        """Liệt kê riêng từng đợt xây dựng hồ sơ (Công ty + Thời điểm + Hệ thống tiêu chuẩn + Số tài liệu/biểu mẫu)."""
-        bundles: dict[str, dict[str, Any]] = {}
+    def _bundle_entry(self, bundles: dict[str, dict[str, Any]], tid: str) -> dict[str, Any]:
+        if tid not in bundles:
+            bundles[tid] = {
+                "task_id": tid,
+                "session_id": "",
+                "owner_id": "admin",
+                "company_name": "",
+                "tax_code": "",
+                "systems": [],
+                "built_at": "",
+                "doc_count": 0,
+                "qa_passed_count": 0,
+                "form_count": 0,
+                "form_approved_count": 0,
+                "form_pending_count": 0,
+                "status": "unknown",
+            }
+        return bundles[tid]
 
-        def _ensure(tid: str) -> dict[str, Any]:
-            if tid not in bundles:
-                bundles[tid] = {
-                    "task_id": tid,
-                    "session_id": "",
-                    "company_name": "",
-                    "tax_code": "",
-                    "systems": [],
-                    "built_at": "",
-                    "doc_count": 0,
-                    "qa_passed_count": 0,
-                    "form_count": 0,
-                    "form_approved_count": 0,
-                    "form_pending_count": 0,
-                    "status": "unknown",
-                }
-            return bundles[tid]
+    def _merge_bundle_owner(self, entry: dict[str, Any], raw_owner: Any, sid: str = "") -> None:
+        cand = self._effective_owner_id(raw_owner, sid or str(entry.get("session_id") or ""))
+        if cand != "admin" or not entry.get("owner_id"):
+            entry["owner_id"] = cand
 
+    def _collect_bundle_docs(self, bundles: dict[str, dict[str, Any]], scan_lim: int) -> None:
         doc_rows = self.db.fetchall(
             """
-            SELECT task_id, MAX(session_id), COUNT(*), COALESCE(SUM(qa_passed), 0), MAX(created_at)
+            SELECT task_id, MAX(session_id), COUNT(*), COALESCE(SUM(qa_passed), 0), MAX(created_at), MAX(owner_id)
             FROM generated_documents
             GROUP BY task_id
             ORDER BY MAX(created_at) DESC
             LIMIT ?
             """,
-            (max(1, int(limit) * 2),),
+            (scan_lim,),
         )
-        for tid, sid, cnt, qa_cnt, max_ts in doc_rows:
-            entry = _ensure(str(tid))
+        for tid, sid, cnt, qa_cnt, max_ts, row_owner in doc_rows:
+            entry = self._bundle_entry(bundles, str(tid))
             entry["session_id"] = str(sid or entry["session_id"])
+            self._merge_bundle_owner(entry, row_owner, entry["session_id"])
             entry["doc_count"] = int(cnt or 0)
             entry["qa_passed_count"] = int(qa_cnt or 0)
             entry["built_at"] = max(entry["built_at"], str(max_ts or ""))
             entry["status"] = "completed"
-            sf_rows = self.db.fetchall(
-                "SELECT DISTINCT subfolder FROM generated_documents WHERE task_id = ?",
-                (str(tid),),
-            )
-            for (sf,) in sf_rows:
+            for (sf,) in self.db.fetchall("SELECT DISTINCT subfolder FROM generated_documents WHERE task_id = ?", (str(tid),)):
                 inferred = self._infer_system_from_subfolder(str(sf or ""))
                 if inferred and inferred not in entry["systems"]:
                     entry["systems"].append(inferred)
 
+    def _collect_bundle_projects(self, bundles: dict[str, dict[str, Any]], scan_lim: int) -> None:
         try:
             proj_rows = self.db.fetchall(
                 """
-                SELECT task_id, company_name, tax_code, profile_json, status, created_at, updated_at
+                SELECT task_id, company_name, tax_code, profile_json, status, created_at, updated_at, owner_id
                 FROM client_projects
                 ORDER BY updated_at DESC
                 LIMIT ?
                 """,
-                (max(1, int(limit) * 2),),
+                (scan_lim,),
             )
-            for tid, cname, tax, pjson, st, cts, uts in proj_rows:
-                entry = _ensure(str(tid))
-                if cname:
-                    entry["company_name"] = str(cname)
-                if tax:
-                    entry["tax_code"] = str(tax)
-                if st:
-                    entry["status"] = str(st)
-                ts = str(uts or cts or "")
-                if ts > entry["built_at"]:
-                    entry["built_at"] = ts
-                try:
-                    prof = json.loads(pjson or "{}")
-                except Exception as exc:
-                    logger.debug("Bỏ qua profile_json lỗi của project '%s': %s", tid, exc)
-                    prof = {}
-                parsed_sys = self._extract_systems_from_profile(prof)
-                if parsed_sys:
-                    entry["systems"] = parsed_sys
         except Exception as exc:
             logger.debug("Bỏ qua client_projects khi gom danh mục đợt hồ sơ: %s", exc)
+            return
+        for tid, cname, tax, pjson, st, cts, uts, p_owner in proj_rows:
+            entry = self._bundle_entry(bundles, str(tid))
+            self._merge_bundle_owner(entry, p_owner, entry["session_id"])
+            entry["company_name"] = str(cname or entry["company_name"])
+            entry["tax_code"] = str(tax or entry["tax_code"])
+            entry["status"] = str(st or entry["status"])
+            entry["built_at"] = max(entry["built_at"], str(uts or cts or ""))
+            try:
+                prof = json.loads(pjson or "{}")
+            except Exception as exc:
+                logger.debug("Bỏ qua profile_json lỗi của project '%s': %s", tid, exc)
+                prof = {}
+            parsed_sys = self._extract_systems_from_profile(prof)
+            if parsed_sys:
+                entry["systems"] = parsed_sys
 
+    def _collect_bundle_forms_and_convs(self, bundles: dict[str, dict[str, Any]]) -> None:
         form_rows = self.db.fetchall(
             """
             SELECT task_id, MAX(session_id), COUNT(*),
                    SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END),
                    SUM(CASE WHEN status = 'pending_review' THEN 1 ELSE 0 END),
-                   MAX(updated_at)
+                   MAX(updated_at), MAX(owner_id)
             FROM operational_forms
             GROUP BY task_id
             """
         )
-        for tid, sid, fcnt, fapp, fpend, fts in form_rows:
-            entry = _ensure(str(tid))
-            if not entry["session_id"] and sid:
-                entry["session_id"] = str(sid)
+        for tid, sid, fcnt, fapp, fpend, fts, f_owner in form_rows:
+            entry = self._bundle_entry(bundles, str(tid))
+            entry["session_id"] = entry["session_id"] or str(sid or "")
+            self._merge_bundle_owner(entry, f_owner, entry["session_id"])
             entry["form_count"] = int(fcnt or 0)
             entry["form_approved_count"] = int(fapp or 0)
             entry["form_pending_count"] = int(fpend or 0)
-            if not entry["built_at"] and fts:
-                entry["built_at"] = str(fts)
+            entry["built_at"] = entry["built_at"] or str(fts or "")
 
         conv_rows = self.db.fetchall(
             """
-            SELECT active_task_id, session_id, company_name, tax_code, title, updated_at, workflow_state_json
-            FROM conversations
-            WHERE COALESCE(active_task_id, '') != ''
+            SELECT active_task_id, session_id, company_name, tax_code, title, updated_at, workflow_state_json, owner_id
+            FROM conversations WHERE COALESCE(active_task_id, '') != ''
             """
         )
-        for tid, sid, cname, tax, title, uts, ws_raw in conv_rows:
-            entry = _ensure(str(tid))
-            if not entry["session_id"]:
-                entry["session_id"] = str(sid or "")
-            if not entry["company_name"]:
-                entry["company_name"] = str(cname or title or "")
-            if not entry["tax_code"] and tax:
-                entry["tax_code"] = str(tax)
-            if not entry["built_at"] and uts:
-                entry["built_at"] = str(uts)
+        for tid, sid, cname, tax, title, uts, ws_raw, c_owner in conv_rows:
+            entry = self._bundle_entry(bundles, str(tid))
+            entry["session_id"] = entry["session_id"] or str(sid or "")
+            self._merge_bundle_owner(entry, c_owner, str(sid or entry["session_id"]))
+            entry["company_name"] = entry["company_name"] or str(cname or title or "")
+            entry["tax_code"] = entry["tax_code"] or str(tax or "")
+            entry["built_at"] = entry["built_at"] or str(uts or "")
             if not entry["systems"] and ws_raw:
                 try:
                     ws_obj = json.loads(ws_raw)
-                    prof = ws_obj.get("company_profile") if isinstance(ws_obj, dict) else {}
-                    parsed_sys = self._extract_systems_from_profile(prof)
+                    parsed_sys = self._extract_systems_from_profile(ws_obj.get("company_profile") if isinstance(ws_obj, dict) else {})
                     if parsed_sys:
                         entry["systems"] = parsed_sys
                 except Exception as exc:
                     logger.debug("Bỏ qua workflow_state_json lỗi cho task '%s': %s", tid, exc)
 
+        for entry in bundles.values():
+            if not entry["company_name"] and entry["session_id"]:
+                row = self.db.fetchone(
+                    "SELECT company_name, tax_code, title FROM conversations WHERE session_id = ?",
+                    (entry["session_id"],),
+                )
+                if row:
+                    entry["company_name"] = str(row[0] or row[2] or "")
+                    entry["tax_code"] = entry["tax_code"] or str(row[1] or "")
+
+    def list_document_bundles(
+        self,
+        *,
+        limit: int = 30,
+        owner_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Liệt kê riêng từng đợt xây dựng hồ sơ (Công ty + Thời điểm + Hệ thống tiêu chuẩn + Số tài liệu/biểu mẫu)."""
+        bundles: dict[str, dict[str, Any]] = {}
+        scan_lim = max(1, int(limit) * (6 if owner_ids is not None else 2))
+        self._collect_bundle_docs(bundles, scan_lim)
+        self._collect_bundle_projects(bundles, scan_lim)
+        self._collect_bundle_forms_and_convs(bundles)
+
+        items = list(bundles.values())
+        if owner_ids is not None:
+            allowed = {str(x).strip() for x in owner_ids if str(x).strip()}
+            items = [it for it in items if it.get("owner_id") in allowed or it.get("session_id") in allowed]
+
         ordered = sorted(
-            bundles.values(),
+            items,
             key=lambda x: (x.get("built_at") or "", x.get("task_id") or ""),
             reverse=True,
         )
         return ordered[: max(1, int(limit))]
+
+    def can_access_session(self, session_id: str, owner_ids: set[str] | None) -> bool:
+        if owner_ids is None:
+            return True
+        allowed = {str(x).strip() for x in owner_ids if str(x).strip()}
+        if not allowed:
+            return False
+        if session_id in allowed:
+            return True
+        ses = self.get_session(session_id)
+        if ses is None:
+            return False
+        return ses.get("owner_id") in allowed or ses.get("session_id") in allowed
+
+    def can_access_task(self, task_id: str, owner_ids: set[str] | None) -> bool:
+        if owner_ids is None:
+            return True
+        allowed = {str(x).strip() for x in owner_ids if str(x).strip()}
+        if not allowed:
+            return False
+        tid = str(task_id or "").strip()
+        if not tid:
+            return False
+        for b in self.list_document_bundles(limit=200):
+            if b["task_id"] == tid:
+                return b.get("owner_id") in allowed or b.get("session_id") in allowed
+        return False
+
+    def can_access_artifact(self, artifact_id: str, owner_ids: set[str] | None) -> bool:
+        if owner_ids is None:
+            return True
+        art = self.get_chat_artifact(artifact_id)
+        if art is None:
+            return False
+        return self.can_access_session(art["session_id"], owner_ids)
 
     def build_task_bundle_zip_bytes(
         self,

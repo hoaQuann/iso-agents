@@ -80,6 +80,7 @@ def _run_finalize_node(state: ISOAgentGraphState) -> dict[str, Any]:
             profile=profile,
             status="completed" if state.get("qa_passed_all") else "completed-with-warnings",
             output_dir=out_dir,
+            owner_id=str(state.get("owner_id") or "admin"),
         )
     except Exception as exc:
         logger.warning("Không thể lưu lịch sử dự án '%s' vào client_projects: %s", task_id, exc)
@@ -155,6 +156,7 @@ class ISOAgentOrchestrator:
         rendered = state.get("rendered_files", {})
         asts = state.get("drafted_asts", {})
         qa_reports = state.get("qa_reports", {})
+        owner_id = str(state.get("owner_id") or "").strip() or None
 
         for doc_code, fpath_str in rendered.items():
             p = Path(fpath_str)
@@ -171,6 +173,7 @@ class ISOAgentOrchestrator:
                 file_path=p,
                 subfolder=subfolder,
                 qa_passed=qa_ok,
+                owner_id=owner_id,
             )
 
     @staticmethod
@@ -206,13 +209,15 @@ class ISOAgentOrchestrator:
         task_id: str | None = None,
         session_id: str | None = None,
         hitl_1_feedback: str = "",
+        owner_id: str = "admin",
     ) -> dict[str, Any]:
         """Pha 1 (Intake -> Boss -> HITL #1) kèm lưu bền vững vào PersistentWebMemoryStore."""
         t0 = time.perf_counter()
         u_snap = self._snapshot_token_usage()
         tid = task_id or f"ISO-{uuid4().hex[:8].upper()}"
         sid = session_id or f"SES-{tid}"
-        self.store.ensure_session(sid, title=profile.company_full_name[:55])
+        clean_owner = self.store._infer_owner_id(sid, owner_id)
+        self.store.ensure_session(sid, title=profile.company_full_name[:55], owner_id=clean_owner)
 
         initial_state: ISOAgentGraphState = {
             "task_id": tid,
@@ -227,8 +232,18 @@ class ISOAgentOrchestrator:
         with token_budget_scope(get_gemini_router().max_budget_tokens):
             result = dict(self.graph.invoke(initial_state, config=config))
         result["session_id"] = sid
+        result["owner_id"] = clean_owner
         self._sessions[tid] = result
         self.store.save_workflow_state(sid, result)
+        try:
+            ClientMemoryStore(db=self.store.db).save_project(
+                task_id=tid,
+                profile=profile,
+                status=str(result.get("status") or "hitl_1_pending"),
+                owner_id=clean_owner,
+            )
+        except Exception as exc:
+            logger.debug("Bỏ qua lưu sơ bộ client_projects cho '%s': %s", tid, exc)
 
         # Ghi mốc HITL #1 vào lịch sử trò chuyện để trợ lý luôn nhớ ngữ cảnh
         plan: MasterDocumentPlan | None = result.get("master_plan")
@@ -302,6 +317,12 @@ class ISOAgentOrchestrator:
         with token_budget_scope(get_gemini_router().max_budget_tokens):
             result = dict(self.graph.invoke(base, config=config))
         result["session_id"] = sid
+        if base.get("owner_id"):
+            result["owner_id"] = base["owner_id"]
+        else:
+            ses = self.store.get_session(sid)
+            if ses and ses.get("owner_id"):
+                result["owner_id"] = ses["owner_id"]
         emit_agent_flow(
             task_id,
             "hitl_2",
@@ -466,6 +487,7 @@ class ISOAgentOrchestrator:
                 profile=base["company_profile"],
                 status=proj_status,
                 output_dir=str(base.get("output_directory", "")),
+                owner_id=str(base.get("owner_id") or (self.store.get_session(sid) or {}).get("owner_id") or "admin"),
             )
         except Exception as exc:
             logger.warning("Không thể lưu lịch sử dự án '%s' vào client_projects: %s", task_id, exc)
