@@ -162,9 +162,9 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
 
     @classmethod
     def from_settings(cls, **kwargs: Any) -> TelegramGatewayAdapter:
-        """Khởi tạo từ `.env` với kiểm định Fail-Closed bắt buộc trên `GATEWAY_ALLOWED_USER_IDS`."""
+        """Khởi tạo từ `.env` với kiểm định Fail-Closed bắt buộc trên `GATEWAY_ALLOWED_USER_IDS` / `GATEWAY_ADMIN_USER_IDS`."""
         s = get_settings()
-        allowed = ensure_gateway_allowed_users(s.gateway_allowed_user_ids)
+        allowed = ensure_gateway_allowed_users(s.gateway_allowed_user_ids, s.gateway_admin_user_ids)
         admins = resolve_admin_user_ids(s.gateway_admin_user_ids, allowed)
         allowed = allowed | admins
         token = (s.telegram_bot_token or "").strip()

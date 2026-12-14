@@ -45,12 +45,12 @@ def resolve_admin_user_ids(raw_admin_ids: str, allowed_ids: set[str]) -> set[str
     return explicit if explicit else set(allowed_ids)
 
 
-def ensure_gateway_allowed_users(raw_allowed_ids: str) -> set[str]:
-    """Rào chắn Fail-Closed bắt buộc: Từ chối khởi động Gateway nếu danh sách trắng người dùng rỗng!"""
-    allowed = parse_allowed_user_ids(raw_allowed_ids)
+def ensure_gateway_allowed_users(raw_allowed_ids: str, raw_admin_ids: str = "") -> set[str]:
+    """Rào chắn Fail-Closed bắt buộc: Từ chối khởi động Gateway nếu cả `GATEWAY_ALLOWED_USER_IDS` và `GATEWAY_ADMIN_USER_IDS` đều rỗng!"""
+    allowed = parse_allowed_user_ids(raw_allowed_ids) | parse_allowed_user_ids(raw_admin_ids)
     if not allowed:
         raise RuntimeError(
-            "FAIL-CLOSED SECURITY: Không thể bật Messaging Gateway khi `GATEWAY_ALLOWED_USER_IDS` đang rỗng. "
+            "FAIL-CLOSED SECURITY: Không thể bật Messaging Gateway khi cả `GATEWAY_ALLOWED_USER_IDS` và `GATEWAY_ADMIN_USER_IDS` đều rỗng. "
             "Hãy điền ít nhất 1 Telegram User ID hợp lệ vào `.env` để chống lộ bot công khai."
         )
     return allowed
@@ -138,8 +138,10 @@ class BaseMessagingGateway(ABC):
         staging_store: KnowledgeStagingStore | None = None,
         router: GeminiRouter | None = None,
     ) -> None:
-        if config.enabled and not config.allowed_user_ids:
-            raise RuntimeError("FAIL-CLOSED: `allowed_user_ids` không được rỗng khi bật Gateway.")
+        merged_allowed = set(config.allowed_user_ids) | set(config.admin_user_ids)
+        if config.enabled and not merged_allowed:
+            raise RuntimeError("FAIL-CLOSED: `allowed_user_ids` và `admin_user_ids` không được cùng rỗng khi bật Gateway.")
+        config.allowed_user_ids = merged_allowed
         self.config = config
         self._orchestrator = orchestrator
         self._staging = staging_store

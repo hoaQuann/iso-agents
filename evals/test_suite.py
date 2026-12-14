@@ -8297,6 +8297,23 @@ def test_rbac_multi_user_telegram_and_web_tenant_isolation(
     assert client.get("/api/v1/conversations", headers=mem_hdr).status_code == 401
     assert gw.is_user_allowed("2002") is False
 
+    # 3) Chỉ cần điền GATEWAY_ADMIN_USER_IDS vẫn tự tính vào allowlist (nhưng cả 2 rỗng vẫn bị FAIL-CLOSED)
+    from api.gateways.base_gateway import ensure_gateway_allowed_users
+    from api.gateways.telegram_adapter import TelegramGatewayAdapter
+
+    assert ensure_gateway_allowed_users("", "1001") == {"1001"}
+    with pytest.raises(RuntimeError, match="FAIL-CLOSED"):
+        ensure_gateway_allowed_users("   ", "   ")
+    monkeypatch.setenv("GATEWAY_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("GATEWAY_ADMIN_USER_IDS", "1001")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:mock-token-secret-xyz")
+    get_settings.cache_clear()
+    gw_admin_only = TelegramGatewayAdapter.from_settings()
+    assert gw_admin_only.config.allowed_user_ids == {"1001"}
+    assert gw_admin_only.config.admin_user_ids == {"1001"}
+    assert gw_admin_only.is_user_admin("1001") is True
+    assert gw_admin_only.is_user_allowed("9999") is False
+
     get_settings.cache_clear()
 
 
