@@ -1356,6 +1356,105 @@ def _build_offline_memory_reply(
     return normalize_tcvn6909("\n".join(lines))
 
 
+def _resolve_chat_owner_scope(
+    user_role: str,
+    owner_id: str,
+    session_id: str,
+    owner_ids: set[str] | None = None,
+) -> set[str] | None:
+    """Xác định phạm vi doanh nghiệp được phép lấy làm ví dụ (Admin=None thấy hết; Member bị khóa cứng theo owner)."""
+    if str(user_role or "").strip().lower() == "admin" and owner_ids is None:
+        return None
+    if owner_ids is not None:
+        return {str(x).strip() for x in owner_ids if str(x).strip()}
+    keys: set[str] = {str(x).strip() for x in (owner_id, session_id) if str(x or "").strip()}
+    if owner_id.startswith("tg:"):
+        keys.add(f"TG-{owner_id[3:]}")
+    elif session_id.startswith("TG-"):
+        keys.add(f"tg:{session_id[3:]}")
+    return keys or {"__anonymous__"}
+
+
+def _format_bundle_example_line(
+    mem: PersistentWebMemoryStore,
+    bundle: dict[str, Any],
+    *,
+    selected_task_id: str,
+) -> str:
+    tid = str(bundle.get("task_id") or "")
+    cname = str(bundle.get("company_name") or tid)
+    sys_txt = ", ".join(bundle.get("systems") or ["ISO"])
+    tag = " (đang chọn)" if tid == selected_task_id else ""
+    docs = mem.list_generated_docs(tid) if hasattr(mem, "list_generated_docs") else []
+    forms = mem.list_operational_forms(tid) if hasattr(mem, "list_operational_forms") else []
+    doc_codes = [str(d["doc_code"]) for d in docs[:5] if d.get("doc_code")]
+    form_items = [f"{f.form_code}: {f.form_title}" for f in forms[:4] if getattr(f, "form_code", "")]
+    row = f"- **{cname}** (`{tid}`{tag} · {sys_txt}): {len(docs)} tài liệu Word"
+    if doc_codes:
+        row += f" [mẫu: {', '.join(doc_codes)}]"
+    if form_items:
+        row += f"; {len(forms)} biểu mẫu HITL #3 [tiêu biểu: {'; '.join(form_items)}]"
+    return row
+
+
+def _build_authorized_enterprise_examples_block(
+    mem: PersistentWebMemoryStore,
+    *,
+    user_role: str,
+    owner_id: str,
+    session_id: str,
+    owner_ids: set[str] | None = None,
+    selected_task_id: str = "",
+) -> str:
+    """Tổng hợp ví dụ minh họa từ hồ sơ & biểu mẫu thuộc quyền truy cập (cô lập bảo mật theo từng user/admin)."""
+    if not hasattr(mem, "list_document_bundles"):
+        return ""
+    scope = _resolve_chat_owner_scope(user_role, owner_id, session_id, owner_ids)
+    try:
+        bundles = mem.list_document_bundles(limit=6, owner_ids=scope)
+    except Exception as exc:
+        logger.debug("Bỏ qua nạp ví dụ doanh nghiệp cho chat: %s", exc)
+        return ""
+    if not bundles:
+        return ""
+
+    sel_tid = str(selected_task_id or "").strip()
+    ordered = [b for b in bundles if b.get("task_id") == sel_tid]
+    ordered.extend(b for b in bundles if b.get("task_id") != sel_tid)
+    lines = [_format_bundle_example_line(mem, b, selected_task_id=sel_tid) for b in ordered[:3]]
+
+    try:
+        slot_row = mem.db.fetchone("SELECT COUNT(*) FROM template_slot_maps")
+        slot_n = int(slot_row[0]) if slot_row else 0
+        if slot_n > 0:
+            lines.append(f"- *Kinh nghiệm cấu trúc mẫu đã tích lũy:* {slot_n} bản đồ biểu mẫu/slot từ các lần dựng & chỉnh sửa trước.")
+    except Exception as exc:
+        logger.debug("Bỏ qua đọc đếm template_slot_maps: %s", exc)
+
+    scope_desc = "toàn hệ thống (Admin)" if scope is None else "riêng tài khoản hiện tại"
+    return (
+        f"Ví dụ thực tế được phép tham khảo ({scope_desc}):\n"
+        + "\n".join(lines)[:1500]
+        + "\nQuy tắc vận dụng: Trả lời chuẩn xác theo tiêu chuẩn ISO và pháp luật Việt Nam TRƯỚC; "
+        "KHÔNG tự ý bó hẹp câu hỏi kiến thức chung vào riêng 1 doanh nghiệp. Chỉ trích dẫn các tài liệu/biểu mẫu bên trên "
+        "làm ví dụ minh họa thực tế giúp người dùng hiểu cách áp dụng và triển khai hiệu quả."
+    )
+
+
+def _expand_combined_legal_buckets(clean_msg: str, routed_buckets: list[str]) -> list[str]:
+    """Tự động mở rộng kho Pháp luật VN / Hợp chuẩn-Hợp quy / Kiểm soát tài liệu khi câu hỏi cần tư duy kết hợp."""
+    low = normalize_tcvn6909(clean_msg or "").lower()
+    expanded = list(routed_buckets)
+    if any(k in low for k in ("luật", "nghị định", "thông tư", "pháp luật", "pháp lý", "quy định", "xử phạt", "bắt buộc", "hợp quy", "qcvn", "tcvn", "tccs")):
+        if "kb_vietnam_laws" not in expanded:
+            expanded.append("kb_vietnam_laws")
+        if any(k in low for k in ("tcvn", "qcvn", "tccs", "hợp chuẩn", "hợp quy")) and "kb_conformity_regulations" not in expanded:
+            expanded.append("kb_conformity_regulations")
+    if any(k in low for k in ("biểu mẫu", "quy trình", "tài liệu", "vận dụng", "triển khai", "hệ thống")) and "kb_doc_control_and_ims" not in expanded:
+        expanded.append("kb_doc_control_and_ims")
+    return expanded[:4]
+
+
 def run_chat_with_memory(
     session_id: str,
     user_message: str,
@@ -1369,6 +1468,8 @@ def run_chat_with_memory(
     router: GeminiRouter | None = None,
     user_role: str = "admin",
     owner_id: str = "",
+    owner_ids: set[str] | None = None,
+    selected_task_id: str = "",
 ) -> dict[str, Any]:
     """Xử lý 1 lượt trò chuyện có đầy đủ trí nhớ phiên (DB), trí nhớ dài hạn, 7 kho RAG, biểu đồ, xuất Word và Native Tool-Calling."""
     t_start = time.perf_counter()
@@ -1496,7 +1597,10 @@ def run_chat_with_memory(
     should_query_rag = bool(selected_buckets) or llm.is_dry_run or rag_engine.has_domain_bucket_match(clean_msg)
     if should_query_rag:
         _emit_chat_progress(progress_cb, "status", {"stage": "rag", "text": "Đang tra cứu 7 kho tri thức RAG..."})
-        routed_buckets = selected_buckets or rag_engine.route_buckets_for_query(clean_msg)
+        routed_buckets = selected_buckets or _expand_combined_legal_buckets(
+            clean_msg,
+            rag_engine.route_buckets_for_query(clean_msg),
+        )
         emit_agent_flow(session_id, "tool_dispatcher", "waiting_tool", view="chat_research", edge_from="chat_memory", edge_to="rag_7_buckets", meta={"buckets": routed_buckets})
         rag_chunks = rag_engine.multi_bucket_search(
             clean_msg,
@@ -1524,14 +1628,25 @@ def run_chat_with_memory(
         except Exception as exc:
             drive_tree_preview = f"[Lỗi đọc Google Drive: {exc}]"
 
+    enterprise_examples_block = _build_authorized_enterprise_examples_block(
+        mem,
+        user_role=user_role,
+        owner_id=owner_id,
+        session_id=session_id,
+        owner_ids=owner_ids,
+        selected_task_id=selected_task_id,
+    )
+
     # 4. Sinh câu trả lời tự nhiên bằng hội thoại nhiều lượt chuẩn (multi-turn messages) trên Gemini/Ollama hoặc bộ tổng hợp offline
     if not llm.is_dry_run:
-        # Gắn ngữ cảnh dự án / sở thích / tóm tắt cũ vào system_instruction CHỈ KHI có dữ liệu thực (tránh khung rập khuôn)
+        # Gắn ngữ cảnh dự án / sở thích / tóm tắt cũ / ví dụ doanh nghiệp được cấp quyền vào system_instruction CHỈ KHI có dữ liệu thực
         context_parts: list[str] = []
         if project_rule_lines:
             context_parts.append(f"Thông tin dự án/hồ sơ hiện tại:\n{hot_mem['project_rules_block']}")
         if long_term_facts:
             context_parts.append(f"Các lưu ý/ưu tiên người dùng đã dặn:\n{hot_mem['user_preferences_block']}")
+        if enterprise_examples_block:
+            context_parts.append(enterprise_examples_block)
         if lineage["summary_block"]:
             context_parts.append(f"Tóm tắt các lượt trao đổi trước đó:\n{lineage['summary_block']}")
         if cold_session_hits:

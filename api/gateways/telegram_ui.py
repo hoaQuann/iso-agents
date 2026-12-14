@@ -218,7 +218,7 @@ def render_home_menu(
     form_target = selected_tid if selected_tid else "none"
     rows: list[list[dict[str, str] | None]] = [
         [_signed_btn(f"📚 Kho Hồ sơ ({len(bundles)})", "m", "blds", "p0", secret=secret), _signed_btn("📋 Biểu mẫu HITL #3", "m", form_target, "frm", secret=secret)],
-        [_signed_btn("📝 Tạo tài liệu mới", "m", "newd", "go", secret=secret)],
+        [_signed_btn("📝 Xây dựng Hồ sơ", "m", "newd", "go", secret=secret)],
     ]
     if is_admin:
         rows[1].append(_signed_btn("🔬 Giám sát Nghiên cứu", "m", "rsrc", "go", secret=secret))
@@ -531,6 +531,9 @@ def render_forms_page(
         nav.append(_signed_btn("Sau ▶️", "p", task_id, f"f{cur_page + 1}", secret=secret))
     nav.append(_signed_btn("✨ Làm mới HITL #3", "p", task_id, "fgen", secret=secret))
     buttons.append(nav)
+    pending_n = sum(1 for f in forms if f.status == "pending_review")
+    if pending_n > 0:
+        buttons.append([_signed_btn(f"✅ Duyệt tất cả ({pending_n} biểu mẫu)", "p", task_id, "fall", secret=secret)])
     buttons.append([_signed_btn("📦 Tải .zip (gồm BM duyệt)", "p", task_id, "zip", secret=secret), _signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret)])
 
     approved_n = sum(1 for f in forms if f.status == "approved")
@@ -741,8 +744,9 @@ def render_new_doc_guide(
         "2️⃣ <b>Lập kế hoạch trọn bộ hồ sơ (HITL #1):</b> Nhắn <i>\"Lập kế hoạch bộ hồ sơ ISO 9001 cho Công ty [Tên], MST [Mã], ngành [Lĩnh vực]\"</i> → bot trả nút <b>Duyệt chạy</b>.",
         "3️⃣ <b>Tạo Biểu mẫu vận hành (HITL #3):</b> Rút tự động từ các tài liệu QA đạt của đợt hồ sơ đang chọn.",
     ]
-    row1 = [_signed_btn("📄 Xuất Word chủ đề vừa hỏi", "n", "docx", "go", secret=secret), _signed_btn("🗂️ Xem mẫu Drive", "n", "tpl", "go", secret=secret)]
-    rows = [row1]
+    row0 = [_signed_btn("🏢 Công ty mới (Wizard)", "w", "new", "go", secret=secret), _signed_btn("🔄 Công ty cũ (Xây thêm)", "w", "old", "p0", secret=secret)]
+    row1 = [_signed_btn("📄 Xuất 1 Word nhanh", "n", "docx", "go", secret=secret), _signed_btn("🗂️ Xem mẫu Drive", "n", "tpl", "go", secret=secret)]
+    rows = [row0, row1]
     if tid:
         rows.append([_signed_btn(f"✨ Tạo biểu mẫu ({tid})", "p", tid, "fgen", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)])
     else:

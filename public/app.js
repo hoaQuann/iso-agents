@@ -1199,6 +1199,13 @@ function renderHitlPlan(taskId, plan, generatedDocs = [], operationalForms = [])
 
 function renderOperationalForms(forms) {
   state.operationalForms = forms || [];
+  const approveAllBtn = document.getElementById("btnApproveAllOperationalForms");
+  const pendingCount = state.operationalForms.filter((f) => f.status === "pending_review").length;
+  if (approveAllBtn) {
+    approveAllBtn.classList.toggle("hidden", pendingCount === 0);
+    approveAllBtn.disabled = pendingCount === 0;
+    if (pendingCount > 0) approveAllBtn.textContent = `Duyệt tất cả (${pendingCount})`;
+  }
   const list = document.getElementById("hitl3FormList");
   if (!list) return;
   if (!state.operationalForms.length) {
@@ -1392,6 +1399,60 @@ async function submitOperationalFormReview(button) {
   } catch (err) {
     alert(`Không thể cập nhật HITL #3: ${err.message}`);
     button.disabled = false;
+  }
+}
+
+async function approveAllOperationalForms() {
+  if (!state.activeTaskId) return;
+  const pending = (state.operationalForms || []).filter((f) => f.status === "pending_review");
+  if (!pending.length) return;
+  if (!window.confirm(`Xác nhận duyệt hàng loạt tất cả ${pending.length} biểu mẫu đang chờ và tạo sẵn file Word (.docx) + Excel (.xlsx)?`)) {
+    return;
+  }
+  const btn = document.getElementById("btnApproveAllOperationalForms");
+  const status = document.getElementById("hitl3Status");
+  const overrides = {};
+  document.querySelectorAll("#hitl3FormList [data-operational-form]").forEach((card) => {
+    const formId = card.dataset.operationalForm;
+    const orig = pending.find((f) => f.form_id === formId);
+    if (!orig) return;
+    const origFields = orig.fields || [];
+    const fields = card.querySelector("[data-form-fields]").value
+      .split(/\r?\n/)
+      .map((field_name) => field_name.trim())
+      .filter(Boolean)
+      .map((field_name, index) => {
+        const prior = origFields.find((fld) => fld.field_name === field_name) || origFields[index];
+        return { ...(prior || {}), field_name, field_type: (prior && prior.field_type) || "text", needs_confirmation: true };
+      });
+    overrides[formId] = {
+      form_code: card.querySelector("[data-form-code]").value.trim(),
+      form_title: card.querySelector("[data-form-title]").value.trim(),
+      responsible_department: card.querySelector("[data-form-department]").value.trim(),
+      retention_period: card.querySelector("[data-form-retention]").value.trim(),
+      fields,
+    };
+  });
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Đang duyệt & xuất DOCX/XLSX...";
+  }
+  if (status) status.textContent = `Đang duyệt hàng loạt ${pending.length} biểu mẫu HITL #3...`;
+  try {
+    const result = await api(`/api/v1/forms/${encodeURIComponent(state.activeTaskId)}/approve-all`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reviewer_note: "Duyệt hàng loạt từ Web HITL #3", overrides }),
+    });
+    renderOperationalForms(result.forms || []);
+    if (status) {
+      const skipNote = result.skipped_count ? ` (bỏ qua ${result.skipped_count} biểu mẫu lỗi/trùng mã)` : "";
+      status.textContent = `Đã duyệt hàng loạt ${result.approved_count} biểu mẫu và tạo sẵn file Word (.docx) + Excel (.xlsx)${skipNote}.`;
+    }
+  } catch (err) {
+    if (status) status.textContent = `Lỗi duyệt hàng loạt HITL #3: ${err.message}`;
+    alert(`Không thể duyệt hàng loạt HITL #3: ${err.message}`);
+    renderOperationalForms(state.operationalForms);
   }
 }
 
@@ -2606,6 +2667,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnRunPlan").onclick = runStep1Plan;
   document.getElementById("btnApproveExecute").onclick = runStep2PerDocExecution;
   document.getElementById("btnGenerateOperationalForms").onclick = generateOperationalForms;
+  const btnApproveAllForms = document.getElementById("btnApproveAllOperationalForms");
+  if (btnApproveAllForms) btnApproveAllForms.onclick = approveAllOperationalForms;
   document.getElementById("hitl3FormList").addEventListener("click", (e) => {
     const button = e.target.closest("button[data-form-action]");
     if (button) submitOperationalFormReview(button);

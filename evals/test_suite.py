@@ -8388,6 +8388,282 @@ def test_gzip_selective_compression_and_static_cache_headers(
     get_settings.cache_clear()
 
 
+def test_telegram_guided_wizard_hitl123_and_knowledge_examples_rbac(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng Wizard Khối A/B/C trên Telegram (HITL #1 -> #2 -> #3), nạp sẵn công ty cũ theo RBAC và chat kết hợp luật + ví dụ doanh nghiệp."""
+    from docx import Document
+
+    from api.gateways import base_gateway as bg_mod
+    from api.gateways import telegram_actions as ta_mod
+    from api.gateways import telegram_ui as ui_mod
+    from api.gateways import telegram_wizard as wiz_mod
+    from api.gateways.base_gateway import BaseMessagingGateway, GatewayRuntimeConfig, sign_callback_payload
+    from src.agents.chat_memory_agent import _build_authorized_enterprise_examples_block, _expand_combined_legal_buckets
+    from src.core import user_auth as ua_mod
+    from src.core.settings import get_settings
+    from src.core.state import OperationalFormDraft, OperationalFormField
+    from src.graphs.main_workflow import ISOAgentOrchestrator
+    from src.knowledge import persistent_store as ps_mod
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.memory import ClientMemoryStore
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    monkeypatch.setenv("GATEWAY_ADMIN_USER_IDS", "1001")
+    monkeypatch.setenv("GATEWAY_ALLOWED_USER_IDS", "1001,2002,3003")
+    get_settings.cache_clear()
+
+    db = DualDatabaseAdapter(sqlite_path=tmp_path / "wiz_rbac.db")
+    ClientMemoryStore(db=db)
+    store = PersistentWebMemoryStore(adapter=db)
+    auth_store = ua_mod.UserAuthStore(adapter=db)
+    monkeypatch.setattr(ps_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(bg_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ui_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ta_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(wiz_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ua_mod, "_STORE_SINGLETON", auth_store)
+
+    # Seed công ty Alpha (2002) & công ty Beta (3003) kèm biểu mẫu HITL #3
+    doc_a, doc_b = tmp_path / "QT-ALPHA.docx", tmp_path / "QT-BETA.docx"
+    for p, t in ((doc_a, "Quy trình Alpha"), (doc_b, "Quy trình Beta")):
+        d = Document()
+        d.add_paragraph(t)
+        d.save(p)
+    store.create_session(session_id="TG-2002", title="Công ty Alpha", owner_id="tg:2002")
+    store.save_generated_docx(session_id="TG-2002", task_id="ISO-ALP-01", doc_code="QT-ALPHA", file_path=doc_a, subfolder="ISO_9001_2026", owner_id="tg:2002")
+    store.create_operational_form_draft(
+        OperationalFormDraft(
+            form_id="FM-ALP-01", task_id="ISO-ALP-01", session_id="TG-2002", source_doc_code="QT-ALPHA",
+            source_doc_title="Quy trình kiểm soát chất lượng", source_doc_type="procedure",
+            source_ast_sha256="a" * 64, source_excerpt="BM.KSCL.01 Phiếu kiểm tra đầu vào",
+            form_code="BM.KSCL.01", form_title="Phiếu kiểm tra chất lượng đầu vào", company_name="Công ty Alpha",
+            fields=[OperationalFormField(field_name="Lô hàng", field_type="text", required=True)],
+            created_at="2026-12-14T10:00:00", updated_at="2026-12-14T10:00:00",
+        )
+    )
+    store.create_session(session_id="TG-3003", title="Công ty Beta", owner_id="tg:3003")
+    store.save_generated_docx(session_id="TG-3003", task_id="ISO-BET-01", doc_code="QT-BETA", file_path=doc_b, subfolder="ISO_14001_2015", owner_id="tg:3003")
+
+    class _MockWizGW(BaseMessagingGateway):
+        async def send_text(self, chat_id: str, text: str, *, buttons=None, parse_mode=None) -> bool:
+            return True
+
+    sec = "wiz-hmac-secret-2026"
+    orch = ISOAgentOrchestrator(web_store=store)
+    gw = _MockWizGW(
+        GatewayRuntimeConfig(enabled=True, bot_token="123:mock", allowed_user_ids={"1001", "2002", "3003"}, admin_user_ids={"1001"}, hmac_secret=sec),
+        orchestrator=orch,
+    )
+
+    def _assert_btns_64(resp: dict[str, Any]) -> None:
+        for row in resp.get("buttons") or []:
+            for btn in row:
+                assert len(str(btn["callback_data"]).encode("utf-8")) <= 64
+
+    # A) Wizard công ty mới -> HITL #1 -> HITL #2 -> sẵn sàng HITL #3
+    r_start = gw.handle_incoming_text("2002", "/build")
+    _assert_btns_64(r_start)
+    assert "Công ty mới" in str(r_start["buttons"])
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "new", "go", secret=sec)))
+    for txt in ("Công ty TNHH Minh Phát", "0319876543", "123 Nguyễn Trãi, TP.HCM", "Sản xuất bao bì thực phẩm"):
+        _assert_btns_64(gw.handle_incoming_text("2002", txt))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "step", "skip", secret=sec)))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "sys", "1", secret=sec)))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "sys", "ok", secret=sec)))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "nscl", "0", secret=sec)))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "nscl", "ok", secret=sec)))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "conf", "y", secret=sec)))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "cft", "hq", secret=sec)))
+    _assert_btns_64(gw.handle_incoming_text("2002", "QCVN 12-1:2011/BYT | Bao bì nhựa | PT5"))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "conf", "ok", secret=sec)))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "intg", "y", secret=sec)))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "trn", "y", secret=sec)))
+    _assert_btns_64(gw.handle_signed_callback("2002", sign_callback_payload("w", "step", "skip", secret=sec)))
+    r_rev = gw.handle_signed_callback("2002", sign_callback_payload("w", "tpl", "hls", secret=sec))
+    _assert_btns_64(r_rev)
+    assert "Minh Phát" in r_rev["message"] and "QCVN 12-1:2011/BYT" in r_rev["message"] and "Đào tạo" in r_rev["message"]
+
+    r_h1 = gw.handle_signed_callback("2002", sign_callback_payload("w", "plan", "go", secret=sec))
+    _assert_btns_64(r_h1)
+    tid = str((r_h1.get("hitl_1_proposal") or {}).get("task_id") or "")
+    assert tid.startswith("ISO-") and store.can_access_task(tid, {"tg:2002"})
+
+    r_h2 = gw.handle_signed_callback("2002", sign_callback_payload("h", tid, "ok", secret=sec))
+    _assert_btns_64(r_h2)
+    assert "HITL #2" in r_h2["message"] and any("HITL #3" in b["text"] for row in r_h2["buttons"] for b in row)
+
+    # B) Công ty cũ (nạp sẵn Khối A) + RBAC chặn xem công ty của user khác + /cancel
+    r_old = gw.handle_signed_callback("2002", sign_callback_payload("w", "old", "p0", secret=sec))
+    _assert_btns_64(r_old)
+    assert "Alpha" in r_old["message"] and "Beta" not in r_old["message"]
+    assert gw.handle_signed_callback("2002", sign_callback_payload("w", "ISO-BET-01", "pick", secret=sec))["ok"] is False
+    r_pick = gw.handle_signed_callback("2002", sign_callback_payload("w", "ISO-ALP-01", "pick", secret=sec))
+    assert r_pick["ok"] is True and "Alpha" in r_pick["message"]
+    assert "ĐÃ HỦY" in gw.handle_incoming_text("2002", "/cancel")["message"]
+
+    # C) Chat kiến thức + pháp luật + ví dụ doanh nghiệp cô lập RBAC + không trộn prefix ép công ty vào câu hỏi
+    ex_member = _build_authorized_enterprise_examples_block(store, user_role="member", owner_id="tg:2002", session_id="TG-2002", owner_ids={"tg:2002"}, selected_task_id="ISO-ALP-01")
+    ex_admin = _build_authorized_enterprise_examples_block(store, user_role="admin", owner_id="admin", session_id="TG-1001", owner_ids=None, selected_task_id="")
+    assert "Alpha" in ex_member and "BM.KSCL.01" in ex_member and "Beta" not in ex_member
+    assert "Alpha" in ex_admin and "Beta" in ex_admin
+    expanded = _expand_combined_legal_buckets("Hỏi về quy định luật hợp quy QCVN và cách áp dụng biểu mẫu", ["kb_iso_standards"])
+    assert {"kb_iso_standards", "kb_vietnam_laws", "kb_conformity_regulations", "kb_doc_control_and_ims"}.issubset(set(expanded))
+
+    q_msg = "Giải thích điều khoản 6.1 ISO 9001 theo luật Việt Nam và cách vận dụng biểu mẫu"
+    chat_res = gw.handle_incoming_text("2002", q_msg)
+    assert chat_res["allowed"] is True
+    last_user_saved = [m for m in store.get_messages("TG-2002", limit=6) if m["role"] == "user"][-1]["content"]
+    assert last_user_saved == q_msg
+
+    get_settings.cache_clear()
+
+
+def test_hitl3_bulk_approve_web_and_telegram_rbac(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng nút duyệt hàng loạt HITL #3 trên cả Web API lẫn Telegram kèm cô lập RBAC & tạo sẵn DOCX/XLSX/ZIP."""
+    import io
+    import zipfile
+    from fastapi.testclient import TestClient
+
+    import api.main as api_main
+    from api import forms_bulk_routes as fb_mod
+    from api.gateways import base_gateway as bg_mod
+    from api.gateways import telegram_actions as ta_mod
+    from api.gateways import telegram_ui as ui_mod
+    from api.gateways.base_gateway import BaseMessagingGateway, GatewayRuntimeConfig, sign_callback_payload
+    from src.agents.form_builder_agent import document_ast_sha256
+    from src.core import user_auth as ua_mod
+    from src.core.settings import get_settings
+    from src.core.state import BannerMetadata, DocumentAST, OperationalFormDraft, OperationalFormField, QAReport
+    from src.knowledge import persistent_store as ps_mod
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.memory import ClientMemoryStore
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    monkeypatch.setenv("ACCESS_PASSWORD", "admin-bulk-secret")
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    monkeypatch.setenv("GATEWAY_ADMIN_USER_IDS", "1001")
+    monkeypatch.setenv("GATEWAY_ALLOWED_USER_IDS", "1001,2002,3003")
+    get_settings.cache_clear()
+
+    db = DualDatabaseAdapter(sqlite_path=tmp_path / "hitl3_bulk.db")
+    ClientMemoryStore(db=db)
+    store = PersistentWebMemoryStore(adapter=db)
+    auth_store = ua_mod.UserAuthStore(adapter=db)
+    monkeypatch.setattr(ps_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(fb_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(bg_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ui_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ta_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(api_main, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ua_mod, "_STORE_SINGLETON", auth_store)
+    monkeypatch.setattr(api_main, "get_user_auth_store", lambda: auth_store)
+
+    ast_a = DocumentAST(
+        doc_code="QT-01", doc_title="Quy trình A", doc_type="procedure_common",
+        banner=BannerMetadata(company_name="Công ty A", document_title="Quy trình A", doc_code="QT-01"), blocks=[],
+    )
+    ast_sha = document_ast_sha256(ast_a)
+    store.create_session(session_id="SES-BLK-A", title="Công ty A", owner_id="tg:2002")
+    store.save_workflow_state(
+        "SES-BLK-A",
+        {
+            "task_id": "ISO-BLK-A", "session_id": "SES-BLK-A", "status": "completed", "owner_id": "tg:2002",
+            "drafted_asts": {"QT-01": ast_a}, "qa_reports": {"QT-01": QAReport(doc_code="QT-01", docx_path="", passed=True)},
+        },
+    )
+    store.create_session(session_id="SES-BLK-B", title="Công ty B", owner_id="tg:3003")
+    store.save_workflow_state(
+        "SES-BLK-B",
+        {
+            "task_id": "ISO-BLK-B", "session_id": "SES-BLK-B", "status": "completed", "owner_id": "tg:3003",
+            "drafted_asts": {"QT-01": ast_a}, "qa_reports": {"QT-01": QAReport(doc_code="QT-01", docx_path="", passed=True)},
+        },
+    )
+
+    for tid, sid, cname, ids in (
+        ("ISO-BLK-A", "SES-BLK-A", "Công ty A", ("FM-A1", "FM-A2")),
+        ("ISO-BLK-B", "SES-BLK-B", "Công ty B", ("FM-B1", "FM-B2")),
+    ):
+        for i, fid in enumerate(ids, 1):
+            store.create_operational_form_draft(
+                OperationalFormDraft(
+                    form_id=fid, task_id=tid, session_id=sid, source_doc_code="QT-01",
+                    source_doc_title="Quy trình", source_doc_type="procedure_common",
+                    source_ast_sha256=ast_sha, source_excerpt=f"BM.{i}",
+                    form_code=f"BM.0{i}", form_title=f"Biểu mẫu số {i}", company_name=cname,
+                    responsible_department="QA/QC", retention_period="03 năm",
+                    fields=[OperationalFormField(field_name="Ngày kiểm tra", field_type="date", required=True)],
+                    created_at="2026-12-14T13:00:00", updated_at="2026-12-14T13:00:00",
+                )
+            )
+
+    # 1) Web API: Member A (2002) bị chặn 403 với ISO-BLK-B, nhưng duyệt hàng loạt ISO-BLK-A kèm override thành công
+    client = TestClient(api_main.app)
+    adm_tok = client.post("/api/v1/auth/login", json={"username": "admin", "password": "admin-bulk-secret"}).json()["token"]
+    client.post(
+        "/api/v1/admin/users",
+        headers={"Authorization": f"Bearer {adm_tok}"},
+        json={"username": "user_a", "password": "UserAPass!123", "display_name": "Công ty A", "role": "member", "telegram_user_id": "2002"},
+    )
+    mem_a_tok = client.post("/api/v1/auth/login", json={"username": "user_a", "password": "UserAPass!123"}).json()["token"]
+    hdr_a = {"Authorization": f"Bearer {mem_a_tok}"}
+
+    assert client.post("/api/v1/forms/ISO-BLK-B/approve-all", headers=hdr_a, json={}).status_code == 403
+    r_bulk = client.post(
+        "/api/v1/forms/ISO-BLK-A/approve-all",
+        headers=hdr_a,
+        json={"overrides": {"FM-A1": {"form_title": "Biểu mẫu kiểm tra chỉnh tay"}}},
+    )
+    assert r_bulk.status_code == 200
+    body = r_bulk.json()
+    assert body["approved_count"] == 2 and body["skipped_count"] == 0 and body["remaining_pending_count"] == 0
+    assert all(f["status"] == "approved" for f in body["forms"])
+    assert next(f for f in body["forms"] if f["form_id"] == "FM-A1")["form_title"] == "Biểu mẫu kiểm tra chỉnh tay"
+    for fid in ("FM-A1", "FM-A2"):
+        for fmt in ("docx", "xlsx"):
+            dl = client.get(f"/api/v1/forms/ISO-BLK-A/{fid}/download/{fmt}", headers=hdr_a)
+            assert dl.status_code == 200 and dl.content[:2] == b"PK"
+    # Gọi lại lần 2 -> idempotent
+    r_again = client.post("/api/v1/forms/ISO-BLK-A/approve-all", headers=hdr_a, json={}).json()
+    assert r_again["approved_count"] == 0 and r_again["already_approved_count"] == 2
+
+    # 2) Telegram: Hiển thị nút "Duyệt tất cả", RBAC chặn 2002 duyệt B, 3003 bấm "p:ISO-BLK-B:fall" duyệt sạch + zip đủ 4 file
+    class _MockBulkGW(BaseMessagingGateway):
+        async def send_text(self, chat_id: str, text: str, *, buttons=None, parse_mode=None) -> bool:
+            return True
+
+    sec = "bulk-hmac-secret-2026"
+    gw = _MockBulkGW(
+        GatewayRuntimeConfig(enabled=True, bot_token="123:mock", allowed_user_ids={"1001", "2002", "3003"}, admin_user_ids={"1001"}, hmac_secret=sec)
+    )
+    page_b = ui_mod.render_forms_page("ISO-BLK-B", store, sec, page=0, edit_message=False)
+    all_btns = [b for row in page_b["buttons"] for b in row]
+    fall_btns = [b for b in all_btns if "Duyệt tất cả" in b["text"]]
+    assert len(fall_btns) == 1 and len(fall_btns[0]["callback_data"].encode("utf-8")) <= 64
+
+    assert gw.handle_signed_callback("2002", sign_callback_payload("p", "ISO-BLK-B", "fall", secret=sec))["ok"] is False
+    res_fall = gw.handle_signed_callback("3003", sign_callback_payload("p", "ISO-BLK-B", "fall", secret=sec))
+    assert res_fall["ok"] is True and res_fall["bulk_result"]["approved_count"] == 2
+    assert all(f.status == "approved" for f in store.list_operational_forms("ISO-BLK-B"))
+
+    res_zip = gw.handle_signed_callback("3003", sign_callback_payload("p", "ISO-BLK-B", "zip", secret=sec))
+    assert res_zip["ok"] is True and res_zip["documents_to_send"]
+    with zipfile.ZipFile(io.BytesIO(res_zip["documents_to_send"][0][1])) as zf:
+        names = zf.namelist()
+        assert len([n for n in names if "Bieu_Mau_HITL3/" in n]) == 4
+
+    get_settings.cache_clear()
+
+
+
+
 
 
 

@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from api.auth_routes import auth_router
+from api.forms_bulk_routes import forms_bulk_router
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
@@ -151,6 +152,7 @@ app.add_middleware(
     expose_headers=["Content-Disposition"],
 )
 app.include_router(auth_router)
+app.include_router(forms_bulk_router)
 
 
 def _safe_upload_target(
@@ -560,6 +562,7 @@ def chat_in_conversation(session_id: str, req: ChatRequest, request: Request) ->
         response_depth=req.response_depth,
         user_role=p.role,
         owner_id=p.primary_owner_id,
+        owner_ids=_req_owner_ids(request),
     )
 
 
@@ -587,6 +590,7 @@ async def stream_chat_in_conversation(session_id: str, req: ChatRequest, request
                 progress_cb=_progress_cb,
                 user_role=p.role,
                 owner_id=p.primary_owner_id,
+                owner_ids=_req_owner_ids(request),
             )
             loop.call_soon_threadsafe(queue.put_nowait, ("_final", res))
         except Exception as exc:

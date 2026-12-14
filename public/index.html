@@ -327,7 +327,10 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
                   <div class="sub-box-title">HITL #3 — Biểu mẫu vận hành từ tài liệu QA đạt</div>
                   <div class="hint-text">Chỉ dùng danh mục biểu mẫu trong tài liệu QA đạt. Các trường gợi ý chung cần được bạn kiểm tra trước khi duyệt.</div>
                 </div>
-                <button type="button" id="btnGenerateOperationalForms" class="btn btn-primary btn-sm" disabled>Đề xuất biểu mẫu</button>
+                <div class="inline-checks">
+                  <button type="button" id="btnGenerateOperationalForms" class="btn btn-primary btn-sm" disabled>Đề xuất biểu mẫu</button>
+                  <button type="button" id="btnApproveAllOperationalForms" class="btn btn-success btn-sm hidden">Duyệt tất cả</button>
+                </div>
               </div>
               <div id="hitl3Status" class="hint-text">Hoàn tất ít nhất một tài liệu QA đạt ở Bước 2 để bắt đầu.</div>
               <div id="hitl3FormList"></div>
@@ -767,7 +770,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
   </div>
 
   <script src="/config.js"></script>
-  <script src="/app.js?v=enterprise-dark-6"></script>
+  <script src="/app.js?v=enterprise-dark-7"></script>
   <script src="/live_topology.js?v=live-topo-2" defer></script>
 </body>
 </html>

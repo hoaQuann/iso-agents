@@ -190,6 +190,26 @@ def _export_task_zip(task_id: str, store: PersistentWebMemoryStore, secret: str)
     }
 
 
+def _approve_all_forms_for_task(task_id: str, store: PersistentWebMemoryStore, secret: str) -> dict[str, Any]:
+    from api.forms_bulk_routes import bulk_approve_pending_operational_forms
+
+    loaded = store.load_workflow_state_by_task(task_id)
+    res = bulk_approve_pending_operational_forms(
+        task_id,
+        store,
+        reviewer_note="Duyệt hàng loạt từ Telegram",
+        workflow_state=loaded[1] if loaded else None,
+    )
+    page_res = render_forms_page(task_id, store, secret, page=0, edit_message=False)
+    skip_txt = f" (bỏ qua {res['skipped_count']})" if res["skipped_count"] else ""
+    page_res["message"] = (
+        f"✅ Đã duyệt hàng loạt <b>{res['approved_count']}</b> biểu mẫu HITL #3{skip_txt} "
+        f"&amp; tạo sẵn tệp Word (.docx) + Excel (.xlsx)! Bấm <b>📦 Tải .zip</b> bên dưới để tải toàn bộ.\n\n{page_res['message']}"
+    )
+    page_res["bulk_result"] = {k: v for k, v in res.items() if k != "forms"}
+    return page_res
+
+
 def _handle_project_cb(
     user_id: str | int,
     task_id: str,
@@ -211,6 +231,8 @@ def _handle_project_cb(
         return render_forms_page(task_id, store, secret, page=int(action[1:]), edit_message=True)
     if action == "fgen":
         return _generate_forms_for_task(task_id, store, secret)
+    if action == "fall":
+        return _approve_all_forms_for_task(task_id, store, secret)
     if action == "zip":
         return _export_task_zip(task_id, store, secret)
     if action == "ask":
@@ -412,13 +434,13 @@ def _handle_next_cb(
         prompt = f"Hãy thiết kế số liệu minh họa hợp lý và gọi tool `render_chart_artifact` vẽ biểu đồ PNG trực quan phục vụ chủ đề: {topic}"
     elif entity_id == "deep":
         depth = "deep"
-        prompt = f"Hãy phân tích chuyên sâu, trích dẫn điều khoản tiêu chuẩn / quy định liên quan và đề xuất phương án thực thi chi tiết cho: {topic}"
+        prompt = f"Hãy phân tích chuyên sâu kết hợp chuẩn ISO, quy định pháp luật VN liên quan và cách vận dụng tài liệu/biểu mẫu thực tế cho: {topic}"
     elif entity_id == "tpl":
         prompt = "Hãy gọi tool kiểm tra cây thư mục Google Drive hiện có và liệt kê ngắn gọn các file mẫu chính sẵn sàng điền."
     else:
         return render_home_menu(user_id, store, secret, edit_message=False, is_admin=is_admin, owner_ids=owner_ids)
 
-    full_prompt = f"{ctx_prefix}\n\n{prompt}" if ctx_prefix else prompt
+    full_prompt = prompt if entity_id == "deep" else (f"{ctx_prefix}\n\n{prompt}" if ctx_prefix else prompt)
     res = run_chat_with_memory(
         session_id=session_id,
         user_message=full_prompt,
@@ -428,6 +450,8 @@ def _handle_next_cb(
         router=gateway._router,
         user_role="admin" if is_admin else "member",
         owner_id=owner_id or f"tg:{str(user_id).strip()}",
+        owner_ids=owner_ids,
+        selected_task_id=get_selected_task(user_id, store),
     )
     html_reply = markdown_to_telegram_html(res["assistant_message"]["content"])
     artifacts = res.get("artifacts", [])
@@ -474,6 +498,20 @@ def handle_interactive_callback(
         if not is_admin:
             return {"ok": False, "error": "⛔ Chỉ Quản trị viên mới được giám sát và kích hoạt Nghiên cứu sâu / SK-18."}
         return _handle_research_cb(user_id, entity_id, st, secret)
+    if kind == "w":
+        from api.gateways.telegram_wizard import handle_wizard_callback
+
+        return handle_wizard_callback(
+            gateway,
+            user_id,
+            entity_id,
+            action,
+            st,
+            secret,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+            owner_id=owner_id,
+        )
     if kind == "n":
         return _handle_next_cb(
             gateway, user_id, entity_id, st, secret, is_admin=is_admin, owner_ids=owner_ids, owner_id=owner_id

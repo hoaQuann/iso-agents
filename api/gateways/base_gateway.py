@@ -219,6 +219,25 @@ class BaseMessagingGateway(ABC):
             from api.gateways.telegram_ui import render_home_menu
 
             return render_home_menu(user_id, get_web_memory_store(), self.config.hmac_secret, is_admin=is_admin, owner_ids=owner_ids)
+        if cmd in ("/build", "/taohoso", "/xaydung"):
+            from api.gateways.telegram_wizard import render_wizard_start
+
+            return render_wizard_start(user_id, get_web_memory_store(), self.config.hmac_secret, edit_message=False)
+        if cmd in ("/cancel", "/huy"):
+            from api.gateways.telegram_ui import _signed_btn, frame_box
+            from api.gateways.telegram_wizard import clear_wizard_state
+
+            clear_wizard_state(user_id, get_web_memory_store())
+            msg = frame_box("ĐÃ HỦY QUY TRÌNH NHẬP HỒ SƠ", ["Đã thoát trình hướng dẫn nhập liệu. Bạn có thể hỏi đáp hoặc bắt đầu lại bất cứ lúc nào."])
+            return {
+                "allowed": True,
+                "ok": True,
+                "session_id": session_id,
+                "reply": msg,
+                "message": msg,
+                "parse_mode": "HTML",
+                "buttons": [[_signed_btn("📝 Bắt đầu Wizard", "w", "start", "go", secret=self.config.hmac_secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=self.config.hmac_secret)]],
+            }
         if cmd in ("/projects", "/hoso", "/duan"):
             from api.gateways.telegram_ui import render_bundles_list
 
@@ -304,25 +323,30 @@ class BaseMessagingGateway(ABC):
 
         from api.gateways.telegram_ui import (
             build_chat_next_step_buttons,
-            build_selected_task_context_prefix,
+            get_selected_task,
             markdown_to_telegram_html,
             set_last_topic,
         )
+        from api.gateways.telegram_wizard import handle_wizard_text, has_active_wizard
 
         st = get_web_memory_store()
         st.ensure_session(session_id, owner_id=principal.primary_owner_id)
-        set_last_topic(user_id, clean, st)
-        ctx_prefix = build_selected_task_context_prefix(user_id, st, owner_ids=owner_ids)
-        prompt_text = f"{ctx_prefix}\n\n{clean}" if ctx_prefix else clean
+        if has_active_wizard(user_id, st):
+            wiz_res = handle_wizard_text(user_id, clean, st, self.config.hmac_secret, owner_ids=owner_ids)
+            wiz_res.setdefault("session_id", session_id)
+            return wiz_res
 
+        set_last_topic(user_id, clean, st)
         res = run_chat_with_memory(
             session_id=session_id,
-            user_message=prompt_text,
+            user_message=clean,
             store=st,
             staging=self._get_staging(),
             router=self._router,
             user_role=principal.role,
             owner_id=principal.primary_owner_id,
+            owner_ids=owner_ids,
+            selected_task_id=get_selected_task(user_id, st),
         )
         artifacts = res.get("artifacts", [])
         out: dict[str, Any] = {
@@ -519,7 +543,7 @@ class BaseMessagingGateway(ABC):
         entity_id = payload["entity_id"]
         action = payload["action"]
 
-        if kind in {"m", "p", "d", "f", "r", "n"}:
+        if kind in {"m", "p", "d", "f", "r", "n", "w"}:
             from api.gateways.telegram_actions import handle_interactive_callback
 
             return handle_interactive_callback(
@@ -555,18 +579,16 @@ class BaseMessagingGateway(ABC):
             if not get_web_memory_store().can_access_task(entity_id, owner_ids):
                 return {"ok": False, "error": "⛔ Bạn không có quyền thực thi kế hoạch HITL #1 của người dùng khác."}
             if action == "ok":
+                from api.gateways.telegram_ui import set_selected_task
+                from api.gateways.telegram_wizard import render_hitl2_result_card
+
                 res = self._get_orchestrator().approve_and_execute(entity_id)
-                return {
-                    "ok": True,
-                    "kind": "hitl_1",
-                    "entity_id": entity_id,
-                    "decision": "approve",
-                    "message": (
-                        f"ĐÃ PHÊ DUYỆT HITL #1 cho `{entity_id}`! "
-                        f"Đã xuất {len(res.get('rendered_files', {}))} tài liệu chuẩn TCVN 6909:2001 "
-                        f"(QA: {'ĐẠT 100%' if res.get('qa_passed_all') else 'Có cảnh báo'})."
-                    ),
-                }
+                set_selected_task(user_id, entity_id, get_web_memory_store())
+                card = render_hitl2_result_card(entity_id, res, self.config.hmac_secret)
+                card["kind"] = "hitl_1"
+                card["entity_id"] = entity_id
+                card["decision"] = "approve"
+                return card
             return {
                 "ok": True,
                 "kind": "hitl_1",

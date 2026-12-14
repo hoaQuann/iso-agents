@@ -273,12 +273,14 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             return
         commands = [
             {"command": "menu", "description": "Bảng điều khiển tương tác & Kho hồ sơ"},
+            {"command": "build", "description": "Xây dựng bộ hồ sơ ISO & Biểu mẫu (HITL #1→#3)"},
             {"command": "projects", "description": "Chọn bộ hồ sơ (Công ty · Thời gian · Hệ thống)"},
             {"command": "forms", "description": "Duyệt & xuất biểu mẫu vận hành HITL #3"},
             {"command": "research", "description": "Giám sát & chạy Nghiên cứu tự học"},
             {"command": "stats", "description": "Thống kê 7 Kho Tri Thức RAG"},
             {"command": "digest", "description": "Duyệt hàng chờ tự học (Staging 7 ngày)"},
             {"command": "memory", "description": "Xem hoặc xóa trí nhớ dài hạn"},
+            {"command": "cancel", "description": "Hủy quy trình nhập liệu đang dở"},
             {"command": "help", "description": "Hướng dẫn sử dụng bot"},
         ]
         try:
