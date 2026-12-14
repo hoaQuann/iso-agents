@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -121,7 +122,27 @@ app = FastAPI(
     lifespan=_app_lifespan,
 )
 
+class _SelectiveGZipMiddleware:
+    """Nén GZip chọn lọc cho JSON/HTML/CSS/JS, bỏ qua luồng SSE và tệp nhị phân đã nén để không gây trễ buffer."""
+
+    _SKIP_SUBSTRINGS = ("/stream", "/download", "/artifacts/")
+    _SKIP_SUFFIXES = (".zip", ".docx", ".xlsx", ".png", ".jpg", ".jpeg", ".webp", ".pdf")
+
+    def __init__(self, app: Any, minimum_size: int = 800, compresslevel: int = 5) -> None:
+        self._raw_app = app
+        self._gzip_app = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            path = str(scope.get("path") or "").lower()
+            if any(tok in path for tok in self._SKIP_SUBSTRINGS) or path.endswith(self._SKIP_SUFFIXES):
+                await self._raw_app(scope, receive, send)
+                return
+        await self._gzip_app(scope, receive, send)
+
+
 _INITIAL_CORS_ORIGINS = get_settings().parsed_cors_origins
+app.add_middleware(_SelectiveGZipMiddleware, minimum_size=800, compresslevel=5)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_INITIAL_CORS_ORIGINS,
@@ -2225,34 +2246,64 @@ def list_recent_projects(request: Request) -> list[dict[str, Any]]:
     return ClientMemoryStore(db=get_web_memory_store().db).list_recent_projects(limit=20, owner_ids=_req_owner_ids(request))
 
 
+class _CachedStaticFiles(StaticFiles):
+    """StaticFiles có kèm Cache-Control hợp lý cho tài nguyên tĩnh dưới /static."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code == 200 and "cache-control" not in response.headers:
+            response.headers["Cache-Control"] = "public, max-age=3600, must-revalidate"
+        return response
+
+
+def _static_file_response(
+    file_path: Path,
+    media_type: str | None = None,
+    *,
+    version: str = "",
+    no_cache: bool = False,
+) -> FileResponse:
+    if no_cache:
+        cache_control = "no-cache, must-revalidate"
+    elif (version or "").strip():
+        cache_control = "public, max-age=604800, immutable"
+    else:
+        cache_control = "public, max-age=3600, must-revalidate"
+    return FileResponse(
+        str(file_path),
+        media_type=media_type,
+        headers={"Cache-Control": cache_control},
+    )
+
+
 # Phục vụ giao diện Web App tĩnh (public/) khi chạy local qua uvicorn (trên Vercel do CDN phục vụ trực tiếp)
 _PUBLIC_DIR = PROJECT_ROOT / "public"
 if _PUBLIC_DIR.exists():
     @app.get("/", include_in_schema=False)
     def serve_web_root() -> FileResponse:
-        return FileResponse(str(_PUBLIC_DIR / "index.html"))
+        return _static_file_response(_PUBLIC_DIR / "index.html", no_cache=True)
 
     @app.get("/styles.css", include_in_schema=False)
-    def serve_web_css() -> FileResponse:
-        return FileResponse(str(_PUBLIC_DIR / "styles.css"), media_type="text/css")
+    def serve_web_css(v: str = "") -> FileResponse:
+        return _static_file_response(_PUBLIC_DIR / "styles.css", media_type="text/css", version=v)
 
     @app.get("/app.js", include_in_schema=False)
-    def serve_web_js() -> FileResponse:
-        return FileResponse(str(_PUBLIC_DIR / "app.js"), media_type="application/javascript")
+    def serve_web_js(v: str = "") -> FileResponse:
+        return _static_file_response(_PUBLIC_DIR / "app.js", media_type="application/javascript", version=v)
 
     @app.get("/config.js", include_in_schema=False)
     def serve_web_config_js() -> FileResponse:
-        return FileResponse(str(_PUBLIC_DIR / "config.js"), media_type="application/javascript")
+        return _static_file_response(_PUBLIC_DIR / "config.js", media_type="application/javascript", no_cache=True)
 
     @app.get("/live_topology.js", include_in_schema=False)
-    def serve_live_topology_js() -> FileResponse:
-        return FileResponse(str(_PUBLIC_DIR / "live_topology.js"), media_type="application/javascript")
+    def serve_live_topology_js(v: str = "") -> FileResponse:
+        return _static_file_response(_PUBLIC_DIR / "live_topology.js", media_type="application/javascript", version=v)
 
     @app.get("/live_topology.css", include_in_schema=False)
-    def serve_live_topology_css() -> FileResponse:
-        return FileResponse(str(_PUBLIC_DIR / "live_topology.css"), media_type="text/css")
+    def serve_live_topology_css(v: str = "") -> FileResponse:
+        return _static_file_response(_PUBLIC_DIR / "live_topology.css", media_type="text/css", version=v)
 
-    app.mount("/static", StaticFiles(directory=str(_PUBLIC_DIR)), name="static")
+    app.mount("/static", _CachedStaticFiles(directory=str(_PUBLIC_DIR)), name="static")
 
 
 @app.get("/api/v1/topology/{task_id}")

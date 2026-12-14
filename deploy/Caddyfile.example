@@ -1,0 +1,18 @@
+{$VPS_DOMAIN} {
+    request_body {
+        max_size 35MB
+    }
+
+    header {
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+    reverse_proxy iso-agent:8000 {
+        flush_interval -1
+        transport http {
+            read_timeout 300s
+            write_timeout 300s
+        }
+    }
+}

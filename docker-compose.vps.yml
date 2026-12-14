@@ -1,0 +1,64 @@
+services:
+  iso-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_LIBREOFFICE: ${VPS_INSTALL_LIBREOFFICE:-false}
+        INSTALL_DOCKER_FULL: ${VPS_INSTALL_DOCKER_FULL:-false}
+        INSTALL_DOCLING: ${VPS_INSTALL_DOCLING:-false}
+    container_name: iso-agent-platform
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: "8000"
+      TZ: "Asia/Ho_Chi_Minh"
+    ports:
+      - "${VPS_BIND_HOST:-0.0.0.0}:${VPS_APP_PORT:-8000}:8000"
+    volumes:
+      - ./data:/app/data
+      - ./outputs:/app/outputs
+      - ./knowledge_base:/app/knowledge_base
+      - ./skills:/app/skills
+      - ./secrets:/app/secrets:ro
+    mem_limit: ${VPS_MEM_LIMIT:-3g}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  caddy:
+    profiles: ["caddy"]
+    image: caddy:2-alpine
+    container_name: iso-agent-caddy
+    restart: unless-stopped
+    depends_on:
+      iso-agent:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      VPS_DOMAIN: ${VPS_DOMAIN:-localhost}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -8300,6 +8300,78 @@ def test_rbac_multi_user_telegram_and_web_tenant_isolation(
     get_settings.cache_clear()
 
 
+def test_gzip_selective_compression_and_static_cache_headers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng nén GZip chọn lọc (bỏ qua SSE /stream), Cache-Control tài nguyên tĩnh và bộ file deploy VPS VN/SG."""
+    from fastapi.testclient import TestClient
+
+    import api.main as api_main
+    from src.core import user_auth as ua_mod
+    from src.core.settings import PROJECT_ROOT, get_settings
+    from src.knowledge import persistent_store as ps_mod
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    monkeypatch.setenv("ACCESS_PASSWORD", "")
+    get_settings.cache_clear()
+
+    db = DualDatabaseAdapter(sqlite_path=tmp_path / "gzip_cache.db")
+    store = PersistentWebMemoryStore(adapter=db)
+    auth_store = ua_mod.UserAuthStore(adapter=db)
+    monkeypatch.setattr(ps_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(api_main, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ua_mod, "_STORE_SINGLETON", auth_store)
+    monkeypatch.setattr(api_main, "get_user_auth_store", lambda: auth_store)
+
+    client = TestClient(api_main.app)
+    gzip_hdr = {"Accept-Encoding": "gzip"}
+
+    r_root = client.get("/", headers=gzip_hdr)
+    assert r_root.status_code == 200
+    assert r_root.headers.get("cache-control") == "no-cache, must-revalidate"
+    assert r_root.headers.get("content-encoding") == "gzip"
+
+    r_cfg = client.get("/config.js", headers=gzip_hdr)
+    assert r_cfg.status_code == 200
+    assert r_cfg.headers.get("cache-control") == "no-cache, must-revalidate"
+
+    r_css_v = client.get("/styles.css?v=enterprise-dark-6", headers=gzip_hdr)
+    assert r_css_v.status_code == 200
+    assert r_css_v.headers.get("content-encoding") == "gzip"
+    assert r_css_v.headers.get("cache-control") == "public, max-age=604800, immutable"
+
+    r_js_v = client.get("/app.js?v=enterprise-dark-6", headers=gzip_hdr)
+    assert r_js_v.status_code == 200
+    assert r_js_v.headers.get("content-encoding") == "gzip"
+    assert r_js_v.headers.get("cache-control") == "public, max-age=604800, immutable"
+
+    r_css_plain = client.get("/styles.css", headers=gzip_hdr)
+    assert r_css_plain.status_code == 200
+    assert r_css_plain.headers.get("cache-control") == "public, max-age=3600, must-revalidate"
+
+    r_skills = client.get("/api/v1/skills", headers=gzip_hdr)
+    assert r_skills.status_code == 200
+    assert r_skills.headers.get("content-encoding") == "gzip"
+    assert isinstance(r_skills.json(), list)
+
+    r_sse = client.get("/api/v1/stream/test-gzip-sse/topology?once=true", headers=gzip_hdr)
+    assert r_sse.status_code == 200
+    assert r_sse.headers.get("content-encoding") is None
+    assert str(r_sse.headers.get("content-type", "")).startswith("text/event-stream")
+
+    deploy_sh = PROJECT_ROOT / "scripts" / "deploy_vps.sh"
+    assert deploy_sh.exists()
+    assert b"\r\n" not in deploy_sh.read_bytes()
+    for rel in ("docker-compose.vps.yml", "deploy/Caddyfile.example", "DEPLOY_VPS_VN_SG.md"):
+        assert (PROJECT_ROOT / rel).exists(), f"Thiếu tệp triển khai VPS: {rel}"
+
+    get_settings.cache_clear()
+
+
+
 
 
 

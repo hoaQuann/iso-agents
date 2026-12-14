@@ -20,3 +20,9 @@ scripts/
 knowledge_base/_converted_markdown/
 skills/_history/
 services/
+deploy/
+backups/
+docker-compose.vps.yml
+DEPLOY_VPS_VN_SG.md
+DEPLOY_RENDER_SUPABASE.md
+DEPLOY_SPLIT_ARCHITECTURE.md
