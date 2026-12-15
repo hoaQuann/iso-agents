@@ -8662,6 +8662,76 @@ def test_hitl3_bulk_approve_web_and_telegram_rbac(
     get_settings.cache_clear()
 
 
+def test_live_topology_all_three_views_events_and_rbac(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng Live Agents Topology phát đủ sự kiện cho cả 3 góc nhìn (`iso_pipeline`, `chat_research`, `evolution`) kèm RBAC."""
+    from fastapi.testclient import TestClient
+
+    import api.main as api_main
+    from src.core import user_auth as ua_mod
+    from src.core.settings import get_settings
+    from src.knowledge import persistent_store as ps_mod
+    from src.knowledge.db_adapter import DualDatabaseAdapter
+    from src.knowledge.persistent_store import PersistentWebMemoryStore
+
+    monkeypatch.setenv("ISO_AGENT_DRY_RUN", "true")
+    monkeypatch.setenv("ACCESS_PASSWORD", "topo-admin-secret")
+    monkeypatch.setenv("ADMIN_USERNAME", "admin")
+    get_settings.cache_clear()
+
+    db = DualDatabaseAdapter(sqlite_path=tmp_path / "topo_3views.db")
+    store = PersistentWebMemoryStore(adapter=db)
+    auth_store = ua_mod.UserAuthStore(adapter=db)
+    monkeypatch.setattr(ps_mod, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(api_main, "get_web_memory_store", lambda: store)
+    monkeypatch.setattr(ua_mod, "_STORE_SINGLETON", auth_store)
+    monkeypatch.setattr(api_main, "get_user_auth_store", lambda: auth_store)
+
+    client = TestClient(api_main.app)
+    adm_tok = client.post("/api/v1/auth/login", json={"username": "admin", "password": "topo-admin-secret"}).json()["token"]
+    adm_hdr = {"Authorization": f"Bearer {adm_tok}"}
+
+    client.post(
+        "/api/v1/admin/users",
+        headers=adm_hdr,
+        json={"username": "mem_topo", "password": "MemTopoPass!123", "display_name": "Member Topo", "role": "member"},
+    )
+    mem_login = client.post("/api/v1/auth/login", json={"username": "mem_topo", "password": "MemTopoPass!123"}).json()
+    mem_hdr = {"Authorization": f"Bearer {mem_login['token']}"}
+    mem_uid = mem_login["user"]["user_id"]
+
+    # 1) Tab `Tự tiến hóa & Quản trị` (`evolution`) nhận sự kiện từ SK-20 & SK-17
+    assert client.post("/api/v1/learning/code-advisor/scan", headers=adm_hdr, json={"persist_to_db": False, "emit_trace": False}).status_code == 200
+    assert client.post("/api/v1/observability/coherence-review", headers=adm_hdr).status_code == 200
+    ev_topo = client.get("/api/v1/topology/evolution", headers=adm_hdr)
+    assert ev_topo.status_code == 200
+    ev_events = ev_topo.json()["events"]
+    assert any(e.get("view") == "evolution" and e.get("node_id") == "sk20_advisor" for e in ev_events)
+    assert any(e.get("view") == "evolution" and e.get("node_id") == "sk17_coherence" for e in ev_events)
+
+    # 2) Tab `Chat & Deep Research` nhận sự kiện từ `deep_research` và chat phiên riêng của Member
+    assert client.post("/api/v1/deep-research/autonomous/run", headers=adm_hdr, json={"dry_run": True}).status_code == 200
+    dr_topo = client.get("/api/v1/topology/deep_research", headers=adm_hdr)
+    assert dr_topo.status_code == 200
+    dr_events = dr_topo.json()["events"]
+    assert any(e.get("view") == "chat_research" and e.get("node_id") == "deep_research" for e in dr_events)
+    assert any(e.get("view") == "chat_research" and e.get("node_id") == "autonomous_loop" for e in dr_events)
+
+    # Member bị chặn 403 khỏi kênh Admin `evolution`/`deep_research`, nhưng xem được kênh chat riêng của mình
+    assert client.get("/api/v1/topology/evolution", headers=mem_hdr).status_code == 403
+    assert client.get("/api/v1/topology/deep_research", headers=mem_hdr).status_code == 403
+    store.create_session(session_id="SES-MEM-TOPO", title="Phiên Member", owner_id=mem_uid)
+    assert client.post("/api/v1/conversations/SES-MEM-TOPO/chat", headers=mem_hdr, json={"message": "ISO 9001 điều khoản 6.1 là gì?"}).status_code == 200
+    mem_topo = client.get("/api/v1/topology/SES-MEM-TOPO", headers=mem_hdr)
+    assert mem_topo.status_code == 200
+    assert any(e.get("view") == "chat_research" and e.get("node_id") == "chat_memory" for e in mem_topo.json()["events"])
+
+    get_settings.cache_clear()
+
+
+
 
 
 

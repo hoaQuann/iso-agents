@@ -199,14 +199,29 @@
     constructor() {
       this.currentView = "iso_pipeline";
       this.currentTaskId = null;
+      this.viewChannels = {
+        iso_pipeline: null,
+        chat_research: null,
+        evolution: "evolution",
+      };
+      this.nodeStatesByView = {
+        iso_pipeline: new Map(),
+        chat_research: new Map(),
+        evolution: new Map(),
+      };
+      this.nodeStates = this.nodeStatesByView.iso_pipeline;
       this._abortCtrl = null;
       this.pollTimer = null;
       this.demoTimers = [];
-      this.nodeStates = new Map();
       this.edgeTimers = new Map();
       this.selectedNodeId = null;
       this.isMounted = false;
       this.isOpen = false;
+    }
+
+    setChannel(viewKey, entityId) {
+      if (!VIEWS[viewKey]) return;
+      this.viewChannels[viewKey] = entityId ? String(entityId) : null;
     }
 
     mount() {
@@ -304,17 +319,46 @@
       else this.open();
     }
 
-    switchView(viewKey) {
+    switchView(viewKey, options = {}) {
       if (!VIEWS[viewKey]) return;
       this.currentView = viewKey;
+      this.nodeStates = this.nodeStatesByView[viewKey];
+      this.selectedNodeId = null;
       this._renderTabs();
       this._renderSvg(viewKey);
-      // Áp dụng lại các trạng thái node đang nhớ của view này
       this.nodeStates.forEach((ev) => {
         if (!ev.view || ev.view === viewKey) {
           this._paintNode(ev.node_id, ev.status);
         }
       });
+      this._updateCounters();
+      if (options.reconnect) {
+        this._stopSimulation();
+        const ch = this.viewChannels[viewKey];
+        if (ch) {
+          if (ch !== this.currentTaskId) {
+            this.connect(ch, { view: viewKey, keepViewLock: true });
+          } else {
+            this.els.taskBadge.textContent = `TASK: ${ch.slice(0, 18)}`;
+          }
+        } else {
+          this.disconnect();
+          this.els.taskBadge.textContent = "STANDBY";
+          this._showFeedNotice(
+            viewKey === "chat_research"
+              ? "Hãy mở 1 phiên Chat hoặc chạy Deep Research để xem trực tiếp — hoặc bấm Mô phỏng."
+              : "Chưa có sự kiện đang chạy ở góc nhìn này — bấm Mô phỏng để xem trước."
+          );
+        }
+      }
+    }
+
+    _showFeedNotice(msg) {
+      if (!this.els || !this.els.feedList) return;
+      const item = document.createElement("div");
+      item.className = "iso-topo-feed-item";
+      item.innerHTML = `<span>${escapeHtml(msg)}</span><span class="iso-topo-feed-time">${escapeHtml(new Date().toTimeString().slice(0, 8))}</span>`;
+      this.els.feedList.prepend(item);
     }
 
     /**
@@ -325,15 +369,20 @@
       this.mount();
       this._stopSimulation();
       this.disconnect();
+      if (!options.keepViewLock) {
+        this._manualViewLocked = false;
+      }
+      const targetView = options.view && VIEWS[options.view] ? options.view : this.currentView;
+      this.setChannel(targetView, taskId);
+      this.currentView = targetView;
+      this.nodeStates = this.nodeStatesByView[targetView];
       this.resetVisualState();
 
       this.currentTaskId = String(taskId || "default");
       this.els.taskBadge.textContent = `TASK: ${this.currentTaskId.slice(0, 18)}`;
       this.els.fabDot.classList.add("is-live");
 
-      if (options.view && VIEWS[options.view]) {
-        this.switchView(options.view);
-      }
+      this.switchView(targetView);
       if (options.autoOpen) {
         this.open();
       }
@@ -351,6 +400,11 @@
             signal: ctrl.signal,
           });
           if (!res.ok || !res.body) {
+            if (res.status === 401 || res.status === 403) {
+              this.disconnect();
+              this._showFeedNotice("Kênh trực tiếp này yêu cầu quyền Quản trị viên (hoặc đăng nhập lại). Bạn vẫn có thể bấm Mô phỏng.");
+              return;
+            }
             if (!ctrl.signal.aborted && !this.pollTimer && this.currentTaskId) {
               this._startRestFallback(this.currentTaskId);
             }
@@ -417,15 +471,19 @@
 
     applyEvent(ev) {
       if (!ev || !ev.node_id) return;
-      if (ev.view && VIEWS[ev.view] && ev.view !== this.currentView && !this._manualViewLocked) {
-        this.switchView(ev.view);
+      const evView = ev.view && VIEWS[ev.view] ? ev.view : this.currentView;
+      if (evView !== this.currentView && !this._manualViewLocked) {
+        this.switchView(evView);
       }
 
-      this.nodeStates.set(ev.node_id, ev);
-      this._paintNode(ev.node_id, ev.status);
-
-      if (ev.edge_from && ev.edge_to) {
-        this._pulseEdge(ev.edge_from, ev.edge_to);
+      const store = this.nodeStatesByView[evView] || this.nodeStates;
+      store.set(ev.node_id, ev);
+      if (evView === this.currentView) {
+        this._paintNode(ev.node_id, ev.status);
+        if (ev.edge_from && ev.edge_to) {
+          this._pulseEdge(ev.edge_from, ev.edge_to);
+        }
+        this._updateCounters();
       }
 
       if (ev.meta && ev.meta.execution_mode) {
@@ -433,14 +491,14 @@
       }
 
       this._appendFeed(ev);
-      this._updateCounters();
 
-      if (this.selectedNodeId === ev.node_id) {
+      if (this.selectedNodeId === ev.node_id && evView === this.currentView) {
         this._renderInspector(ev.node_id);
       }
     }
 
     resetVisualState() {
+      this.nodeStates = this.nodeStatesByView[this.currentView];
       this.nodeStates.clear();
       this.edgeTimers.forEach((t) => clearTimeout(t));
       this.edgeTimers.clear();
@@ -462,19 +520,69 @@
     }
 
     /**
-     * Chế độ mô phỏng nhanh trên trình duyệt giúp kiểm tra giao diện & minh họa
-     * sự khác biệt giữa Cloud Parallel (3 Sub-Agents cùng chạy) và GTX 1650 Sequential.
+     * Chế độ mô phỏng nhanh theo đúng tab đang chọn (Hồ sơ ISO / Chat & Deep Research / Tự tiến hóa).
      */
     runSimulation(mode = "parallel") {
+      const targetView = this.currentView || "iso_pipeline";
       this._stopSimulation();
       this.disconnect();
-      this.switchView("iso_pipeline");
+      this.switchView(targetView);
       this.resetVisualState();
-      this.els.taskBadge.textContent = `DEMO: ${mode.toUpperCase()}`;
+      this.els.taskBadge.textContent = `DEMO: ${targetView.toUpperCase()} (${mode.toUpperCase()})`;
       this.els.fabDot.classList.add("is-live");
 
-      const timeline =
-        mode === "parallel"
+      let timeline = [];
+      if (targetView === "chat_research") {
+        timeline =
+          mode === "parallel"
+            ? [
+                [0, { node_id: "gateway", status: "done", meta: { channel: "web", execution_mode: "parallel" } }],
+                [250, { node_id: "chat_memory", status: "running", edge_from: "gateway", edge_to: "chat_memory", meta: { hot_facts: 6 } }],
+                [750, { node_id: "tool_dispatcher", status: "waiting_tool", edge_from: "chat_memory", edge_to: "tool_dispatcher", meta: { tools: 15 } }],
+                [1100, { node_id: "rag_7_buckets", status: "running", edge_from: "tool_dispatcher", edge_to: "rag_7_buckets", meta: { buckets: ["kb_iso_standards", "kb_vietnam_laws"] } }],
+                [1250, { node_id: "deep_research", status: "running", edge_from: "tool_dispatcher", edge_to: "deep_research", meta: { stage: "discover" } }],
+                [1400, { node_id: "python_sandbox", status: "running", edge_from: "tool_dispatcher", edge_to: "python_sandbox", meta: { vault_tool: "calc_pareto_80_20" } }],
+                [1900, { node_id: "searxng", status: "waiting_tool", edge_from: "deep_research", edge_to: "searxng", meta: { provider: "tavily -> gemini" } }],
+                [2500, { node_id: "rag_7_buckets", status: "done", meta: { hits: 8, latency_ms: 194 } }],
+                [2650, { node_id: "python_sandbox", status: "done", meta: { status: "ok" } }],
+                [2850, { node_id: "searxng", status: "done" }],
+                [3000, { node_id: "autonomous_loop", status: "done", edge_from: "deep_research", edge_to: "autonomous_loop", meta: { staged: 2 } }],
+                [3150, { node_id: "tool_dispatcher", status: "done" }],
+                [3350, { node_id: "gemini_router", status: "running", edge_from: "chat_memory", edge_to: "gemini_router", meta: { model: "gemini-2.5-flash" } }],
+                [4200, { node_id: "gemini_router", status: "done", meta: { tokens: 1240 } }],
+                [4400, { node_id: "chat_memory", status: "done", meta: { saved_fts5: true } }],
+              ]
+            : [
+                [0, { node_id: "gateway", status: "done", meta: { channel: "telegram", execution_mode: "sequential_gtx1650" } }],
+                [300, { node_id: "chat_memory", status: "running", edge_from: "gateway", edge_to: "chat_memory" }],
+                [900, { node_id: "tool_dispatcher", status: "waiting_tool", edge_from: "chat_memory", edge_to: "tool_dispatcher" }],
+                [1300, { node_id: "rag_7_buckets", status: "running", edge_from: "tool_dispatcher", edge_to: "rag_7_buckets", meta: { embed: "ollama:bge-m3" } }],
+                [2100, { node_id: "rag_7_buckets", status: "done" }],
+                [2300, { node_id: "tool_dispatcher", status: "done" }],
+                [2500, { node_id: "gemini_router", status: "running", edge_from: "chat_memory", edge_to: "gemini_router", meta: { provider: "ollama:qwen2.5:7b" } }],
+                [3600, { node_id: "gemini_router", status: "done" }],
+                [3800, { node_id: "chat_memory", status: "done" }],
+              ];
+      } else if (targetView === "evolution") {
+        timeline = [
+          [0, { node_id: "telemetry", status: "done", meta: { events_24h: 48, execution_mode: mode === "parallel" ? "parallel" : "sequential_gtx1650" } }],
+          [350, { node_id: "sk15_evol", status: "running", edge_from: "telemetry", edge_to: "sk15_evol", meta: { clusters: 2 } }],
+          [550, { node_id: "sk19_tool_opt", status: "running", edge_from: "telemetry", edge_to: "sk19_tool_opt", meta: { challenger: "N=5" } }],
+          [750, { node_id: "sk17_coherence", status: "running", edge_from: "telemetry", edge_to: "sk17_coherence" }],
+          [950, { node_id: "sk20_advisor", status: "running", edge_from: "telemetry", edge_to: "sk20_advisor", meta: { read_only: true } }],
+          [1700, { node_id: "sk15_evol", status: "done", meta: { shadow_delta: "+6.4%" } }],
+          [1950, { node_id: "sk19_tool_opt", status: "done", meta: { winner: "challenger" } }],
+          [2200, { node_id: "sk17_coherence", status: "done", meta: { score: 97 } }],
+          [2450, { node_id: "sk20_advisor", status: "done", meta: { files_written: 0, critical: 0 } }],
+          [2700, { node_id: "sk18_governor", status: "running", edge_from: "sk17_coherence", edge_to: "sk18_governor", meta: { checks: "8-regex + PII" } }],
+          [3400, { node_id: "sk18_governor", status: "done", meta: { governance_score: 98 } }],
+          [3650, { node_id: "secretary", status: "running", edge_from: "sk18_governor", edge_to: "secretary" }],
+          [4200, { node_id: "secretary", status: "done", meta: { exported: "outputs/reports" } }],
+          [4450, { node_id: "hitl_tab3", status: "hitl_paused", edge_from: "secretary", edge_to: "hitl_tab3", meta: { pending_review: 2 } }],
+        ];
+      } else {
+        timeline =
+          mode === "parallel"
           ? [
               [0, { node_id: "intake", status: "running", meta: { execution_mode: "parallel", doc_code: "QT-IMS-01" } }],
               [500, { node_id: "intake", status: "done", meta: { elapsed_ms: 480 } }],
@@ -528,10 +636,11 @@
               [6350, { node_id: "form_builder", status: "done", meta: { draft_count: 1 } }],
               [6500, { node_id: "hitl_3", status: "hitl_paused", edge_from: "form_builder", edge_to: "hitl_3" }],
             ];
+      }
 
       timeline.forEach(([delay, ev]) => {
         const timer = setTimeout(() => {
-          this.applyEvent({ ts: Date.now() / 1000, view: "iso_pipeline", ...ev });
+          this.applyEvent({ ts: Date.now() / 1000, view: targetView, ...ev });
         }, delay);
         this.demoTimers.push(timer);
       });
@@ -550,6 +659,13 @@
           const res = await fetch(`${apiBase}/api/v1/topology/${encodeURIComponent(taskId)}`, {
             headers: buildAuthHeaders(),
           });
+          if (res.status === 401 || res.status === 403) {
+            clearInterval(this.pollTimer);
+            this.pollTimer = null;
+            this.disconnect();
+            this._showFeedNotice("Kênh trực tiếp này yêu cầu quyền Quản trị viên (hoặc đăng nhập lại).");
+            return;
+          }
           if (!res.ok) return;
           const data = await res.json();
           const events = Array.isArray(data.events) ? data.events : [];
@@ -574,7 +690,7 @@
         btn.textContent = cfg.label;
         btn.addEventListener("click", () => {
           this._manualViewLocked = true;
-          this.switchView(key);
+          this.switchView(key, { reconnect: true });
         });
         this.els.tabs.appendChild(btn);
       });
@@ -714,7 +830,7 @@
           if (tabBtn) tabBtn.click();
           const panel =
             nodeId === "hitl_3"
-              ? document.getElementById("hitlFormsSection") || document.getElementById("hitlPanel")
+              ? document.getElementById("hitl3Panel") || document.getElementById("hitlPanel")
               : document.getElementById("hitlPanel");
           if (panel && typeof panel.scrollIntoView === "function") {
             panel.scrollIntoView({ behavior: "smooth", block: "start" });

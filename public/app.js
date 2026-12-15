@@ -476,15 +476,25 @@ async function openSession(sessionId, refreshSidebar = true) {
       detail.generated_documents || [],
       state.operationalForms
     );
+    window.ISOLiveTopology?.setChannel("chat_research", state.activeSessionId);
     if (state.activeTaskId) {
+      window.ISOLiveTopology?.setChannel("iso_pipeline", state.activeTaskId);
       window.ISOLiveTopology?.connect(state.activeTaskId, { view: "iso_pipeline", autoOpen: false });
+    } else if (state.activeSessionId) {
+      window.ISOLiveTopology?.connect(state.activeSessionId, { view: "chat_research", autoOpen: false });
     }
   } else {
     state.activeTaskId = null;
     state.activePlan = null;
     state.operationalForms = [];
     document.getElementById("hitlPanel").classList.add("hidden");
-    window.ISOLiveTopology?.disconnect();
+    window.ISOLiveTopology?.setChannel("chat_research", state.activeSessionId || null);
+    window.ISOLiveTopology?.setChannel("iso_pipeline", null);
+    if (state.activeSessionId) {
+      window.ISOLiveTopology?.connect(state.activeSessionId, { view: "chat_research", autoOpen: false });
+    } else {
+      window.ISOLiveTopology?.disconnect();
+    }
   }
 
   if (refreshSidebar) {
@@ -1715,6 +1725,7 @@ async function runLearningGovernorNow() {
 
   btn.disabled = true;
   statusEl.textContent = "Đang chạy Agent 13 (SK-18 Learning Governor)...";
+  window.ISOLiveTopology?.connect("evolution", { view: "evolution", autoOpen: false });
   try {
     const rep = await api("/api/v1/learning/governor/review", {
       method: "POST",
@@ -2372,6 +2383,7 @@ async function runCodeAdvisorScanNow() {
   const statusEl = document.getElementById("codeAdvisorStatus");
   if (btn) btn.disabled = true;
   if (statusEl) statusEl.textContent = "SK-20 đang quét CHỈ ĐỌC (AST, Telemetry v2, Docs parity, Vercel budget)... 0 tệp bị sửa.";
+  window.ISOLiveTopology?.connect("evolution", { view: "evolution", autoOpen: false });
   try {
     const res = await api("/api/v1/learning/code-advisor/scan", {
       method: "POST",
@@ -2638,7 +2650,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
     document.querySelectorAll(".tab-panel").forEach((panel) => panel.classList.remove("active"));
     document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
-    if (btn.dataset.tab === "knowledge") loadKnowledgeTab();
+    if (btn.dataset.tab === "knowledge") {
+      loadKnowledgeTab();
+      window.ISOLiveTopology?.setChannel("evolution", "evolution");
+      if (window.ISOLiveTopology?.isOpen) window.ISOLiveTopology.switchView("evolution", { reconnect: true });
+    } else if (btn.dataset.tab === "chat") {
+      if (state.activeSessionId) window.ISOLiveTopology?.setChannel("chat_research", state.activeSessionId);
+      if (window.ISOLiveTopology?.isOpen) window.ISOLiveTopology.switchView("chat_research", { reconnect: true });
+    } else if (btn.dataset.tab === "builder" && window.ISOLiveTopology?.isOpen) {
+      window.ISOLiveTopology.switchView("iso_pipeline", { reconnect: true });
+    }
     if (btn.dataset.tab === "skills") loadSkillsAndMemory();
     if (moveFocus) btn.focus();
   };
@@ -3029,6 +3050,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const statusEl = document.getElementById("secretaryStatus");
       btnSecExp.disabled = true;
       try {
+        window.ISOLiveTopology?.connect("evolution", { view: "evolution", autoOpen: false });
         if (statusEl) statusEl.textContent = "Đang xuất báo cáo Thư ký (.md, .json, .csv)...";
         const res = await api("/api/v1/observability/secretary-report/export?window_days=30", { method: "POST" });
         if (statusEl) statusEl.textContent = `Đã xuất báo cáo ${res.report_date} vào outputs/reports/ (.md, .json, .csv).`;
@@ -3077,6 +3099,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
       btnDrDiscover.disabled = true;
       try {
+        window.ISOLiveTopology?.connect("deep_research", { view: "chat_research", autoOpen: false });
         if (statusEl) {
           statusEl.textContent = seed
             ? "Đang gửi Seed URL vào hàng chờ duyệt..."
@@ -3197,6 +3220,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const searchProvider = document.getElementById("drProviderSelect")?.value || "auto";
       btnRqDry.disabled = true;
       try {
+        window.ISOLiveTopology?.connect("deep_research", { view: "chat_research", autoOpen: false });
         if (statusEl) statusEl.textContent = "Đang chạy thử (dry-run) chu kỳ Deep Research...";
         const res = await api("/api/v1/deep-research/autonomous/run", {
           method: "POST",
@@ -3224,6 +3248,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const searchProvider = document.getElementById("drProviderSelect")?.value || "auto";
       btnRqRun.disabled = true;
       try {
+        window.ISOLiveTopology?.connect("deep_research", { view: "chat_research", autoOpen: false });
         if (statusEl) statusEl.textContent = "Đang chạy chu kỳ Deep Research tự động (giới hạn 3 câu/ngày)...";
         const res = await api("/api/v1/deep-research/autonomous/run", {
           method: "POST",

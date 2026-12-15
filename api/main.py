@@ -1407,12 +1407,17 @@ def run_observability_coherence_review(
     """Chạy System Coherence & Harmony Reviewer Agent (SK-17 — 100% read-only trên RAG & skills/*.md)."""
     from src.agents.coherence_reviewer_agent import run_system_coherence_review
 
+    emit_agent_flow("evolution", "telemetry", "done", view="evolution")
+    emit_agent_flow("evolution", "sk17_coherence", "running", view="evolution", edge_from="telemetry", edge_to="sk17_coherence")
     rep = run_system_coherence_review(
         run_rag_eval=run_rag_eval,
         llm_synthesis=with_llm,
         propose_skill_patches=stage_patches,
         record_trace=True,
     )
+    emit_agent_flow("evolution", "sk17_coherence", "done", view="evolution", meta={"score": getattr(rep, "total_score", 0)})
+    if stage_patches:
+        emit_agent_flow("evolution", "sk18_governor", "done", view="evolution", edge_from="sk17_coherence", edge_to="sk18_governor")
     return {
         **rep.model_dump(),
         "markdown": rep.to_markdown(),
@@ -1438,6 +1443,8 @@ def run_learning_governor_endpoint(req: LearningGovernorRequest | None = None) -
     )
 
     body = req or LearningGovernorRequest()
+    emit_agent_flow("evolution", "telemetry", "done", view="evolution")
+    emit_agent_flow("evolution", "sk18_governor", "running", view="evolution", edge_from="sk15_evol", edge_to="sk18_governor")
     rep = run_learning_governor(
         trigger_source=body.trigger_source,
         auto_reject_blocked=body.auto_reject_blocked,
@@ -1448,6 +1455,22 @@ def run_learning_governor_endpoint(req: LearningGovernorRequest | None = None) -
         enable_llm_brief=body.enable_llm_brief,
         save_report=True,
         emit_trace=True,
+    )
+    emit_agent_flow(
+        "evolution",
+        "sk18_governor",
+        "done",
+        view="evolution",
+        meta={"governance_score": rep.governance_score, "rejected": rep.rejected_count},
+    )
+    emit_agent_flow(
+        "evolution",
+        "hitl_tab3",
+        "hitl_paused" if rep.recommended_count > 0 else "done",
+        view="evolution",
+        edge_from="secretary",
+        edge_to="hitl_tab3",
+        meta={"recommended": rep.recommended_count},
     )
     return {
         **rep.model_dump(mode="json"),
@@ -1628,12 +1651,30 @@ def run_code_advisor_scan_endpoint(req: CodeAdvisorScanRequest | None = None) ->
     from src.agents.code_advisor_agent import run_code_advisor_scan
 
     body = req or CodeAdvisorScanRequest()
+    emit_agent_flow("evolution", "telemetry", "done", view="evolution")
+    emit_agent_flow("evolution", "sk20_advisor", "running", view="evolution", edge_from="telemetry", edge_to="sk20_advisor")
     report = run_code_advisor_scan(
         categories=body.categories,
         trace_limit=body.trace_limit,
         reopen_dismissed=body.reopen_dismissed,
         persist_to_db=body.persist_to_db,
         emit_trace=body.emit_trace,
+    )
+    emit_agent_flow(
+        "evolution",
+        "sk20_advisor",
+        "done",
+        view="evolution",
+        meta={"score": report.advisor_score, "findings": report.total_findings},
+    )
+    emit_agent_flow(
+        "evolution",
+        "hitl_tab3",
+        "hitl_paused" if report.total_findings > 0 else "done",
+        view="evolution",
+        edge_from="sk20_advisor",
+        edge_to="hitl_tab3",
+        meta={"proposals": report.total_findings},
     )
     return report.model_dump(mode="json")
 
@@ -1973,11 +2014,15 @@ def get_secretary_report(
     """Tầng 3 (Thư ký): Tổng hợp 6 nhóm KPI (kèm 4 nhãn `token_status`) ở chế độ chỉ đọc hoặc tùy chọn xuất tệp."""
     from src.agents.secretary_reporter_agent import generate_secretary_operations_report
 
+    emit_agent_flow("evolution", "sk18_governor", "done", view="evolution")
+    emit_agent_flow("evolution", "secretary", "running", view="evolution", edge_from="sk18_governor", edge_to="secretary")
     rep = generate_secretary_operations_report(
         window_days=max(1, min(365, int(window_days))),
         write_files=bool(write_files),
         emit_trace=bool(write_files),
     )
+    emit_agent_flow("evolution", "secretary", "done", view="evolution", meta={"report_date": rep.get("report_date", "")})
+    emit_agent_flow("evolution", "hitl_tab3", "done", view="evolution", edge_from="secretary", edge_to="hitl_tab3")
     if not include_markdown:
         rep.pop("markdown_preview", None)
     return rep
@@ -1991,11 +2036,15 @@ def export_secretary_report(window_days: int = 30) -> dict[str, Any]:
         generate_secretary_operations_report,
     )
 
+    emit_agent_flow("evolution", "sk18_governor", "done", view="evolution")
+    emit_agent_flow("evolution", "secretary", "running", view="evolution", edge_from="sk18_governor", edge_to="secretary")
     rep = generate_secretary_operations_report(
         window_days=max(1, min(365, int(window_days))),
         write_files=True,
         emit_trace=True,
     )
+    emit_agent_flow("evolution", "secretary", "done", view="evolution", meta={"exported": True})
+    emit_agent_flow("evolution", "hitl_tab3", "done", view="evolution", edge_from="secretary", edge_to="hitl_tab3")
     return {
         "ok": True,
         "report_date": rep["report_date"],
@@ -2048,6 +2097,7 @@ def api_deep_research_discover(req: DeepResearchDiscoverRequest) -> dict[str, An
     )
 
     try:
+        emit_agent_flow("deep_research", "deep_research", "running", view="chat_research", edge_from="tool_dispatcher", edge_to="deep_research", meta={"topic": req.topic_query[:80]})
         if req.seed_urls:
             store = WebSourceApprovalQueueStore()
             item = store.submit_candidate(
@@ -2057,14 +2107,19 @@ def api_deep_research_discover(req: DeepResearchDiscoverRequest) -> dict[str, An
                 discovery_provider="manual_seed",
                 rationale=req.rationale or "Người dùng đề xuất thủ công chờ duyệt.",
             )
+            emit_agent_flow("deep_research", "deep_research", "done", view="chat_research", meta={"queued": 1, "mode": "manual_seed"})
             return {"ok": True, "mode": "manual_seed", "queued_count": 1, "queued": [item]}
         prov = req.provider if req.provider in VALID_SEARCH_PROVIDERS else "auto"
-        return discover_candidate_sources(
+        emit_agent_flow("deep_research", "searxng", "waiting_tool", view="chat_research", edge_from="deep_research", edge_to="searxng", meta={"provider": prov})
+        disc_res = discover_candidate_sources(
             topic_query=req.topic_query,
             target_bucket=req.target_bucket,
             max_results=req.max_results,
             provider=prov,  # type: ignore[arg-type]
         )
+        emit_agent_flow("deep_research", "searxng", "done", view="chat_research", meta={"queued_count": disc_res.get("queued_count", 0)})
+        emit_agent_flow("deep_research", "deep_research", "done", view="chat_research", meta={"ok": bool(disc_res.get("ok"))})
+        return disc_res
     except SSRFBlockedError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -2117,13 +2172,17 @@ def api_deep_research_synthesize(req: DeepResearchSynthesizeRequest) -> dict[str
 
     try:
         parsed_sources = [SynthesisSourceInput(**s) for s in req.sources]
-        return synthesize_evergreen_markdown_bundle(
+        emit_agent_flow("deep_research", "deep_research", "running", view="chat_research")
+        emit_agent_flow("deep_research", "rag_7_buckets", "done", view="chat_research", edge_from="rag_7_buckets", edge_to="autonomous_loop")
+        syn_res = synthesize_evergreen_markdown_bundle(
             topic_query=req.topic_query,
             target_bucket=req.target_bucket,
             sources=parsed_sources,
             doc_code=req.doc_code,
             stage_to_buffer=bool(req.stage_to_buffer),
         )
+        emit_agent_flow("deep_research", "autonomous_loop", "done", view="chat_research", meta={"doc_code": req.doc_code})
+        return syn_res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -2235,7 +2294,9 @@ def api_deep_research_autonomous_run(req: AutonomousResearchRunRequest) -> dict[
     from src.knowledge.deep_research_engine import VALID_SEARCH_PROVIDERS
 
     prov = req.search_provider if req.search_provider in VALID_SEARCH_PROVIDERS else "auto"
-    return run_daily_autonomous_research_cycle(
+    emit_agent_flow("deep_research", "deep_research", "running", view="chat_research", meta={"dry_run": bool(req.dry_run)})
+    emit_agent_flow("deep_research", "searxng", "waiting_tool", view="chat_research", edge_from="deep_research", edge_to="searxng", meta={"provider": prov})
+    cyc = run_daily_autonomous_research_cycle(
         dry_run=bool(req.dry_run),
         max_questions_per_day=req.max_questions,
         max_pages_per_question=req.max_pages_per_question,
@@ -2243,6 +2304,10 @@ def api_deep_research_autonomous_run(req: AutonomousResearchRunRequest) -> dict[
         search_provider=prov,  # type: ignore[arg-type]
         run_due_refreshes=bool(req.run_due_refreshes),
     )
+    emit_agent_flow("deep_research", "searxng", "done", view="chat_research")
+    emit_agent_flow("deep_research", "deep_research", "done", view="chat_research")
+    emit_agent_flow("deep_research", "autonomous_loop", "done", view="chat_research", edge_from="deep_research", edge_to="autonomous_loop", meta={"status": cyc.get("status", ""), "processed": cyc.get("processed_count", 0)})
+    return cyc
 
 
 @app.get("/api/v1/projects")

@@ -1720,6 +1720,7 @@ def run_chat_with_memory(
             "status",
             {"stage": "llm", "text": f"Đang tổng hợp câu trả lời ({depth_key}) với {active_model}..."},
         )
+        emit_agent_flow(session_id, "gemini_router", "running", view="chat_research", edge_from="chat_memory", edge_to="gemini_router", meta={"model": active_model, "depth": depth_key})
 
         def _on_tool_evt(evt_kind: str, payload: dict[str, Any]) -> None:
             tname = str(payload.get("tool") or "")
