@@ -57,10 +57,154 @@ defaults:
   reject_http_statuses: [401, 403, 407, 451]
   staging_ttl_days: 7
 
-# Danh sách nguồn hợp lệ — ban đầu để rỗng (an toàn).
-# Khi có danh sách website/API được cấp phép, bật `enabled: true` ở trên và
-# điền từng mục theo mẫu bên dưới:
-sources: []
+# Sáu nguồn ứng viên. Tất cả vẫn tắt cho đến khi rà soát robots.txt và điều khoản.
+# Không bật global `enabled` nếu chưa xác nhận phạm vi truy cập và quyền sử dụng.
+sources:
+  - id: "chinhphu_legal_portal"
+    name: "Cổng văn bản Chính phủ"
+    enabled: false
+    mode: "http_cheerio"
+    allowed_hostnames:
+      - "vanban.chinhphu.vn"
+    seed_urls:
+      - "https://vanban.chinhphu.vn/he-thong-van-ban"
+    include_patterns:
+      - "/he-thong-van-ban"
+      - "/van-ban/"
+    exclude_patterns:
+      - "/tim-kiem"
+      - "/dang-nhap"
+    target_bucket: "kb_vietnam_laws"
+    knowledge_category: "vietnam_law_compliance"
+    license_note: "Nguồn ứng viên; rà soát robots.txt, điều khoản và quyền sử dụng trước khi bật."
+    max_pages: 8
+    max_depth: 1
+    min_crawl_delay_secs: 3.0
+    collect_attachments: false
+    min_items_expected: 1
+    min_markdown_chars: 120
+
+  - id: "chinhphu_gazette"
+    name: "Công báo Chính phủ"
+    enabled: false
+    mode: "http_cheerio"
+    allowed_hostnames:
+      - "congbao.chinhphu.vn"
+    seed_urls:
+      - "https://congbao.chinhphu.vn/van-ban-dang-cong-bao.htm"
+    include_patterns:
+      - "/van-ban-dang-cong-bao"
+      - "/van-ban/"
+      - "/cong-bao/"
+    exclude_patterns:
+      - "/tim-kiem"
+      - "/dang-nhap"
+    target_bucket: "kb_vietnam_laws"
+    knowledge_category: "vietnam_law_compliance"
+    license_note: "Nguồn ứng viên; rà soát robots.txt, điều khoản và quyền sử dụng trước khi bật."
+    max_pages: 8
+    max_depth: 1
+    min_crawl_delay_secs: 3.0
+    collect_attachments: false
+    min_items_expected: 1
+    min_markdown_chars: 120
+
+  - id: "vsqi_tcvn_portal"
+    name: "Cổng dữ liệu tiêu chuẩn quốc gia TCVN/QCVN"
+    enabled: false
+    mode: "http_cheerio"
+    allowed_hostnames:
+      - "tieuchuan.vsqi.gov.vn"
+    seed_urls:
+      - "https://tieuchuan.vsqi.gov.vn/danh-muc-tieu-chuan-thang-9-102026-t800.html"
+    include_patterns:
+      - "/danh-muc-tieu-chuan-"
+      - "/tcvn-"
+      - "/qcvn-"
+      - "/iso-"
+    exclude_patterns:
+      - "/dang-nhap"
+      - "/tim-kiem"
+    target_bucket: "kb_conformity_regulations"
+    knowledge_category: "national_standards_and_regulations"
+    license_note: "Nguồn ứng viên; rà soát robots.txt, điều khoản và quyền sử dụng trước khi bật."
+    max_pages: 8
+    max_depth: 1
+    min_crawl_delay_secs: 3.0
+    collect_attachments: false
+    min_items_expected: 1
+    min_markdown_chars: 120
+
+  - id: "vsqi_institute"
+    name: "Viện Tiêu chuẩn Chất lượng Việt Nam"
+    enabled: false
+    mode: "http_cheerio"
+    allowed_hostnames:
+      - "vsqi.gov.vn"
+    seed_urls:
+      - "https://vsqi.gov.vn/tra-cuu"
+      - "https://vsqi.gov.vn/tai-lieu"
+    include_patterns:
+      - "/tra-cuu"
+      - "/tai-lieu"
+      - "/tin-tuc"
+    exclude_patterns:
+      - "/lien-he"
+      - "/dang-nhap"
+    target_bucket: "kb_iso_standards"
+    knowledge_category: "standards_guidance"
+    license_note: "Nguồn ứng viên; rà soát robots.txt, điều khoản và quyền sử dụng trước khi bật."
+    max_pages: 8
+    max_depth: 1
+    min_crawl_delay_secs: 3.0
+    collect_attachments: false
+    min_items_expected: 1
+    min_markdown_chars: 120
+
+  - id: "vbpl_legal_database"
+    name: "Cơ sở dữ liệu văn bản pháp luật"
+    enabled: false
+    mode: "playwright"
+    allowed_hostnames:
+      - "vbpl.vn"
+    seed_urls:
+      - "https://vbpl.vn/"
+    exclude_patterns:
+      - "/dang-nhap"
+    target_bucket: "kb_vietnam_laws"
+    knowledge_category: "vietnam_law_compliance"
+    license_note: "Giao diện cần kiểm tra JavaScript, robots.txt, điều khoản và quyền sử dụng trước khi bật."
+    max_pages: 5
+    max_depth: 1
+    min_crawl_delay_secs: 3.0
+    collect_attachments: false
+    min_items_expected: 1
+    min_markdown_chars: 120
+
+  - id: "mst_science_technology"
+    name: "Bộ Khoa học và Công nghệ"
+    enabled: false
+    mode: "http_cheerio"
+    allowed_hostnames:
+      - "mst.gov.vn"
+    seed_urls:
+      - "https://mst.gov.vn/tin-tuc-su-kien/khoa-hoc-va-cong-nghe.htm"
+      - "https://mst.gov.vn/tin-tuc-su-kien/doi-moi-sang-tao.htm"
+    include_patterns:
+      - "/tin-tuc-su-kien/khoa-hoc-va-cong-nghe"
+      - "/tin-tuc-su-kien/doi-moi-sang-tao"
+    exclude_patterns:
+      - "/tim-kiem"
+      - "/dang-nhap"
+    target_bucket: "kb_productivity_tools"
+    knowledge_category: "science_technology_and_innovation"
+    license_note: "Chỉ ứng viên tin KHCN/đổi mới; rà soát robots.txt, điều khoản và quyền sử dụng trước khi bật."
+    max_pages: 8
+    max_depth: 1
+    min_crawl_delay_secs: 3.0
+    collect_attachments: false
+    min_items_expected: 1
+    min_markdown_chars: 120
 
 # --- MẪU THAM KHẢO (copy vào `sources:` khi bạn có nguồn được cấp phép) ---
 # sources:
