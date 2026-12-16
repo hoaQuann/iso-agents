@@ -87,13 +87,24 @@ test('SSRF guard blocks localhost, RFC1918, metadata, embedded creds and non-htt
     assert.equal(canonicalizeUrl('HTTPS://Example.ORG:443/doc/a/#sec1'), 'https://example.org/doc/a');
 });
 
-test('Real repo configs/authorized_web_sources.yaml starts fail-closed (enabled=false, sources=[])', async () => {
+test('Real repo web sources remain fail-closed while listing disabled candidates', async () => {
     const cfgPath = path.resolve(import.meta.dirname, '../../../configs/authorized_web_sources.yaml');
     const cfg = await loadAllowlistFromFile(cfgPath);
     assert.equal(cfg.enabled, false);
     assert.equal(cfg.defaults.respect_robots_txt, true);
     assert.ok(cfg.defaults.min_crawl_delay_secs >= 2.0);
-    assert.equal(cfg.sources.length, 0);
+    assert.deepEqual(
+        cfg.sources.map((source) => source.id),
+        [
+            'chinhphu_legal_portal',
+            'chinhphu_gazette',
+            'vsqi_tcvn_portal',
+            'vsqi_institute',
+            'vbpl_legal_database',
+            'mst_science_technology',
+        ],
+    );
+    assert.ok(cfg.sources.every((source) => !source.enabled));
     assert.equal(isRestrictedHttpStatus(401, cfg.defaults), true);
     assert.equal(isRestrictedHttpStatus(403, cfg.defaults), true);
     assert.equal(isRestrictedHttpStatus(451, cfg.defaults), true);
