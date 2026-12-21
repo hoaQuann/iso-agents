@@ -53,16 +53,39 @@ def handoff_sales_session_to_delivery(
         raise ValueError(f"Không tìm thấy phiên Sales '{session_id}'.")
     assert_owner_access(principal, sess["owner_id"])
 
+    has_pending = (
+        sales_repo.has_pending_discount_approval(principal, session_id)
+        if hasattr(sales_repo, "has_pending_discount_approval")
+        else any(
+            a["session_id"] == session_id
+            for a in sales_repo.list_discount_approvals(principal, status="pending", limit=200)
+        )
+    )
+    if has_pending:
+        raise PermissionError("Còn yêu cầu duyệt chiết khấu đang pending — chưa thể bàn giao sang HITL #1.")
+
+    sales_res = SalesSessionResult(**sess["payload"])
+    if not principal.is_admin:
+        disc_pct = max(
+            float(sess.get("discount_pct") or 0.0),
+            float(sales_res.pricing_config.discount_pct or 0.0),
+            float(sales_res.quotation.option_1_totals.discount_pct if sales_res.quotation else 0.0),
+        )
+        approved = sales_repo.list_discount_approvals(principal, status="approved", limit=200)
+        approved_max = max(
+            (float(a["requested_discount_pct"]) for a in approved if a["session_id"] == session_id),
+            default=0.0,
+        )
+        eff_cap = max(float(principal.permissions.max_discount_pct), approved_max)
+        if disc_pct > eff_cap + 1e-6:
+            raise PermissionError(
+                f"Chiết khấu {disc_pct}% vượt trần {principal.permissions.max_discount_pct}% chưa được Admin duyệt — chưa thể bàn giao sang HITL #1."
+            )
+
     if sess["lifecycle_status"] not in ("AGREED_FINAL", "CONTRACTED"):
         raise ValueError(
             f"Chỉ có thể bàn giao khi phiên ở trạng thái AGREED_FINAL hoặc CONTRACTED (hiện tại: {sess['lifecycle_status']})."
         )
-
-    pending = [a for a in sales_repo.list_discount_approvals(principal, status="pending", limit=200) if a["session_id"] == session_id]
-    if pending:
-        raise PermissionError("Còn yêu cầu duyệt chiết khấu đang pending — chưa thể bàn giao sang HITL #1.")
-
-    sales_res = SalesSessionResult(**sess["payload"])
     profile = _build_company_profile_from_sales(sales_res)
 
     if delivery_orchestrator is None:

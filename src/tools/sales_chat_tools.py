@@ -15,7 +15,7 @@ from typing import Any
 from src.core.user_auth import ADMIN_PRINCIPAL, AuthPrincipal, normalize_permissions_for_role
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.sales.agents.intake_and_classifier import run_classifier_agent, run_intake_agent, run_product_code_agent
-from src.sales.exchange_rate import get_vietcombank_usd_rate
+from src.sales.exchange_rate import format_vnd, get_vietcombank_usd_rate
 from src.sales.hs_catalog_fts import search_hs_catalog
 from src.sales.pricing_calculator import calculate_quotation
 from src.sales.repository import SalesRepository
@@ -197,17 +197,27 @@ def execute_calculate_iso_quotation(
     profile = run_intake_agent(intake)
     analysis = run_classifier_agent(profile)
     fx = get_vietcombank_usd_rate(allow_network=False)
-    pricing_cfg = SessionPricingConfig(discount_pct=max(0.0, min(50.0, float(discount_pct or 0.0))), currency_mode="BOTH")
+    pricing_cfg = SessionPricingConfig(
+        discount_pct=max(0.0, min(50.0, float(discount_pct or 0.0))),
+        currency_mode="BOTH",
+        include_iaf_mark=bool(include_iaf),
+        include_layout_consulting=bool(need_layout),
+        awareness_cert_trainees=max(0, int(trainee_count or 0)),
+    )
     quote = calculate_quotation(profile, analysis, pricing_cfg, principal=eff_p, exchange_rate=fx)
     return {
         "ok": True,
         "company_name": profile.company_name,
         "scale_tier": analysis.scale.scale_tier.value,
+        "scale_label_vi": analysis.scale.scale_label_vi,
         "scale_basis": analysis.scale.scale_basis,
         "industry_group": analysis.primary_group_name_vi,
         "requires_product_testing": analysis.requires_product_testing,
         "option_1_totals": quote.option_1_totals.model_dump(),
         "option_2_totals": quote.option_2_totals.model_dump(),
+        "formatted_option_1_total": quote.option_1_totals.formatted_grand_total,
+        "formatted_option_2_total": quote.option_2_totals.formatted_grand_total,
+        "surveillance_year2_display": quote.surveillance_year2_display,
         "discount_policy": quote.discount_policy,
         "exchange_rate_sell": fx.sell,
         "assumptions_vi": quote.assumptions_vi,
@@ -226,7 +236,9 @@ def execute_search_sales_hs_catalog(
 
 def execute_get_vietcombank_usd_rate() -> dict[str, Any]:
     fx = get_vietcombank_usd_rate(allow_network=False)
-    return {"ok": True, **fx.model_dump()} if hasattr(fx, "model_dump") else {
+    if hasattr(fx, "model_dump"):
+        return {"ok": True, **fx.model_dump(), "sell_formatted_vnd": format_vnd(fx.sell)}
+    return {
         "ok": True,
         "currency": getattr(fx, "currency", "USD"),
         "buy": getattr(fx, "buy", 0.0),

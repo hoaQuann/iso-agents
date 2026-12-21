@@ -35,6 +35,11 @@ class PlatformSettings(BaseSettings):
     # ("auto" = theo LLM_PROVIDER | "gemini" = dùng tri thức chung Gemini cho chat tự nhiên | "ollama" = Local)
     chat_llm_provider: str = Field(default="auto", alias="CHAT_LLM_PROVIDER")
     chat_model_tier: str = Field(default="gemini_flash", alias="CHAT_MODEL_TIER")
+    # Sales Multi-Agent Provider ("auto" | "mock" | "gemini" | "openai" | "ollama")
+    sales_llm_provider: str = Field(default="auto", alias="SALES_LLM_PROVIDER")
+    openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
+    openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
+    openai_vision_model: str = Field(default="gpt-4o-mini", alias="OPENAI_VISION_MODEL")
     # P1.2 / P4B: Bật Native Tool-Calling (11 tools) khi Chat dùng Gemini
     enable_chat_tool_calling: bool = Field(default=True, alias="ENABLE_CHAT_TOOL_CALLING")
     # P4B: Kiểm duyệt tuân thủ ngữ nghĩa nhẹ (gemini_flash) trong QA Critic (tự bỏ qua khi dry_run hoặc Ollama Local)
@@ -241,6 +246,12 @@ class PlatformSettings(BaseSettings):
         return bool(key) and key != "your_gemini_api_key_here"
 
     @property
+    def has_valid_openai_api_key(self) -> bool:
+        """Kiểm tra có OPENAI_API_KEY thật cho phân hệ Sales (khi dùng SALES_LLM_PROVIDER=openai)."""
+        key = (self.openai_api_key or "").strip()
+        return bool(key) and not key.startswith("your_")
+
+    @property
     def effective_local_backend(self) -> str:
         raw = (self.local_backend or "ollama").strip().lower()
         if raw in ("llama_cpp", "llama-server", "llamacpp"):
@@ -269,6 +280,36 @@ class PlatformSettings(BaseSettings):
         if raw in ("ollama", "local", "local_ollama", "llama_cpp", "llama-server"):
             return "ollama"
         return self.effective_llm_provider
+
+    @property
+    def effective_sales_llm_provider(self) -> str:
+        """Trả về provider cho phân hệ Sales: 'mock' | 'gemini' | 'openai' | 'ollama'."""
+        if self.dry_run:
+            return "mock"
+        raw = (self.sales_llm_provider or "auto").strip().lower()
+        if raw in ("mock", "dry_run", "offline"):
+            return "mock"
+        if raw in ("openai", "gpt"):
+            return "openai" if self.has_valid_openai_api_key else "mock"
+        if raw in ("gemini", "cloud", "google"):
+            return "gemini" if self.has_valid_gemini_api_key else "mock"
+        if raw in ("ollama", "local", "local_ollama", "llama_cpp", "llama-server"):
+            base = self.llama_cpp_base_url if self.effective_local_backend == "llama_cpp" else self.ollama_base_url
+            return "ollama" if bool((base or "").strip()) else "mock"
+        # "auto" / "": follow global LLM_PROVIDER without breaking existing effective_llm_provider semantics
+        raw_global = (self.llm_provider or "auto").strip().lower()
+        if raw_global in ("mock", "dry_run", "offline"):
+            return "mock"
+        if raw_global in ("openai", "gpt"):
+            return "openai" if self.has_valid_openai_api_key else "mock"
+        if self.effective_llm_provider == "ollama":
+            base = self.llama_cpp_base_url if self.effective_local_backend == "llama_cpp" else self.ollama_base_url
+            return "ollama" if bool((base or "").strip()) else "mock"
+        if self.has_valid_gemini_api_key:
+            return "gemini"
+        if self.has_valid_openai_api_key:
+            return "openai"
+        return "mock"
 
     @property
     def effective_embedding_provider(self) -> str:

@@ -22,6 +22,7 @@ def build_agent_card(base_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
         }
         for sk in registry.list_all()
     ]
+    base = (base_url or "http://127.0.0.1:8000").rstrip("/")
     return {
         "name": "ISO Agent Platform",
         "description": (
@@ -31,6 +32,13 @@ def build_agent_card(base_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
         "url": base_url,
         "version": __version__,
         "protocol": "A2A-JSON-RPC-1.0",
+        "endpoints": {
+            "agent_card": "/.well-known/agent.json",
+            "sales_mcp": "/api/v1/sales/mcp",
+            "sales_a2a": "/api/v1/sales/a2a",
+            "sales_mcp_url": f"{base}/api/v1/sales/mcp",
+            "sales_a2a_url": f"{base}/api/v1/sales/a2a",
+        },
         "capabilities": {
             "streaming": True,
             "human_in_the_loop": True,

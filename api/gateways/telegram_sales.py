@@ -17,9 +17,11 @@ import unicodedata
 from typing import Any
 
 from api.gateways.telegram_ui import _clean_rows, _signed_btn, escape_tg_html, frame_box
+from src.core.llm_router import get_gemini_router
 from src.core.user_auth import AuthPrincipal, assert_owner_access, assert_permission
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.sales.delivery_handoff import handoff_sales_session_to_delivery
+from src.sales.llm_bridge import SalesLLMBridge
 from src.sales.orchestrator import SalesAdvisorOrchestrator
 from src.sales.schemas import CustomerIntakeInput, SessionPricingConfig
 
@@ -31,7 +33,13 @@ def _nfc(val: Any) -> str:
 
 
 def _get_sales_orch(db: DualDatabaseAdapter | None = None) -> SalesAdvisorOrchestrator:
-    return SalesAdvisorOrchestrator(db=db or DualDatabaseAdapter(), allow_network_fx=False)
+    router = get_gemini_router()
+    return SalesAdvisorOrchestrator(
+        db=db or DualDatabaseAdapter(),
+        router=router,
+        llm_bridge=SalesLLMBridge(router=router),
+        allow_network_fx=False,
+    )
 
 
 def _deny_sales(session_id: str, reason: str) -> dict[str, Any]:
@@ -101,6 +109,8 @@ def handle_hs_command(
         f"• Mã ngành VSIC: <code>{escape_tg_html(', '.join(scan.primary_vsic_codes) or '—')}</code>",
         f"• Mã IAF EA: <code>{escape_tg_html(', '.join(scan.primary_iaf_ea_codes) or '—')}</code>",
     ]
+    if scan.items:
+        lines.append(f"• Nhóm SP/DV khớp: <b>{escape_tg_html(scan.items[0].product_or_service)}</b>")
     if scan.iso22003_categories:
         lines.append(f"• Nhóm ISO 22003: <code>{escape_tg_html(', '.join(scan.iso22003_categories))}</code>")
     lines.append(f"• <i>{escape_tg_html(scan.confidence_note_vi)}</i>")
@@ -145,29 +155,37 @@ def handle_quote_command(
         )
         return {"allowed": True, "ok": True, "session_id": session_id, "reply": msg, "message": msg, "parse_mode": "HTML"}
     company, scope, emp, disc = _parse_quick_quote_args(clean)
+    ha_match = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:ha|hecta|héc[- ]?ta)\b", clean, flags=re.IGNORECASE)
+    farming_ha = float(ha_match.group(1).replace(",", ".")) if ha_match else None
     intake = CustomerIntakeInput(
         company_name=company,
         business_scope=scope,
         estimated_total_employees=emp,
         department_count=max(2, min(12, emp // 10 + 2)),
-        requested_standards=["ISO 9001:2015"],
+        farming_area_ha=farming_ha,
+        requested_standards=["ISO 9001:2015"] if farming_ha is None else [],
         include_iaf_mark=True,
     )
     orch = _get_sales_orch(db)
     res = orch.create_and_analyze_session(
         principal,
         intake,
-        pricing_cfg=SessionPricingConfig(discount_pct=disc, currency_mode="BOTH"),
+        pricing_cfg=SessionPricingConfig(discount_pct=disc, currency_mode="BOTH", include_iaf_mark=True),
         auto_build_demo=True,
     )
     t1 = res.quotation.option_1_totals if res.quotation else None
+    t2 = res.quotation.option_2_totals if res.quotation else None
+    scale_metric = f"{farming_ha:g} ha" if farming_ha is not None else f"{emp} NV"
     lines = [
         f"• Phiên: <code>{escape_tg_html(res.session_id)}</code> ({escape_tg_html(res.lifecycle_status)})",
         f"• Doanh nghiệp: <b>{escape_tg_html(res.customer_profile.company_name)}</b>",
-        f"• Hạng quy mô: <b>{escape_tg_html(res.analysis.scale.scale_label_vi)}</b> ({emp} NV)",
+        f"• Hạng quy mô: <b>{escape_tg_html(res.analysis.scale.scale_label_vi)}</b> ({scale_metric})",
     ]
     if t1 is not None:
-        lines.append(f"• PA1 (gồm VAT): <b>{t1.grand_total_vnd:,.0f} VND</b> (~<b>${t1.grand_total_usd:,.2f}</b>)")
+        lines.append(f"• PA1 Chuyên sâu (gồm VAT): <b>{t1.grand_total_vnd:,.0f} VND</b> (~<b>${t1.grand_total_usd:,.2f}</b>)")
+    if t2 is not None:
+        lines.append(f"• PA2 Cơ bản (gồm VAT): <b>{t2.grand_total_vnd:,.0f} VND</b> (~<b>${t2.grand_total_usd:,.2f}</b>)")
+    if t1 is not None:
         lines.append(f"• Chiết khấu yêu cầu: <b>{t1.discount_pct:.1f}%</b>")
     if res.lifecycle_status == "PENDING_DISCOUNT_APPROVAL":
         lines.append("⚠️ <b>Vượt trần chiết khấu:</b> Đã gửi hàng chờ Admin phê duyệt.")

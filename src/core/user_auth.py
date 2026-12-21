@@ -682,14 +682,26 @@ _MEMBER_DELIVERY_GET_PREFIXES = ("/api/v1/stream/", "/api/v1/topology/", "/api/v
 def _is_sales_member_allowed(m: str, p: str, perms: UserPermissions) -> bool:
     if not perms.can_use_sales:
         return False
-    if p.startswith("/api/v1/sales/discount-approvals"):
+    if (
+        p.startswith("/api/v1/sales/discount-approvals")
+        or p.startswith("/api/v1/sales/traces")
+        or p == "/api/v1/sales/evals"
+        or p.startswith("/api/v1/sales/evals/")
+        or p == "/api/v1/sales/rag/docs"
+        or p.startswith("/api/v1/sales/rag/docs/")
+        or p.startswith("/api/v1/sales/knowledge/reload")
+    ):
         return False
     if p == "/api/v1/sales/pricing-catalog":
         return m == "GET" and perms.can_view_pricing_catalog
     if p.endswith("/handoff"):
         return perms.can_handoff_to_delivery
-    if "/export" in p or "/files/" in p:
+    if p.endswith("/finalize") or "/export" in p or "/files/" in p:
         return perms.can_export_sales_files
+    if "/preview/" in p:
+        return True
+    if p in ("/api/v1/sales/mcp", "/api/v1/sales/a2a"):
+        return True
     return True
 
 

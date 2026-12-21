@@ -11,7 +11,7 @@ notice: "BẢNG GIÁ KHUNG CHUẨN THEO NGHIỆP VỤ THỰC TẾ: 1) Khung Mand
   \ sở (TCCS — 5.000.000 VNĐ / 01 sản phẩm hoặc 01 phạm vi sản phẩm; VD: Yến sào +\
   \ Yến nước = 02 TCCS = 10.000.000 VNĐ), Chứng nhận Hợp quy (QCVN), Hợp chuẩn (TCVN),\
   \ OCOP. Mọi chỉnh sửa của Sales trên Tab 4 tự động lưu vào tệp này và đồng bộ ngay\
-  \ vào Bộ nhớ RAG.\n"
+  \ vào Bộ nhớ RAG."
 currency: VND
 vat_rate_percent: 5
 quotation_validity_days: 30
@@ -412,9 +412,7 @@ product_services:
   notes: 'Đơn giá 5.000.000 VND tính cho 01 sản phẩm hoặc 01 phạm vi sản phẩm riêng
     biệt (Ví dụ: cùng là Yến nhưng có Yến sào và Yến nước thì tính là 02 Tiêu chuẩn
     Cơ sở = 10.000.000 VND; cùng là Chè nhưng tách Chè xanh và Chè sen thì tính 02
-    TCCS). Không thu phí dấu IAF và không có giám sát thường niên.
-
-    '
+    TCCS). Không thu phí dấu IAF và không có giám sát thường niên.'
 - code: Chứng nhận & Công bố Hợp quy (CR / QCVN)
   service_category: PRODUCT_CONFORMITY
   name: Chứng nhận Hợp quy (CR / QCVN) & Công bố Hợp quy Sản phẩm Nhóm 2
