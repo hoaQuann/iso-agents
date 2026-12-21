@@ -31,7 +31,7 @@ Mục tiêu kép:
 ## 2. Quy Trình SOP
 1. **Thu thập hàng chờ (`gov_inspect_staging_queue`):** Đọc toàn bộ mục `pending` trong `knowledge_staging_buffer` (`skill_patch`, `rag_fact`) kèm `occurrence_count`, `source_tasks`, `origin`.
 2. **Kiểm định chính sách bằng Python tất định (`gov_check_policy_and_poisoning`):** Đối chiếu với `configs/learning_governance_rules.yaml`:
-   - Kiểm tra *Secret regex*, *Prompt Injection / Frontmatter escape*, *Knowledge Poisoning* (phủ nhận `protected_valid_standards`), *PII/MST/email/SĐT*, *TCVN 6909:2001 (NFC)*, độ dài và độ nhiễu RAG.
+   - Kiểm tra *Secret regex*, *Prompt Injection / Frontmatter escape*, *Knowledge Poisoning* (phủ nhận `protected_valid_standards` hoặc đề xuất đưa văn bản đã hết hiệu lực như `ND-38-2012-ND-CP` thành quy định đang áp dụng), *PII/MST/email/SĐT*, *TCVN 6909:2001 (NFC)*, độ dài và độ nhiễu RAG.
    - Phân tầng rủi ro (`low | medium | high | critical`) và ra phán quyết rõ: `reject_auto`, `defer`, `approve_recommended`, hoặc `auto_approved` *(chỉ khi `allow_auto_apply_low_risk=True` và vượt toàn bộ cổng)*.
 3. **Kiểm định mã Python tự học (`gov_validate_python_candidate`):** Với mọi ứng viên code Python (hoặc kiểm định định kỳ `python_tool_vault`), chạy AST Whitelist + unit tests trong Sandbox cô lập (`subprocess -I` / Docker).
 4. **Kiểm tra sức khỏe tri thức nền (`gov_check_rag_and_fts_health`):** Kiểm tra đồng bộ `rag_chunks` ↔ `rag_chunks_fts`, tỷ lệ `hash_fallback_256` và cảnh báo nếu kho đang lệch embedding.

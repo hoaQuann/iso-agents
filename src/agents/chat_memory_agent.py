@@ -34,6 +34,11 @@ from src.knowledge.rag_pipeline import PartitionedAgenticRAG, get_rag_pipeline
 from src.knowledge.session_compressor import build_bounded_hot_memory, maybe_compress_session_lineage
 from src.knowledge.staging_memory import KnowledgeStagingStore, get_staging_store
 from src.protocols.mcp_client import DriveMCPClient
+from src.tools.legal_chat_tools import (
+    LEGAL_CHAT_TOOL_DECLARATIONS,
+    execute_audit_enterprise_legal_gap,
+    execute_query_legal_vertical_and_matrix,
+)
 
 logger = logging.getLogger("iso_agent.chat_memory")
 
@@ -321,8 +326,9 @@ def _build_chat_tools(
     progress_cb: Any = None,
     user_role: str = "admin",
     owner_id: str = "",
+    owner_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Khai báo 15 công cụ tự chủ an toàn (RAG, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19, Biểu đồ PNG & Xuất Word .docx) cho Gemini Native Function Calling."""
+    """Khai báo 17 công cụ tự chủ an toàn (RAG, SQL Multi-CTE Pháp lý, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19, Biểu đồ PNG & Xuất Word .docx) cho Gemini Native Function Calling."""
     valid_buckets = list(rag_engine.list_buckets().keys())
     mem_company_name = company_name.strip() or f"Phiên {session_id or client_key}"
 
@@ -1193,6 +1199,26 @@ def _build_chat_tools(
             "qa_warnings": qa_warnings,
         }
 
+    def _tool_query_legal_vertical_and_matrix(
+        sector_code: str = "",
+        law_keyword: str = "",
+        iso_standards_csv: str = "",
+    ) -> dict[str, Any]:
+        return execute_query_legal_vertical_and_matrix(
+            mem.db, sector_code=sector_code, law_keyword=law_keyword, iso_standards_csv=iso_standards_csv
+        )
+
+    def _tool_audit_enterprise_legal_gap(
+        task_id: str = "",
+        sector_code: str = "",
+        iso_standards_csv: str = "",
+    ) -> dict[str, Any]:
+        scope = _resolve_chat_owner_scope(user_role, owner_id, session_id, owner_ids)
+        return execute_audit_enterprise_legal_gap(
+            mem.db, task_id=task_id, sector_code=sector_code, iso_standards_csv=iso_standards_csv, owner_scope=scope
+        )
+
+    declarations.extend(LEGAL_CHAT_TOOL_DECLARATIONS)
     handlers = {
         "search_knowledge_base": _tool_search_kb,
         "search_long_term_memory": _tool_search_mem,
@@ -1209,6 +1235,8 @@ def _build_chat_tools(
         "optimize_or_repair_python_tool": _tool_optimize_or_repair_python_tool,
         "render_chart_artifact": _tool_render_chart_artifact,
         "export_chat_docx": _tool_export_chat_docx,
+        "query_legal_vertical_and_matrix": _tool_query_legal_vertical_and_matrix,
+        "audit_enterprise_legal_gap": _tool_audit_enterprise_legal_gap,
     }
     if str(user_role or "admin").strip().lower() != "admin":
         admin_only = {"review_learning_governance", "optimize_or_repair_python_tool", "register_python_tool"}
@@ -1779,6 +1807,7 @@ def run_chat_with_memory(
                     progress_cb=progress_cb,
                     user_role=user_role,
                     owner_id=owner_id,
+                    owner_ids=owner_ids,
                 )
                 raw_reply, tool_trace = llm.generate_chat_with_tools(
                     chat_turns,

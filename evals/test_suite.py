@@ -1584,9 +1584,11 @@ def test_p4b_autonomous_chat_tools_corrective_rag_semantic_critic_and_sk17_coher
         "optimize_or_repair_python_tool",
         "render_chart_artifact",
         "export_chat_docx",
+        "query_legal_vertical_and_matrix",
+        "audit_enterprise_legal_gap",
     }
     assert {d["name"] for d in decls} == expected_15
-    assert len(decls) == 15
+    assert len(decls) == 17
 
     # save_memory_fact -> search_long_term_memory -> forget_memory_fact
     sv = handlers["save_memory_fact"](fact="Nhà máy P4B vận hành 2 ca/ngày theo ISO 9001:2015.")
@@ -5202,7 +5204,7 @@ def test_pha4_sk20_readonly_code_advisor_proposals_and_tab3_ui(tmp_path: Path, m
         assert live_metrics["skills_count"] == 20
         assert live_metrics["fastapi_routes"] == 83
         assert live_metrics["agent_modules_count"] == 18
-        assert live_metrics["chat_tools_count"] == 15
+        assert live_metrics["chat_tools_count"] == 17
         assert live_metrics["builtin_python_tools_count"] == 10
         assert doc_findings == [], f"Unexpected doc/config parity drift: {[f.title for f in doc_findings]}"
 

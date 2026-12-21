@@ -36,7 +36,7 @@ Bạn là **Agent kiểm toán nội bộ cho chính hệ thống ISO Agent Plat
 ## 2. Quy Trình SOP
 1. **Kiểm tra đối khớp Skills ↔ Code (25 điểm):**
    - Phát hiện duplicate `skill_id`, `model_tier` không tồn tại trong `models.yaml`, `knowledge_buckets` sai tên.
-   - Phát hiện `ghost_tool` (tool khai báo trong `allowed_tools` nhưng chưa tồn tại ở runtime) và đối khớp trực tiếp `SK-11` với danh sách tool thực thi của Gemini Chat.
+   - Phát hiện `ghost_tool` (tool khai báo trong `allowed_tools` nhưng chưa tồn tại ở runtime) và đối khớp trực tiếp `SK-11` với danh sách **17 native chat tools** thực thi của Gemini Chat (gồm `query_legal_vertical_and_matrix` và `audit_enterprise_legal_gap`).
    - Kiểm tra độ lệch giữa `search_kb_*` và `knowledge_buckets`.
 2. **Kiểm định hồi quy Python Tool Vault (25 điểm):**
    - Chạy lại 100% AST Whitelist + unit tests cho mọi tool đã lưu (bao gồm các chuỗi phụ thuộc `call_tool`).

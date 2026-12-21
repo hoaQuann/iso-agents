@@ -2,7 +2,7 @@
 
 Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tích hợp, kiểm định và mở rộng** toàn bộ hệ thống Multi-Agent AI (`iso-agent-platform`, **Blueprint v3.0 Hybrid — Self-Evolving Agentic System**).
 
-> **Cập nhật Self-Evolving v0.4 + Chat Rich Output v2 + HITL #3 + Live Agents:** hệ thống hiện có **18 module Agent** (`src/agents/`), **20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`)**, **15 Chat Tools**, **10 builtin ISO Python Tools**, **83 FastAPI endpoints** *(gồm HITL #3 Forms, Live Topology SSE, Streaming & tải Chat Artifacts)*, **25 bảng DB** *(23 chính + 2 FTS5)*, **20+ loại sự kiện JSONL Telemetry v2**, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio**.
+> **Cập nhật Self-Evolving v0.4 + Chat Rich Output v2 + HITL #3 + Live Agents:** hệ thống hiện có **18 module Agent** (`src/agents/`), **20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`)**, **17 Chat Tools**, **10 builtin ISO Python Tools**, **83 FastAPI endpoints** *(gồm HITL #3 Forms, Live Topology SSE, Streaming & tải Chat Artifacts)*, **25 bảng DB** *(23 chính + 2 FTS5)*, **20+ loại sự kiện JSONL Telemetry v2**, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio**.
 
 ---
 
@@ -97,7 +97,7 @@ flowchart TB
 | 5 | `specialist_agents.py` | `SK-05`..`SK-08` | 4 chuyên gia soạn thảo `DocumentAST` (ISO/IMS, NSCL, Hợp chuẩn/Hợp quy, Đào tạo/ĐGNB); nhận `research_brief_vi`, gắn cờ `drafted_by` (`llm \| deterministic_fallback \| dry_run`) |
 | 6 | `formatter_agent.py` | `SK-09` | Chuyển `DocumentAST` → file `.docx` chuẩn **TCVN 6909:2001**, tự xoay ngang Landscape cho bảng `≥ 7` cột |
 | 7 | `qa_critic_agent.py` | `SK-10` | Kiểm duyệt 3 tầng (rò rỉ mẫu cũ, XML `.docx` & TCVN 6909, Gemini Vision PNG) + **Semantic Compliance Critic** (`gemini_flash`), vòng sửa tối đa 3 lần |
-| 8 | `chat_memory_agent.py` | `SK-11`, `SK-12` | Trợ lý Web/Telegram multi-turn, **2 tầng tri thức**, trí nhớ dài hạn `direct_long_term` + nén nền khử mâu thuẫn + **15 native chat tools** *(chọn độ chi tiết `fast/standard/deep`, vẽ biểu đồ PNG & xuất `.docx` trực tiếp)* |
+| 8 | `chat_memory_agent.py` | `SK-11`, `SK-12` | Trợ lý Web/Telegram multi-turn, **2 tầng tri thức**, trí nhớ dài hạn `direct_long_term` + nén nền khử mâu thuẫn + **17 native chat tools** *(chọn độ chi tiết `fast/standard/deep`, vẽ biểu đồ PNG & xuất `.docx` trực tiếp)* |
 | 9 | `drive_markdown_agent.py` | `SK-13` | Chuyển DOCX/XLSX/PDF/OCR → Markdown chuẩn TCVN 6909 kèm YAML Frontmatter, lưu bản sao `knowledge_base/_converted_markdown/` |
 | 10 | `llm_modality_router_agent.py` | `SK-14` | Nhận diện `modality_tag` (`NATIVE_MARKDOWN`, `STRUCTURED_DOCX`, `PDF_TEXT_LAYER`, `PDF_SCANNED_IMAGE`...); PDF scan tự chuyển Gemini OCR |
 | 11 | `skill_reflector.py` | `SK-15` | Chỉ chạy khi `retry_count ≥ 1` & `qa_passed_all=True`; rút bài học đề xuất `skill_patch` vào `knowledge_staging_buffer` (**không tự sửa file**) |
