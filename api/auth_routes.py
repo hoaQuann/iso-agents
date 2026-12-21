@@ -36,6 +36,7 @@ class CreateUserRequest(BaseModel):
     role: Literal["admin", "member"] = "member"
     telegram_user_id: str = Field(default="", max_length=24)
     is_active: bool = True
+    permissions: dict[str, Any] | None = None
 
 
 class UpdateUserRequest(BaseModel):
@@ -44,6 +45,7 @@ class UpdateUserRequest(BaseModel):
     telegram_user_id: str | None = Field(default=None, max_length=24)
     is_active: bool | None = None
     new_password: str | None = Field(default=None, min_length=6, max_length=128)
+    permissions: dict[str, Any] | None = None
 
 
 def _principal_to_json(p: AuthPrincipal) -> dict[str, Any]:
@@ -55,6 +57,9 @@ def _principal_to_json(p: AuthPrincipal) -> dict[str, Any]:
         "is_admin": p.is_admin,
         "telegram_user_id": p.telegram_user_id,
         "primary_owner_id": p.primary_owner_id,
+        "canonical_owner_id": p.canonical_owner_id,
+        "allowed_owner_ids": sorted(p.allowed_owner_ids),
+        "permissions": p.permissions.model_dump(),
     }
 
 
@@ -156,6 +161,7 @@ def admin_create_user(req: CreateUserRequest, request: Request) -> dict[str, Any
             role=req.role,
             telegram_user_id=req.telegram_user_id,
             is_active=req.is_active,
+            permissions=req.permissions,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -174,6 +180,7 @@ def admin_update_user(user_id: str, req: UpdateUserRequest, request: Request) ->
             telegram_user_id=req.telegram_user_id,
             is_active=req.is_active,
             new_password=req.new_password,
+            permissions=req.permissions,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

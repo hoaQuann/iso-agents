@@ -63,6 +63,10 @@ gateway = [
 sandbox = [
     "RestrictedPython>=7.0",
 ]
+sales = [
+    "python-pptx>=1.0.2",
+    "pillow>=10.3.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",

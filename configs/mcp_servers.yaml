@@ -27,3 +27,22 @@ servers:
         - .pdf
         - .md
         - .txt
+
+  sales_iso_mcp:
+    description: "MCP Server nghiệp vụ Tư vấn & Bán hàng ISO (HS Code FTS5, Báo giá khung, Tỷ giá VCB, CRM RBAC)"
+    transport: in_process
+    module: src.tools.sales_chat_tools
+    capabilities:
+      tools:
+        - scan_product_hs_and_industry_codes
+        - calculate_iso_quotation
+        - search_sales_hs_catalog
+        - get_vietcombank_usd_rate
+        - list_crm_companies
+      resources:
+        - isocert://pricing/catalog
+        - isocert://scales/rules
+        - isocert://exchange-rate/vcb-usd
+    security:
+      rbac_enforced: true
+      owner_scope_injected_by_python: true

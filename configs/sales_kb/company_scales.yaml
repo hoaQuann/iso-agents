@@ -1,0 +1,131 @@
+version: "1.1"
+encoding: "UTF-8 (Unicode NFC — TCVN 6909:2001)"
+description: "Ma trận phân hạng 04 nhóm quy mô doanh nghiệp (theo nhân sự/phòng ban) và quy mô vùng trồng/vùng nuôi (theo Ha cho VietGAP, Nông nghiệp hữu cơ TCVN 11401/11041, GlobalG.A.P.)."
+
+agriculture_area_scale_policy:
+  applicable_standards:
+    - "VietGAP (TCVN 11892-1:2026)"
+    - "Nông nghiệp Hữu cơ (TCVN 11401 / TCVN 11041)"
+    - "GlobalG.A.P."
+  rule_summary: "Đối với mảng VietGAP, Nông nghiệp hữu cơ theo TCVN 11401/11041 và GlobalG.A.P., không phân hạng theo số nhân sự doanh nghiệp mà phân hạng theo diện tích vùng trồng / vùng nuôi (Ha): Nhỏ (<= 10 Ha), Nhỏ -> vừa (> 10 đến 20 Ha), Vừa -> lớn (> 20 đến 50 Ha), Lớn (> 50 Ha)."
+
+scales:
+  - code: "SMALL"
+    name: "Quy mô nhỏ"
+    employee_min: 1
+    employee_max: 50
+    department_min: 1
+    department_max: 4
+    agri_area_min_ha: 0
+    agri_area_max_ha: 10
+    agri_area_label: "Vùng trồng / vùng nuôi <= 10 Ha"
+    typical_departments_label: "2 – 3 phòng ban cơ bản"
+    org_characteristics:
+      - "Tổng nhân sự (văn phòng + sản xuất + thuê thời vụ) thường <= 50 người."
+      - "Cơ cấu 2 – 3 phòng ban cơ bản: văn phòng kinh doanh, khối văn phòng hành chính/kế toán và xưởng sản xuất/đóng gói."
+      - "Nhiều vị trí kiêm nhiệm (kế toán kiêm nhân sự/hành chính, quản đốc kiêm kiểm soát chất lượng)."
+      - "Phù hợp mô hình hộ sản xuất, hợp tác xã, doanh nghiệp siêu nhỏ hoặc xưởng sản xuất gọn nhẹ."
+    recommended_option: "OPTION_2_BASIC"
+    alternative_option: "OPTION_1_INTENSIVE"
+    recommended_duration_weeks: "8 – 10 tuần (02 – 02.5 tháng)"
+    ban_iso_recommendation: "Thành lập Ban ISO quy mô nhỏ gồm 02 – 03 nhân sự chủ chốt kiêm nhiệm (Đại diện Ban Giám đốc + Phụ trách kỹ thuật/sản xuất + Hành chính)."
+    advanced_systems_readiness: "Tập trung trước vào 01 – 02 hệ thống nền tảng cốt lõi (hoặc tiêu chuẩn bắt buộc theo ngành hàng/đối tác) để tối ưu ngân sách và tránh quá tải thủ tục."
+    signal_keywords:
+      - "hộ kinh doanh"
+      - "nông hộ"
+      - "hợp tác xã"
+      - "xưởng nhỏ"
+      - "đóng gói"
+      - "kiêm nhiệm"
+
+  - code: "SMALL_TO_MEDIUM"
+    name: "Quy mô nhỏ -> vừa"
+    employee_min: 51
+    employee_max: 100
+    department_min: 5
+    department_max: 8
+    agri_area_min_ha: 10
+    agri_area_max_ha: 20
+    agri_area_label: "Vùng trồng / vùng nuôi > 10 đến 20 Ha"
+    typical_departments_label: "5 – 7 phòng ban chức năng"
+    org_characteristics:
+      - "Tổng nhân sự từ 51 – 100 người."
+      - "Số lượng phòng ban tăng lên 5 – 7 phòng ban chuyên môn hóa hơn."
+      - "Đã tách riêng phòng Nhân sự, phòng Hành chính; khối Kinh doanh tách riêng Sales và Chăm sóc khách hàng (CSKH); có bộ phận Marketing quy mô nhỏ."
+      - "Bắt đầu cần chuẩn hóa luồng bàn giao giữa các phòng ban để giảm phụ thuộc cá nhân."
+    recommended_option: "OPTION_1_INTENSIVE"
+    alternative_option: "OPTION_2_BASIC"
+    recommended_duration_weeks: "10 – 12 tuần (02.5 – 03 tháng)"
+    ban_iso_recommendation: "Thành lập Ban ISO gồm 05 – 07 thành viên đại diện đầy đủ các phòng ban chính (Lãnh đạo, Nhân sự, Hành chính, Kinh doanh/CSKH, Sản xuất/Kho, Kế toán)."
+    advanced_systems_readiness: "Khuyến nghị triển khai Phương án Chuyên sâu để đào tạo nhận thức đồng bộ toàn bộ 5 – 7 phòng ban và tự chủ đánh giá nội bộ; có thể cân nhắc tích hợp 02 tiêu chuẩn song song."
+    signal_keywords:
+      - "nhân sự riêng"
+      - "hành chính riêng"
+      - "chăm sóc khách hàng"
+      - "cskh"
+      - "marketing"
+      - "tách sales"
+
+  - code: "MEDIUM_TO_LARGE"
+    name: "Quy mô vừa -> lớn"
+    employee_min: 101
+    employee_max: 200
+    department_min: 8
+    department_max: 15
+    agri_area_min_ha: 20
+    agri_area_max_ha: 50
+    agri_area_label: "Vùng trồng / vùng nuôi > 20 đến 50 Ha"
+    typical_departments_label: "8+ phòng ban phân lớp chuyên sâu"
+    org_characteristics:
+      - "Tổng nhân sự từ 101 đến cán mức 200 người."
+      - "Cơ cấu phòng ban đồ sộ, phân tầng quản lý nhiều lớp."
+      - "Đã có đội ngũ QA/QC giám sát chất lượng sản xuất, đội ngũ IT (quản trị website, mạng nội bộ), team Marketing, team Pháp chế nhỏ, đội ngũ Kế toán nhiều mảng và có Kiểm toán."
+      - "Hoạt động sản xuất phân chia thành nhiều nhóm sản phẩm/dây chuyền khác nhau."
+    recommended_option: "OPTION_1_INTENSIVE"
+    alternative_option: null
+    recommended_duration_weeks: "12 – 16 tuần (03 – 04 tháng)"
+    ban_iso_recommendation: "Thành lập Ban Chỉ đạo ISO cấp Công ty do Lãnh đạo cấp cao làm Trưởng ban, có Thư ký chuyên trách (QA/QC làm đầu mối) và đại diện đầy đủ tất cả phòng ban (QA/QC, IT, Pháp chế, Kiểm toán, Sản xuất, Kinh doanh, Nhân sự)."
+    advanced_systems_readiness: "Thời điểm vàng để triển khai Hệ thống Quản lý Tích hợp (IMS: ISO 9001 + ISO 14001/45001 + Tiêu chuẩn đặc thù ngành) và các hệ thống tiên tiến (ISO/IEC 27001, ISO 50001, kiểm soát chuỗi cung ứng)."
+    signal_keywords:
+      - "qa/qc"
+      - "qa"
+      - "qc"
+      - "giám sát chất lượng"
+      - "đội ngũ it"
+      - "mạng nội bộ"
+      - "pháp chế"
+      - "kiểm toán"
+      - "nhiều nhóm sản phẩm"
+
+  - code: "LARGE"
+    name: "Quy mô lớn (Khối Tập đoàn)"
+    employee_min: 201
+    employee_max: 999999
+    department_min: 12
+    department_max: 999
+    agri_area_min_ha: 50
+    agri_area_max_ha: 999999
+    agri_area_label: "Vùng trồng / vùng nuôi > 50 Ha"
+    typical_departments_label: "Đa phòng ban / Đa công ty thành viên & chi nhánh"
+    org_characteristics:
+      - "Tổng nhân sự trên 200 người — xác định thuộc khối Tập đoàn / Tổng công ty."
+      - "Hoạt động sản xuất, kinh doanh chia tách riêng biệt cho từng nhóm công ty thành viên hoặc chi nhánh phụ trách."
+      - "Đội ngũ IT lớn mạnh, vận hành hệ thống quản trị dữ liệu tập trung (BigData, Data Warehouse) và có đội ngũ phát triển phần mềm (Software Dev) riêng."
+      - "Có đầy đủ các khối chuyên trách độc lập: Kiểm toán nội bộ riêng, Kiểm soát chất lượng (QA/QC) riêng, HSE trong sản xuất riêng, Pháp chế riêng và đội ngũ Lãnh đạo chuyên biệt."
+    recommended_option: "OPTION_1_INTENSIVE"
+    alternative_option: null
+    recommended_duration_weeks: "16 – 24 tuần (04 – 06 tháng — theo lộ trình đa địa điểm / Multi-site)"
+    ban_iso_recommendation: "Thành lập Hội đồng Quản trị Hệ thống cấp Tập đoàn + Các Tiểu ban triển khai tại từng Công ty thành viên/Chi nhánh, phối hợp chặt với khối QA/QC, HSE, Pháp chế, Kiểm toán nội bộ và IT."
+    advanced_systems_readiness: "Ưu tiên kiến trúc Hệ thống Quản lý Tích hợp Đa tiêu chuẩn (IMS Multi-site), Quản trị An toàn thông tin & Dữ liệu (ISO/IEC 27001:2022, ISO/IEC 27701, ISO/IEC 42001), An toàn sức khỏe nghề nghiệp & Môi trường (ISO 45001, ISO 14001, ISO 14064 ESG/Khí nhà kính), Quản trị năng lượng (ISO 50001) và tiêu chuẩn đầu ngành xuất khẩu."
+    signal_keywords:
+      - "tập đoàn"
+      - "chi nhánh"
+      - "công ty thành viên"
+      - "bigdata"
+      - "big data"
+      - "data warehouse"
+      - "phát triển phần mềm"
+      - "hse"
+      - "kiểm toán riêng"
+      - "pháp chế riêng"
+      - "kiểm soát chất lượng riêng"

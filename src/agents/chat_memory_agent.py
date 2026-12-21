@@ -39,6 +39,15 @@ from src.tools.legal_chat_tools import (
     execute_audit_enterprise_legal_gap,
     execute_query_legal_vertical_and_matrix,
 )
+from src.tools.sales_chat_tools import (
+    SALES_CHAT_TOOL_DECLARATIONS,
+    SALES_CHAT_TOOL_NAMES,
+    execute_calculate_iso_quotation,
+    execute_get_vietcombank_usd_rate,
+    execute_list_crm_companies,
+    execute_scan_product_hs_and_industry_codes,
+    execute_search_sales_hs_catalog,
+)
 
 logger = logging.getLogger("iso_agent.chat_memory")
 
@@ -327,8 +336,10 @@ def _build_chat_tools(
     user_role: str = "admin",
     owner_id: str = "",
     owner_ids: set[str] | None = None,
+    can_use_sales: bool = True,
+    principal: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Khai báo 17 công cụ tự chủ an toàn (RAG, SQL Multi-CTE Pháp lý, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19, Biểu đồ PNG & Xuất Word .docx) cho Gemini Native Function Calling."""
+    """Khai báo 22 công cụ tự chủ an toàn (RAG, SQL Multi-CTE Pháp lý, Sales Multi-Agent, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19, Biểu đồ PNG & Xuất Word .docx) cho Gemini Native Function Calling."""
     valid_buckets = list(rag_engine.list_buckets().keys())
     mem_company_name = company_name.strip() or f"Phiên {session_id or client_key}"
 
@@ -1218,7 +1229,55 @@ def _build_chat_tools(
             mem.db, task_id=task_id, sector_code=sector_code, iso_standards_csv=iso_standards_csv, owner_scope=scope
         )
 
+    def _tool_scan_product_hs_and_industry_codes(business_description: str, product_names_csv: str = "") -> dict[str, Any]:
+        return execute_scan_product_hs_and_industry_codes(
+            mem.db, business_description=business_description, product_names_csv=product_names_csv
+        )
+
+    def _tool_calculate_iso_quotation(
+        company_name: str,
+        business_description: str = "",
+        employee_count: int = 30,
+        department_count: int = 4,
+        farming_area_ha: float = 0.0,
+        site_count: int = 1,
+        standards_csv: str = "ISO 9001:2015",
+        discount_pct: float = 0.0,
+        include_iaf: bool = True,
+        need_layout: bool = False,
+        trainee_count: int = 0,
+    ) -> dict[str, Any]:
+        return execute_calculate_iso_quotation(
+            principal=principal,
+            company_name=company_name,
+            business_description=business_description,
+            employee_count=employee_count,
+            department_count=department_count,
+            farming_area_ha=farming_area_ha,
+            site_count=site_count,
+            standards_csv=standards_csv,
+            discount_pct=discount_pct,
+            include_iaf=include_iaf,
+            need_layout=need_layout,
+            trainee_count=trainee_count,
+            user_role=user_role,
+            owner_id=owner_id,
+            owner_ids=owner_ids,
+        )
+
+    def _tool_search_sales_hs_catalog(query: str, top_k: int = 5) -> dict[str, Any]:
+        return execute_search_sales_hs_catalog(mem.db, query=query, top_k=top_k)
+
+    def _tool_get_vietcombank_usd_rate() -> dict[str, Any]:
+        return execute_get_vietcombank_usd_rate()
+
+    def _tool_list_crm_companies(stage: str = "", limit: int = 20) -> dict[str, Any]:
+        return execute_list_crm_companies(
+            mem.db, principal=principal, stage=stage, limit=limit, user_role=user_role, owner_id=owner_id, owner_ids=owner_ids
+        )
+
     declarations.extend(LEGAL_CHAT_TOOL_DECLARATIONS)
+    declarations.extend(SALES_CHAT_TOOL_DECLARATIONS)
     handlers = {
         "search_knowledge_base": _tool_search_kb,
         "search_long_term_memory": _tool_search_mem,
@@ -1237,11 +1296,18 @@ def _build_chat_tools(
         "export_chat_docx": _tool_export_chat_docx,
         "query_legal_vertical_and_matrix": _tool_query_legal_vertical_and_matrix,
         "audit_enterprise_legal_gap": _tool_audit_enterprise_legal_gap,
+        "scan_product_hs_and_industry_codes": _tool_scan_product_hs_and_industry_codes,
+        "calculate_iso_quotation": _tool_calculate_iso_quotation,
+        "search_sales_hs_catalog": _tool_search_sales_hs_catalog,
+        "get_vietcombank_usd_rate": _tool_get_vietcombank_usd_rate,
+        "list_crm_companies": _tool_list_crm_companies,
     }
     if str(user_role or "admin").strip().lower() != "admin":
-        admin_only = {"review_learning_governance", "optimize_or_repair_python_tool", "register_python_tool"}
-        declarations = [d for d in declarations if d.get("name") not in admin_only]
-        handlers = {k: v for k, v in handlers.items() if k not in admin_only}
+        blocked = {"review_learning_governance", "optimize_or_repair_python_tool", "register_python_tool"}
+        if not can_use_sales:
+            blocked |= SALES_CHAT_TOOL_NAMES
+        declarations = [d for d in declarations if d.get("name") not in blocked]
+        handlers = {k: v for k, v in handlers.items() if k not in blocked}
     return declarations, handlers
 
 
@@ -1498,6 +1564,8 @@ def run_chat_with_memory(
     owner_id: str = "",
     owner_ids: set[str] | None = None,
     selected_task_id: str = "",
+    can_use_sales: bool = True,
+    principal: Any | None = None,
 ) -> dict[str, Any]:
     """Xử lý 1 lượt trò chuyện có đầy đủ trí nhớ phiên (DB), trí nhớ dài hạn, 7 kho RAG, biểu đồ, xuất Word và Native Tool-Calling."""
     t_start = time.perf_counter()
@@ -1808,6 +1876,8 @@ def run_chat_with_memory(
                     user_role=user_role,
                     owner_id=owner_id,
                     owner_ids=owner_ids,
+                    can_use_sales=can_use_sales,
+                    principal=principal,
                 )
                 raw_reply, tool_trace = llm.generate_chat_with_tools(
                     chat_turns,

@@ -26,6 +26,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from api.auth_routes import auth_router
 from api.forms_bulk_routes import forms_bulk_router
+from api.sales_routes import sales_router
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
@@ -126,8 +127,8 @@ app = FastAPI(
 class _SelectiveGZipMiddleware:
     """Nén GZip chọn lọc cho JSON/HTML/CSS/JS, bỏ qua luồng SSE và tệp nhị phân đã nén để không gây trễ buffer."""
 
-    _SKIP_SUBSTRINGS = ("/stream", "/download", "/artifacts/")
-    _SKIP_SUFFIXES = (".zip", ".docx", ".xlsx", ".png", ".jpg", ".jpeg", ".webp", ".pdf")
+    _SKIP_SUBSTRINGS = ("/stream", "/download", "/artifacts/", "/files/")
+    _SKIP_SUFFIXES = (".zip", ".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".webp", ".pdf")
 
     def __init__(self, app: Any, minimum_size: int = 800, compresslevel: int = 5) -> None:
         self._raw_app = app
@@ -153,6 +154,7 @@ app.add_middleware(
 )
 app.include_router(auth_router)
 app.include_router(forms_bulk_router)
+app.include_router(sales_router)
 
 
 def _safe_upload_target(
@@ -269,7 +271,7 @@ async def optional_access_password_guard(request: Request, call_next: Any) -> An
     expected_pw = (get_settings().access_password or "").strip()
     auth_required = bool(expected_pw) or get_user_auth_store().has_any_users()
     path = request.url.path
-    if path in ("/api/v1/auth/status", "/api/v1/auth/login", "/api/v1/auth/logout"):
+    if path in ("/api/v1/auth/status", "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/webhooks/lead"):
         return await call_next(request)
 
     principal = _resolve_request_principal(request)
@@ -285,7 +287,7 @@ async def optional_access_password_guard(request: Request, call_next: Any) -> An
                 status_code=401,
                 content={"detail": "Cần đăng nhập (Tên đăng nhập + Mật khẩu hoặc mã ACCESS_PASSWORD) để sử dụng hệ thống ISO AI."},
             )
-        if not principal.is_admin and not is_member_route_allowed(request.method, path):
+        if not principal.is_admin and not is_member_route_allowed(request.method, path, principal=principal):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "Chỉ Quản trị viên (Admin) mới được phép truy cập Tab 3 / chức năng quản trị."},
@@ -563,6 +565,8 @@ def chat_in_conversation(session_id: str, req: ChatRequest, request: Request) ->
         user_role=p.role,
         owner_id=p.primary_owner_id,
         owner_ids=_req_owner_ids(request),
+        can_use_sales=bool(p.is_admin or p.permissions.can_use_sales),
+        principal=p,
     )
 
 
@@ -591,6 +595,8 @@ async def stream_chat_in_conversation(session_id: str, req: ChatRequest, request
                 user_role=p.role,
                 owner_id=p.primary_owner_id,
                 owner_ids=_req_owner_ids(request),
+                can_use_sales=bool(p.is_admin or p.permissions.can_use_sales),
+                principal=p,
             )
             loop.call_soon_threadsafe(queue.put_nowait, ("_final", res))
         except Exception as exc:

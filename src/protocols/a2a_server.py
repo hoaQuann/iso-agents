@@ -35,7 +35,24 @@ def build_agent_card(base_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
             "streaming": True,
             "human_in_the_loop": True,
             "multimodal_inputs": ["application/pdf", "image/png", "image/jpeg", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
-            "outputs": ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+            "outputs": [
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "text/html",
+            ],
         },
+        "sales_tools": [
+            "scan_product_hs_and_industry_codes",
+            "calculate_iso_quotation",
+            "search_sales_hs_catalog",
+            "get_vietcombank_usd_rate",
+            "list_crm_companies",
+        ],
+        "resources": [
+            "gdrive://tree/index",
+            "isocert://pricing/catalog",
+            "isocert://scales/rules",
+            "isocert://exchange-rate/vcb-usd",
+        ],
         "skills": skills_list,
     }

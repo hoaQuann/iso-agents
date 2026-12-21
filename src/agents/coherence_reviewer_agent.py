@@ -57,6 +57,8 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "export_chat_docx",
         "query_legal_vertical_and_matrix",
         "audit_enterprise_legal_gap",
+        "scan_product_hs_and_industry_codes",
+        "list_crm_companies",
         # Intake & Multimodal (SK-01)
         "parse_org_chart_pdf",
         "extract_production_flowchart",
@@ -126,6 +128,19 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "adv_check_config_doc_parity",
         "adv_check_dependency_budget",
         "adv_list_code_proposals",
+        # Sales Domain Skills (SK-21..SK-24)
+        "sales_intake_normalize",
+        "sales_ocr_dkkd",
+        "sales_classify_scale_industry",
+        "search_sales_hs_catalog",
+        "map_vsic_iaf_iso22003",
+        "calculate_iso_quotation",
+        "get_vietcombank_usd_rate",
+        "build_sales_deck_10_slides",
+        "export_sales_bundle",
+        "verify_sales_invariants",
+        "save_sales_memory_fact",
+        "run_pdca_qc_gate",
     }
 )
 

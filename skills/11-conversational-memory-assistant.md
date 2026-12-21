@@ -23,6 +23,11 @@ allowed_tools:
   - export_chat_docx
   - query_legal_vertical_and_matrix
   - audit_enterprise_legal_gap
+  - scan_product_hs_and_industry_codes
+  - calculate_iso_quotation
+  - search_sales_hs_catalog
+  - get_vietcombank_usd_rate
+  - list_crm_companies
 knowledge_buckets:
   - kb_iso_standards
   - kb_productivity_tools

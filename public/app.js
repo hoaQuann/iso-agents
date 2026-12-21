@@ -127,10 +127,17 @@ function resolveLoginWaiters(ok) {
 function applyPrincipalUi(user) {
   _currentPrincipal = user || null;
   const isAdmin = !user || user.role === "admin" || user.is_admin === true;
+  const perms = (user && user.permissions) || {};
+  const canSales = isAdmin || perms.can_use_sales !== false;
+  const canDelivery = isAdmin || perms.can_use_delivery !== false;
   document.getElementById("tabBtnKnowledge")?.classList.toggle("hidden", !isAdmin);
   document.getElementById("tab-knowledge")?.classList.toggle("hidden", !isAdmin);
   document.getElementById("tabBtnSkills")?.classList.toggle("hidden", !isAdmin);
   document.getElementById("tab-skills")?.classList.toggle("hidden", !isAdmin);
+  document.getElementById("tabBtnSales")?.classList.toggle("hidden", !canSales);
+  document.getElementById("tab-sales")?.classList.toggle("hidden", !canSales);
+  document.getElementById("tabBtnBuilder")?.classList.toggle("hidden", !canDelivery);
+  document.getElementById("tab-builder")?.classList.toggle("hidden", !canDelivery);
   if (!isAdmin) {
     document.getElementById("stagingAlertBanner")?.classList.add("hidden");
   }
@@ -148,8 +155,11 @@ function applyPrincipalUi(user) {
     }
   }
   const activeTab = document.querySelector(".tab-btn.active")?.dataset?.tab || "";
-  if (!isAdmin && ["knowledge", "skills"].includes(activeTab)) {
+  if ((!isAdmin && ["knowledge", "skills"].includes(activeTab)) || (!canSales && activeTab === "sales") || (!canDelivery && activeTab === "builder")) {
     document.getElementById("tabBtnChat")?.click();
+  }
+  if (typeof window.initSalesConsole === "function") {
+    window.initSalesConsole(user);
   }
 }
 
@@ -1498,31 +1508,45 @@ async function loadChatBucketChips() {
   return bucketsInfo;
 }
 
+let _adminUsersCache = [];
+
 async function loadAdminUsersTable() {
   const wrap = document.getElementById("adminUsersTableWrap");
   if (!wrap) return;
   try {
     const data = await api("/api/v1/admin/users");
     const users = data.users || [];
+    _adminUsersCache = users;
     if (!users.length) {
       wrap.innerHTML = `<p class="hint-text">Chưa có tài khoản riêng trong DB (đang dùng tài khoản Admin mặc định <code>${escapeHtml(data.env_admin_username || "admin")}</code>).</p>`;
       return;
     }
     const rows = users.map((u) => {
       const toggleTxt = u.is_active ? "Khóa" : "Mở khóa";
+      const p = u.permissions || {};
+      const tags = [
+        p.can_use_chat !== false ? "Chat" : "",
+        p.can_use_delivery !== false ? "Delivery" : "",
+        p.can_use_sales !== false ? "Sales" : "",
+        p.can_export_sales_files !== false ? "Export" : "",
+        p.can_handoff_to_delivery !== false ? "Handoff" : "",
+        `CK≤${Number(p.max_discount_pct ?? 10)}%`,
+      ].filter(Boolean).join(" · ");
       return `<tr>
         <td><code>${escapeHtml(u.username)}</code></td>
         <td>${escapeHtml(u.display_name || "—")}</td>
         <td><span class="pill ${u.role === "admin" ? "pill-warn" : "pill-ok"}">${escapeHtml(u.role)}</span></td>
         <td><code>${escapeHtml(u.telegram_user_id || "—")}</code></td>
+        <td><span class="hint-text">${escapeHtml(tags)}</span></td>
         <td>${u.is_active ? "Hoạt động" : "Đã khóa"}</td>
         <td>
+          <button type="button" class="btn btn-secondary btn-sm btn-usr-perms" data-uid="${escapeHtml(u.user_id)}">Sửa quyền</button>
           <button type="button" class="btn btn-secondary btn-sm btn-usr-toggle" data-uid="${escapeHtml(u.user_id)}" data-active="${u.is_active ? "1" : "0"}">${toggleTxt}</button>
           <button type="button" class="btn btn-secondary btn-sm btn-usr-del" data-uid="${escapeHtml(u.user_id)}">Xóa</button>
         </td>
       </tr>`;
     }).join("");
-    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Username</th><th>Tên hiển thị</th><th>Vai trò</th><th>Telegram ID</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>${rows}</tbody></table>`;
+    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Username</th><th>Tên hiển thị</th><th>Vai trò</th><th>Telegram ID</th><th>Quyền hạn</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>${rows}</tbody></table>`;
   } catch (err) {
     wrap.innerHTML = `<p class="hint-text">Không tải được danh sách người dùng: ${escapeHtml(err?.message || err)}</p>`;
   }
@@ -2661,6 +2685,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       window.ISOLiveTopology.switchView("iso_pipeline", { reconnect: true });
     }
     if (btn.dataset.tab === "skills") loadSkillsAndMemory();
+    if (btn.dataset.tab === "sales") window.loadSalesConsoleData?.();
     if (moveFocus) btn.focus();
   };
   tabs.forEach((btn, index) => {
@@ -3311,6 +3336,28 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (ok) window.location.reload();
   });
 
+  document.getElementById("btnLoadSalesTraces")?.addEventListener("click", async () => {
+    const out = document.getElementById("salesAdminOpsOutput");
+    if (!out) return;
+    out.textContent = "Đang tải nhật ký sales_agent_traces...";
+    try {
+      const data = await api("/api/v1/sales/traces?limit=25");
+      const rows = (data.traces || []).map((t) => `<tr><td><code>${escapeHtml(t.session_id)}</code></td><td><code>${escapeHtml(t.owner_id)}</code></td><td>${escapeHtml(t.node_name)}</td><td>${escapeHtml(t.status)}</td><td>${Number(t.latency_ms || 0).toFixed(0)} ms</td></tr>`).join("");
+      out.innerHTML = rows ? `<table class="data-table" style="margin-top:8px;"><thead><tr><th>Phiên</th><th>Owner</th><th>Node</th><th>Trạng thái</th><th>Độ trễ</th></tr></thead><tbody>${rows}</tbody></table>` : "Chưa có trace Sales nào.";
+    } catch (err) { out.textContent = `Lỗi: ${err?.message || err}`; }
+  });
+  document.getElementById("btnRunSalesGoldenEvals")?.addEventListener("click", async () => {
+    const out = document.getElementById("salesAdminOpsOutput");
+    if (!out) return;
+    out.textContent = "Đang chạy 12 bài kiểm thử vàng Sales (E01–E12)...";
+    try {
+      const data = await api("/api/v1/sales/evals/run", { method: "POST" });
+      const rep = data.report || {};
+      const rows = (rep.results || []).map((c) => `<tr><td><code>${escapeHtml(c.case_id)}</code></td><td>${c.passed ? "✅ PASS" : "❌ FAIL"}</td><td>${Number(c.latency_ms || 0).toFixed(1)} ms</td><td>${escapeHtml(c.details)}</td></tr>`).join("");
+      out.innerHTML = `<div class="summary-banner" style="margin-top:8px;"><strong>Kết quả: ${rep.passed_cases || 0}/${rep.total_cases || 0} PASS (${rep.accuracy_percent || 0}%)</strong></div><table class="data-table" style="margin-top:6px;"><thead><tr><th>Case</th><th>Trạng thái</th><th>Độ trễ</th><th>Chi tiết</th></tr></thead><tbody>${rows}</tbody></table>`;
+    } catch (err) { out.textContent = `Lỗi: ${err?.message || err}`; }
+  });
+
   document.getElementById("btnRefreshUsers")?.addEventListener("click", loadAdminUsersTable);
   const createUserForm = document.getElementById("createUserForm");
   if (createUserForm) {
@@ -3327,6 +3374,15 @@ document.addEventListener("DOMContentLoaded", async () => {
             display_name: document.getElementById("newUserDisplay").value.trim(),
             telegram_user_id: document.getElementById("newUserTgId").value.trim(),
             role: document.getElementById("newUserRole").value,
+            permissions: {
+              can_use_chat: document.getElementById("newPermChat")?.checked ?? true,
+              can_use_delivery: document.getElementById("newPermDelivery")?.checked ?? true,
+              can_use_sales: document.getElementById("newPermSales")?.checked ?? true,
+              can_export_sales_files: document.getElementById("newPermExportSales")?.checked ?? true,
+              can_handoff_to_delivery: document.getElementById("newPermHandoff")?.checked ?? true,
+              can_view_pricing_catalog: document.getElementById("newPermViewPricing")?.checked ?? true,
+              max_discount_pct: Number(document.getElementById("newPermMaxDiscount")?.value ?? 10),
+            },
           }),
         });
         createUserForm.reset();
@@ -3338,6 +3394,55 @@ document.addEventListener("DOMContentLoaded", async () => {
     };
   }
   document.getElementById("adminUsersTableWrap")?.addEventListener("click", async (e) => {
+    const permBtn = e.target.closest(".btn-usr-perms");
+    if (permBtn) {
+      const uid = permBtn.dataset.uid;
+      const usr = _adminUsersCache.find((u) => u.user_id === uid);
+      const stEl = document.getElementById("adminUserStatus");
+      if (!usr || !stEl) return;
+      const p = usr.permissions || {};
+      stEl.innerHTML = `<div class="summary-banner" id="adminUserPermEditor" style="margin:8px 0;">
+        <strong>Sửa quyền chi tiết cho <code>${escapeHtml(usr.username)}</code> (${escapeHtml(usr.role)})</strong>
+        <div class="inline-checks" style="flex-wrap:wrap;gap:10px;margin:8px 0;">
+          <label class="check-label"><input type="checkbox" id="edPermChat" ${p.can_use_chat !== false ? "checked" : ""} /> Chat AI</label>
+          <label class="check-label"><input type="checkbox" id="edPermDelivery" ${p.can_use_delivery !== false ? "checked" : ""} /> Delivery (Tab 2)</label>
+          <label class="check-label"><input type="checkbox" id="edPermSales" ${p.can_use_sales !== false ? "checked" : ""} /> Sales (Tab 5)</label>
+          <label class="check-label"><input type="checkbox" id="edPermExport" ${p.can_export_sales_files !== false ? "checked" : ""} /> Xuất tệp Sales</label>
+          <label class="check-label"><input type="checkbox" id="edPermHandoff" ${p.can_handoff_to_delivery !== false ? "checked" : ""} /> Chuyển giao HITL #1</label>
+          <label class="check-label"><input type="checkbox" id="edPermPricing" ${p.can_view_pricing_catalog !== false ? "checked" : ""} /> Xem bảng giá</label>
+          <label>Trần CK (%) <input type="number" id="edPermMaxDisc" min="0" max="50" value="${Number(p.max_discount_pct ?? 10)}" style="width:68px;" /></label>
+        </div>
+        <div class="inline-checks" style="gap:6px;">
+          <button type="button" id="btnSaveUserPerms" class="btn btn-primary btn-sm">Lưu quyền</button>
+          <button type="button" id="btnCloseUserPerms" class="btn btn-secondary btn-sm">Đóng</button>
+        </div>
+      </div>`;
+      document.getElementById("btnCloseUserPerms")?.addEventListener("click", () => { stEl.textContent = ""; });
+      document.getElementById("btnSaveUserPerms")?.addEventListener("click", async () => {
+        try {
+          await api(`/api/v1/admin/users/${encodeURIComponent(uid)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              permissions: {
+                can_use_chat: document.getElementById("edPermChat")?.checked ?? true,
+                can_use_delivery: document.getElementById("edPermDelivery")?.checked ?? true,
+                can_use_sales: document.getElementById("edPermSales")?.checked ?? true,
+                can_export_sales_files: document.getElementById("edPermExport")?.checked ?? true,
+                can_handoff_to_delivery: document.getElementById("edPermHandoff")?.checked ?? true,
+                can_view_pricing_catalog: document.getElementById("edPermPricing")?.checked ?? true,
+                max_discount_pct: Number(document.getElementById("edPermMaxDisc")?.value ?? 10),
+              },
+            }),
+          });
+          stEl.textContent = `Đã cập nhật quyền cho ${usr.username}.`;
+          await loadAdminUsersTable();
+        } catch (err) {
+          stEl.textContent = `Lỗi lưu quyền: ${err?.message || err}`;
+        }
+      });
+      return;
+    }
     const toggleBtn = e.target.closest(".btn-usr-toggle");
     if (toggleBtn) {
       const active = toggleBtn.dataset.active === "1";

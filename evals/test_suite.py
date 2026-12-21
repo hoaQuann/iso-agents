@@ -210,7 +210,7 @@ def test_tcvn6909_docx_engine_layout_numbering_landscape_and_banners(tmp_path: P
 def test_sixteen_markdown_skills_registry() -> None:
     registry = SkillRegistry()
     all_skills = registry.list_all()
-    assert len(all_skills) == 20
+    assert len(all_skills) == 24
     for idx in range(1, 21):
         sk = registry.get(f"SK-{idx:02d}")
         assert sk.instructions_md.strip()
@@ -446,9 +446,9 @@ def test_fastapi_endpoints_and_a2a_card() -> None:
 
     card = client.get("/.well-known/agent.json").json()
     assert card["name"] == "ISO Agent Platform"
-    assert len(card["skills"]) == 20
+    assert len(card["skills"]) == 24
 
-    assert len(client.get("/api/v1/skills").json()) == 20
+    assert len(client.get("/api/v1/skills").json()) == 24
     assert client.get("/api/v1/drive/tree").json()["total_nodes"] > 0
 
     # 1. Tạo phiên trò chuyện bền vững & kiểm chứng trí nhớ hội thoại nhiều lượt
@@ -1586,9 +1586,14 @@ def test_p4b_autonomous_chat_tools_corrective_rag_semantic_critic_and_sk17_coher
         "export_chat_docx",
         "query_legal_vertical_and_matrix",
         "audit_enterprise_legal_gap",
+        "scan_product_hs_and_industry_codes",
+        "calculate_iso_quotation",
+        "search_sales_hs_catalog",
+        "get_vietcombank_usd_rate",
+        "list_crm_companies",
     }
     assert {d["name"] for d in decls} == expected_15
-    assert len(decls) == 17
+    assert len(decls) == 22
 
     # save_memory_fact -> search_long_term_memory -> forget_memory_fact
     sv = handlers["save_memory_fact"](fact="Nhà máy P4B vận hành 2 ca/ngày theo ISO 9001:2015.")
@@ -1782,7 +1787,7 @@ def test_p4b_autonomous_chat_tools_corrective_rag_semantic_critic_and_sk17_coher
     assert api_rep.status_code == 200
     body = api_rep.json()
     assert 0 <= body["coherence_score"] <= 100
-    assert body["skills_summary"]["total_skills"] == 20
+    assert body["skills_summary"]["total_skills"] == 24
     assert "markdown" in body
 
 
@@ -4709,7 +4714,7 @@ def test_pha2_python_tool_vault_v2_sk19_repair_challenger_rollback_and_sandbox(t
 
         coh = run_system_coherence_review(db=db, run_rag_eval=False, llm_synthesis=False, record_trace=False)
         assert coh.sub_scores["skills_parity"] == 25
-        assert coh.skills_summary["total_skills"] == 20
+        assert coh.skills_summary["total_skills"] == 24
     finally:
         reset_python_tool_vault()
         reset_gemini_router()
@@ -4768,7 +4773,7 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
         # 1) 19/19 Skills đều có version == "1.0.0", 7 skill trọng yếu có eval_suite_ref, cấm AI sửa version/eval_suite_ref
         reg = SkillRegistry()
         all_sk = reg.list_all()
-        assert len(all_sk) == 20
+        assert len(all_sk) == 24
         assert all(s.version == "1.0.0" for s in all_sk)
         for core_sid in ("SK-03", "SK-04", "SK-05", "SK-09", "SK-10", "SK-11", "SK-15"):
             assert reg.get(core_sid).eval_suite_ref.startswith("evals/skill_shadow_cases.yaml#")
@@ -4985,8 +4990,8 @@ def test_pha3_eval_gated_skill_evolution_clustering_shadow_compaction_and_rollba
             emit_trace=True,
             now=day0,
         )
-        assert sc["total_skills"] == 20 and sc["saved_snapshots_count"] == 20
-        assert len(lstore.list_skill_metrics_snapshots(limit=50)) == 20
+        assert sc["total_skills"] == 24 and sc["saved_snapshots_count"] == 24
+        assert len(lstore.list_skill_metrics_snapshots(limit=50)) == 24
         assert len(read_recent_traces(limit=5, event_type="skill_scorecard", trace_dir=tmp_out / "traces")) >= 1
 
         client = TestClient(app)
@@ -5201,21 +5206,21 @@ def test_pha4_sk20_readonly_code_advisor_proposals_and_tab3_ui(tmp_path: Path, m
         dep_findings, dep_sum = check_dependency_budget(PROJECT_ROOT)
         assert dep_sum["budget_ok"] is True and dep_sum["heavy_hits"] == [] and dep_findings == []
         doc_findings, live_metrics = check_config_doc_parity(PROJECT_ROOT, db=db)
-        assert live_metrics["skills_count"] == 20
+        assert live_metrics["skills_count"] == 24
         assert live_metrics["fastapi_routes"] == 83
         assert live_metrics["agent_modules_count"] == 18
-        assert live_metrics["chat_tools_count"] == 17
+        assert live_metrics["chat_tools_count"] == 22
         assert live_metrics["builtin_python_tools_count"] == 10
         assert doc_findings == [], f"Unexpected doc/config parity drift: {[f.title for f in doc_findings]}"
 
         coh = run_system_coherence_review(db=db, run_rag_eval=False, llm_synthesis=False, record_trace=False)
         assert coh.sub_scores["skills_parity"] == 25
-        assert coh.skills_summary["total_skills"] == 20
+        assert coh.skills_summary["total_skills"] == 24
 
         # 6) 3 REST endpoints + GET /api/v1/skills exposes version + Tab 3 Diff & Governance Studio HTML markers
         client = TestClient(app)
         sk_list = client.get("/api/v1/skills").json()
-        assert len(sk_list) == 20 and all(item.get("version") == "1.0.0" for item in sk_list)
+        assert len(sk_list) == 24 and all(item.get("version") == "1.0.0" for item in sk_list)
         s_resp = client.post(
             "/api/v1/learning/code-advisor/scan",
             json={"categories": ["dependency_budget", "config_doc_parity"], "persist_to_db": True, "emit_trace": False},
@@ -5242,7 +5247,8 @@ def test_pha4_sk20_readonly_code_advisor_proposals_and_tab3_ui(tmp_path: Path, m
         assert bad_st.status_code == 400
 
         html = client.get("/").text
-        assert "4. 20 Skills" in html
+        assert "4. 24 Skills" in html
+        assert "tabBtnSales" in html
         assert "codeAdvisorCard" in html
         assert "skillScorecardCard" in html
         assert "pythonVaultCard" in html
