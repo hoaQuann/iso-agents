@@ -1489,21 +1489,48 @@ async function loadChatBucketChips() {
   cachedBucketEntries = entries;
   if (!chips) return bucketsInfo;
   chips.innerHTML = "";
-  for (const [id] of entries) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `chip ${state.selectedChatBuckets.has(id) ? "selected" : ""}`;
-    btn.textContent = id.replace("kb_", "");
-    btn.onclick = () => {
-      if (state.selectedChatBuckets.has(id)) {
-        state.selectedChatBuckets.delete(id);
-        btn.classList.remove("selected");
-      } else {
-        state.selectedChatBuckets.add(id);
-        btn.classList.add("selected");
-      }
-    };
-    chips.appendChild(btn);
+
+  const tierGroups = [
+    { label: "Tổng quát:", filter: ([, info]) => (info.tier || "general") === "general" },
+    { label: "Chuyên gia:", filter: ([, info]) => info.domain === "delivery" },
+    { label: "Sales:", filter: ([, info]) => info.domain === "sales" },
+  ];
+  for (const grp of tierGroups) {
+    const items = entries.filter(grp.filter);
+    if (!items.length) continue;
+    const tag = document.createElement("span");
+    tag.className = "hint-text";
+    tag.style.margin = "0 2px 0 6px";
+    tag.style.fontWeight = "600";
+    tag.textContent = grp.label;
+    chips.appendChild(tag);
+    for (const [id, info] of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `chip ${state.selectedChatBuckets.has(id) ? "selected" : ""}`;
+      btn.title = info.name || id;
+      btn.textContent = id.replace("kb_", "");
+      btn.onclick = () => {
+        if (state.selectedChatBuckets.has(id)) {
+          state.selectedChatBuckets.delete(id);
+          btn.classList.remove("selected");
+        } else {
+          state.selectedChatBuckets.add(id);
+          btn.classList.add("selected");
+        }
+      };
+      chips.appendChild(btn);
+    }
+  }
+  const hsCount = bucketsInfo.taxonomy?.shared_catalogs?.sales_hs_catalog_fts;
+  if (typeof hsCount === "number" && hsCount > 0) {
+    const hsPill = document.createElement("span");
+    hsPill.className = "chip";
+    hsPill.style.opacity = "0.75";
+    hsPill.style.cursor = "default";
+    hsPill.title = "Danh mục Mã HS-code dùng chung (Kiến thức Tổng quát — FTS5)";
+    hsPill.textContent = `hs_code (${hsCount})`;
+    chips.appendChild(hsPill);
   }
   return bucketsInfo;
 }
@@ -1561,17 +1588,28 @@ async function loadKnowledgeTab() {
   const sel = document.getElementById("ragUploadBucket");
   const syncSel = document.getElementById("driveSyncBucketOverride");
   const entries = Object.entries(bucketsInfo.buckets || {});
-
-  sel.innerHTML = entries
-    .map(([id, info]) => `<option value="${id}">${id} — ${escapeHtml(info.name)} (${(bucketsInfo.stats || {})[id] || 0} chunks)</option>`)
+  const stats = bucketsInfo.stats || {};
+  const optGroups = [
+    { label: "1. Kiến thức Tổng quát (Dùng chung)", items: entries.filter(([, i]) => (i.tier || "general") === "general") },
+    { label: "2. Nghiệp vụ — Chuyên gia (Delivery)", items: entries.filter(([, i]) => i.domain === "delivery") },
+    { label: "3. Nghiệp vụ — Sales", items: entries.filter(([, i]) => i.domain === "sales") },
+  ].filter((g) => g.items.length > 0);
+  const renderOptGroups = (prefix = "") => optGroups
+    .map((g) => `<optgroup label="${escapeHtml(g.label)}">${g.items.map(([id, info]) => `<option value="${id}">${prefix}${id} — ${escapeHtml(info.name)} (${stats[id] || 0} chunks)</option>`).join("")}</optgroup>`)
     .join("");
+
+  sel.innerHTML = renderOptGroups("");
 
   if (syncSel) {
     syncSel.innerHTML =
-      `<option value="">Tự động phân loại khoa học vào 7 kho (Khuyên dùng)</option>` +
-      entries
-        .map(([id, info]) => `<option value="${id}">Ép nạp toàn bộ vào: ${id} — ${escapeHtml(info.name)}</option>`)
-        .join("");
+      `<option value="">Tự động phân loại khoa học vào các kho (Khuyên dùng)</option>` +
+      renderOptGroups("Ép nạp: ");
+  }
+  const driveMetaEl = document.getElementById("driveMeta");
+  const hsCnt = bucketsInfo.taxonomy?.shared_catalogs?.sales_hs_catalog_fts || 0;
+  const planned = (bucketsInfo.taxonomy?.planned_domains || []).map((d) => d.label_vi).join(", ");
+  if (driveMetaEl) {
+    driveMetaEl.textContent = `Chế độ: ${tree.mode} • Tổng nút: ${tree.total_nodes} • HS-code chung: ${hsCnt} đoạn${planned ? ` • Dự kiến: ${planned}` : ""}`;
   }
 
   await Promise.allSettled([

@@ -7,7 +7,7 @@ from enum import Enum
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from typing_extensions import TypedDict
 
 
@@ -56,10 +56,19 @@ class ConformityStandardItem(BaseModel):
     """Một tiêu chuẩn Hợp chuẩn hoặc Quy chuẩn Hợp quy công ty áp dụng."""
 
     conformity_type: ConformityType = ConformityType.HOP_CHUAN
-    standard_code: str = Field(..., min_length=2, description="VD: TCVN 7570:2006 hoặc QCVN 16:2023/BXD")
+    standard_code: str = Field(..., description="VD: TCVN 7570:2006 hoặc QCVN 16:2023/BXD")
     standard_name: str = Field(default="", description="Tên đầy đủ của tiêu chuẩn/quy chuẩn")
-    product_scope: str = Field(..., min_length=2, description="Sản phẩm / hàng hóa áp dụng")
+    product_scope: str = Field(..., description="Sản phẩm / hàng hóa áp dụng")
     assessment_method: str = Field(default="Phương thức 5 (PT5)", description="PT1, PT5, PT7...")
+
+    @field_validator("standard_code", "product_scope")
+    @classmethod
+    def validate_required_length(cls, value: str) -> str:
+        """Kiểm tra độ dài tối thiểu bằng Python sau khi parse thay vì ép vào JSON Schema."""
+        cleaned = value.strip()
+        if len(cleaned) < 2:
+            raise ValueError("Trường văn bản phải có ít nhất 2 ký tự.")
+        return cleaned
 
 
 class OrgNode(BaseModel):

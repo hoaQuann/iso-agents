@@ -10,14 +10,20 @@ Tài liệu này là bản chỉ dẫn nhanh giúp mọi AI Coding Agent (Antigr
 - **Lớp 5 — FastAPI & Giao Thức:** `api/main.py` (83 routes + middleware RBAC `Admin` vs `Member` & cô lập theo `owner_id`), `api/auth_routes.py` (`/api/v1/auth/{status,login,me,logout,change-password}` & `/api/v1/admin/users` CRUD), `api/sales_routes.py` (`/api/v1/sales/*` & `/api/v1/webhooks/lead` fail-closed), `src/protocols/a2a_server.py` (`/.well-known/agent.json`), `src/protocols/mcp_client.py` (Google Drive API v3 Tree-First 3 Trụ cột).
 - **Lớp 6 — Guardrails, Sandbox, Vault, Telemetry & Evals:** `src/core/user_auth.py` *(RBAC, PBKDF2-SHA256, `platform_users`, session token HMAC & Fail-Closed allowlist route cho `member`)*, `src/core/guardrails.py`, `src/core/live_graph_bus.py` *(SSE Live Topology Bus thread-safe `emit_sync`)*, `src/tools/sandbox_executor.py` (`SK-16`: Docker Hardened / AST Subprocess, chặn `ast.Pow` mũ `> 10.000`, nhân lặp `> 1.000.000`, Windows JobObject / Linux `RLIMIT_AS` memory cap), `src/tools/python_tool_vault.py` (**Python Tool Vault v2**: `10` builtin ISO tools + `python_tool_versions` + `tool_failure_events` ẩn PII + `benchmark_code` + `promote`/`rollback` 1 chạm + `call_tool` + auto-quarantine sau 3 lỗi), `src/agents/python_tool_optimizer_agent.py` (**`SK-19` Python Optimizer & Auto-Repair**: trần `≤ 2` lượt/tool/ngày), `src/agents/skill_evolution_engine.py` (**Eval-Gated Skill Evolution**: gom cụm lỗi `>= 2` Jaccard bigram, **Shadow A/B Replay** 21 ca `evals/skill_shadow_cases.yaml`, kiểm tra mâu thuẫn, **Skill Compaction** `>= 4` patch / `> 150` dòng, **Scorecard per-task & per-round** định kỳ `08:30`), `src/agents/code_advisor_agent.py` (**`SK-20` Read-Only Core Code Advisor**: 4 bộ phân tích tất định stdlib, `0` ghi tệp mã nguồn, chặn đọc `.env`, chống trùng theo `fingerprint`), `src/agents/learning_governor_agent.py` (**`SK-18` Learning Governor Gatekeeper**: bảo vệ `manual_only` `SK-10/15/17/18/19/20`), `src/formatting/docx_edit_delta.py`, `src/core/telemetry.py` (**20 loại sự kiện JSONL Telemetry v2** + Langfuse OTLP/HTTP `gen_ai.usage.*`), `src/core/housekeeping.py` (**Housekeeping tự động 8 tác vụ gồm dọn `outputs/reports/` + catch-up cron khi bật máy trễ**), `evals/test_suite.py`, `evals/golden_qa.yaml` (30 câu), `evals/rag_eval.py`.
 
-## 2. 7 `bucket_id` Hợp Lệ (Dùng Chính Xác)
-1. `kb_iso_standards` — Tiêu chuẩn ISO / HACCP gốc & hướng dẫn điều khoản
-2. `kb_productivity_tools` — 5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, 7 QC Tools
-3. `kb_conformity_regulations` — Hợp chuẩn (TCVN), Hợp quy (QCVN), PT1–PT8, CR/CS
-4. `kb_training_audit` — Đào tạo nhận thức, đánh giá nội bộ ISO 19011, checklist
-5. `kb_doc_control_and_ims` — Tích hợp IMS / HLS (Annex SL), mã hiệu & kiểm soát tài liệu
-6. `kb_formatting_tcvn6909` — Chuẩn trình bày & bộ mã tiếng Việt TCVN 6909:2001
-7. `kb_vietnam_laws` — Luật, Nghị định (`NĐ-CP`), Thông tư (`TT-...`) Việt Nam
+## 2. Phân Tầng Kho Tri Thức 2 Lớp (`configs/knowledge_buckets.yaml` — 9 `bucket_id` active + HS-code chung)
+- **Kiến thức Tổng quát (Dùng chung — `tier: general`, `required_permission: null`):**
+  1. `kb_vietnam_laws` — Luật, Nghị định (`NĐ-CP`), Thông tư (`TT-...`) Việt Nam *(kết hợp bảng `legal_documents` Multi-CTE)*
+  2. `kb_iso_standards` — Tiêu chuẩn ISO / HACCP gốc & hướng dẫn điều khoản
+  3. `kb_conformity_regulations` — Hợp chuẩn (TCVN), Hợp quy (QCVN), PT1–PT8, CR/CS
+  4. `kb_productivity_tools` — 5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, 7 QC Tools
+  5. `kb_training_audit` — Đào tạo nhận thức, đánh giá nội bộ ISO 19011, checklist
+  6. `kb_org_products` — Thông tin sản phẩm, dịch vụ & năng lực tổ chức (`knowledge_base/08_org_products/`)
+  - *Danh mục dùng chung không nằm trong `rag_chunks`:* `sales_hs_catalog_fts` (Mã HS-code, `2.424` đoạn) + tool `search_sales_hs_catalog`.
+- **Kiến thức Nghiệp vụ (`tier: domain`, lọc động RBAC theo quyền):**
+  7. `kb_doc_control_and_ims` *(Chuyên gia — `can_use_delivery`)* — Tích hợp IMS / HLS (Annex SL), mã hiệu & kiểm soát tài liệu
+  8. `kb_formatting_tcvn6909` *(Chuyên gia — `can_use_delivery`)* — Chuẩn trình bày & bộ mã tiếng Việt TCVN 6909:2001
+  9. `kb_sales_playbook` *(Sales — `can_use_sales`)* — Bộ biểu mẫu hợp đồng, báo giá, Pitch Deck, gói SP & phương pháp luận triển khai (`knowledge_base/09_sales_playbook/`)
+  - *Marketing (`status: planned`):* slot dự kiến, chưa kích hoạt.
 
 ## 3. Lệnh Chạy & Kiểm Thử Chuẩn (Windows PowerShell / Linux)
 ```powershell

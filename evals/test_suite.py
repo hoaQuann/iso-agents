@@ -221,7 +221,7 @@ def test_sixteen_markdown_skills_registry() -> None:
 def test_partitioned_rag_multi_bucket_routing(tmp_path: Path) -> None:
     db_file = tmp_path / "rag_test.db"
     counts = ingest_all_knowledge_buckets(db_path=db_file, clear_existing=True)
-    assert len(counts) == 7
+    assert len(counts) == 9
     assert all(c > 0 for c in counts.values())
 
     rag = PartitionedAgenticRAG(db_path=db_file)

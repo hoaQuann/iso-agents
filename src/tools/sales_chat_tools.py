@@ -33,6 +33,9 @@ SALES_CHAT_TOOL_NAMES: frozenset[str] = frozenset(
     }
 )
 
+# `search_sales_hs_catalog` thuộc tầng Kiến thức Tổng quát (dùng chung cho Chuyên gia, Sales, Marketing).
+SALES_ONLY_CHAT_TOOL_NAMES: frozenset[str] = SALES_CHAT_TOOL_NAMES - {"search_sales_hs_catalog"}
+
 SALES_CHAT_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "name": "scan_product_hs_and_industry_codes",

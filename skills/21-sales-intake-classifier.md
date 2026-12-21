@@ -12,6 +12,8 @@ allowed_tools:
 knowledge_buckets:
   - kb_iso_standards
   - kb_conformity_regulations
+  - kb_org_products
+  - kb_sales_playbook
 handoff_targets:
   - sales_product_code_agent
 max_iterations: 2

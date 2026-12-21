@@ -432,6 +432,27 @@ class RetrievedChunk:
         }
 
 
+def allowed_buckets_for_principal(
+    principal: Any | None,
+    kb_cfg: dict[str, Any] | None = None,
+) -> list[str]:
+    """Trả về danh sách bucket_id được phép truy cập theo RBAC 2 tầng (Tổng quát vs Nghiệp vụ)."""
+    cfg = kb_cfg if kb_cfg is not None else load_yaml_config("knowledge_buckets.yaml")
+    buckets = cfg.get("buckets") or {}
+    if principal is None or bool(getattr(principal, "is_admin", False)):
+        return list(buckets.keys())
+    perms = getattr(principal, "permissions", None)
+    allowed: list[str] = []
+    for bid, info in buckets.items():
+        tier = str((info or {}).get("tier") or "general").strip().lower()
+        req_perm = (info or {}).get("required_permission")
+        if tier == "general" or not req_perm:
+            allowed.append(bid)
+        elif perms is not None and bool(getattr(perms, str(req_perm), False)):
+            allowed.append(bid)
+    return allowed
+
+
 class PartitionedAgenticRAG:
     """Bộ truy xuất RAG phân 7 kho độc lập (SQLite FTS5 không dấu + Hybrid Vector/RRF + Standard-Code Boost)."""
 
@@ -454,24 +475,114 @@ class PartitionedAgenticRAG:
         if count == 0:
             ingest_all_knowledge_buckets(db=self.db, router=self.router, clear_existing=False)
 
-    def list_buckets(self) -> dict[str, dict[str, Any]]:
-        return dict(self.kb_cfg.get("buckets", {}))
+    def list_buckets(self, *, allowed_buckets: list[str] | set[str] | None = None) -> dict[str, dict[str, Any]]:
+        all_bkts = dict(self.kb_cfg.get("buckets", {}))
+        if allowed_buckets is None:
+            return all_bkts
+        allow_set = set(allowed_buckets)
+        return {k: v for k, v in all_bkts.items() if k in allow_set}
 
-    def bucket_stats(self) -> dict[str, int]:
+    def bucket_stats(self, *, allowed_buckets: list[str] | set[str] | None = None) -> dict[str, int]:
         rows = self.db.fetchall("SELECT bucket, COUNT(*) FROM rag_chunks GROUP BY bucket")
         counts = {b: 0 for b in self.kb_cfg.get("buckets", {})}
         for bkt, cnt in rows:
             counts[str(bkt)] = int(cnt)
-        return counts
+        if allowed_buckets is None:
+            return counts
+        allow_set = set(allowed_buckets)
+        return {k: v for k, v in counts.items() if k in allow_set}
 
-    def route_buckets_for_query(self, query: str) -> list[str]:
+    def _safe_table_count(self, table_name: str) -> int:
+        allowed_tables = {"sales_hs_catalog_fts", "legal_documents"}
+        if table_name not in allowed_tables:
+            return 0
+        try:
+            row = self.db.fetchone(
+                "SELECT COUNT(*) FROM sales_hs_catalog_fts"
+                if table_name == "sales_hs_catalog_fts"
+                else "SELECT COUNT(*) FROM legal_documents"
+            )
+            return int(row[0]) if row else 0
+        except Exception as exc:
+            logger.debug("Bỏ qua đếm bảng %s: %s", table_name, exc)
+            return 0
+
+    @staticmethod
+    def _filter_taxonomy_domains(
+        raw_domains: list[dict[str, Any]],
+        allow_set: set[str],
+        principal: Any | None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        visible: list[dict[str, Any]] = []
+        planned: list[dict[str, Any]] = []
+        is_admin = principal is None or bool(getattr(principal, "is_admin", False))
+        perms = getattr(principal, "permissions", None)
+        for dom in raw_domains:
+            if str(dom.get("status") or "active") == "planned":
+                planned.append(dom)
+                visible.append({**dom, "buckets": []})
+                continue
+            req_perm = dom.get("required_permission")
+            if is_admin or (not req_perm) or bool(perms is not None and getattr(perms, str(req_perm), False)):
+                visible.append({**dom, "buckets": [b for b in (dom.get("buckets") or []) if b in allow_set]})
+        return visible, planned
+
+    def taxonomy_summary(self, *, principal: Any | None = None) -> dict[str, Any]:
+        """Trả về cấu trúc phân tầng 2 lớp (Tổng quát vs Nghiệp vụ) đã lọc theo RBAC của principal."""
+        allowed = allowed_buckets_for_principal(principal, self.kb_cfg)
+        allow_set = set(allowed)
+        raw_tiers = (self.kb_cfg.get("taxonomy") or {}).get("tiers") or {}
+        general_cfg = raw_tiers.get("general") or {}
+        domain_cfg = raw_tiers.get("domain") or {}
+        gen_groups = [
+            {**g, "buckets": [b for b in (g.get("buckets") or []) if b in allow_set]}
+            for g in (general_cfg.get("groups") or [])
+        ]
+        visible_domains, planned_domains = self._filter_taxonomy_domains(
+            list(domain_cfg.get("domains") or []), allow_set, principal
+        )
+        return {
+            "allowed_buckets": allowed,
+            "general_tier": {
+                "label_vi": general_cfg.get("label_vi", "Kiến thức Tổng quát (Dùng chung)"),
+                "groups": gen_groups,
+            },
+            "domain_tier": {
+                "label_vi": domain_cfg.get("label_vi", "Kiến thức Nghiệp vụ (Theo phân hệ)"),
+                "domains": visible_domains,
+            },
+            "planned_domains": planned_domains,
+            "shared_catalogs": {
+                "sales_hs_catalog_fts": self._safe_table_count("sales_hs_catalog_fts"),
+                "legal_documents": self._safe_table_count("legal_documents"),
+            },
+            "stats": self.bucket_stats(allowed_buckets=allow_set),
+        }
+
+    def route_buckets_for_query(
+        self,
+        query: str,
+        *,
+        allowed_buckets: list[str] | set[str] | None = None,
+    ) -> list[str]:
         q_ascii = _strip_vi_accents(query)
+        allow_set = set(allowed_buckets) if allowed_buckets is not None else None
         selected: list[str] = []
         for bucket_id, info in self.kb_cfg.get("buckets", {}).items():
+            if allow_set is not None and bucket_id not in allow_set:
+                continue
             keywords = info.get("trigger_keywords", [])
             if any(_strip_vi_accents(str(kw)) in q_ascii for kw in keywords):
                 selected.append(bucket_id)
-        return selected or ["kb_iso_standards", "kb_doc_control_and_ims"]
+        if selected:
+            return selected
+        defaults = ["kb_iso_standards", "kb_doc_control_and_ims"]
+        if allow_set is None:
+            return defaults
+        kept_defaults = [b for b in defaults if b in allow_set]
+        if kept_defaults:
+            return kept_defaults
+        return sorted(allow_set)[:2]
 
     def has_domain_bucket_match(self, query: str) -> bool:
         """Kiểm tra nhanh (hỗ trợ cả tiếng Việt KHÔNG DẤU) câu hỏi có thuộc 7 kho RAG hay không."""
@@ -1095,8 +1206,15 @@ class PartitionedAgenticRAG:
         buckets: list[str] | None = None,
         *,
         top_k_per_bucket: int = 3,
+        allowed_buckets: list[str] | set[str] | None = None,
     ) -> list[RetrievedChunk]:
-        target_buckets = buckets or self.route_buckets_for_query(query)
+        allow_set = set(allowed_buckets) if allowed_buckets is not None else None
+        if buckets is not None:
+            target_buckets = [b for b in buckets if allow_set is None or b in allow_set]
+            if not target_buckets:
+                return []
+        else:
+            target_buckets = self.route_buckets_for_query(query, allowed_buckets=allow_set)
         bucket_plans: dict[str, tuple[bool, bool]] = {
             bkt: self._resolve_vector_query_plan(
                 [bkt],

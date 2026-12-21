@@ -36,6 +36,8 @@ knowledge_buckets:
   - kb_doc_control_and_ims
   - kb_formatting_tcvn6909
   - kb_vietnam_laws
+  - kb_org_products
+  - kb_sales_playbook
 handoff_targets:
   - boss_agent
   - specialist_agents

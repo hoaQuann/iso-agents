@@ -12,6 +12,8 @@ allowed_tools:
 knowledge_buckets:
   - kb_formatting_tcvn6909
   - kb_doc_control_and_ims
+  - kb_org_products
+  - kb_sales_playbook
 handoff_targets:
   - boss_agent
 max_iterations: 3

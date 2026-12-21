@@ -13,6 +13,8 @@ allowed_tools:
 knowledge_buckets:
   - kb_iso_standards
   - kb_doc_control_and_ims
+  - kb_org_products
+  - kb_sales_playbook
 handoff_targets:
   - sales_qa_critic_agent
 max_iterations: 3

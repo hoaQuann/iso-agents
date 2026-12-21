@@ -208,6 +208,8 @@ def classify_document_to_bucket(
     # Tầng 1: Ưu tiên khớp chính xác nhánh thư mục / tên mã tài liệu theo ngữ nghĩa (không khớp cứng số thứ tự thư mục)
     path_rules: list[tuple[str, tuple[str, ...]]] = [
         ("kb_formatting_tcvn6909", ("6909", "tcvn6909", "tcvn_6909", "banner", "trinh_bay", "formatting", "dinh_dang")),
+        ("kb_sales_playbook", ("sales_playbook", "09_sales_playbook", "hop_dong", "bao_gia", "pitch_deck", "pitchdeck", "phuong_phap_luan", "combo_ban_hang", "goi_san_pham")),
+        ("kb_org_products", ("org_products", "08_org_products", "san_pham_to_chuc", "ho_so_nang_luc", "nang_luc_chi_dinh", "dich_vu_isocert")),
         ("kb_vietnam_laws", ("van_ban_phap_luat", "phap_luat", "luat_", "nd_", "tt_", "nghi_dinh", "thong_tu", "nđ-cp", "tt-bkhcn", "tt-btnmt")),
         ("kb_training_audit", ("dao_tao", "training", "19011", "danh_gia_noi_bo", "hoc_vien", "diem_danh", "dt-iso")),
         ("kb_conformity_regulations", ("hop_chuan", "hop_quy", "qcvn", "cong_bo", "hs-hchq", "pt5", "pt7", "tt28", "tt02", "tieu_chuan_san_pham")),

@@ -55,7 +55,7 @@ from src.knowledge.ingestion import (
 )
 from src.knowledge.memory import ClientMemoryStore
 from src.knowledge.persistent_store import get_web_memory_store
-from src.knowledge.rag_pipeline import get_rag_pipeline
+from src.knowledge.rag_pipeline import allowed_buckets_for_principal, get_rag_pipeline
 from src.knowledge.staging_memory import get_staging_store
 from src.protocols.a2a_server import build_agent_card
 from src.protocols.mcp_client import DriveMCPClient
@@ -969,11 +969,14 @@ def run_housekeeping_endpoint(
 
 
 @app.get("/api/v1/rag/buckets")
-def list_rag_buckets() -> dict[str, Any]:
+def list_rag_buckets(request: Request) -> dict[str, Any]:
     rag = get_rag_pipeline()
+    p = _req_principal(request)
+    allowed = allowed_buckets_for_principal(p, rag.kb_cfg)
     return {
-        "buckets": rag.list_buckets(),
-        "stats": rag.bucket_stats(),
+        "buckets": rag.list_buckets(allowed_buckets=allowed),
+        "stats": rag.bucket_stats(allowed_buckets=allowed),
+        "taxonomy": rag.taxonomy_summary(principal=p),
     }
 
 
@@ -1005,12 +1008,23 @@ async def upload_knowledge_doc(
 
 
 @app.post("/api/v1/rag/search")
-def rag_search(req: RAGSearchRequest) -> dict[str, Any]:
+def rag_search(req: RAGSearchRequest, request: Request) -> dict[str, Any]:
     rag = get_rag_pipeline()
-    hits = rag.multi_bucket_search(req.query, buckets=req.buckets, top_k_per_bucket=req.top_k_per_bucket)
+    p = _req_principal(request)
+    allowed = set(allowed_buckets_for_principal(p, rag.kb_cfg))
+    if req.buckets is not None and not p.is_admin:
+        denied = [b for b in req.buckets if b not in allowed]
+        if denied:
+            raise HTTPException(status_code=403, detail=f"Tài khoản không có quyền truy cập kho tri thức nghiệp vụ: {', '.join(denied)}.")
+    hits = rag.multi_bucket_search(
+        req.query,
+        buckets=req.buckets,
+        top_k_per_bucket=req.top_k_per_bucket,
+        allowed_buckets=allowed,
+    )
     return {
         "query": req.query,
-        "selected_buckets": req.buckets or rag.route_buckets_for_query(req.query),
+        "selected_buckets": req.buckets or rag.route_buckets_for_query(req.query, allowed_buckets=allowed),
         "results": [h.to_dict() for h in hits],
     }
 

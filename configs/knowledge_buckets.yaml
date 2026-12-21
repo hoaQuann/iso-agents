@@ -1,5 +1,6 @@
-# Kiến trúc 7 Kho Tri Thức Phân Luồng (Partitioned Agentic RAG)
-# Mỗi kho được tách namespace độc lập để Gemini gọi chính xác 1 hoặc nhiều kho song song
+# Kiến trúc Kho Tri Thức Phân Tầng 2 Lớp (General vs Domain) & Phân Quyền RBAC
+# Giữ nguyên 7 bucket_id gốc (bảo toàn 1.819 vector đã nhúng) + 2 kho mới (kb_org_products, kb_sales_playbook)
+# + Mã HS-code dùng chung (sales_hs_catalog_fts) + slot Marketing dự kiến (chưa kích hoạt).
 
 retrieval_defaults:
   vector_weight: 0.6
@@ -10,9 +11,54 @@ retrieval_defaults:
   chunk_size_chars: 1200
   chunk_overlap_chars: 200
 
+taxonomy:
+  tiers:
+    general:
+      label_vi: "Kiến thức Tổng quát (Dùng chung)"
+      description: "Dùng chung cho Chuyên gia, Sales và sau này là Marketing."
+      groups:
+        - id: vietnam_laws
+          label_vi: "Hệ thống Văn bản Luật hiện hành"
+          buckets: [kb_vietnam_laws]
+          structured_stores: [legal_documents]
+        - id: standards_qcvn
+          label_vi: "Hệ thống Tiêu chuẩn, HTQL & TCVN/QCVN"
+          buckets: [kb_iso_standards, kb_conformity_regulations, kb_productivity_tools, kb_training_audit]
+        - id: org_products
+          label_vi: "Thông tin sản phẩm tổ chức"
+          buckets: [kb_org_products]
+        - id: hs_codes
+          label_vi: "Mã HS-code"
+          buckets: []
+          shared_catalogs: [sales_hs_catalog_fts]
+    domain:
+      label_vi: "Kiến thức Nghiệp vụ (Theo phân hệ)"
+      domains:
+        - id: delivery
+          label_vi: "Chuyên gia (Bộ tài liệu & Delivery)"
+          status: active
+          required_permission: can_use_delivery
+          buckets: [kb_doc_control_and_ims, kb_formatting_tcvn6909]
+          external_sources: [gdrive_templates_pillar_01]
+        - id: sales
+          label_vi: "Sales (Hợp đồng, Báo giá, Pitch Deck, Gói SP & PPL)"
+          status: active
+          required_permission: can_use_sales
+          buckets: [kb_sales_playbook]
+          structured_stores: ["configs/sales_kb/*.yaml"]
+        - id: marketing
+          label_vi: "Marketing (Dự kiến)"
+          status: planned
+          required_permission: can_use_marketing
+          buckets: []
+
 buckets:
   kb_iso_standards:
     name: "Kho Tiêu chuẩn Hệ thống Quản lý Tiên tiến (ISO / HACCP)"
+    tier: general
+    domain: shared
+    group_id: standards_qcvn
+    required_permission: null
     source_dir: knowledge_base/01_iso_standards
     description: "Yêu cầu điều khoản, hướng dẫn áp dụng và mẫu cấu trúc cho ISO 9001, 14001, 45001, 22000, HACCP, 17025, 27001, 50001, IATF 16949..."
     metadata_fields: [standard_code, version, clause, doc_type, industry]
@@ -20,6 +66,10 @@ buckets:
 
   kb_productivity_tools:
     name: "Kho Công cụ Cải tiến Năng suất Chất lượng (NSCL)"
+    tier: general
+    domain: shared
+    group_id: standards_qcvn
+    required_permission: null
     source_dir: knowledge_base/02_productivity_tools
     description: "Phương pháp, biểu mẫu, tiêu chí chấm điểm và quy trình triển khai 5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, 7 QC Tools."
     metadata_fields: [tool_name, doc_type, department_scope]
@@ -27,6 +77,10 @@ buckets:
 
   kb_conformity_regulations:
     name: "Kho Hợp chuẩn (TCVN) & Hợp quy (QCVN)"
+    tier: general
+    domain: shared
+    group_id: standards_qcvn
+    required_permission: null
     source_dir: knowledge_base/03_conformity_regulations
     description: "Văn bản pháp lý chứng nhận/công bố hợp chuẩn hợp quy (Thông tư 28/2012, 02/2017/TT-BKHCN), phương thức đánh giá PT1-PT8, tiêu chuẩn TCVN và quy chuẩn QCVN theo nhóm sản phẩm."
     metadata_fields: [regulation_type, standard_code, product_group, assessment_method]
@@ -34,6 +88,10 @@ buckets:
 
   kb_training_audit:
     name: "Kho Đào tạo Nhận thức & Đánh giá Nội bộ"
+    tier: general
+    domain: shared
+    group_id: standards_qcvn
+    required_permission: null
     source_dir: knowledge_base/04_training_audit
     description: "Chương trình đào tạo nhận thức chung, đào tạo đánh giá viên nội bộ theo ISO 19011:2018, ngân hàng câu hỏi kiểm tra, mẫu kế hoạch/checklist/báo cáo đánh giá nội bộ."
     metadata_fields: [training_type, target_standard, audience, doc_type]
@@ -41,6 +99,10 @@ buckets:
 
   kb_doc_control_and_ims:
     name: "Kho Quy tắc Kiểm soát Tài liệu & Tích hợp Hệ thống (IMS / HLS)"
+    tier: domain
+    domain: delivery
+    group_id: delivery
+    required_permission: can_use_delivery
     source_dir: knowledge_base/05_doc_control_and_ims
     description: "Bảng ánh xạ Cấu trúc Bậc cao (HLS / Annex SL), quy tắc đặt mã hiệu tài liệu, ma trận quyết định Gộp - Lược bỏ - Giữ riêng khi triển khai đa hệ thống."
     metadata_fields: [rule_category, hls_clause, merge_policy]
@@ -48,6 +110,10 @@ buckets:
 
   kb_formatting_tcvn6909:
     name: "Kho Quy chuẩn Trình bày & Mã hóa TCVN 6909:2001"
+    tier: domain
+    domain: delivery
+    group_id: delivery
+    required_permission: can_use_delivery
     source_dir: knowledge_base/06_formatting_tcvn6909
     description: "Chuẩn bộ mã ký tự tiếng Việt 16-bit TCVN 6909:2001, chuẩn căn lề A4, phân cấp đề mục A./I./1./a., quy tắc Page Break / Landscape Section Break và mẫu Banner Header/Footer."
     metadata_fields: [standard_code, rule_type]
@@ -55,7 +121,33 @@ buckets:
 
   kb_vietnam_laws:
     name: "Kho Văn bản Pháp luật Việt Nam (Luật, Nghị định, Thông tư)"
+    tier: general
+    domain: shared
+    group_id: vietnam_laws
+    required_permission: null
     source_dir: knowledge_base/07_vietnam_laws
     description: "Hệ thống văn bản quy phạm pháp luật hiện hành tại Việt Nam áp dụng cho doanh nghiệp ISO: Luật Bảo vệ Môi trường, Luật ATVSLĐ, Luật ATTP, Luật Tiêu chuẩn & QCKT, Luật CLSPHH, Nghị định 30/2020/NĐ-CP văn thư, Nghị định 08/2022, 44/2016, 15/2018, Thông tư 28/2012 & 02/2017/TT-BKHCN."
     metadata_fields: [legal_doc_no, legal_type, legal_domain, effective_status]
     trigger_keywords: [luật, nghị định, thông tư, pháp luật, NĐ-CP, TT-BKHCN, TT-BTNMT, TT-BLĐTBXH, văn thư, bảo vệ môi trường, an toàn lao động, an toàn thực phẩm, nghĩa vụ tuân thủ, hiệu lực]
+
+  kb_org_products:
+    name: "Kho Thông tin Sản phẩm & Dịch vụ Tổ chức"
+    tier: general
+    domain: shared
+    group_id: org_products
+    required_permission: null
+    source_dir: knowledge_base/08_org_products
+    description: "Danh mục sản phẩm, dịch vụ chứng nhận, tư vấn, đào tạo, năng lực chỉ định/công nhận và phạm vi phục vụ 8 nhóm ngành của tổ chức (dùng chung cho Sales, Chuyên gia và Marketing)."
+    metadata_fields: [product_line, service_group, target_sector, doc_type]
+    trigger_keywords: [sản phẩm tổ chức, dịch vụ isocert, hồ sơ năng lực, gói dịch vụ, năng lực chỉ định, danh mục sản phẩm, dấu công nhận iaf, dịch vụ chứng nhận]
+
+  kb_sales_playbook:
+    name: "Kho Nghiệp vụ Sales (Hợp đồng, Báo giá, Pitch Deck, Gói SP & Phương pháp luận)"
+    tier: domain
+    domain: sales
+    group_id: sales
+    required_permission: can_use_sales
+    source_dir: knowledge_base/09_sales_playbook
+    description: "Bộ biểu mẫu hợp đồng, khung báo giá 2 phương án, cấu trúc Pitch Deck 10 slide, gói combo sản phẩm, phương pháp luận triển khai M1-M10 và chính sách chiết khấu RBAC."
+    metadata_fields: [sales_asset_type, service_group, stage_code, pricing_tier]
+    trigger_keywords: [hợp đồng, báo giá, pitch deck, pitchdeck, gói sản phẩm, combo bán hàng, phương pháp luận triển khai, chiết khấu, thuyết trình khách hàng, playbook sales]

@@ -183,7 +183,7 @@ def test_wave3_sales_api_rbac_webhook_sse_and_tools(tmp_path: Path, monkeypatch:
     from src.knowledge.rag_pipeline import PartitionedAgenticRAG
     from src.protocols.a2a_server import build_agent_card
     from src.sales.orchestrator import SalesAdvisorOrchestrator
-    from src.tools.sales_chat_tools import SALES_CHAT_TOOL_NAMES
+    from src.tools.sales_chat_tools import SALES_CHAT_TOOL_NAMES, SALES_ONLY_CHAT_TOOL_NAMES
 
     db = DualDatabaseAdapter(database_url="", sqlite_path=tmp_path / "sales_w3.db")
     init_rag_schema(db)
@@ -244,7 +244,9 @@ def test_wave3_sales_api_rbac_webhook_sse_and_tools(tmp_path: Path, monkeypatch:
             can_use_sales=False,
             principal=pb,
         )
-        assert not ({d["name"] for d in decls_b} & SALES_CHAT_TOOL_NAMES)
+        decls_b_names = {d["name"] for d in decls_b}
+        assert not (decls_b_names & SALES_ONLY_CHAT_TOOL_NAMES)
+        assert "search_sales_hs_catalog" in decls_b_names
 
         decls_a, _ = _build_chat_tools(
             rag_engine=rag_eng,

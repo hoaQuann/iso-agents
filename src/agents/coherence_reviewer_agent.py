@@ -583,7 +583,7 @@ def run_system_coherence_review(
                 severity="low",
                 code="sparse_rag_buckets",
                 target=", ".join(sparse_buckets[:4]),
-                message_vi=f"Có {len(sparse_buckets)}/7 kho RAG còn mỏng (< 10 chunks): {', '.join(sparse_buckets)}.",
+                message_vi=f"Có {len(sparse_buckets)}/{len(valid_buckets)} kho RAG còn mỏng (< 10 chunks): {', '.join(sparse_buckets)}.",
                 recommendation_vi="Nạp thêm tài liệu chuẩn hóa qua `scripts/import_curated_kb.py` hoặc lệnh `/import` trên Telegram.",
             )
         )

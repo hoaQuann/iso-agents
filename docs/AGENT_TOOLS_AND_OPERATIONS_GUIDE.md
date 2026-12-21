@@ -161,9 +161,11 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | 17 | `audit_enterprise_legal_gap` | `task_id=""`, `sector_code=""`, `iso_standards_csv=""` | Đối chiếu lỗ hổng pháp lý trên hồ sơ doanh nghiệp theo RBAC phiên |
 | 18 | `scan_product_hs_and_industry_codes` | `business_description*`, `product_names_csv=""` | Quét mã HS FTS5 + ánh xạ VSIC / IAF EA / ISO 22003 (ẩn khi `can_use_sales=false`) |
 | 19 | `calculate_iso_quotation` | `company_name*`, `business_description=""`, `employee_count=30`, `department_count=4`, `farming_area_ha=0`, `site_count=1`, `standards_csv="ISO 9001:2015"`, `discount_pct=0`, `include_iaf=true`, `need_layout=false`, `trainee_count=0` | Tính báo giá khung dual-scale + kiểm soát trần chiết khấu RBAC (`principal` do Python tiêm vào) |
-| 20 | `search_sales_hs_catalog` | `query*`, `top_k=5` | Tìm kiếm trực tiếp FTS5 trên `sales_hs_catalog_fts` (`2.424` đoạn) |
+| 20 | `search_sales_hs_catalog` | `query*`, `top_k=5` | Tìm kiếm trực tiếp FTS5 trên `sales_hs_catalog_fts` (`2.424` đoạn — **Kiến thức Tổng quát dùng chung**) |
 | 21 | `get_vietcombank_usd_rate` | *(không có)* | Lấy tỷ giá bán USD/VND Vietcombank (cache/fallback an toàn offline) |
 | 22 | `list_crm_companies` | `stage=""`, `limit=20` | Liệt kê doanh nghiệp CRM Sales cô lập cứng theo `owner_id` của `principal` |
+
+> **Phân tầng Kho Tri Thức 2 Lớp (`configs/knowledge_buckets.yaml`):** 9 kho RAG active — **Tổng quát (dùng chung):** `kb_vietnam_laws` (+ `legal_documents` CTE), `kb_iso_standards`, `kb_conformity_regulations`, `kb_productivity_tools`, `kb_training_audit`, `kb_org_products` + `sales_hs_catalog_fts` (HS-code); **Nghiệp vụ (RBAC):** Chuyên gia (`can_use_delivery`: `kb_doc_control_and_ims`, `kb_formatting_tcvn6909`), Sales (`can_use_sales`: `kb_sales_playbook`), Marketing *(dự kiến)*.
 
 ---
 
