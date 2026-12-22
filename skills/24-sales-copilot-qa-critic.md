@@ -30,7 +30,7 @@ Vận hành Trợ lý Sales Copilot (`CopilotRefinementDecision`), vòng đời 
 - **Vòng đời Hợp đồng & Dự án:** Hỗ trợ `/agree` (`AGREED_FINAL`), `/contract` (`CONTRACTED`, `ContractRecord`), `/project` (`PROJECT_ACTIVE`, M1–M10) và `PATCH .../project/milestones` đồng bộ CRM/Memory.
 
 ## 3. QA Critic 7 Bất Biến & PDCA QC Gate 8/8
-- Kiểm tra 7 bất biến tất định (tên công ty/MST nhất quán, tách bạch đào tạo – chứng nhận, khớp tổng PA1/PA2 trước & sau VAT, khóa dấu IAF = 0 khi tắt, cảnh báo thử nghiệm Thực phẩm/Nông sản, tuân thủ trần chiết khấu RBAC, cấu trúc Deck 12 slide & Unicode NFC) với vòng lặp tự sửa tối đa 3 lần (`max_critic_retries=3`).
+- Kiểm tra 7 bất biến tất định (nhất quán ngành – cảnh báo thử nghiệm Thực phẩm/Nông sản & tự động gỡ rò rỉ `ISO 22003` khỏi ngành phi thực phẩm, số địa điểm multi-site >= 1, khóa dấu IAF = 0 khi tắt, khớp phí Layout theo số cơ sở, định mức học viên & trần chiết khấu RBAC, toàn vẹn toán học tổng PA1/PA2 trước & sau VAT, cấu trúc Deck 12 slide/Lộ trình M1–M10 & Unicode NFC) với vòng lặp tự sửa tối đa 3 lần (`max_critic_retries=3`).
 - Kiểm định `run_pdca_qc_gate` 8/8 tiêu chí TCVN 6909:2001 (NFC, font, lề A4 Portrait & Landscape, đề mục bậc thang A.->I.->1.->a., banner header/footer, ngắt trang/biểu đồ).
 
 ## 4. Ràng buộc an toàn

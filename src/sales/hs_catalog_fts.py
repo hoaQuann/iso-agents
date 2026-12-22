@@ -24,7 +24,402 @@ logger = logging.getLogger("iso_agent.sales_hs_catalog")
 _HS_CODE_RE = re.compile(r"\b(\d{2}\.\d{2}|\d{4}\.\d{2}(?:\.\d{2})?)\b")
 _CHAPTER_RE = re.compile(r"(?:Chương|Chapter)\s+(\d{1,2})", re.IGNORECASE)
 _CHUNK_HEAD_RE = re.compile(r"^##\s+(?:CHUNK:\s*)?(.+)$", re.MULTILINE)
-_FTS_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_FTS_TOKEN_RE = re.compile(r"[0-9a-zA-ZÀ-ỹ]+")
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_DASH_LEVEL_RE = re.compile(r"^(?:-\s+)+")
+
+# Stopwords / business boilerplate that carry zero HS tariff discrimination
+# (e.g. "kinh doanh" -> ASCII "kinh" used to match "kính" Chapter 70 glass 7002.32!)
+_VN_BOILERPLATE_PHRASES: tuple[str, ...] = (
+    "lĩnh vực hoạt động",
+    "phạm vi chứng nhận",
+    "hệ thống quản lý",
+    "tiêu chuẩn quốc tế",
+    "tiêu chuẩn cơ sở",
+    "chứng nhận hợp quy",
+    "chứng nhận hợp chuẩn",
+    "sản xuất kinh doanh",
+    "kinh doanh thương mại",
+    "xuất nhập khẩu",
+    "cung cấp dịch vụ",
+    "cung ứng dịch vụ",
+    "công ty cổ phần",
+    "công ty tnhh",
+    "trách nhiệm hữu hạn",
+)
+
+_HS_STOPWORDS_ACCENTED: frozenset[str] = frozenset({
+    "sản", "xuất", "kinh", "doanh", "cung", "cấp", "ứng", "dịch", "vụ",
+    "thương", "mại", "phân", "phối", "bán", "buôn", "lẻ", "nhập", "khẩu",
+    "gia", "công", "chế", "biến", "lắp", "đặt", "vận", "hành", "quản", "lý",
+    "phạm", "vi", "chứng", "nhận", "tiêu", "chuẩn", "quy", "hợp", "hệ", "thống",
+    "lĩnh", "vực", "hoạt", "động", "ngành", "nghề", "nhóm", "loại", "hạng", "mục",
+    "sản", "phẩm", "hàng", "hóa", "vật", "tư", "thiết", "bị", "dụng", "cụ", "phụ", "trợ",
+    "tinh", "thô", "sơ", "sẵn", "tươi", "khô", "đóng", "gói", "chai", "hũ", "hộp", "lon", "túi",
+    "công", "ty", "doanh", "nghiệp", "tổ", "chức", "đơn", "vị", "cơ", "sở", "nhà", "máy",
+    "xưởng", "chi", "nhánh", "trung", "tâm", "tập", "đoàn",
+    "các", "những", "một", "hai", "ba", "cho", "của", "theo", "tại", "với", "trong",
+    "ngoài", "trên", "dưới", "cùng", "hoặc", "và", "như", "là", "có", "được", "để",
+    "từ", "đến", "về", "khác", "chuyên", "nghiệp", "cao", "tổng", "hợp", "kèm",
+    "iso", "iec", "tcvn", "qcvn", "tccs", "haccp", "gmp", "fssc", "vietgap", "globalgap",
+    "halal", "ocop", "ims", "qhse",
+})
+
+_HS_STOPWORDS_ASCII: frozenset[str] = frozenset({
+    "san", "xuat", "kinh", "doanh", "cung", "cap", "ung", "dich", "vu",
+    "thuong", "mai", "phan", "phoi", "ban", "buon", "le", "nhap", "khau",
+    "gia", "cong", "che", "bien", "lap", "dat", "van", "hanh", "quan", "ly",
+    "pham", "vi", "chung", "nhan", "tieu", "chuan", "quy", "hop", "he", "thong",
+    "linh", "vuc", "hoat", "dong", "nganh", "nghe", "nhom", "loai", "hang", "muc",
+    "pham", "hoa", "vat", "tu", "thiet", "bi", "dung", "cu", "phu", "tro",
+    "tinh", "tho", "san", "tuoi", "kho", "dong", "goi", "chai", "hu", "hop", "lon", "tui",
+    "ty", "nghiep", "to", "chuc", "don", "co", "so", "nha", "may", "xuong",
+    "cac", "nhung", "mot", "hai", "cho", "cua", "theo", "tai", "voi", "trong",
+    "ngoai", "tren", "duoi", "cung", "hoac", "va", "nhu", "la", "duoc", "de",
+    "tu", "den", "ve", "khac", "chuyen", "cao", "tong", "kem",
+    "iso", "iec", "tcvn", "qcvn", "tccs", "haccp", "gmp", "fssc", "vietgap", "globalgap",
+    "halal", "ocop", "ims", "qhse", "9001", "14001", "45001", "22000", "27001", "13485",
+    "2015", "2018", "2022", "2023", "2026",
+})
+
+_BILINGUAL_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "golf": ("golf", "gôn", "gon"),
+    "gôn": ("gôn", "golf"),
+    "gon": ("golf", "gon"),
+    "tennis": ("tennis", "quần vợt"),
+    "nhựa": ("nhựa", "plastic"),
+    "plastic": ("plastic", "nhựa"),
+    "solar": ("solar", "quang điện"),
+    "cement": ("xi măng", "cement"),
+    "steel": ("thép", "steel"),
+    "coffee": ("cà phê", "coffee"),
+    "tea": ("chè", "tea"),
+    "yến": ("yến", "tổ yến", "edible"),
+    "seafood": ("thủy sản", "cá", "tôm"),
+    "garment": ("quần áo", "may mặc"),
+    "cosmetic": ("mỹ phẩm", "cosmetic"),
+    "medical": ("y tế", "medical"),
+}
+
+_VEHICLE_QUERY_TOKENS: frozenset[str] = frozenset({
+    "xe", "ô", "tô", "oto", "car", "cars", "buggy", "buggies", "vehicle", "vehicles", "motor",
+})
+
+_EXCLUSION_MARKERS: tuple[str, ...] = (
+    "trừ ",
+    "không kể ",
+    "ngoại trừ ",
+    "other than ",
+    "excluding ",
+    "except ",
+)
+
+
+def extract_domain_keywords(query: str) -> tuple[list[str], list[str]]:
+    """Return (accented_domain_tokens, ascii_domain_tokens) stripped of business/ISO boilerplate."""
+    cleaned = _nfc(query).lower()
+    # Direct numeric HS code query (e.g. "9506.31" or "0410")
+    direct_codes = _HS_CODE_RE.findall(cleaned)
+    for phrase in _VN_BOILERPLATE_PHRASES:
+        cleaned = cleaned.replace(phrase, " ")
+
+    raw_acc = [t for t in _FTS_TOKEN_RE.findall(cleaned) if len(t) >= 2]
+    acc_tokens: list[str] = []
+    ascii_tokens: list[str] = []
+
+    for tok in raw_acc:
+        if tok.isdigit() and len(tok) == 4 and tok not in _HS_STOPWORDS_ASCII:
+            acc_tokens.append(tok)
+            ascii_tokens.append(tok)
+            continue
+        if tok.isdigit():
+            continue
+        asc = _to_ascii(tok)
+        has_diacritics = tok != asc
+        # If input has Vietnamese diacritics, evaluate against accented stopwords so "kính" != "kinh"
+        if has_diacritics:
+            if tok in _HS_STOPWORDS_ACCENTED:
+                continue
+        else:
+            if tok in _HS_STOPWORDS_ACCENTED or asc in _HS_STOPWORDS_ASCII:
+                continue
+        if tok not in acc_tokens:
+            acc_tokens.append(tok)
+        if asc and len(asc) >= 2 and asc not in ascii_tokens:
+            ascii_tokens.append(asc)
+        for syn in _BILINGUAL_SYNONYMS.get(tok, ()):
+            syn_l = syn.lower()
+            if " " not in syn_l and syn_l not in acc_tokens:
+                acc_tokens.append(syn_l)
+            syn_a = _to_ascii(syn_l)
+            if " " not in syn_a and syn_a not in ascii_tokens:
+                ascii_tokens.append(syn_a)
+
+    for dc in direct_codes:
+        digits = dc.replace(".", "")[:4]
+        if digits and digits not in ascii_tokens:
+            ascii_tokens.insert(0, digits)
+
+    return acc_tokens[:10], ascii_tokens[:10]
+
+
+def _build_fts_match_expr(query: str) -> str:
+    acc_tokens, ascii_tokens = extract_domain_keywords(query)
+    direct_codes = _HS_CODE_RE.findall(query)
+    clauses: list[str] = []
+    for dc in direct_codes[:3]:
+        safe_dc = dc.replace('"', "")
+        clauses.append(f'"{safe_dc}"*')
+    for tok in acc_tokens[:8]:
+        safe = tok.replace('"', "")
+        if not safe:
+            continue
+        # Short tokens (<= 4 chars) use exact token match to avoid prefix explosion ("ca"* -> "cac", "kinh"* -> "kinh")
+        clauses.append(f'"{safe}"' if len(safe) <= 4 else f'"{safe}"*')
+    for tok in ascii_tokens[:6]:
+        safe = tok.replace('"', "")
+        if not safe:
+            continue
+        q_tok = f'"{safe}"' if len(safe) <= 4 else f'"{safe}"*'
+        if q_tok not in clauses:
+            clauses.append(q_tok)
+    if not clauses:
+        return ""
+    return " OR ".join(dict.fromkeys(clauses))
+
+
+def _word_hit(text_low: str, token: str) -> bool:
+    if not token:
+        return False
+    return bool(re.search(rf"(?<![0-9a-zA-ZÀ-ỹ]){re.escape(token)}(?![0-9a-zA-ZÀ-ỹ])", text_low))
+
+
+def _occurred_only_in_exclusion(line_low: str, token: str) -> bool:
+    """True when `token` appears in `line_low` ONLY after an exclusion marker like 'trừ ...' / 'other than ...'."""
+    if not _word_hit(line_low, token):
+        return False
+    cleaned = line_low
+    for marker in _EXCLUSION_MARKERS:
+        idx = cleaned.find(marker)
+        if idx != -1:
+            # Strip from exclusion marker to next semicolon/pipe/end-of-clause
+            tail = cleaned[idx:]
+            stop = len(tail)
+            for sep in ("|", ";", "."):
+                pos = tail.find(sep)
+                if pos != -1:
+                    stop = min(stop, pos)
+            cleaned = cleaned[:idx] + " " + tail[stop:]
+    return not _word_hit(cleaned, token)
+
+
+def _dash_depth(desc_cell: str) -> int:
+    m = _DASH_LEVEL_RE.match(desc_cell.strip())
+    if not m:
+        return 0
+    return m.group(0).count("-")
+
+
+def _score_and_extract_tariff_lines(
+    content: str,
+    chapter: str,
+    acc_tokens: list[str],
+    ascii_tokens: list[str],
+    raw_query_low: str,
+) -> tuple[float, list[str], list[str]]:
+    """Parse Markdown tariff rows inside a chunk, score true product lines, and extract exact subheading HS codes."""
+    lines = content.splitlines()
+    parsed_rows: list[dict[str, Any]] = []
+    for raw_ln in lines:
+        ln = raw_ln.strip()
+        if not ln.startswith("|") or "---" in ln:
+            continue
+        cells = [c.strip() for c in ln.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        code_cell = cells[0]
+        desc_vi = cells[1]
+        desc_en = cells[4] if len(cells) >= 5 else ""
+        codes = _HS_CODE_RE.findall(code_cell)
+        depth = _dash_depth(desc_vi)
+        parsed_rows.append({
+            "raw": ln,
+            "code": codes[0] if codes else "",
+            "depth": depth,
+            "text_low": f"{code_cell} {desc_vi} {desc_en}".lower(),
+            "text_ascii": _to_ascii(f"{code_cell} {desc_vi} {desc_en}"),
+        })
+
+    if not parsed_rows:
+        # Fallback plain-text scoring
+        low = content.lower()
+        asc = _to_ascii(content)
+        hits = sum(1 for t in acc_tokens if _word_hit(low, t)) + 0.5 * sum(1 for t in ascii_tokens if _word_hit(asc, t))
+        return hits, _HS_CODE_RE.findall(content)[:6], []
+
+    query_wants_vehicle = any(_word_hit(raw_query_low, vt) for vt in _VEHICLE_QUERY_TOKENS)
+    total_score = 0.0
+    matched_codes: list[str] = []
+    matched_lines: list[str] = []
+
+    for idx, row in enumerate(parsed_rows):
+        row_low = row["text_low"]
+        row_asc = row["text_ascii"]
+        row_score = 0.0
+        matched_tok_count = 0
+        for tok in acc_tokens:
+            if _word_hit(row_low, tok):
+                if _occurred_only_in_exclusion(row_low, tok):
+                    row_score -= 1.5
+                else:
+                    row_score += 3.0
+                    matched_tok_count += 1
+        if row_score == 0.0:
+            for tok in ascii_tokens:
+                if _word_hit(row_asc, tok):
+                    if _occurred_only_in_exclusion(row_asc, tok):
+                        row_score -= 1.0
+                    else:
+                        row_score += 1.8
+                        matched_tok_count += 1
+        if matched_tok_count >= 2:
+            row_score *= 1.8
+
+        if row_score <= 0:
+            continue
+
+        # De-prioritize Chapter 87 vehicle/chassis rows ("xe chơi gôn", "dùng cho xe") when query isn't asking about vehicles
+        if not query_wants_vehicle and (
+            chapter.endswith(" 87")
+            or "xe chơi gôn" in row_low
+            or "golf car" in row_low
+            or "golf buggies" in row_low
+            or "dùng cho xe" in row_low
+        ):
+            row_score *= 0.28
+
+        total_score += row_score
+        if len(matched_lines) < 5:
+            matched_lines.append(row["raw"][:220])
+
+        if row["code"] and row["code"] not in matched_codes:
+            matched_codes.append(row["code"])
+        elif not row["code"] and row["depth"] > 0:
+            # Group header line (e.g. "- Gậy chơi gôn và các thiết bị chơi gôn khác:"):
+            # collect immediate child tariff codes until next sibling of <= depth
+            parent_depth = row["depth"]
+            for child in parsed_rows[idx + 1 :]:
+                if child["depth"] > 0 and child["depth"] <= parent_depth:
+                    break
+                if child["code"] and child["code"] not in matched_codes:
+                    matched_codes.append(child["code"])
+                if len(matched_codes) >= 6:
+                    break
+
+    return round(total_score, 4), matched_codes[:6], matched_lines
+
+
+def search_hs_catalog(
+    db: DualDatabaseAdapter,
+    query: str,
+    *,
+    top_k: int = 8,
+) -> list[dict[str, Any]]:
+    """Precision 2-stage FTS5 + Tariff-Row Re-Ranking over `sales_hs_catalog_fts`."""
+    q = _nfc(query)
+    if not q:
+        return []
+    limit = max(1, min(30, int(top_k or 8)))
+    candidate_pool = max(20, limit * 4)
+    acc_tokens, ascii_tokens = extract_domain_keywords(q)
+    direct_codes = _HS_CODE_RE.findall(q)
+    if not acc_tokens and not ascii_tokens and not direct_codes:
+        return []
+
+    raw_candidates: list[dict[str, Any]] = []
+    if not db.is_postgres:
+        expr = _build_fts_match_expr(q)
+        if expr:
+            try:
+                rows = db.fetchall(
+                    """
+                    SELECT c.chunk_id, c.hs_code, c.chapter, c.title, c.content, bm25(sales_hs_catalog_fts) AS rank_score
+                    FROM sales_hs_catalog_fts
+                    INNER JOIN sales_hs_catalog c ON c.chunk_id = sales_hs_catalog_fts.chunk_id
+                    WHERE sales_hs_catalog_fts MATCH ?
+                    ORDER BY rank_score ASC
+                    LIMIT ?
+                    """,
+                    (expr, candidate_pool),
+                )
+                for r in rows:
+                    raw_candidates.append({
+                        "chunk_id": str(r[0]),
+                        "hs_code": str(r[1]),
+                        "chapter": str(r[2]),
+                        "title": _nfc(r[3]),
+                        "content": _nfc(r[4]),
+                        "bm25": abs(float(r[5] or 0.0)),
+                    })
+            except Exception as exc:
+                logger.debug("FTS5 HS catalog query failed, falling back to LIKE: %s", exc)
+
+    if not raw_candidates:
+        probe_tok = (ascii_tokens[0] if ascii_tokens else _to_ascii(q)[:40]).strip()
+        if not probe_tok:
+            return []
+        rows = db.fetchall(
+            """
+            SELECT chunk_id, hs_code, chapter, title, content
+            FROM sales_hs_catalog
+            WHERE content_ascii LIKE ? OR hs_code LIKE ?
+            LIMIT ?
+            """,
+            (f"%{probe_tok}%", f"%{q[:20]}%", candidate_pool),
+        )
+        for r in rows:
+            raw_candidates.append({
+                "chunk_id": str(r[0]),
+                "hs_code": str(r[1]),
+                "chapter": str(r[2]),
+                "title": _nfc(r[3]),
+                "content": _nfc(r[4]),
+                "bm25": 1.0,
+            })
+
+    q_low = q.lower()
+    scored_hits: list[dict[str, Any]] = []
+    for cand in raw_candidates:
+        line_score, line_codes, line_snippets = _score_and_extract_tariff_lines(
+            cand["content"],
+            cand["chapter"],
+            acc_tokens,
+            ascii_tokens,
+            q_low,
+        )
+        if direct_codes:
+            for dc in direct_codes:
+                if dc in cand["hs_code"] or dc in cand["content"]:
+                    line_score += 8.0
+                    if dc not in line_codes:
+                        line_codes.insert(0, dc)
+        if line_score <= 0:
+            continue
+        combined_score = round(line_score + min(2.5, cand["bm25"] * 0.15), 4)
+        effective_hs = ", ".join(line_codes) if line_codes else cand["hs_code"]
+        scored_hits.append({
+            "chunk_id": cand["chunk_id"],
+            "hs_code": effective_hs,
+            "matched_hs_codes": line_codes,
+            "matched_lines": line_snippets,
+            "chapter": cand["chapter"],
+            "title": cand["title"],
+            "content": cand["content"][:1200],
+            "score": combined_score,
+        })
+
+    scored_hits.sort(key=lambda x: x["score"], reverse=True)
+    return scored_hits[:limit]
 
 
 def _nfc(text: str) -> str:
@@ -164,76 +559,3 @@ def ingest_hs_catalog_file(
         "chunks_count": len(records),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
-
-
-def _build_fts_match_expr(query: str) -> str:
-    ascii_q = _to_ascii(query)
-    raw_tokens = [tok for tok in _FTS_TOKEN_RE.findall(ascii_q) if len(tok) >= 2]
-    # Keep up to 8 unique tokens to keep BM25 fast and safe from FTS5 syntax errors
-    uniq = list(dict.fromkeys(raw_tokens))[:8]
-    if not uniq:
-        return ""
-    return " OR ".join(f'"{tok}"*' for tok in uniq)
-
-
-def search_hs_catalog(
-    db: DualDatabaseAdapter,
-    query: str,
-    *,
-    top_k: int = 8,
-) -> list[dict[str, Any]]:
-    """Fast BM25 FTS5 search over sales_hs_catalog_fts (with LIKE fallback)."""
-    q = _nfc(query)
-    if not q:
-        return []
-    limit = max(1, min(30, int(top_k or 8)))
-    if not db.is_postgres:
-        expr = _build_fts_match_expr(q)
-        if expr:
-            try:
-                rows = db.fetchall(
-                    """
-                    SELECT c.chunk_id, c.hs_code, c.chapter, c.title, c.content, bm25(sales_hs_catalog_fts) AS rank_score
-                    FROM sales_hs_catalog_fts
-                    INNER JOIN sales_hs_catalog c ON c.chunk_id = sales_hs_catalog_fts.chunk_id
-                    WHERE sales_hs_catalog_fts MATCH ?
-                    ORDER BY rank_score ASC
-                    LIMIT ?
-                    """,
-                    (expr, limit),
-                )
-                return [
-                    {
-                        "chunk_id": str(r[0]),
-                        "hs_code": str(r[1]),
-                        "chapter": str(r[2]),
-                        "title": _nfc(r[3]),
-                        "content": _nfc(r[4])[:1200],
-                        "score": round(abs(float(r[5] or 0.0)), 4),
-                    }
-                    for r in rows
-                ]
-            except Exception as exc:
-                logger.debug("FTS5 HS catalog query failed, falling back to LIKE: %s", exc)
-
-    like_pat = f"%{_to_ascii(q)[:60]}%"
-    rows = db.fetchall(
-        """
-        SELECT chunk_id, hs_code, chapter, title, content
-        FROM sales_hs_catalog
-        WHERE content_ascii LIKE ? OR hs_code LIKE ?
-        LIMIT ?
-        """,
-        (like_pat, f"%{q[:20]}%", limit),
-    )
-    return [
-        {
-            "chunk_id": str(r[0]),
-            "hs_code": str(r[1]),
-            "chapter": str(r[2]),
-            "title": _nfc(r[3]),
-            "content": _nfc(r[4])[:1200],
-            "score": 1.0,
-        }
-        for r in rows
-    ]

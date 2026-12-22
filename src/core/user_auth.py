@@ -682,6 +682,10 @@ _MEMBER_DELIVERY_GET_PREFIXES = ("/api/v1/stream/", "/api/v1/topology/", "/api/v
 def _is_sales_member_allowed(m: str, p: str, perms: UserPermissions) -> bool:
     if not perms.can_use_sales:
         return False
+    if m == "GET" and (p.startswith("/api/v1/topology/") or (p.startswith("/api/v1/stream/") and p.endswith("/topology"))):
+        return True
+    if not p.startswith("/api/v1/sales"):
+        return False
     if (
         p.startswith("/api/v1/sales/discount-approvals")
         or p.startswith("/api/v1/sales/traces")

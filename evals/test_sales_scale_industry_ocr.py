@@ -394,3 +394,91 @@ def test_vision_ocr_provider_routing_mock_gemini_and_openai(monkeypatch: pytest.
     assert res_oai.company_name == "HTX Nông Sản OpenAI Vision"
     assert res_oai.tax_code == "4609988771"
     assert oai_bridge.last_provider_used == "openai"
+
+
+def test_golf_hs_vsic_iaf_verification_no_substring_collision_and_live_topology(tmp_path: Path) -> None:
+    """Regression: Golf scopes must never leak Ch.70 glass (7002.32) or Aquaculture ('cá' in 'các' -> VSIC 0321 / ISO 22003), and must emit sales_pipeline topology events."""
+    from src.core.live_graph_bus import live_graph_bus
+    from src.sales.agents.intake_and_classifier import (
+        run_product_code_agent,
+        verify_and_reconcile_product_codes,
+    )
+    from src.sales.schemas import ProductCodeItem
+
+    orch = _make_orch(tmp_path)
+    mock_bridge = SalesLLMBridge(provider_override="mock")
+
+    # 1. Golf equipment manufacturing/trading -> Chapter 95 (9506.31/32/39), VSIC 3230, IAF 23/29, 0 ISO 22003
+    golf_goods = run_product_code_agent(
+        orch.db,
+        "Sản xuất, kinh doanh các dụng cụ và thiết bị chơi golf theo tiêu chuẩn quốc tế",
+        bridge=mock_bridge,
+    )
+    assert any("9506.31" in c for c in golf_goods.primary_hs_codes)
+    assert not any(c.startswith("7002") for c in golf_goods.primary_hs_codes)
+    assert any("3230" in v for v in golf_goods.primary_vsic_codes)
+    assert not any("0321" in v or "1020" in v for v in golf_goods.primary_vsic_codes)
+    assert golf_goods.iso22003_categories == []
+
+    # 2. Pure golf course / club service -> No physical HS code, VSIC 9311, IAF 39, 0 ISO 22003
+    golf_service = run_product_code_agent(
+        orch.db,
+        "Kinh doanh dịch vụ vận hành sân golf và các câu lạc bộ thể thao",
+        bridge=mock_bridge,
+    )
+    assert all("không áp dụng" in c.lower() for c in golf_service.primary_hs_codes)
+    assert any("9311" in v for v in golf_service.primary_vsic_codes)
+    assert any("IAF 39" in i for i in golf_service.primary_iaf_ea_codes)
+    assert golf_service.iso22003_categories == []
+
+    # 3. 4D Verifier auto-corrects hallucinated 7B LLM aquaculture/glass output on non-food golf scope
+    hallucinated_items = [
+        ProductCodeItem(
+            product_or_service="Thủy sản nuôi trồng",
+            product_name="Thủy sản nuôi trồng",
+            hs_code="7002.32.10",
+            vsic_code="0321 / 1020 — Nuôi trồng thủy sản",
+            iaf_ea_code="IAF 01 / IAF 03",
+            food_chain_category="Category A2 / Category C1",
+            source="ollama",
+        )
+    ]
+    fixed_items, fixed_hs, _, note = verify_and_reconcile_product_codes(
+        "Sản xuất các gậy golf và bóng golf",
+        hallucinated_items,
+        [],
+    )
+    assert any("9506.31" in c for c in fixed_hs)
+    assert all(it.food_chain_category == "" for it in fixed_items)
+    assert "[ĐÃ XÁC MINH HS/VSIC/IAF]" in note
+
+    # 4. Full Sales session emits real-time sales_pipeline Live Topology events
+    rec = orch.create_and_analyze_session(
+        ADMIN_PRINCIPAL,
+        CustomerIntakeInput(
+            company_name="Công ty Cổ phần Golf & Thể thao Long Thành Demo",
+            tax_code="3609123456",
+            headquarters_address="Đồng Nai",
+            factory_address="trùng",
+            business_scope="Vận hành sân golf và kinh doanh các dụng cụ gậy golf, bóng golf",
+            official_employees=85,
+            department_count=6,
+        ),
+    )
+    assert rec.analysis.requires_product_testing is False
+    assert rec.product_codes.iso22003_categories == []
+    snap = live_graph_bus.get_snapshot(rec.session_id)
+    emitted_nodes = {ev["node_id"] for ev in snap if ev.get("view") == "sales_pipeline"}
+    for expected_node in (
+        "sales_guardrails",
+        "sales_intake_ocr",
+        "sales_classifier",
+        "sales_hs_scanner",
+        "sales_code_verifier",
+        "sales_roadmap",
+        "sales_pricing_fx",
+        "sales_deck",
+        "sales_qa_critic",
+        "sales_hitl_crm",
+    ):
+        assert expected_node in emitted_nodes

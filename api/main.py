@@ -260,9 +260,22 @@ def _require_topology_access(entity_id: str, request: Request) -> None:
     owner_ids = _req_owner_ids(request)
     if owner_ids is None:
         return
+    clean_id = str(entity_id or "").strip()
+    if any(clean_id == f"sales_live_{oid}" for oid in owner_ids):
+        return
     st = get_web_memory_store()
-    if not (st.can_access_task(entity_id, owner_ids) or st.can_access_session(entity_id, owner_ids)):
-        raise HTTPException(status_code=403, detail="Bạn không có quyền xem topology của người dùng khác.")
+    if st.can_access_task(clean_id, owner_ids) or st.can_access_session(clean_id, owner_ids):
+        return
+    principal = getattr(request.state, "principal", None)
+    if isinstance(principal, AuthPrincipal) and clean_id.startswith("SAL-"):
+        try:
+            from src.sales.repository import SalesRepository
+
+            if SalesRepository(adapter=st.db).get_session(principal, clean_id) is not None:
+                return
+        except Exception:
+            pass
+    raise HTTPException(status_code=403, detail="Bạn không có quyền xem topology của người dùng khác.")
 
 
 @app.middleware("http")

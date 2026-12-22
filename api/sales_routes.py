@@ -36,7 +36,7 @@ from src.sales.exchange_rate import format_vnd, get_vietcombank_usd_rate
 from src.sales.golden_evals import run_sales_golden_eval_suite
 from src.sales.hs_catalog_fts import search_hs_catalog
 from src.sales.llm_bridge import SalesLLMBridge
-from src.sales.orchestrator import SalesAdvisorOrchestrator
+from src.sales.orchestrator import SalesAdvisorOrchestrator, _sales_topo_channels, emit_sales_topology
 from src.sales.pricing_calculator import clear_pricing_cache
 from src.sales.prompts_loader import clear_sales_catalog_cache, get_sales_knowledge_catalog
 from src.sales.protocols import SalesA2AServer, SalesMCPServer
@@ -436,12 +436,22 @@ async def sales_intake_ocr(
     )
     orch = _get_orchestrator()
     bridge = orch._effective_bridge(llm_provider)
+    chs = _sales_topo_channels(principal)
+    emit_sales_topology(chs, "sales_intake_ocr", "running", meta={"filename": safe_name, "bytes": len(content), "provider": bridge.provider})
+    emit_sales_topology(chs, "sales_llm_bridge", "waiting_tool", edge_from="sales_intake_ocr", meta={"task": "vision_ocr_dkkd", "provider": bridge.provider})
     extracted = await asyncio.to_thread(
         analyze_business_license_document,
         content,
         mime_type,
         safe_name,
         bridge=bridge,
+    )
+    emit_sales_topology(chs, "sales_llm_bridge", "done", meta={"provider": bridge.provider})
+    emit_sales_topology(
+        chs,
+        "sales_intake_ocr",
+        "done",
+        meta={"company_name": _nfc(extracted.company_name), "tax_code": _nfc(extracted.tax_code)},
     )
     await asyncio.to_thread(
         orch.repo.record_trace,
@@ -495,7 +505,7 @@ async def sales_intake(request: Request) -> dict[str, Any]:
 
 @sales_router.post("/sales/scan-codes")
 async def sales_scan_codes(req: ScanCodesRequest, request: Request) -> dict[str, Any]:
-    _require_sales_perm(request, "can_use_sales")
+    principal = _require_sales_perm(request, "can_use_sales")
     sanitized_parts: list[str] = []
     for raw_part in [req.business_description, *req.product_names]:
         clean_part = _nfc(raw_part)
@@ -510,7 +520,7 @@ async def sales_scan_codes(req: ScanCodesRequest, request: Request) -> dict[str,
     if not gr.allowed:
         raise HTTPException(status_code=400, detail=gr.blocked_reason)
     orch = _get_orchestrator()
-    result = await asyncio.to_thread(orch.analyze_product_codes, gr.sanitized_text)
+    result = await asyncio.to_thread(orch.analyze_product_codes, gr.sanitized_text, principal=principal)
     return {"ok": True, "result": result.model_dump()}
 
 
@@ -729,11 +739,19 @@ async def sales_handoff(session_id: str, request: Request) -> dict[str, Any]:
     orch = _get_orchestrator()
     await asyncio.to_thread(_load_session_or_http, orch.repo, principal, session_id)
     try:
+        chs = _sales_topo_channels(principal, session_id)
+        emit_sales_topology(chs, "sales_handoff", "running", edge_from="sales_hitl_crm", meta={"session_id": session_id})
         res = await asyncio.to_thread(
             handoff_sales_session_to_delivery,
             principal,
             session_id,
             sales_repo=orch.repo,
+        )
+        emit_sales_topology(
+            chs,
+            "sales_handoff",
+            "done",
+            meta={"delivery_task_id": res.delivery_task_id, "session_id": session_id},
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc

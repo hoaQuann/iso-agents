@@ -15,6 +15,7 @@ from uuid import uuid4
 import yaml
 
 from src.core.guardrails_pii import check_user_input_guardrails
+from src.core.live_graph_bus import live_graph_bus
 from src.core.llm_router import GeminiRouter
 from src.core.settings import PROJECT_ROOT, get_settings
 from src.core.user_auth import AuthPrincipal, assert_owner_access, assert_permission
@@ -87,6 +88,39 @@ def _nfc_walk(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {_nfc_walk(k): _nfc_walk(v) for k, v in obj.items()}
     return obj
+
+
+def _sales_topo_channels(principal: AuthPrincipal | None, session_id: str = "") -> list[str]:
+    channels: list[str] = []
+    if session_id:
+        channels.append(session_id)
+    owner = principal.canonical_owner_id if principal is not None else "admin"
+    live_ch = f"sales_live_{owner}"
+    if live_ch not in channels:
+        channels.append(live_ch)
+    if (principal is None or principal.is_admin) and "sales_live_admin" not in channels:
+        channels.append("sales_live_admin")
+    return channels
+
+
+def emit_sales_topology(
+    channels: list[str],
+    node_id: str,
+    status: str,
+    *,
+    edge_from: str | None = None,
+    meta: dict[str, Any] | None = None,
+) -> None:
+    for ch in channels:
+        live_graph_bus.emit_sync(
+            ch,
+            node_id,
+            status,
+            view="sales_pipeline",
+            edge_from=edge_from,
+            edge_to=node_id if edge_from else None,
+            meta=meta,
+        )
 
 
 def _make_company_key(tax_code: str, company_name: str) -> str:
@@ -221,15 +255,50 @@ class SalesAdvisorOrchestrator:
         *,
         standards: list[str] | None = None,
         provider_override: str | None = None,
+        principal: AuthPrincipal | None = None,
+        session_id: str = "",
     ) -> ProductCodeScanResult:
+        t0 = time.perf_counter()
+        chs = _sales_topo_channels(principal, session_id)
         bridge = self._effective_bridge(provider_override)
-        return _call_compat(
+        emit_sales_topology(chs, "sales_guardrails", "done", meta={"scope_preview": _nfc(business_scope)[:80], "execution_mode": bridge.provider})
+        emit_sales_topology(chs, "sales_hs_scanner", "running", edge_from="sales_guardrails", meta={"provider": bridge.provider})
+        emit_sales_topology(chs, "sales_hs_fts_db", "waiting_tool", edge_from="sales_hs_scanner", meta={"table": "sales_hs_catalog_fts"})
+        res: ProductCodeScanResult = _call_compat(
             run_product_code_agent,
             self.db,
             business_scope,
             router=bridge,
             standards=standards or [],
         )
+        elapsed = round((time.perf_counter() - t0) * 1000.0, 1)
+        emit_sales_topology(
+            chs,
+            "sales_hs_fts_db",
+            "done",
+            meta={"fts_hits": len(res.hs_matches), "items": len(res.items)},
+        )
+        emit_sales_topology(
+            chs,
+            "sales_hs_scanner",
+            "done",
+            meta={"primary_hs": res.primary_hs_codes[:4], "source": res.source, "elapsed_ms": elapsed},
+        )
+        emit_sales_topology(
+            chs,
+            "sales_code_verifier",
+            "done",
+            edge_from="sales_hs_scanner",
+            meta={
+                "hs": res.primary_hs_codes[:4],
+                "vsic": res.primary_vsic_codes[:2],
+                "iaf": res.primary_iaf_ea_codes[:2],
+                "iso22003": res.iso22003_categories,
+                "verdict": res.confidence_note_vi[:180],
+                "elapsed_ms": elapsed,
+            },
+        )
+        return res
 
     def get_fx_rate(self) -> ExchangeRateInfo:
         return get_vietcombank_usd_rate(allow_network=self.allow_network_fx)
@@ -262,6 +331,14 @@ class SalesAdvisorOrchestrator:
         t0 = time.perf_counter()
         sid = session_id or f"SAL-{uuid4().hex[:8].upper()}"
         bridge = self._effective_bridge(provider_override)
+        chs = _sales_topo_channels(principal, sid)
+        hw_mode = f"sequential_{bridge.provider}" if bridge.provider == "ollama" else bridge.provider
+        emit_sales_topology(
+            chs,
+            "sales_guardrails",
+            "running",
+            meta={"session_id": sid, "execution_mode": hw_mode, "owner": principal.username},
+        )
 
         if ocr_source_file and not intake.ocr_source_file:
             intake = intake.model_copy(update={"ocr_source_file": _nfc(ocr_source_file)})
@@ -281,6 +358,17 @@ class SalesAdvisorOrchestrator:
                 layout_facility_count=max(1, int(intake.layout_facility_count or 1)),
             )
 
+        emit_sales_topology(chs, "sales_guardrails", "done", meta={"session_id": sid, "execution_mode": hw_mode})
+        emit_sales_topology(
+            chs,
+            "sales_intake_ocr",
+            "running",
+            edge_from="sales_guardrails",
+            meta={"has_ocr_file": bool(dkkd_image_bytes), "ocr_file": _nfc(ocr_source_file or intake.ocr_source_file)},
+        )
+        if dkkd_image_bytes and bridge.is_live_llm:
+            emit_sales_topology(chs, "sales_llm_bridge", "waiting_tool", edge_from="sales_intake_ocr", meta={"task": "vision_ocr", "provider": bridge.provider})
+        t_step = time.perf_counter()
         profile = _call_compat(
             run_intake_agent,
             intake,
@@ -289,12 +377,53 @@ class SalesAdvisorOrchestrator:
             dkkd_mime=dkkd_mime,
             ocr_source_file=_nfc(ocr_source_file or intake.ocr_source_file),
         )
+        emit_sales_topology(
+            chs,
+            "sales_intake_ocr",
+            "done",
+            meta={
+                "company": profile.company_name,
+                "sites": profile.audit_sites_count,
+                "missing_fields": profile.missing_fields,
+                "elapsed_ms": round((time.perf_counter() - t_step) * 1000.0, 1),
+            },
+        )
+        emit_sales_topology(chs, "sales_rag_memory", "running", edge_from="sales_intake_ocr", meta={"query": profile.business_scope[:90]})
+        t_step = time.perf_counter()
         rag_hits = self._retrieve_rag_context(
             principal,
             f"{profile.business_scope} {' '.join(profile.requested_standards)} {profile.company_name}",
             top_k=4,
         )
+        emit_sales_topology(
+            chs,
+            "sales_rag_memory",
+            "done",
+            meta={"rag_hits": len(rag_hits), "elapsed_ms": round((time.perf_counter() - t_step) * 1000.0, 1)},
+        )
+        emit_sales_topology(chs, "sales_classifier", "running", edge_from="sales_intake_ocr", meta={"employees": profile.total_employees, "ha": profile.farming_area_ha})
+        if bridge.is_live_llm:
+            emit_sales_topology(chs, "sales_llm_bridge", "running", edge_from="sales_classifier", meta={"tier": "sales_deep_reasoning", "provider": bridge.provider})
+        t_step = time.perf_counter()
         analysis = _call_compat(run_classifier_agent, profile, router=bridge, rag_hits=rag_hits)
+        if bridge.is_live_llm:
+            emit_sales_topology(chs, "sales_llm_bridge", "done", meta={"model": bridge.last_model_used or bridge.provider})
+        emit_sales_topology(
+            chs,
+            "sales_classifier",
+            "done",
+            meta={
+                "scale": analysis.scale.scale_tier.value,
+                "scale_basis": analysis.scale.scale_basis,
+                "group_key": analysis.primary_group_key,
+                "recommended_standards": analysis.recommended_standards,
+                "requires_testing": analysis.requires_product_testing,
+                "elapsed_ms": round((time.perf_counter() - t_step) * 1000.0, 1),
+            },
+        )
+        emit_sales_topology(chs, "sales_hs_scanner", "running", edge_from="sales_classifier", meta={"scope": profile.business_scope[:90]})
+        emit_sales_topology(chs, "sales_hs_fts_db", "waiting_tool", edge_from="sales_hs_scanner", meta={"catalog_groups": 28})
+        t_step = time.perf_counter()
         codes = _call_compat(
             run_product_code_agent,
             self.db,
@@ -302,6 +431,28 @@ class SalesAdvisorOrchestrator:
             router=bridge,
             standards=analysis.recommended_standards,
             rag_hits=rag_hits,
+        )
+        hs_ms = round((time.perf_counter() - t_step) * 1000.0, 1)
+        emit_sales_topology(chs, "sales_hs_fts_db", "done", meta={"fts_matches": len(codes.hs_matches)})
+        emit_sales_topology(
+            chs,
+            "sales_hs_scanner",
+            "done",
+            meta={"primary_hs": codes.primary_hs_codes[:4], "source": codes.source, "elapsed_ms": hs_ms},
+        )
+        emit_sales_topology(
+            chs,
+            "sales_code_verifier",
+            "done",
+            edge_from="sales_hs_scanner",
+            meta={
+                "hs": codes.primary_hs_codes[:4],
+                "vsic": codes.primary_vsic_codes[:2],
+                "iaf": codes.primary_iaf_ea_codes[:2],
+                "iso22003": codes.iso22003_categories,
+                "verdict": codes.confidence_note_vi[:180],
+                "elapsed_ms": hs_ms,
+            },
         )
         ckey = _make_company_key(profile.tax_code, profile.company_name)
 
@@ -324,6 +475,8 @@ class SalesAdvisorOrchestrator:
 
         if auto_build_demo:
             fx = self.get_fx_rate()
+            emit_sales_topology(chs, "sales_roadmap", "running", edge_from="sales_code_verifier", meta={"option": selected_opt.value})
+            t_step = time.perf_counter()
             roadmap = run_roadmap_agent(
                 profile,
                 analysis,
@@ -334,6 +487,14 @@ class SalesAdvisorOrchestrator:
                 llm_bridge=bridge,
                 catalog=self.catalog,
             )
+            emit_sales_topology(
+                chs,
+                "sales_roadmap",
+                "done",
+                meta={"stages": len(roadmap.stages), "milestones": len(roadmap.milestones), "elapsed_ms": round((time.perf_counter() - t_step) * 1000.0, 1)},
+            )
+            emit_sales_topology(chs, "sales_pricing_fx", "running", edge_from="sales_code_verifier", meta={"vcb_usd": fx.sell, "discount_pct": p_cfg.discount_pct})
+            t_step = time.perf_counter()
             quotation = run_quotation_agent(
                 profile,
                 analysis,
@@ -343,6 +504,19 @@ class SalesAdvisorOrchestrator:
                 db=self.db,
                 session_id=sid,
             )
+            emit_sales_topology(
+                chs,
+                "sales_pricing_fx",
+                "done",
+                meta={
+                    "pa1_vnd": quotation.option_1_totals.grand_total_vnd,
+                    "pa2_vnd": quotation.option_2_totals.grand_total_vnd,
+                    "vcb_sell": fx.sell,
+                    "elapsed_ms": round((time.perf_counter() - t_step) * 1000.0, 1),
+                },
+            )
+            emit_sales_topology(chs, "sales_deck", "running", edge_from="sales_roadmap", meta={"target_slides": 12})
+            t_step = time.perf_counter()
             deck = run_deck_agent(
                 profile,
                 analysis,
@@ -352,6 +526,15 @@ class SalesAdvisorOrchestrator:
                 llm_bridge=bridge,
                 catalog=self.catalog,
             )
+            emit_sales_topology(
+                chs,
+                "sales_deck",
+                "done",
+                edge_from="sales_pricing_fx",
+                meta={"slides": len(deck.slides), "elapsed_ms": round((time.perf_counter() - t_step) * 1000.0, 1)},
+            )
+            emit_sales_topology(chs, "sales_qa_critic", "running", edge_from="sales_deck", meta={"invariants": 7})
+            t_step = time.perf_counter()
             qa_res = run_sales_qa_critic(
                 profile,
                 analysis,
@@ -360,11 +543,31 @@ class SalesAdvisorOrchestrator:
                 principal=principal,
                 roadmap=roadmap,
                 pricing_cfg=p_cfg,
+                product_codes=codes,
                 repo=self.repo,
                 session_id=sid,
             )
+            emit_sales_topology(
+                chs,
+                "sales_qa_critic",
+                "done" if qa_res.passed else "error",
+                meta={
+                    "passed": qa_res.passed,
+                    "attempts": qa_res.attempts,
+                    "repairs": qa_res.repairs_applied[:4],
+                    "issues": qa_res.issues[:4],
+                    "elapsed_ms": round((time.perf_counter() - t_step) * 1000.0, 1),
+                },
+            )
             if quotation.discount_policy.get("requires_admin_approval"):
                 lifecycle = "PENDING_DISCOUNT_APPROVAL"
+            emit_sales_topology(
+                chs,
+                "sales_hitl_crm",
+                "hitl_paused" if lifecycle == "PENDING_DISCOUNT_APPROVAL" else "done",
+                edge_from="sales_qa_critic",
+                meta={"session_id": sid, "lifecycle_status": lifecycle},
+            )
             revisions.append(
                 SessionRevision(
                     version_no=1,
@@ -521,6 +724,9 @@ class SalesAdvisorOrchestrator:
         clean_msg = _nfc(gr.sanitized_text)
         result = SalesSessionResult.model_validate(sess["payload"])
         bridge = self._effective_bridge(llm_provider_override)
+        chs = _sales_topo_channels(principal, session_id)
+        emit_sales_topology(chs, "sales_guardrails", "done", meta={"message": clean_msg[:80]})
+        emit_sales_topology(chs, "sales_copilot", "running", edge_from="sales_guardrails", meta={"session_id": session_id, "provider": bridge.provider})
         actor = _nfc(sales_user or principal.display_name or principal.username or "Sales")
 
         sales_msg = ChatMessage(id=f"msg-{uuid4().hex[:8]}", role="sales", content=clean_msg)
@@ -612,8 +818,21 @@ class SalesAdvisorOrchestrator:
             principal=principal,
             roadmap=roadmap,
             pricing_cfg=result.pricing_config,
+            product_codes=result.product_codes,
             repo=self.repo,
             session_id=session_id,
+        )
+        emit_sales_topology(chs, "sales_copilot", "done", meta={"applied_changes": applied_changes, "provider": prov_used, "model": model_used})
+        emit_sales_topology(chs, "sales_pricing_fx", "done", edge_from="sales_copilot", meta={"pa1_vnd": quotation.option_1_totals.grand_total_vnd, "discount_pct": result.pricing_config.discount_pct})
+        emit_sales_topology(chs, "sales_roadmap", "done", edge_from="sales_copilot", meta={"standards": roadmap.selected_standards})
+        emit_sales_topology(chs, "sales_deck", "done", edge_from="sales_roadmap", meta={"slides": len(deck.slides)})
+        emit_sales_topology(chs, "sales_qa_critic", "done" if qa_res.passed else "error", edge_from="sales_deck", meta={"passed": qa_res.passed, "repairs": qa_res.repairs_applied[:3]})
+        emit_sales_topology(
+            chs,
+            "sales_hitl_crm",
+            "hitl_paused" if result.lifecycle_status == "PENDING_DISCOUNT_APPROVAL" else "done",
+            edge_from="sales_qa_critic",
+            meta={"lifecycle_status": result.lifecycle_status},
         )
         result.roadmap = roadmap
         result.quotation = quotation
@@ -1299,6 +1518,13 @@ class SalesAdvisorOrchestrator:
         result.exported_files = safe_exported
         result.export_warnings = warnings
         result.qc_report = qc
+        emit_sales_topology(
+            _sales_topo_channels(principal, session_id),
+            "sales_exporters",
+            "done" if qc.all_passed else "error",
+            edge_from="sales_qa_critic",
+            meta={"qc_passed": f"{qc.passed_count}/{qc.total_count}", "files": sorted(safe_exported.keys())},
+        )
         if result.lifecycle_status not in ("CONTRACTED", "PROJECT_ACTIVE", "HANDED_OFF_TO_DELIVERY", "COMPLETED"):
             result.lifecycle_status = "AGREED_FINAL"
         result.updated_at = time.strftime("%Y-%m-%dT%H:%M:%S")

@@ -143,11 +143,43 @@
     return "pill-info";
   }
 
+  function _ownerLiveSalesChannel() {
+    const owner = _state.principal?.canonical_owner_id || _state.principal?.primary_owner_id || "admin";
+    return `sales_live_${owner}`;
+  }
+
+  function _liveSalesTopoChannel() {
+    if (_state.activeSession && _state.activeSession.session_id) {
+      return _state.activeSession.session_id;
+    }
+    return _ownerLiveSalesChannel();
+  }
+
+  function _connectOwnerLiveSalesTopology() {
+    if (!window.ISOLiveTopology) return;
+    const ch = _ownerLiveSalesChannel();
+    window.ISOLiveTopology.setChannel("sales_pipeline", ch);
+    window.ISOLiveTopology.connect(ch, { view: "sales_pipeline", autoOpen: false });
+  }
+
+  function _connectSalesTopology(autoOpen = false) {
+    if (!window.ISOLiveTopology) return;
+    const ch = _liveSalesTopoChannel();
+    window.ISOLiveTopology.setChannel("sales_pipeline", ch);
+    window.ISOLiveTopology.connect(ch, { view: "sales_pipeline", autoOpen });
+  }
+
   function _setSession(sessionObj) {
     const normalized = _unwrapSession(sessionObj);
     _state.activeSession = normalized;
     const revs = normalized?.revisions || [];
     _state.selectedRevisionNo = normalized?.agreed_revision || (revs.length ? revs[revs.length - 1].version_no : null);
+    if (normalized?.session_id && window.ISOLiveTopology) {
+      window.ISOLiveTopology.setChannel("sales_pipeline", normalized.session_id);
+      if (window.ISOLiveTopology.isOpen && window.ISOLiveTopology.currentView === "sales_pipeline") {
+        window.ISOLiveTopology.connect(normalized.session_id, { view: "sales_pipeline", autoOpen: false });
+      }
+    }
   }
 
   async function _openSessionById(sessionId, targetSubTab = null) {
@@ -187,6 +219,7 @@
             <p class="hint-text" style="margin:2px 0 0;">Quét mã HS/VSIC/IAF, Copilot SSE, Preview HTML xác thực, 8 tệp TCVN 6909:2001, Hợp đồng &amp; 10 mốc M1–M10.</p>
           </div>
           <div class="inline-checks" style="gap:6px;">
+            <button type="button" id="btnOpenSalesTopology" class="btn btn-secondary btn-sm" title="Mở sơ đồ dòng chảy 8 Sales Agents & Cổng xác minh HS/VSIC/IAF thời gian thực">📡 Live Topology (8 Agents)</button>
             ${fxPill}
             ${rolePill}
             ${sessPill}
@@ -212,6 +245,9 @@
         _state.subTab = nextTab;
         _renderShell();
       };
+    });
+    document.getElementById("btnOpenSalesTopology")?.addEventListener("click", () => {
+      _connectSalesTopology(true);
     });
     _renderSubBody();
   }
@@ -663,6 +699,7 @@
         return;
       }
       st.textContent = "Đang đọc OCR ĐKKD bằng AI Vision...";
+      _connectOwnerLiveSalesTopology();
       try {
         const fd = new FormData();
         fd.append("file", file);
@@ -699,6 +736,7 @@
         return;
       }
       st.textContent = "Đang trích xuất tin nhắn & chạy 8 Agent Sales...";
+      _connectOwnerLiveSalesTopology();
       try {
         const payload = {
           raw_sales_message: raw,
@@ -733,6 +771,7 @@
         return;
       }
       box.innerHTML = `<p class="hint-text">Đang quét mã HS FTS5 / VSIC / IAF-EA...</p>`;
+      _connectOwnerLiveSalesTopology();
       try {
         const res = await window.api("/api/v1/sales/scan-codes", {
           method: "POST",
@@ -751,6 +790,7 @@
       e.preventDefault();
       const st = document.getElementById("salesIntakeStatus");
       st.textContent = "Đang chạy 8 Agent Sales (Intake → Classifier → HS → Roadmap → Quotation → Deck → QA Critic)...";
+      _connectOwnerLiveSalesTopology();
       try {
         const isHa = basisEl.value === "FARMING_AREA_HA";
         const stds = document
@@ -2560,7 +2600,12 @@
 
   window.initSalesConsole = function (principal) {
     _state.principal = principal || null;
+    const ch = _liveSalesTopoChannel();
+    window.ISOLiveTopology?.setChannel("sales_pipeline", ch);
     _renderShell();
+  };
+  window.openSalesTopology = function (autoOpen = false) {
+    _connectSalesTopology(autoOpen);
   };
   window.loadSalesConsoleData = loadSalesData;
 })();

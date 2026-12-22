@@ -14,6 +14,7 @@ from src.sales.schemas import (
     IndustryAnalysis,
     MethodologyRoadmap,
     NormalizedCustomerProfile,
+    ProductCodeScanResult,
     QACriticResult,
     QuotationLineItem,
     QuotationOptionTotals,
@@ -285,6 +286,7 @@ def _check_once(
     *,
     roadmap: MethodologyRoadmap | None = None,
     pricing_cfg: SessionPricingConfig | None = None,
+    product_codes: ProductCodeScanResult | None = None,
     rebuild_callback: Callable[[], None] | None = None,
 ) -> tuple[list[str], list[str]]:
     issues: list[str] = []
@@ -308,6 +310,16 @@ def _check_once(
                     )
                 )
                 repairs.append("Đã bổ sung cảnh báo thử nghiệm ISO/IEC 17025 vào lộ trình.")
+    elif product_codes is not None and product_codes.iso22003_categories:
+        # Non-food primary group must never leak spurious ISO 22003 categories unless an explicit food standard was selected
+        from src.sales.agents.intake_and_classifier import is_food_chain_domain
+
+        all_stds = (roadmap.selected_standards if roadmap is not None else []) + analysis.recommended_standards
+        if not is_food_chain_domain(profile.business_scope, all_stds):
+            product_codes.iso22003_categories = []
+            for item in product_codes.items:
+                item.food_chain_category = ""
+            repairs.append("INV-1: Đã gỡ phân nhóm chuỗi thực phẩm ISO 22003 khỏi phạm vi phi thực phẩm.")
 
     stds_text = " ".join(
         (roadmap.selected_standards if roadmap is not None else []) + analysis.recommended_standards
@@ -367,6 +379,7 @@ def run_sales_qa_critic(
     max_critic_retries: int | None = None,
     roadmap: MethodologyRoadmap | None = None,
     pricing_cfg: SessionPricingConfig | None = None,
+    product_codes: ProductCodeScanResult | None = None,
     rebuild_callback: Callable[[], None] | None = None,
     repo: Any = None,
     session_id: str = "",
@@ -388,6 +401,7 @@ def run_sales_qa_critic(
             principal,
             roadmap=roadmap,
             pricing_cfg=pricing_cfg,
+            product_codes=product_codes,
             rebuild_callback=rebuild_callback,
         )
         all_repairs.extend(repairs)

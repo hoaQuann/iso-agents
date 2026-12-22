@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import re
 import unicodedata
 from typing import Any
 
@@ -22,6 +23,23 @@ def _nfc(text: str) -> str:
 
 def _norm(text: str) -> str:
     return _nfc(text).lower().strip()
+
+
+_AMBIGUOUS_SINGLE_SYLLABLES: frozenset[str] = frozenset({
+    "chế biến",  # "chế biến gỗ" vs "chế biến thực phẩm"
+})
+
+
+def contains_keyword_bounded(text_norm: str, kw_norm: str) -> bool:
+    """Unicode whole-word / phrase match preventing 'cá' in 'các', 'ai' in 'thương mại', 'it' in 'vietgap', 'trà' in 'kiểm tra'."""
+    if not text_norm or not kw_norm:
+        return False
+    return bool(
+        re.search(
+            rf"(?<![0-9a-zA-ZÀ-ỹ]){re.escape(kw_norm)}(?![0-9a-zA-ZÀ-ỹ])",
+            text_norm,
+        )
+    )
 
 
 def _normalize_yaml_obj(obj: Any) -> Any:
@@ -137,11 +155,15 @@ class SalesKnowledgeCatalog:
                 kw_norm = _norm(str(kw))
                 if not kw_norm:
                     continue
-                if kw_norm in scope_norm:
+                if kw_norm in _AMBIGUOUS_SINGLE_SYLLABLES and any(
+                    non_food in scope_norm for non_food in ("chế biến gỗ", "chế biến khoáng sản", "chế biến cao su", "chế biến kim loại")
+                ):
+                    continue
+                if contains_keyword_bounded(scope_norm, kw_norm):
                     base = 4 if " " in kw_norm else 2
                     score += base
-                elif kw_norm in extra_norm:
-                    if kw_norm in {"it", "sản xuất", "thương mại", "dịch vụ"}:
+                elif contains_keyword_bounded(extra_norm, kw_norm):
+                    if kw_norm in {"it", "ai", "sản xuất", "thương mại", "dịch vụ", "chế biến"}:
                         continue
                     score += 2 if " " in kw_norm else 1
             if score > 0:

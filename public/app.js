@@ -2726,7 +2726,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       window.ISOLiveTopology.switchView("iso_pipeline", { reconnect: true });
     }
     if (btn.dataset.tab === "skills") loadSkillsAndMemory();
-    if (btn.dataset.tab === "sales") window.loadSalesConsoleData?.();
+    if (btn.dataset.tab === "sales") {
+      window.loadSalesConsoleData?.();
+      if (typeof window.openSalesTopology === "function") {
+        window.openSalesTopology(false);
+      } else if (window.ISOLiveTopology?.isOpen) {
+        window.ISOLiveTopology.switchView("sales_pipeline", { reconnect: true });
+      }
+    }
     if (moveFocus) btn.focus();
   };
   tabs.forEach((btn, index) => {

@@ -32,7 +32,11 @@ from src.sales.exchange_rate import (
     format_vnd,
     resolve_quotation_fx,
 )
-from src.sales.prompts_loader import SalesKnowledgeCatalog, get_sales_knowledge_catalog
+from src.sales.prompts_loader import (
+    SalesKnowledgeCatalog,
+    contains_keyword_bounded,
+    get_sales_knowledge_catalog,
+)
 from src.sales.schemas import (
     DeploymentOption,
     IndustryAnalysis,
@@ -423,10 +427,11 @@ def classify_industry_group(
     for st in kb.get_universal_standards():
         prio_str = str((st.get("priority_by_scale") or {}).get(scale.scale_tier.value, "OPTIONAL"))
         if st.get("code") == "ISO/IEC 27001:2022" and any(
-            k in org_low for k in ("it", "bigdata", "big data", "data warehouse", "phần mềm", "cntt")
+            contains_keyword_bounded(org_low, k)
+            for k in ("it", "bigdata", "big data", "data warehouse", "phần mềm", "cntt")
         ):
             prio_str = "CORE"
-        if st.get("code") == "ISO 45001:2018" and "hse" in org_low:
+        if st.get("code") == "ISO 45001:2018" and contains_keyword_bounded(org_low, "hse"):
             prio_str = "CORE"
         if scale.scale_tier.value in st.get("applicable_scales", []) or prio_str != "OPTIONAL":
             universal_recs.append(

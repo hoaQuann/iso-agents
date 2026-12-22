@@ -16,7 +16,10 @@ Dựa trên hồ sơ khách hàng đã chuẩn hóa và **Kho Tri Thức** đư�
 3. Đề xuất gói Phương án triển khai ưu tiên:
    - `OPTION_2_BASIC` (Cơ bản — tinh gọn 5 bước) cho doanh nghiệp quy mô nhỏ muốn tối ưu chi phí/thời gian.
    - `OPTION_1_INTENSIVE` (Chuyên sâu — trọn gói 8 bước) cho quy mô nhỏ -> vừa, vừa -> lớn, lớn, hoặc doanh nghiệp lần đầu áp dụng muốn đào tạo bài bản.
-4. Kiểm tra bắt buộc điều kiện **Thử nghiệm Sản phẩm / Mẫu môi trường**: nếu lĩnh vực liên quan đến thực phẩm hoặc hàng nông sản, BẮT BUỘC bật cờ `requires_product_testing = true`.
+4. Kiểm tra bắt buộc điều kiện **Thử nghiệm Sản phẩm / Mẫu môi trường & Tính nhất quán Ngành**:
+   - CHỈ bật `requires_product_testing = true` và viện dẫn ISO 22000 / HACCP / ISO 22003 khi phạm vi thực sự thuộc Thực phẩm, Đồ uống, Nông sản, Thủy sản, Thức ăn chăn nuôi hoặc Bao bì tiếp xúc thực phẩm.
+   - Tuyệt đối KHÔNG gán nhầm nhóm Thủy sản / Thực phẩm cho các lĩnh vực Dịch vụ, Thể thao & Giải trí (ví dụ: sân golf, dụng cụ chơi golf), Cơ khí, Xây dựng, CNTT, Thương mại phi thực phẩm.
+   - Phân biệt rõ hoạt động cung ứng dịch vụ (sân golf, lưu trú, đào tạo, tư vấn, phần mềm) với hoạt động sản xuất/kinh doanh hàng hóa vật lý.
 </objectives>
 
 <reasoning_workflow>
