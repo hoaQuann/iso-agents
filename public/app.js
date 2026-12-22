@@ -150,8 +150,11 @@ function applyPrincipalUi(user) {
       const roleTag = isAdmin ? "Admin" : "Member";
       userLbl.textContent = `${user.display_name || user.username} (${roleTag})`;
       userBox.classList.remove("hidden");
+      const canSelfChangePw = Boolean(user.user_id && user.user_id !== "admin");
+      document.getElementById("btnOpenChangePassword")?.classList.toggle("hidden", !canSelfChangePw);
     } else {
       userBox.classList.add("hidden");
+      document.getElementById("btnOpenChangePassword")?.classList.add("hidden");
     }
   }
   const activeTab = document.querySelector(".tab-btn.active")?.dataset?.tab || "";
@@ -1567,7 +1570,7 @@ async function loadAdminUsersTable() {
         <td><span class="hint-text">${escapeHtml(tags)}</span></td>
         <td>${u.is_active ? "Hoạt động" : "Đã khóa"}</td>
         <td>
-          <button type="button" class="btn btn-secondary btn-sm btn-usr-perms" data-uid="${escapeHtml(u.user_id)}">Sửa quyền</button>
+          <button type="button" class="btn btn-secondary btn-sm btn-usr-perms" data-uid="${escapeHtml(u.user_id)}">Sửa / Quyền</button>
           <button type="button" class="btn btn-secondary btn-sm btn-usr-toggle" data-uid="${escapeHtml(u.user_id)}" data-active="${u.is_active ? "1" : "0"}">${toggleTxt}</button>
           <button type="button" class="btn btn-secondary btn-sm btn-usr-del" data-uid="${escapeHtml(u.user_id)}">Xóa</button>
         </td>
@@ -3374,6 +3377,49 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (ok) window.location.reload();
   });
 
+  const cpModal = document.getElementById("changePasswordModal");
+  const cpForm = document.getElementById("changePasswordForm");
+  const cpMsg = document.getElementById("changePasswordMsg");
+  document.getElementById("btnOpenChangePassword")?.addEventListener("click", () => {
+    if (!cpModal) return;
+    cpForm?.reset();
+    if (cpMsg) {
+      cpMsg.textContent = "";
+      cpMsg.style.color = "";
+    }
+    cpModal.classList.remove("hidden");
+    document.getElementById("cpCurrentPassword")?.focus();
+  });
+  document.getElementById("btnChangePasswordCancel")?.addEventListener("click", () => {
+    cpModal?.classList.add("hidden");
+  });
+  cpForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const curPw = String(document.getElementById("cpCurrentPassword")?.value || "");
+    const newPw = String(document.getElementById("cpNewPassword")?.value || "");
+    const confirmPw = String(document.getElementById("cpConfirmPassword")?.value || "");
+    if (newPw.length < 6) {
+      if (cpMsg) { cpMsg.style.color = "#f87171"; cpMsg.textContent = "Mật khẩu mới phải có ít nhất 6 ký tự."; }
+      return;
+    }
+    if (newPw !== confirmPw) {
+      if (cpMsg) { cpMsg.style.color = "#f87171"; cpMsg.textContent = "Mật khẩu xác nhận không khớp."; }
+      return;
+    }
+    try {
+      await api("/api/v1/auth/change-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current_password: curPw, new_password: newPw }),
+      });
+      if (cpMsg) { cpMsg.style.color = "#34d399"; cpMsg.textContent = "Đã đổi mật khẩu thành công!"; }
+      cpForm.reset();
+      setTimeout(() => cpModal?.classList.add("hidden"), 900);
+    } catch (err) {
+      if (cpMsg) { cpMsg.style.color = "#f87171"; cpMsg.textContent = `Lỗi: ${err?.message || err}`; }
+    }
+  });
+
   document.getElementById("btnLoadSalesTraces")?.addEventListener("click", async () => {
     const out = document.getElementById("salesAdminOpsOutput");
     if (!out) return;
@@ -3440,7 +3486,28 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (!usr || !stEl) return;
       const p = usr.permissions || {};
       stEl.innerHTML = `<div class="summary-banner" id="adminUserPermEditor" style="margin:8px 0;">
-        <strong>Sửa quyền chi tiết cho <code>${escapeHtml(usr.username)}</code> (${escapeHtml(usr.role)})</strong>
+        <strong>Sửa thông tin &amp; quyền cho <code>${escapeHtml(usr.username)}</code></strong>
+        <div class="inline-checks" style="flex-wrap:wrap;gap:10px;margin:10px 0;">
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:170px;">
+            <span class="hint-text">Tên hiển thị</span>
+            <input type="text" id="edUsrDisplayName" maxlength="100" value="${escapeHtml(usr.display_name || "")}" placeholder="Họ tên / Bộ phận" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:150px;">
+            <span class="hint-text">Telegram ID (số)</span>
+            <input type="text" id="edUsrTelegramId" maxlength="24" value="${escapeHtml(usr.telegram_user_id || "")}" placeholder="Trống = gỡ liên kết" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:120px;">
+            <span class="hint-text">Vai trò</span>
+            <select id="edUsrRole">
+              <option value="member" ${usr.role === "member" ? "selected" : ""}>member</option>
+              <option value="admin" ${usr.role === "admin" ? "selected" : ""}>admin</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:210px;">
+            <span class="hint-text">Đặt lại mật khẩu (đè trực tiếp)</span>
+            <input type="password" id="edUsrNewPassword" autocomplete="new-password" minlength="6" maxlength="128" placeholder="Để trống nếu giữ nguyên" />
+          </label>
+        </div>
         <div class="inline-checks" style="flex-wrap:wrap;gap:10px;margin:8px 0;">
           <label class="check-label"><input type="checkbox" id="edPermChat" ${p.can_use_chat !== false ? "checked" : ""} /> Chat AI</label>
           <label class="check-label"><input type="checkbox" id="edPermDelivery" ${p.can_use_delivery !== false ? "checked" : ""} /> Delivery (Tab 2)</label>
@@ -3451,32 +3518,44 @@ document.addEventListener("DOMContentLoaded", async () => {
           <label>Trần CK (%) <input type="number" id="edPermMaxDisc" min="0" max="50" value="${Number(p.max_discount_pct ?? 10)}" style="width:68px;" /></label>
         </div>
         <div class="inline-checks" style="gap:6px;">
-          <button type="button" id="btnSaveUserPerms" class="btn btn-primary btn-sm">Lưu quyền</button>
+          <button type="button" id="btnSaveUserPerms" class="btn btn-primary btn-sm">Lưu thay đổi</button>
           <button type="button" id="btnCloseUserPerms" class="btn btn-secondary btn-sm">Đóng</button>
         </div>
       </div>`;
       document.getElementById("btnCloseUserPerms")?.addEventListener("click", () => { stEl.textContent = ""; });
       document.getElementById("btnSaveUserPerms")?.addEventListener("click", async () => {
+        const nextPw = String(document.getElementById("edUsrNewPassword")?.value || "");
+        if (nextPw && nextPw.length < 6) {
+          alert("Mật khẩu mới phải có ít nhất 6 ký tự.");
+          return;
+        }
+        const payload = {
+          display_name: String(document.getElementById("edUsrDisplayName")?.value || "").trim(),
+          telegram_user_id: String(document.getElementById("edUsrTelegramId")?.value || "").trim(),
+          role: String(document.getElementById("edUsrRole")?.value || usr.role),
+          permissions: {
+            can_use_chat: document.getElementById("edPermChat")?.checked ?? true,
+            can_use_delivery: document.getElementById("edPermDelivery")?.checked ?? true,
+            can_use_sales: document.getElementById("edPermSales")?.checked ?? true,
+            can_export_sales_files: document.getElementById("edPermExport")?.checked ?? true,
+            can_handoff_to_delivery: document.getElementById("edPermHandoff")?.checked ?? true,
+            can_view_pricing_catalog: document.getElementById("edPermPricing")?.checked ?? true,
+            max_discount_pct: Number(document.getElementById("edPermMaxDisc")?.value ?? 10),
+          },
+        };
+        if (nextPw) payload.new_password = nextPw;
         try {
           await api(`/api/v1/admin/users/${encodeURIComponent(uid)}`, {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              permissions: {
-                can_use_chat: document.getElementById("edPermChat")?.checked ?? true,
-                can_use_delivery: document.getElementById("edPermDelivery")?.checked ?? true,
-                can_use_sales: document.getElementById("edPermSales")?.checked ?? true,
-                can_export_sales_files: document.getElementById("edPermExport")?.checked ?? true,
-                can_handoff_to_delivery: document.getElementById("edPermHandoff")?.checked ?? true,
-                can_view_pricing_catalog: document.getElementById("edPermPricing")?.checked ?? true,
-                max_discount_pct: Number(document.getElementById("edPermMaxDisc")?.value ?? 10),
-              },
-            }),
+            body: JSON.stringify(payload),
           });
-          stEl.textContent = `Đã cập nhật quyền cho ${usr.username}.`;
+          stEl.textContent = nextPw
+            ? `Đã cập nhật thông tin, quyền và reset mật khẩu cho ${usr.username}.`
+            : `Đã cập nhật thông tin & quyền cho ${usr.username}.`;
           await loadAdminUsersTable();
         } catch (err) {
-          stEl.textContent = `Lỗi lưu quyền: ${err?.message || err}`;
+          stEl.textContent = `Lỗi lưu thay đổi: ${err?.message || err}`;
         }
       });
       return;

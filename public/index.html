@@ -31,7 +31,10 @@
       <div class="sidebar-footer">
         <div id="currentUserBox" class="user-session-box hidden">
           <div id="currentUserLabel" class="hint-text" style="margin: 0; font-weight: 600;"></div>
-          <button type="button" id="btnLogout" class="btn btn-secondary btn-sm">Đăng xuất</button>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button type="button" id="btnOpenChangePassword" class="btn btn-secondary btn-sm hidden">Đổi MK</button>
+            <button type="button" id="btnLogout" class="btn btn-secondary btn-sm">Đăng xuất</button>
+          </div>
         </div>
         <div id="healthBadges" class="status-stack">
           <span class="pill pill-muted">Đang kiểm tra kết nối...</span>
@@ -803,8 +806,28 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
     </div>
   </div>
 
+  <div id="changePasswordModal" class="auth-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="changePasswordModalTitle">
+    <div class="auth-modal-card card">
+      <h3 id="changePasswordModalTitle">Đổi mật khẩu tài khoản</h3>
+      <p class="hint-text">Nhập mật khẩu hiện tại và mật khẩu mới (tối thiểu 6 ký tự). Nếu quên mật khẩu, liên hệ Admin để reset trực tiếp.</p>
+      <form id="changePasswordForm" class="field">
+        <label for="cpCurrentPassword">Mật khẩu hiện tại</label>
+        <input id="cpCurrentPassword" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu hiện tại" required />
+        <label for="cpNewPassword" style="margin-top: 8px;">Mật khẩu mới</label>
+        <input id="cpNewPassword" type="password" autocomplete="new-password" minlength="6" maxlength="128" placeholder="Tối thiểu 6 ký tự" required />
+        <label for="cpConfirmPassword" style="margin-top: 8px;">Xác nhận mật khẩu mới</label>
+        <input id="cpConfirmPassword" type="password" autocomplete="new-password" minlength="6" maxlength="128" placeholder="Nhập lại mật khẩu mới" required />
+        <div id="changePasswordMsg" class="hint-text" style="min-height: 18px; margin-top: 6px;"></div>
+        <div class="action-bar" style="margin-top: 10px; display:flex; gap:8px;">
+          <button type="submit" id="btnChangePasswordSubmit" class="btn btn-primary" style="flex:1;">Lưu mật khẩu</button>
+          <button type="button" id="btnChangePasswordCancel" class="btn btn-secondary">Đóng</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script src="/config.js"></script>
-  <script src="/app.js?v=enterprise-dark-8"></script>
+  <script src="/app.js?v=enterprise-dark-9"></script>
   <script src="/live_topology.js?v=live-topo-3" defer></script>
   <script src="/static/sales_console.js?v=sales-3"></script>
 </body>
