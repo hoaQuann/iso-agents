@@ -2528,6 +2528,9 @@
 
   async function loadSalesData() {
     if (!_perm("can_use_sales", true)) return;
+    if (!document.getElementById("salesSubBody")) {
+      _renderShell();
+    }
     const tasks = [
       window.api("/api/v1/sales/sessions?limit=50").then((r) => { _state.sessions = r.sessions || []; }).catch(() => {}),
       window.api("/api/v1/sales/crm/companies?limit=100").then((r) => { _state.companies = r.companies || []; }).catch(() => {}),
