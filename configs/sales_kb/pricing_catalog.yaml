@@ -95,7 +95,7 @@ iso_pricing_matrix:
   training_retail_rate: 6000000
   scales:
     SMALL:
-      certification_fee: 12000000
+      certification_fee: 15000000
       iaf_fee: 6000000
       annual_surveillance_fee: 7000000
     SMALL_TO_MEDIUM:
@@ -121,7 +121,7 @@ iso_pricing_matrix:
   training_retail_rate: 6000000
   scales:
     SMALL:
-      certification_fee: 14000000
+      certification_fee: 15000000
       iaf_fee: 6000000
       annual_surveillance_fee: 7000000
     SMALL_TO_MEDIUM:
@@ -147,7 +147,7 @@ iso_pricing_matrix:
   training_retail_rate: 6000000
   scales:
     SMALL:
-      certification_fee: 14000000
+      certification_fee: 15000000
       iaf_fee: 6000000
       annual_surveillance_fee: 7000000
     SMALL_TO_MEDIUM:
@@ -173,7 +173,7 @@ iso_pricing_matrix:
   training_retail_rate: 6000000
   scales:
     SMALL:
-      certification_fee: 16000000
+      certification_fee: 20000000
       iaf_fee: 6000000
       annual_surveillance_fee: 7000000
     SMALL_TO_MEDIUM:
