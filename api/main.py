@@ -128,7 +128,7 @@ class _SelectiveGZipMiddleware:
     """Nén GZip chọn lọc cho JSON/HTML/CSS/JS, bỏ qua luồng SSE và tệp nhị phân đã nén để không gây trễ buffer."""
 
     _SKIP_SUBSTRINGS = ("/stream", "/download", "/artifacts/", "/files/")
-    _SKIP_SUFFIXES = (".zip", ".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".webp", ".pdf")
+    _SKIP_SUFFIXES = (".zip", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".png", ".jpg", ".jpeg", ".webp", ".pdf")
 
     def __init__(self, app: Any, minimum_size: int = 800, compresslevel: int = 5) -> None:
         self._raw_app = app
@@ -273,8 +273,8 @@ def _require_topology_access(entity_id: str, request: Request) -> None:
 
             if SalesRepository(adapter=st.db).get_session(principal, clean_id) is not None:
                 return
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Bỏ qua kiểm tra quyền topology phiên Sales '%s': %s", clean_id, exc)
     raise HTTPException(status_code=403, detail="Bạn không có quyền xem topology của người dùng khác.")
 
 
@@ -1004,9 +1004,15 @@ async def upload_knowledge_doc(
     bucket: str = Form(...),
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
-    """Cho phép tải thêm khung hồ sơ tài liệu trực tiếp từ Web UI vào 1 trong 7 kho RAG bền vững."""
+    """Cho phép tải thêm khung hồ sơ tài liệu (.docx, .doc, .xlsx, .xls, .pdf, .md, .txt, .html) trực tiếp từ Web UI vào kho RAG bền vững."""
     upload_dir = get_settings().resolved_output_dir / "_rag_uploads"
     target = _safe_upload_target(upload_dir, file.filename, default_name=f"{uuid4().hex[:8]}.md")
+    allowed_rag_exts = (".md", ".txt", ".docx", ".doc", ".pdf", ".xlsx", ".xls", ".html", ".htm", ".yaml", ".yml", ".json")
+    if target.suffix.lower() not in allowed_rag_exts:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Định dạng '{target.suffix}' chưa hỗ trợ nạp RAG. Hỗ trợ: .docx, .doc, .xlsx, .xls, .pdf, .md, .txt, .html.",
+        )
     raw_bytes = await _read_upload_bytes_limited(file)
 
     def _save_and_ingest() -> int:

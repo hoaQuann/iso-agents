@@ -50,6 +50,10 @@ def inspect_template_file(file_path: str | Path) -> dict[str, Any]:
                     if vals:
                         lines.append(" | ".join(vals))
             raw_text = "\n".join(lines)
+        elif suffix in (".doc", ".xls"):
+            from src.tools.markdown_converter import convert_file_to_structured_markdown
+
+            raw_text = convert_file_to_structured_markdown(path).markdown_body
     except Exception as exc:
         return {
             "exists": False,

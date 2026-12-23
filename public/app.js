@@ -348,7 +348,7 @@ async function loadHealth(retryOnWake = true) {
       }
       const uploadHint = document.getElementById("ragUploadHint");
       if (uploadHint) {
-        uploadHint.textContent = `Tải tệp .md, .txt, .docx, .pdf (cả lớp chữ & scan ảnh) hoặc .xlsx trực tiếp — dữ liệu được lưu bền vững vào ${state.storageLabel}.`;
+        uploadHint.textContent = `Tải tệp .docx, .doc, .xlsx, .xls, .pdf (cả lớp chữ & scan ảnh), .md hoặc .txt trực tiếp — dữ liệu được lưu bền vững vào ${state.storageLabel}.`;
       }
 
       const dbBadge = h.storage_mode === "postgresql"

@@ -95,7 +95,9 @@ def detect_file_modality_and_route_llm(
     simple_map: dict[str, tuple[ModalityTag, str, str]] = {
         ".md": ("NATIVE_MARKDOWN", "native_markdown", "Tệp Markdown thuần — giữ nguyên cấu trúc và dùng LLM cục bộ (0đ API)."),
         ".docx": ("STRUCTURED_DOCX", "python_docx_structured_md", "Tệp Word (.docx) có cấu trúc XML/bảng — chuyển trực tiếp sang Markdown và dùng LLM mặc định."),
+        ".doc": ("STRUCTURED_DOCX", "olefile_msdoc_structured_md", "Tệp Word (.doc) truyền thống — giải mã Piece Table/RTF/bảng sang Markdown và dùng LLM mặc định."),
         ".xlsx": ("STRUCTURED_XLSX", "openpyxl_structured_md", "Tệp Excel (.xlsx) có cấu trúc Sheet/ô — chuyển trực tiếp sang Markdown Table và dùng LLM mặc định."),
+        ".xls": ("STRUCTURED_XLSX", "xlrd_structured_md", "Tệp Excel (.xls) truyền thống — chuyển từng Sheet/ô sang Markdown Table và dùng LLM mặc định."),
         ".txt": ("PLAIN_TEXT", "text_to_structured_md", "Tệp văn bản thuần — chuẩn hóa đề mục Markdown và dùng LLM mặc định."),
         ".yaml": ("PLAIN_TEXT", "text_to_structured_md", "Tệp cấu hình YAML — chuẩn hóa Markdown và dùng LLM mặc định."),
         ".yml": ("PLAIN_TEXT", "text_to_structured_md", "Tệp cấu hình YAML — chuẩn hóa Markdown và dùng LLM mặc định."),

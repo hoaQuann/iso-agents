@@ -16,7 +16,7 @@ from src.core.settings import PROJECT_ROOT, get_settings
 from src.tools.office_tools import inspect_template_file
 
 
-SUPPORTED_EXTS = {".docx", ".xlsx", ".pdf", ".md", ".txt"}
+SUPPORTED_EXTS = {".docx", ".doc", ".xlsx", ".xls", ".pdf", ".md", ".txt"}
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
 
@@ -24,7 +24,7 @@ _TEMPLATE_STOPWORDS = frozenset(
     {
         "va", "cua", "cac", "cho", "trong", "theo", "tai", "tu", "voi", "ve",
         "bo", "he", "thong", "quan", "ly", "iso", "tcvn", "qcvn", "iec", "tl",
-        "docx", "xlsx", "pdf", "md", "txt", "mau", "file", "templates",
+        "docx", "doc", "xlsx", "xls", "pdf", "md", "txt", "mau", "file", "templates",
         "don", "le", "tich", "hop", "ims",
     }
 )

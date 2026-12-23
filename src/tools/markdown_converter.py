@@ -1,9 +1,15 @@
-"""Bộ chuyển đổi tài liệu đa định dạng (DOCX, XLSX, PDF chữ & PDF scan ảnh, MD, TXT) sang Markdown có cấu trúc chuẩn TCVN 6909:2001."""
+"""Bộ chuyển đổi tài liệu đa định dạng (DOCX, DOC, XLSX, XLS, PDF chữ & PDF scan ảnh, MD, TXT) sang Markdown có cấu trúc chuẩn TCVN 6909:2001."""
 
 from __future__ import annotations
 
+import html as html_lib
 import logging
 import re
+import shutil
+import struct
+import subprocess
+import tempfile
+import zipfile
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -123,6 +129,321 @@ def _convert_xlsx_to_markdown(file_path: Path) -> MarkdownConversionResult:
         markdown_body="\n\n".join(sections).strip(),
         converter_engine="openpyxl_structured_md",
         page_or_section_count=len(wb.sheetnames),
+    )
+
+
+def _format_xlrd_cell(val: Any, ctype: int, datemode: int) -> str:
+    import xlrd
+
+    if val is None or ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+        return ""
+    if ctype == xlrd.XL_CELL_DATE:
+        try:
+            dt = xlrd.xldate_as_datetime(float(val), datemode)
+            return dt.strftime("%Y-%m-%d %H:%M:%S") if (dt.hour or dt.minute or dt.second) else dt.strftime("%Y-%m-%d")
+        except Exception:
+            return str(val)
+    if ctype == xlrd.XL_CELL_NUMBER:
+        fval = float(val)
+        return str(int(fval)) if fval.is_integer() else str(val)
+    if ctype == xlrd.XL_CELL_BOOLEAN:
+        return "TRUE" if val else "FALSE"
+    return normalize_tcvn6909(str(val)).strip()
+
+
+def _convert_xls_biff_with_xlrd(file_path: Path) -> MarkdownConversionResult:
+    import xlrd
+
+    book = xlrd.open_workbook(str(file_path), on_demand=True)
+    sections: list[str] = []
+    sheet_count = book.nsheets
+    try:
+        for idx in range(sheet_count):
+            sh = book.sheet_by_index(idx)
+            rows: list[list[str]] = []
+            for r_idx in range(sh.nrows):
+                str_row = [
+                    _format_xlrd_cell(sh.cell_value(r_idx, c_idx), sh.cell_type(r_idx, c_idx), book.datemode)
+                    for c_idx in range(sh.ncols)
+                ]
+                if any(str_row):
+                    rows.append(str_row)
+            if rows:
+                sections.append(f"## Sheet: {normalize_tcvn6909(sh.name)}\n\n{_rows_to_markdown_table(rows)}")
+    finally:
+        book.release_resources()
+    return MarkdownConversionResult(
+        markdown_body="\n\n".join(sections).strip(),
+        converter_engine="xlrd_structured_md",
+        page_or_section_count=max(1, sheet_count),
+    )
+
+
+def _decode_bytes_best_effort(raw_bytes: bytes) -> str:
+    for enc in ("utf-8-sig", "utf-16", "cp1258", "cp1252", "latin-1"):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _extract_html_tables_or_text(raw_html: str) -> str:
+    cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    tables_md: list[str] = []
+    for tbl_html in re.findall(r"<table[^>]*>(.*?)</table>", cleaned, flags=re.IGNORECASE | re.DOTALL):
+        rows: list[list[str]] = []
+        for tr_html in re.findall(r"<tr[^>]*>(.*?)</tr>", tbl_html, flags=re.IGNORECASE | re.DOTALL):
+            cells = [
+                normalize_tcvn6909(html_lib.unescape(re.sub(r"<[^>]+>", " ", c))).strip()
+                for c in re.findall(r"<t[hd][^>]*>(.*?)</t[hd]>", tr_html, flags=re.IGNORECASE | re.DOTALL)
+            ]
+            if any(cells):
+                rows.append(cells)
+        if rows:
+            tables_md.append(_rows_to_markdown_table(rows))
+    if tables_md:
+        return "\n\n".join(tables_md)
+    plain = html_lib.unescape(re.sub(r"<[^>]+>", "\n", cleaned))
+    return _text_lines_to_structured_markdown(plain)
+
+
+def _convert_xls_to_markdown(file_path: Path) -> MarkdownConversionResult:
+    """Chuyển Excel cũ (.xls: BIFF8, SpreadsheetML/HTML hoặc OOXML đổi đuôi) thành Markdown Table."""
+    if zipfile.is_zipfile(file_path):
+        return _convert_xlsx_to_markdown(file_path)
+    try:
+        return _convert_xls_biff_with_xlrd(file_path)
+    except Exception as exc:
+        logger.debug("xlrd không đọc trực tiếp được '%s', thử HTML/TSV fallback: %s", file_path.name, exc)
+
+    raw_text = _decode_bytes_best_effort(file_path.read_bytes())
+    low_head = raw_text.lstrip()[:200].lower()
+    if "<table" in low_head or "<html" in low_head or "<?xml" in low_head or "<workbook" in low_head:
+        if "<row" in raw_text.lower() and "<data" in raw_text.lower():
+            rows: list[list[str]] = []
+            for r_xml in re.findall(r"<Row[^>]*>(.*?)</Row>", raw_text, flags=re.IGNORECASE | re.DOTALL):
+                cells = [
+                    normalize_tcvn6909(html_lib.unescape(re.sub(r"<[^>]+>", "", d))).strip()
+                    for d in re.findall(r"<Data[^>]*>(.*?)</Data>", r_xml, flags=re.IGNORECASE | re.DOTALL)
+                ]
+                if any(cells):
+                    rows.append(cells)
+            if rows:
+                return MarkdownConversionResult(
+                    markdown_body=f"## Sheet: Sheet1\n\n{_rows_to_markdown_table(rows)}",
+                    converter_engine="xls_xml_structured_md",
+                    page_or_section_count=1,
+                )
+        return MarkdownConversionResult(
+            markdown_body=_extract_html_tables_or_text(raw_text),
+            converter_engine="xls_html_structured_md",
+            page_or_section_count=1,
+        )
+
+    tsv_rows = [
+        [normalize_tcvn6909(c).strip() for c in ln.split("\t")]
+        for ln in raw_text.splitlines()
+        if ln.strip()
+    ]
+    md_body = _rows_to_markdown_table(tsv_rows) if (tsv_rows and any(len(r) > 1 for r in tsv_rows)) else _text_lines_to_structured_markdown(raw_text)
+    return MarkdownConversionResult(
+        markdown_body=md_body,
+        converter_engine="xls_tsv_structured_md",
+        page_or_section_count=1,
+    )
+
+
+def _strip_rtf_to_text(raw_bytes: bytes) -> str:
+    txt = raw_bytes.decode("latin-1", errors="ignore")
+    txt = re.sub(r"\\\{\\\*\\[a-z]+[^}]*\}", " ", txt)
+    txt = re.sub(r"\\u(-?\d+)\??", lambda m: chr(int(m.group(1)) & 0xFFFF), txt)
+    txt = re.sub(r"\\'([0-9a-fA-F]{2})", lambda m: bytes.fromhex(m.group(1)).decode("cp1258", errors="ignore"), txt)
+    txt = re.sub(r"\\(?:par|pard|line|row)\b\s*", "\n", txt)
+    txt = re.sub(r"\\(?:tab|cell)\b\s*", "\t", txt)
+    txt = re.sub(r"\\[a-zA-Z]+-?\d*\s?", "", txt)
+    txt = txt.replace("{", "").replace("}", "")
+    return normalize_tcvn6909(txt)
+
+
+def _clean_msdoc_raw_text(raw: str) -> str:
+    """Làm sạch mã điều khiển trường Word (\x13..\x14..\x15) và dựng đoạn văn + bảng (\x07) sang Markdown."""
+    # Giữ giá trị hiển thị của field Word (\x14...\x15), bỏ câu lệnh ẩn (\x13...\x14)
+    s = re.sub(r"\x13[^\x14\x15]*\x14", "", raw)
+    s = re.sub(r"\x13[^\x15]*\x15", "", s)
+    s = s.replace("\x15", "").replace("\x0b", "\n").replace("\x0c", "\n\n")
+    s = re.sub(r"[\x00-\x06\x08\x0e-\x1f]", "", s)
+
+    blocks: list[str] = []
+    table_rows: list[list[str]] = []
+    cur_cells: list[str] = []
+
+    def _flush_table() -> None:
+        nonlocal table_rows
+        if table_rows:
+            md_tbl = _rows_to_markdown_table(table_rows)
+            if md_tbl:
+                blocks.append(md_tbl)
+            table_rows = []
+
+    for seg in s.split("\r"):
+        if "\x07" in seg:
+            parts = seg.split("\x07")
+            # Dòng kết thúc hàng bảng trong MS-DOC thường là "" + "\x07" (hoặc kết thúc bằng \x07\x07)
+            if seg == "\x07" or (len(parts) == 2 and not parts[0].strip() and not parts[1].strip()):
+                if cur_cells:
+                    table_rows.append(cur_cells)
+                    cur_cells = []
+                continue
+            for cell_txt in parts[:-1]:
+                cur_cells.append(normalize_tcvn6909(cell_txt).strip())
+            if seg.endswith("\x07\x07") and cur_cells:
+                table_rows.append(cur_cells)
+                cur_cells = []
+        else:
+            if cur_cells:
+                table_rows.append(cur_cells)
+                cur_cells = []
+            _flush_table()
+            for ln in seg.splitlines():
+                clean_ln = normalize_tcvn6909(ln).strip()
+                if clean_ln:
+                    blocks.append(_promote_iso_or_law_heading(clean_ln))
+
+    if cur_cells:
+        table_rows.append(cur_cells)
+    _flush_table()
+    return "\n\n".join(blocks).strip()
+
+
+def _decode_clx_piece_buffer(wdoc: bytes, clx: bytes) -> str:
+    pos = 0
+    while pos < len(clx) and clx[pos] == 0x01:
+        if pos + 3 > len(clx):
+            return ""
+        cb_grpprl = struct.unpack_from("<H", clx, pos + 1)[0]
+        pos += 3 + cb_grpprl
+    if pos + 5 > len(clx) or clx[pos] != 0x02:
+        return ""
+    pcdt_len = struct.unpack_from("<I", clx, pos + 1)[0]
+    plc = clx[pos + 5 : pos + 5 + pcdt_len]
+    if len(plc) < 16 or (len(plc) - 4) % 12 != 0:
+        return ""
+
+    n_pieces = (len(plc) - 4) // 12
+    cps = struct.unpack_from(f"<{n_pieces + 1}I", plc, 0)
+    pcd_offset = (n_pieces + 1) * 4
+    chunks: list[str] = []
+    for i in range(n_pieces):
+        char_cnt = cps[i + 1] - cps[i]
+        if char_cnt <= 0:
+            continue
+        fc_raw = struct.unpack_from("<I", plc, pcd_offset + i * 8 + 2)[0]
+        fc = fc_raw & 0x3FFFFFFF
+        if fc_raw & 0x40000000:
+            byte_off = fc // 2
+            chunks.append(wdoc[byte_off : byte_off + char_cnt].decode("cp1258", errors="replace"))
+        else:
+            chunks.append(wdoc[fc : fc + char_cnt * 2].decode("utf-16-le", errors="replace"))
+    return _clean_msdoc_raw_text("".join(chunks))
+
+
+def _extract_ole_doc_piece_table(file_path: Path) -> str:
+    """Giải mã chuẩn MS-DOC FIB + Clx Piece Table (PlcPcd) trích xuất UTF-16LE tiếng Việt & bảng biểu."""
+    import olefile
+
+    if not olefile.isOleFile(str(file_path)):
+        return ""
+    with olefile.OleFileIO(str(file_path)) as ole:
+        if not ole.exists("WordDocument"):
+            return ""
+        wdoc = ole.openstream("WordDocument").read()
+        if len(wdoc) < 0x01AA:
+            return ""
+        flags = struct.unpack_from("<H", wdoc, 0x000A)[0]
+        tbl_name = "1Table" if (flags & 0x0200) else "0Table"
+        if not ole.exists(tbl_name):
+            tbl_name = "0Table" if tbl_name == "1Table" else "1Table"
+        if not ole.exists(tbl_name):
+            return ""
+        fc_clx, lcb_clx = struct.unpack_from("<II", wdoc, 0x01A2)
+        tbl_data = ole.openstream(tbl_name).read()
+        if lcb_clx == 0 or fc_clx + lcb_clx > len(tbl_data):
+            return ""
+        clx = tbl_data[fc_clx : fc_clx + lcb_clx]
+
+    return _decode_clx_piece_buffer(wdoc, clx)
+
+
+def _try_soffice_doc_to_docx_markdown(file_path: Path) -> MarkdownConversionResult | None:
+    soffice_bin = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice_bin:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="iso_doc2docx_") as td:
+            subprocess.run(
+                [soffice_bin, "--headless", "--convert-to", "docx", "--outdir", td, str(file_path)],
+                check=True,
+                capture_output=True,
+                timeout=25,
+            )
+            converted = Path(td) / f"{file_path.stem}.docx"
+            if converted.is_file():
+                res = _convert_docx_to_markdown(converted)
+                res.converter_engine = "soffice_doc_to_docx_md"
+                return res
+    except Exception as exc:
+        logger.debug("LibreOffice chuyển .doc -> .docx bỏ qua: %s", exc)
+    return None
+
+
+def _convert_doc_to_markdown(file_path: Path) -> MarkdownConversionResult:
+    """Chuyển Word cũ (.doc: OLE2 Word 97–2003, RTF, HTML/WordML hoặc DOCX đổi đuôi) sang Markdown."""
+    if zipfile.is_zipfile(file_path):
+        res = _convert_docx_to_markdown(file_path)
+        res.converter_engine = "docx_in_doc_structured_md"
+        return res
+
+    raw_bytes = file_path.read_bytes()
+    head = raw_bytes.lstrip()[:160].lower()
+    if head.startswith(b"{\\rtf"):
+        md_rtf = _text_lines_to_structured_markdown(_strip_rtf_to_text(raw_bytes))
+        return MarkdownConversionResult(
+            markdown_body=md_rtf,
+            converter_engine="rtf_doc_structured_md",
+            page_or_section_count=max(1, md_rtf.count("\n\n") + 1) if md_rtf else 0,
+        )
+    if any(head.startswith(sig) for sig in (b"<html", b"<!doctype", b"<?xml", b"<w:worddocument", b"mime-version:")):
+        md_html = _extract_html_tables_or_text(_decode_bytes_best_effort(raw_bytes))
+        return MarkdownConversionResult(
+            markdown_body=md_html,
+            converter_engine="html_doc_structured_md",
+            page_or_section_count=max(1, md_html.count("\n\n") + 1) if md_html else 0,
+        )
+
+    soffice_res = _try_soffice_doc_to_docx_markdown(file_path)
+    if soffice_res is not None and soffice_res.markdown_body.strip():
+        return soffice_res
+
+    try:
+        piece_md = _extract_ole_doc_piece_table(file_path)
+        if piece_md:
+            return MarkdownConversionResult(
+                markdown_body=piece_md,
+                converter_engine="olefile_msdoc_structured_md",
+                page_or_section_count=max(1, piece_md.count("\n\n") + 1),
+            )
+    except Exception as exc:
+        logger.debug("Giải mã Piece Table .doc lỗi, thử quét luồng chữ dự phòng: %s", exc)
+
+    # Dự phòng cuối cho định dạng Word 6.0 / luồng văn bản nhúng không chuẩn
+    utf16_runs = [m.decode("utf-16-le", errors="ignore") for m in re.findall(rb"(?:[\x20-\x7e\r\n\t]\x00|[\xc0-\xff][\x00-\x1f]){12,}", raw_bytes)]
+    fallback_txt = "\n\n".join(utf16_runs) if utf16_runs else _decode_bytes_best_effort(raw_bytes)
+    fallback_md = _clean_msdoc_raw_text(fallback_txt)
+    return MarkdownConversionResult(
+        markdown_body=fallback_md,
+        converter_engine="olefile_stream_fallback_md",
+        page_or_section_count=max(1, fallback_md.count("\n\n") + 1) if fallback_md else 0,
     )
 
 
@@ -269,10 +590,21 @@ def convert_file_to_structured_markdown(
             converter_engine="text_to_structured_md",
             page_or_section_count=1,
         )
+    elif suffix in (".html", ".htm"):
+        raw_html = _decode_bytes_best_effort(path.read_bytes())
+        res = MarkdownConversionResult(
+            markdown_body=_extract_html_tables_or_text(raw_html),
+            converter_engine="html_structured_md",
+            page_or_section_count=1,
+        )
     elif suffix == ".docx":
         res = _convert_docx_to_markdown(path)
+    elif suffix == ".doc":
+        res = _convert_doc_to_markdown(path)
     elif suffix == ".xlsx":
         res = _convert_xlsx_to_markdown(path)
+    elif suffix == ".xls":
+        res = _convert_xls_to_markdown(path)
     elif suffix == ".pdf":
         res = _convert_pdf_to_markdown(
             path,

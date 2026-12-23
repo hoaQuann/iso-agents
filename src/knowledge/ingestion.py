@@ -690,7 +690,7 @@ def ingest_all_knowledge_buckets(
             for f in sorted(src_dir.rglob("*"))
             if f.is_file()
             and "_converted_markdown" not in f.parts
-            and f.suffix.lower() in (".md", ".txt", ".docx", ".pdf", ".xlsx")
+            and f.suffix.lower() in (".md", ".txt", ".docx", ".doc", ".pdf", ".xlsx", ".xls")
         ]
         for fpath in files:
             bucket_chunks += ingest_single_file_to_bucket(fpath, bucket_id, db=adapter, router=llm_router)

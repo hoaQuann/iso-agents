@@ -738,12 +738,12 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
 
             <div class="card">
               <h3>Nạp lẻ từng tệp vào 7 Kho Tri Thức RAG</h3>
-              <p id="ragUploadHint" class="hint-text">Tải tệp `.md`, `.txt`, `.docx`, `.pdf` (cả chữ &amp; scan ảnh) hoặc `.xlsx` trực tiếp lên trình duyệt — dữ liệu được lưu bền vững vào Database hiện hành.</p>
+              <p id="ragUploadHint" class="hint-text">Tải tệp `.docx`, `.doc`, `.xlsx`, `.xls`, `.pdf` (cả chữ &amp; scan ảnh), `.md` hoặc `.txt` trực tiếp lên trình duyệt — dữ liệu được lưu bền vững vào Database hiện hành.</p>
               <form id="ragUploadForm" class="field">
                 <label for="ragUploadBucket">Chọn kho tri thức phân luồng đích</label>
                 <select id="ragUploadBucket"></select>
-                <label for="ragUploadFile" style="margin-top: 8px;">Chọn tệp khung tài liệu nguồn</label>
-                <input id="ragUploadFile" type="file" accept=".md,.txt,.docx,.pdf,.xlsx" required />
+                <label for="ragUploadFile" style="margin-top: 8px;">Chọn tệp khung tài liệu nguồn (.docx, .doc, .xlsx, .xls, .pdf, .md, .txt)</label>
+                <input id="ragUploadFile" type="file" accept=".md,.txt,.docx,.doc,.pdf,.xlsx,.xls,.html,.htm" required />
                 <div class="action-bar">
                   <button type="submit" class="btn btn-primary">Nạp vào kho RAG</button>
                 </div>
@@ -827,8 +827,8 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
   </div>
 
   <script src="/config.js"></script>
-  <script src="/app.js?v=enterprise-dark-10"></script>
+  <script src="/app.js?v=enterprise-dark-11"></script>
   <script src="/live_topology.js?v=live-topo-4" defer></script>
-  <script src="/static/sales_console.js?v=sales-4"></script>
+  <script src="/static/sales_console.js?v=sales-5"></script>
 </body>
 </html>

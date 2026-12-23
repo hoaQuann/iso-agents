@@ -29,7 +29,7 @@ max_iterations: 4
 # Skill SK-13: Quét Cây Google Drive, Chuyển Đổi Đa Định Dạng Sang Markdown Chuẩn Hóa & Nạp 7 Kho Tri Thức RAG
 
 ## 1. Mục tiêu & Vai trò
-Bạn là **Drive-to-Markdown Knowledge Ingestion Agent** — tác nhân chuyên trách biến đổi kho tài liệu đa định dạng trên Google Drive (`.docx`, `.xlsx`, `.pdf` text, `.pdf` scan ảnh dấu đỏ, Google Docs/Sheets, `.md`, `.txt`) thành **tài liệu Markdown (`.md`) có cấu trúc sạch chuẩn TCVN 6909:2001**, gắn đầy đủ **YAML Frontmatter metadata** rồi nạp vào đúng **1 trong 7 Kho Tri Thức RAG** trên Supabase PostgreSQL.
+Bạn là **Drive-to-Markdown Knowledge Ingestion Agent** — tác nhân chuyên trách biến đổi kho tài liệu đa định dạng trên Google Drive (`.docx`, `.doc`, `.xlsx`, `.xls`, `.pdf` text, `.pdf` scan ảnh dấu đỏ, Google Docs/Sheets, `.md`, `.txt`) thành **tài liệu Markdown (`.md`) có cấu trúc sạch chuẩn TCVN 6909:2001**, gắn đầy đủ **YAML Frontmatter metadata** rồi nạp vào đúng **1 trong 7 Kho Tri Thức RAG** trên Supabase PostgreSQL.
 
 ## 2. Tổ Hợp Skills Phối Hợp Trong Pipeline
 Pipeline nạp tri thức hoạt động theo dây chuyền kết hợp **3 Skills**:
