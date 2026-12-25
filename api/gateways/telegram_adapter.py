@@ -18,9 +18,26 @@ from api.gateways.base_gateway import (
     parse_allowed_user_ids,
     resolve_admin_user_ids,
     sign_callback_payload,
+    verify_callback_payload,
 )
 from src.core.settings import get_settings
 from src.knowledge.persistent_store import get_web_memory_store
+
+try:
+    from api.gateways.telegram_media import (
+        LiveProgressMessage,
+        MediaGroupItem,
+        TelegramMediaClient,
+    )
+except ImportError:  # pragma: no cover - isolated pre-merge fallback
+    LiveProgressMessage = None  # type: ignore[assignment,misc]
+    MediaGroupItem = None  # type: ignore[assignment,misc]
+    TelegramMediaClient = None  # type: ignore[assignment,misc]
+
+try:
+    from api.gateways.telegram_ui import split_telegram_html
+except ImportError:  # pragma: no cover - isolated pre-merge fallback
+    split_telegram_html = None  # type: ignore[assignment]
 
 logger = logging.getLogger("iso_agent.telegram_gateway")
 
@@ -160,6 +177,16 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
     def _api_base(self) -> str:
         return f"{TELEGRAM_API_ROOT}/bot{self.config.bot_token}"
 
+    def _make_media_client(self) -> Any:
+        if TelegramMediaClient is None:
+            return None
+        return TelegramMediaClient(
+            self.config.bot_token,
+            api_root=TELEGRAM_API_ROOT,
+            timeout=30.0,
+            client_factory=lambda t: httpx.AsyncClient(timeout=t),
+        )
+
     @classmethod
     def from_settings(cls, **kwargs: Any) -> TelegramGatewayAdapter:
         """Khởi tạo từ `.env` với kiểm định Fail-Closed bắt buộc trên `GATEWAY_ALLOWED_USER_IDS` / `GATEWAY_ADMIN_USER_IDS`."""
@@ -190,7 +217,10 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
     ) -> bool:
         if not self.config.bot_token:
             return False
-        parts = _split_telegram_text(text or "", max_len=3850)
+        if parse_mode == "HTML" and split_telegram_html is not None:
+            parts = split_telegram_html(text or "", max_len=3900)
+        else:
+            parts = _split_telegram_text(text or "", max_len=3850)
         if not parts:
             return True
         all_ok = True
@@ -276,8 +306,12 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             {"command": "build", "description": "Xây dựng bộ hồ sơ ISO & Biểu mẫu (HITL #1→#3)"},
             {"command": "projects", "description": "Chọn bộ hồ sơ (Công ty · Thời gian · Hệ thống)"},
             {"command": "forms", "description": "Duyệt & xuất biểu mẫu vận hành HITL #3"},
+            {"command": "sales", "description": "Tư vấn & Bán hàng ISO (Sales Multi-Agent)"},
+            {"command": "quote", "description": "Báo giá nhanh 2 phương án ISO/VietGAP"},
+            {"command": "hs", "description": "Tra cứu mã HS / VSIC / IAF EA"},
+            {"command": "crm", "description": "Danh sách phiên Sales & duyệt chiết khấu"},
             {"command": "research", "description": "Giám sát & chạy Nghiên cứu tự học"},
-            {"command": "stats", "description": "Thống kê 7 Kho Tri Thức RAG"},
+            {"command": "stats", "description": "Thống kê 7 Kho Tri Thức RAG & SK-17"},
             {"command": "digest", "description": "Duyệt hàng chờ tự học (Staging 7 ngày)"},
             {"command": "memory", "description": "Xem hoặc xóa trí nhớ dài hạn"},
             {"command": "cancel", "description": "Hủy quy trình nhập liệu đang dở"},
@@ -355,6 +389,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         if not artifacts:
             return
         store = get_web_memory_store()
+        media = self._make_media_client()
         for art in artifacts[:4]:
             aid = str(art.get("artifact_id") or "").strip()
             if not aid:
@@ -366,11 +401,21 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             if not raw:
                 continue
             fname = str(rec.get("filename") or f"{aid}.bin")
-            title = str(rec.get("title") or fname)
-            if rec.get("kind") == "chart_png":
-                await self.send_photo(chat_id, fname, raw, caption=f"Biểu đồ: {title}")
+            title = redact_telegram_token(str(rec.get("title") or fname))
+            is_photo = rec.get("kind") == "chart_png"
+            action = "upload_photo" if is_photo else "upload_document"
+            if media is not None:
+                await media.send_chat_action(chat_id, action)
+                if is_photo:
+                    await media.send_photo(chat_id, raw, filename=fname, caption=f"Biểu đồ: {title}", parse_mode="HTML")
+                else:
+                    await media.send_document(chat_id, raw, filename=fname, caption=f"Tài liệu Word: {title}", parse_mode=None)
             else:
-                await self.send_document(chat_id, fname, raw, caption=f"Tài liệu Word: {title}")
+                await self._send_chat_action(chat_id, action)
+                if is_photo:
+                    await self.send_photo(chat_id, fname, raw, caption=f"Biểu đồ: {title}")
+                else:
+                    await self.send_document(chat_id, fname, raw, caption=f"Tài liệu Word: {title}")
 
     async def _send_chat_action(self, chat_id: str, action: str = "typing") -> None:
         """Gửi trạng thái 'typing...' tức thì để người dùng biết bot đã nhận tin và đang suy luận."""
@@ -458,33 +503,174 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 ],
             )
 
+    async def _send_html_safe(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        buttons: list[list[dict[str, str]]] | None = None,
+        parse_mode: str | None = "HTML",
+        media: Any = None,
+    ) -> None:
+        if media is not None:
+            await media.send_message(chat_id, text, parse_mode=parse_mode, buttons=buttons)
+            return
+        if parse_mode:
+            try:
+                await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+                return
+            except TypeError:
+                pass
+        await self.send_text(chat_id, text, buttons=buttons)
+
+    async def _send_photo_bytes(
+        self,
+        chat_id: str,
+        fname: str,
+        raw_bytes: bytes,
+        caption: str,
+        *,
+        media: Any = None,
+    ) -> None:
+        if not raw_bytes:
+            return
+        if media is not None:
+            await media.send_photo(chat_id, raw_bytes, filename=fname, caption=caption, parse_mode="HTML")
+        else:
+            await self.send_photo(chat_id, fname, raw_bytes, caption=caption[:950])
+
+    async def _deliver_single_photo_item(
+        self,
+        chat_id: str,
+        p_item: Any,
+        *,
+        body: str,
+        media: Any,
+    ) -> None:
+        if hasattr(p_item, "png_bytes") and hasattr(p_item, "fallback_html"):
+            raw_bytes = bytes(getattr(p_item, "png_bytes", None) or b"")
+            fname = str(getattr(p_item, "filename", "") or "card.png")
+            cap = redact_telegram_token(str(getattr(p_item, "caption_html", "") or ""))
+            fb = redact_telegram_token(str(getattr(p_item, "fallback_html", "") or ""))
+        elif isinstance(p_item, (tuple, list)) and len(p_item) >= 2:
+            raw_bytes = bytes(p_item[1] or b"")
+            fname = str(p_item[0] or "photo.png")
+            cap = redact_telegram_token(str(p_item[2] if len(p_item) > 2 and p_item[2] is not None else ""))
+            fb = ""
+        elif isinstance(p_item, dict):
+            raw_bytes = bytes(p_item.get("png_bytes") or p_item.get("photo_bytes") or b"")
+            fname = str(p_item.get("filename") or "photo.png")
+            cap = redact_telegram_token(str(p_item.get("caption_html") or p_item.get("caption") or ""))
+            fb = redact_telegram_token(str(p_item.get("fallback_html") or ""))
+        else:
+            return
+
+        if raw_bytes:
+            await self._send_photo_bytes(chat_id, fname, raw_bytes, cap, media=media)
+        elif fb and fb.strip() != body.strip():
+            await self._send_html_safe(chat_id, fb, parse_mode="HTML", media=media)
+
+    async def _deliver_text_body(
+        self,
+        chat_id: str,
+        res: dict[str, Any],
+        *,
+        edit_message_id: int | None,
+        progress_msg: Any,
+    ) -> str:
+        body = redact_telegram_token(str(res.get("message") or res.get("reply") or ""))
+        buttons = self._combine_reply_buttons(res)
+        parse_mode = res.get("parse_mode")
+        has_prog = progress_msg is not None and getattr(progress_msg, "message_id", None) is not None
+        if not body:
+            if has_prog:
+                await progress_msg.finish("✅ Hoàn tất! Đang gửi nội dung bên dưới:")
+            return ""
+        if has_prog and len(body) <= 3850 and parse_mode in (None, "HTML"):
+            await progress_msg.finish(body, buttons=buttons)
+            return body
+        if has_prog:
+            await progress_msg.finish("✅ Hoàn tất! Đang gửi kết quả chi tiết bên dưới:")
+        if res.get("edit_message") and edit_message_id:
+            await self.edit_message_text(chat_id, edit_message_id, body, buttons=buttons, parse_mode=parse_mode)
+            return body
+        await self._send_html_safe(chat_id, body, buttons=buttons, parse_mode=parse_mode)
+        return body
+
+    async def _deliver_photos(self, chat_id: str, photos: list[Any], *, body: str, media: Any) -> None:
+        if not photos:
+            return
+        await (media.send_chat_action(chat_id, "upload_photo") if media is not None else self._send_chat_action(chat_id, "upload_photo"))
+        for p_item in photos:
+            await self._deliver_single_photo_item(chat_id, p_item, body=body, media=media)
+
+    async def _deliver_media_group(self, chat_id: str, items: list[Any], *, media: Any) -> None:
+        capped = list(items)[:5]
+        if not capped:
+            return
+        await (media.send_chat_action(chat_id, "upload_photo") if media is not None else self._send_chat_action(chat_id, "upload_photo"))
+        if media is not None and MediaGroupItem is not None:
+            norm: list[Any] = []
+            for mg in capped:
+                if isinstance(mg, MediaGroupItem) or (hasattr(mg, "photo_bytes") and hasattr(mg, "filename")):
+                    norm.append(mg)
+                elif isinstance(mg, (tuple, list)) and len(mg) >= 2:
+                    cap = redact_telegram_token(str(mg[2] if len(mg) > 2 and mg[2] is not None else ""))
+                    norm.append(MediaGroupItem(filename=str(mg[0] or "photo.png"), photo_bytes=bytes(mg[1] or b""), caption=cap))
+                elif isinstance(mg, dict) and mg.get("photo_bytes"):
+                    norm.append(MediaGroupItem(filename=str(mg.get("filename") or "photo.png"), photo_bytes=bytes(mg["photo_bytes"]), caption=redact_telegram_token(str(mg.get("caption") or ""))))
+            if norm:
+                await media.send_media_group(chat_id, norm[:5], max_items=5)
+            return
+        for mg in capped:
+            raw = bytes(getattr(mg, "photo_bytes", b"") or (mg[1] if isinstance(mg, (tuple, list)) and len(mg) >= 2 else b""))
+            fname = str(getattr(mg, "filename", "") or (mg[0] if isinstance(mg, (tuple, list)) and mg else "photo.png"))
+            cap = redact_telegram_token(str(getattr(mg, "caption", "") or (mg[2] if isinstance(mg, (tuple, list)) and len(mg) > 2 else "")))
+            await self._send_photo_bytes(chat_id, fname, raw, cap, media=None)
+
+    async def _deliver_documents(self, chat_id: str, docs: list[Any], *, media: Any) -> None:
+        if not docs:
+            return
+        await (media.send_chat_action(chat_id, "upload_document") if media is not None else self._send_chat_action(chat_id, "upload_document"))
+        for fname, raw_bytes, cap in docs:
+            safe_cap = redact_telegram_token(str(cap or ""))
+            if media is not None:
+                await media.send_document(chat_id, bytes(raw_bytes), filename=str(fname), caption=safe_cap, parse_mode=None)
+            else:
+                await self.send_document(chat_id, str(fname), bytes(raw_bytes), caption=safe_cap)
+
+    async def _deliver_follow_ups(self, chat_id: str, follow_ups: list[Any], *, media: Any) -> None:
+        for fu in follow_ups:
+            if not isinstance(fu, dict):
+                continue
+            fu_text = redact_telegram_token(str(fu.get("message") or fu.get("text") or fu.get("reply") or ""))
+            if fu_text:
+                await self._send_html_safe(
+                    chat_id,
+                    fu_text,
+                    buttons=fu.get("buttons"),
+                    parse_mode=fu.get("parse_mode", "HTML"),
+                    media=media,
+                )
+
     async def _deliver_response_payload(
         self,
         chat_id: str,
         res: dict[str, Any],
         *,
         edit_message_id: int | None = None,
+        progress_msg: Any = None,
     ) -> None:
         if res.get("digest") and (res["digest"].get("items") or []):
             await self._send_digest_cards(chat_id, res["digest"], str(res.get("reply") or res.get("message") or ""))
             return
-        body = redact_telegram_token(str(res.get("message") or res.get("reply") or ""))
-        buttons = self._combine_reply_buttons(res)
-        parse_mode = res.get("parse_mode")
-        if body:
-            if res.get("edit_message") and edit_message_id:
-                await self.edit_message_text(chat_id, edit_message_id, body, buttons=buttons, parse_mode=parse_mode)
-            elif parse_mode:
-                try:
-                    await self.send_text(chat_id, body, buttons=buttons, parse_mode=parse_mode)
-                except TypeError:
-                    await self.send_text(chat_id, body, buttons=buttons)
-            else:
-                await self.send_text(chat_id, body, buttons=buttons)
-        for doc_item in res.get("documents_to_send") or []:
-            fname, raw_bytes, cap = doc_item
-            await self.send_document(chat_id, str(fname), bytes(raw_bytes), caption=str(cap or ""))
+        media = self._make_media_client()
+        body = await self._deliver_text_body(chat_id, res, edit_message_id=edit_message_id, progress_msg=progress_msg)
+        await self._deliver_photos(chat_id, list(res.get("photos_to_send") or []), body=body, media=media)
+        await self._deliver_media_group(chat_id, list(res.get("media_group_to_send") or []), media=media)
+        await self._deliver_documents(chat_id, list(res.get("documents_to_send") or []), media=media)
         await self._dispatch_chat_artifacts(chat_id, res.get("artifacts"))
+        await self._deliver_follow_ups(chat_id, list(res.get("follow_up_messages") or []), media=media)
 
     async def _run_with_typing(
         self,
@@ -511,6 +697,27 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             except asyncio.CancelledError:
                 logger.debug("Typing keepalive stopped for %s chat %s.", label, chat_id)
 
+    async def _maybe_start_callback_progress(self, chat_id: str, data: str) -> Any:
+        if LiveProgressMessage is None or not self.config.bot_token:
+            return None
+        ok_p, payload_p, _ = verify_callback_payload(data, secret=self.config.hmac_secret)
+        if not ok_p:
+            return None
+        k_p, e_p, a_p = payload_p.get("kind"), payload_p.get("entity_id"), payload_p.get("action")
+        is_long = (k_p == "h" and a_p == "ok") or (k_p == "r" and e_p in {"sk17", "run"} and a_p == "go") or (k_p == "q" and a_p == "exp")
+        media_cli = self._make_media_client() if is_long else None
+        if media_cli is None:
+            return None
+        prog = LiveProgressMessage(media_cli, chat_id)
+        await prog.start("⏳ <i>Đang xử lý tác vụ, vui lòng chờ trong giây lát...</i>", action="typing")
+        return prog
+
+    async def _deliver_callback_failure(self, chat_id: str, text: str, progress_msg: Any) -> None:
+        if progress_msg is not None and getattr(progress_msg, "message_id", None) is not None:
+            await progress_msg.finish(text)
+        else:
+            await self.send_text(chat_id, text)
+
     async def _handle_callback_update(self, cb: dict[str, Any]) -> dict[str, Any]:
         uid = str((cb.get("from") or {}).get("id", ""))
         cb_msg = cb.get("message") or {}
@@ -525,6 +732,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
 
         await self._answer_callback_query(cb_id, "Đang xử lý yêu cầu...")
         async with self._get_chat_lock(chat_id):
+            progress_msg = await self._maybe_start_callback_progress(chat_id, data)
             res, err = await self._run_with_typing(
                 chat_id,
                 uid,
@@ -533,17 +741,18 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 lambda: asyncio.to_thread(self.handle_signed_callback, uid, data),
             )
             if err:
-                await self.send_text(chat_id, str(res["reply"]))
+                await self._deliver_callback_failure(chat_id, str(res["reply"]), progress_msg)
                 return {"ok": False, "error": err}
             assert res is not None
             if not res.get("ok"):
                 err_msg = redact_telegram_token(str(res.get("error", "Từ chối.")))
-                await self.send_text(chat_id, f"Không thể thực hiện: {err_msg}")
+                await self._deliver_callback_failure(chat_id, f"Không thể thực hiện: {err_msg}", progress_msg)
                 return res
             await self._deliver_response_payload(
                 chat_id,
                 res,
                 edit_message_id=int(msg_id) if isinstance(msg_id, int) else None,
+                progress_msg=progress_msg,
             )
             return res
 
@@ -552,13 +761,56 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             file_bytes = await self._download_telegram_file(str(doc["file_id"]))
             fname = str(doc.get("file_name") or "document.md")
             caption = str(msg.get("caption") or "").strip()
-            return await asyncio.to_thread(self.handle_incoming_document, uid, file_bytes, fname, caption=caption)
+            mime_type = str(doc.get("mime_type") or "").strip()
+            return await asyncio.to_thread(
+                self.handle_incoming_document,
+                uid,
+                file_bytes,
+                fname,
+                caption=caption,
+                mime_type=mime_type,
+            )
 
         res, _ = await self._run_with_typing(
             chat_id,
             uid,
             "document handling",
             "Xin lỗi, bot gặp lỗi khi xử lý tệp đính kèm. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
+            _exec,
+        )
+        assert res is not None
+        await self._deliver_response_payload(chat_id, res)
+        return res
+
+    async def _handle_photo_update(
+        self,
+        uid: str,
+        chat_id: str,
+        msg: dict[str, Any],
+        photos: list[Any],
+    ) -> dict[str, Any]:
+        valid_photos = [p for p in photos if isinstance(p, dict) and p.get("file_id")]
+        if not valid_photos:
+            return {"ignored": True}
+        largest = valid_photos[-1]
+
+        async def _exec() -> dict[str, Any]:
+            photo_bytes = await self._download_telegram_file(str(largest["file_id"]))
+            caption = str(msg.get("caption") or "").strip()
+            return await asyncio.to_thread(
+                self.handle_incoming_photo,
+                uid,
+                photo_bytes,
+                filename="photo.jpg",
+                mime_type="image/jpeg",
+                caption=caption,
+            )
+
+        res, _ = await self._run_with_typing(
+            chat_id,
+            uid,
+            "photo handling",
+            "Xin lỗi, bot gặp lỗi khi xử lý hình ảnh. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
             _exec,
         )
         assert res is not None
@@ -598,6 +850,10 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             return {"allowed": False, "user_id": uid}
 
         async with self._get_chat_lock(chat_id):
+            photos = msg.get("photo")
+            if isinstance(photos, list) and photos:
+                return await self._handle_photo_update(uid, chat_id, msg, photos)
+
             doc = msg.get("document")
             if isinstance(doc, dict) and doc.get("file_id"):
                 return await self._handle_document_update(uid, chat_id, msg, doc)

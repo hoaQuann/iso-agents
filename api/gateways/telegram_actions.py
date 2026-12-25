@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
+import inspect
 import logging
 from pathlib import Path
 import re
 import tempfile
+import threading
 from typing import Any
 
 from api.gateways.telegram_ui import (
@@ -31,6 +33,11 @@ from api.gateways.telegram_ui import (
     render_stats_view,
     set_selected_task,
 )
+
+try:
+    from api.gateways.telegram_media import render_sk17_health_card
+except ImportError:  # pragma: no cover - isolated pre-merge fallback
+    render_sk17_health_card = None  # type: ignore[assignment]
 from src.core.settings import get_settings
 from src.core.state import (
     BannerMetadata,
@@ -47,6 +54,69 @@ from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_mem
 logger = logging.getLogger("iso_agent.telegram_actions")
 
 _ZIP_TELEGRAM_LIMIT_BYTES = 48 * 1024 * 1024
+_BULK_APPROVE_GUARD = threading.Lock()
+_BULK_APPROVE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_bulk_approve_lock(task_id: str) -> threading.Lock:
+    with _BULK_APPROVE_GUARD:
+        lock = _BULK_APPROVE_LOCKS.get(task_id)
+        if lock is None:
+            lock = threading.Lock()
+            _BULK_APPROVE_LOCKS[task_id] = lock
+        return lock
+
+
+def _call_with_supported_kwargs(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Truyền an toàn các tham số mới (permissions, tool_calls_used, reply_text) tương thích cả trước & sau merge."""
+    try:
+        sig = inspect.signature(fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        filtered = kwargs if has_varkw else {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except (TypeError, ValueError):
+        filtered = kwargs
+    return fn(*args, **filtered)
+
+
+def attach_sk17_health_card_to_stats(
+    res: dict[str, Any],
+    store: PersistentWebMemoryStore,
+    secret: str,
+) -> dict[str, Any]:
+    """Chạy SK-17 (read-only nhanh) và đính kèm Visual Health Card 4 trụ cột vào `/stats`."""
+    try:
+        from src.agents.coherence_reviewer_agent import run_system_coherence_review
+
+        rep = run_system_coherence_review(
+            db=store.db,
+            run_rag_eval=False,
+            llm_synthesis=False,
+            propose_skill_patches=False,
+            record_trace=False,
+        )
+        if render_sk17_health_card is not None:
+            sub = rep.sub_scores or {}
+            card = render_sk17_health_card(
+                rep.coherence_score,
+                rep.status,
+                skills_score=int(sub.get("skills_parity", 0)),
+                vault_score=int(sub.get("python_vault", 0)),
+                rag_score=int(sub.get("rag_health", 0)),
+                telemetry_score=int(sub.get("telemetry_resilience", 0)),
+                findings_count=len(rep.findings),
+                generated_at=rep.generated_at,
+            )
+            res["photos_to_send"] = [card]
+    except Exception as exc:
+        logger.debug("Bỏ qua đính kèm SK-17 card trên /stats: %s", exc)
+    sk17_btn = _signed_btn("🩺 Sức khỏe SK-17", "r", "sk17", "go", secret=secret)
+    if sk17_btn is not None:
+        btns = list(res.get("buttons") or [])
+        already = any(b.get("callback_data", "").startswith("r:sk17:") for r in btns for b in r if isinstance(b, dict))
+        if not already:
+            btns.append([sk17_btn])
+            res["buttons"] = btns
+    return res
 
 
 def _load_or_build_workflow_state(task_id: str, store: PersistentWebMemoryStore) -> tuple[str, dict[str, Any] | None]:
@@ -93,6 +163,7 @@ def _handle_menu_cb(
     *,
     is_admin: bool = True,
     owner_ids: set[str] | None = None,
+    permissions: Any = None,
 ) -> dict[str, Any]:
     if entity_id in {"rsrc", "stat", "dgst"} and not is_admin:
         return {"ok": False, "error": "⛔ Chức năng Tab 3 (Nghiên cứu, 7 Kho RAG & Staging) chỉ dành cho Quản trị viên."}
@@ -104,19 +175,10 @@ def _handle_menu_cb(
     if entity_id == "rsrc":
         return render_research_monitor(store, secret, selected_task_id=get_selected_task(user_id, store), edit_message=True)
     if entity_id == "stat":
-        return render_stats_view(store, secret, edit_message=True)
+        res_stat = render_stats_view(store, secret, edit_message=True)
+        return attach_sk17_health_card_to_stats(res_stat, store, secret)
     if entity_id == "dgst":
-        digest = gateway._get_staging().build_weekly_digest(warn_before_hours=48)
-        if not (digest.get("items") or []):
-            msg = frame_box("HÀNG CHỜ TỰ HỌC (STAGING)", ["Hiện không có mục nào chờ duyệt trong Staging 7 ngày."])
-            return {
-                "ok": True,
-                "message": msg,
-                "parse_mode": "HTML",
-                "buttons": [[_signed_btn("🔬 Giám sát Nghiên cứu", "m", "rsrc", "go", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]],
-                "edit_message": True,
-            }
-        return {"ok": True, "digest": digest, "message": digest["digest_markdown"]}
+        return render_staging_list(gateway._get_staging(), secret, page=0, edit_message=True)
     if action == "frm":
         tid = entity_id if entity_id != "none" else get_selected_task(user_id, store)
         if tid and not store.can_access_task(tid, owner_ids):
@@ -128,7 +190,16 @@ def _handle_menu_cb(
             set_selected_task(user_id, tid, store)
             return render_forms_page(tid, store, secret, page=0, edit_message=True)
         return render_bundles_list(user_id, store, secret, page=0, edit_message=True, is_admin=is_admin, owner_ids=owner_ids)
-    return render_home_menu(user_id, store, secret, edit_message=True, is_admin=is_admin, owner_ids=owner_ids)
+    return _call_with_supported_kwargs(
+        render_home_menu,
+        user_id,
+        store,
+        secret,
+        edit_message=True,
+        is_admin=is_admin,
+        owner_ids=owner_ids,
+        permissions=permissions,
+    )
 
 
 def _generate_forms_for_task(task_id: str, store: PersistentWebMemoryStore, secret: str) -> dict[str, Any]:
@@ -193,21 +264,42 @@ def _export_task_zip(task_id: str, store: PersistentWebMemoryStore, secret: str)
 def _approve_all_forms_for_task(task_id: str, store: PersistentWebMemoryStore, secret: str) -> dict[str, Any]:
     from api.forms_bulk_routes import bulk_approve_pending_operational_forms
 
-    loaded = store.load_workflow_state_by_task(task_id)
-    res = bulk_approve_pending_operational_forms(
-        task_id,
-        store,
-        reviewer_note="Duyệt hàng loạt từ Telegram",
-        workflow_state=loaded[1] if loaded else None,
-    )
-    page_res = render_forms_page(task_id, store, secret, page=0, edit_message=False)
-    skip_txt = f" (bỏ qua {res['skipped_count']})" if res["skipped_count"] else ""
-    page_res["message"] = (
-        f"✅ Đã duyệt hàng loạt <b>{res['approved_count']}</b> biểu mẫu HITL #3{skip_txt} "
-        f"&amp; tạo sẵn tệp Word (.docx) + Excel (.xlsx)! Bấm <b>📦 Tải .zip</b> bên dưới để tải toàn bộ.\n\n{page_res['message']}"
-    )
-    page_res["bulk_result"] = {k: v for k, v in res.items() if k != "forms"}
-    return page_res
+    with _get_bulk_approve_lock(task_id):
+        existing = store.list_operational_forms(task_id)
+        pending_n = sum(1 for f in existing if f.status == "pending_review")
+        approved_n = sum(1 for f in existing if f.status == "approved")
+        if pending_n == 0:
+            page_res = render_forms_page(task_id, store, secret, page=0, edit_message=True)
+            page_res["message"] = (
+                f"ℹ️ Toàn bộ biểu mẫu HITL #3 của đợt <code>{escape_tg_html(task_id)}</code> "
+                f"đã được xử lý trước đó ({approved_n} đã duyệt). Không cần bấm lại.\n\n{page_res['message']}"
+            )
+            page_res["reply"] = page_res["message"]
+            page_res["bulk_result"] = {
+                "task_id": task_id,
+                "approved_count": 0,
+                "already_approved_count": approved_n,
+                "skipped_count": 0,
+                "remaining_pending_count": 0,
+            }
+            return page_res
+
+        loaded = store.load_workflow_state_by_task(task_id)
+        res = bulk_approve_pending_operational_forms(
+            task_id,
+            store,
+            reviewer_note="Duyệt hàng loạt từ Telegram",
+            workflow_state=loaded[1] if loaded else None,
+        )
+        page_res = render_forms_page(task_id, store, secret, page=0, edit_message=False)
+        skip_txt = f" (bỏ qua {res['skipped_count']})" if res["skipped_count"] else ""
+        page_res["message"] = (
+            f"✅ Đã duyệt hàng loạt <b>{res['approved_count']}</b> biểu mẫu HITL #3{skip_txt} "
+            f"&amp; tạo sẵn tệp Word (.docx) + Excel (.xlsx)! Bấm <b>📦 Tải .zip</b> bên dưới để tải toàn bộ.\n\n{page_res['message']}"
+        )
+        page_res["reply"] = page_res["message"]
+        page_res["bulk_result"] = {k: v for k, v in res.items() if k != "forms"}
+        return page_res
 
 
 def _handle_project_cb(
@@ -367,6 +459,277 @@ def _handle_form_cb(
     return render_form_detail(form, secret, edit_message=True)
 
 
+def _render_sk17_report_view(
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    edit_message: bool = True,
+) -> dict[str, Any]:
+    from src.agents.coherence_reviewer_agent import run_system_coherence_review
+
+    rep = run_system_coherence_review(
+        db=store.db,
+        run_rag_eval=False,
+        llm_synthesis=False,
+        propose_skill_patches=False,
+        record_trace=False,
+    )
+    sub = rep.sub_scores or {}
+    s_sk = int(sub.get("skills_parity", 0))
+    s_pv = int(sub.get("python_vault", 0))
+    s_rg = int(sub.get("rag_health", 0))
+    s_tl = int(sub.get("telemetry_resilience", 0))
+    status_badge = {"healthy": "✅ HEALTHY", "needs_attention": "⚠️ NEEDS ATTENTION", "degraded": "🔴 DEGRADED"}.get(
+        rep.status, rep.status.upper()
+    )
+    lines = [
+        f"🩺 <b>Tổng điểm SK-17:</b> <b>{rep.coherence_score}/100</b> ({escape_tg_html(status_badge)})",
+        f"• <b>Skills Parity:</b> {s_sk}/25  •  <b>Python Vault:</b> {s_pv}/25",
+        f"• <b>RAG &amp; FTS5:</b> {s_rg}/25  •  <b>Telemetry:</b> {s_tl}/25",
+        f"• <b>Phát hiện cần lưu ý:</b> {len(rep.findings)} mục",
+    ]
+    for f in rep.findings[:3]:
+        lines.append(f"  - <code>{escape_tg_html(f.code)}</code>: {escape_tg_html(f.message_vi[:120])}")
+
+    msg = frame_box(
+        f"KIỂM ĐỊNH ĐỒNG NHẤT HỆ THỐNG SK-17 • {rep.coherence_score}/100",
+        lines,
+        footer=f"Cập nhật lúc {rep.generated_at}",
+    )
+    buttons = [
+        [
+            _signed_btn("🔄 Quét lại SK-17", "r", "sk17", "go", secret=secret),
+            _signed_btn("🛡️ Kiểm duyệt SK-18", "r", "gov", "go", secret=secret),
+        ],
+        [
+            _signed_btn("🔬 Giám sát Nghiên cứu", "m", "rsrc", "go", secret=secret),
+            _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+        ],
+    ]
+    out: dict[str, Any] = {
+        "ok": True,
+        "allowed": True,
+        "coherence_score": rep.coherence_score,
+        "status": rep.status,
+        "sub_scores": dict(sub),
+        "message": msg,
+        "reply": msg,
+        "parse_mode": "HTML",
+        "buttons": [[b for b in r if isinstance(b, dict)] for r in buttons],
+        "edit_message": edit_message,
+    }
+    if render_sk17_health_card is not None:
+        try:
+            card = render_sk17_health_card(
+                rep.coherence_score,
+                rep.status,
+                skills_score=s_sk,
+                vault_score=s_pv,
+                rag_score=s_rg,
+                telemetry_score=s_tl,
+                findings_count=len(rep.findings),
+                generated_at=rep.generated_at,
+            )
+            out["photos_to_send"] = [card]
+        except Exception as exc:
+            logger.debug("Bỏ qua render_sk17_health_card: %s", exc)
+    return out
+
+
+def render_staging_list(
+    staging_store: Any,
+    secret: str,
+    *,
+    page: int = 0,
+    edit_message: bool = True,
+    status_banner: str = "",
+) -> dict[str, Any]:
+    """Hiển thị danh sách hàng chờ Staging 7 ngày phân trang (SK-18, tối đa 2 nút/hàng)."""
+    items = staging_store.list_items(status="pending", warn_before_hours=48, limit=60)
+    if not items:
+        lines = []
+        if status_banner:
+            lines.extend([f"🔔 <b>{escape_tg_html(status_banner)}</b>", ""])
+        lines.append("Hiện không có mục nào chờ duyệt trong Staging 7 ngày.")
+        msg = frame_box("HÀNG CHỜ TỰ HỌC (STAGING 7 NGÀY)", lines)
+        btns = [
+            [
+                _signed_btn("🔬 Giám sát Nghiên cứu", "m", "rsrc", "go", secret=secret),
+                _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+            ]
+        ]
+        return {
+            "ok": True,
+            "allowed": True,
+            "total_pending": 0,
+            "message": msg,
+            "reply": msg,
+            "parse_mode": "HTML",
+            "buttons": [[b for b in r if isinstance(b, dict)] for r in btns],
+            "edit_message": edit_message,
+        }
+
+    per_page = 5
+    total_pages = max(1, (len(items) + per_page - 1) // per_page)
+    cur_page = max(0, min(int(page), total_pages - 1))
+    start = cur_page * per_page
+    slice_items = items[start : start + per_page]
+
+    lines = []
+    if status_banner:
+        lines.extend([f"🔔 <b>{escape_tg_html(status_banner)}</b>", ""])
+    buttons: list[list[dict[str, str] | None]] = []
+    cur_row: list[dict[str, str] | None] = []
+    for idx, it in enumerate(slice_items, start=start + 1):
+        cid = str(it["candidate_id"])
+        is_skill = it.get("entry_type") == "skill_patch"
+        tag = "🛠️ SKILL" if is_skill else f"📚 {it.get('suggested_bucket', 'rag')}"
+        urg = " ⚠️" if it.get("expiring_soon") else ""
+        conf_pct = int(float(it.get("confidence_score") or 0.0) * 100)
+        lines.append(
+            f"{idx}. <code>{escape_tg_html(cid)}</code> [{escape_tg_html(tag)}]{urg} — "
+            f"<b>{escape_tg_html(str(it.get('title') or '')[:64])}</b> "
+            f"<i>({conf_pct}% • còn {it.get('hours_remaining', 0)}h)</i>"
+        )
+        cur_row.append(_signed_btn(f"🔎 {idx}. {cid[:12]}", "s", cid, "vw", secret=secret))
+        if len(cur_row) == 2:
+            buttons.append(cur_row)
+            cur_row = []
+    if cur_row:
+        buttons.append(cur_row)
+
+    nav_row: list[dict[str, str] | None] = []
+    if cur_page > 0:
+        nav_row.append(_signed_btn("◀️ Trước", "s", "lst", f"p{cur_page - 1}", secret=secret))
+    if cur_page + 1 < total_pages:
+        nav_row.append(_signed_btn("Sau ▶️", "s", "lst", f"p{cur_page + 1}", secret=secret))
+    if nav_row:
+        buttons.append(nav_row)
+
+    buttons.append(
+        [
+            _signed_btn("🛡️ Kiểm duyệt SK-18", "r", "gov", "go", secret=secret),
+            _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+        ]
+    )
+    msg = frame_box(
+        f"HÀNG CHỜ TỰ HỌC STAGING ({cur_page + 1}/{total_pages})",
+        lines,
+        footer=f"Tổng {len(items)} mục chờ Admin duyệt • Chọn mục để xem chi tiết",
+    )
+    return {
+        "ok": True,
+        "allowed": True,
+        "total_pending": len(items),
+        "message": msg,
+        "reply": msg,
+        "parse_mode": "HTML",
+        "buttons": [[b for b in r if isinstance(b, dict)] for r in buttons if any(r)],
+        "edit_message": edit_message,
+    }
+
+
+def render_staging_detail(
+    candidate_id: str,
+    staging_store: Any,
+    secret: str,
+    *,
+    edit_message: bool = True,
+) -> dict[str, Any]:
+    """Hiển thị chi tiết 1 ứng viên Staging 7 ngày kèm nút Duyệt / Loại bỏ (Admin-only)."""
+    all_items = staging_store.list_items(status="all", limit=200)
+    item = next((it for it in all_items if str(it.get("candidate_id")) == candidate_id), None)
+    if item is None:
+        return {"ok": False, "error": f"Không tìm thấy mục Staging `{candidate_id}`."}
+
+    is_skill = item.get("entry_type") == "skill_patch"
+    conf_pct = int(float(item.get("confidence_score") or 0.0) * 100)
+    preview = str(item.get("synthesized_content") or "")[:650]
+    lines = [
+        f"🆔 <b>Mã ứng viên:</b> <code>{escape_tg_html(candidate_id)}</code>",
+        f"🏷️ <b>Loại:</b> {'Bản vá Skill' if is_skill else 'Tri thức RAG'} • <b>Kho:</b> <code>{escape_tg_html(item.get('suggested_bucket') or '')}</code>",
+        f"📌 <b>Tiêu đề:</b> {escape_tg_html(item.get('title') or '')}",
+        f"📊 <b>Độ tin cậy:</b> {conf_pct}% • ⏳ Còn {item.get('hours_remaining', 0)} giờ • Trạng thái: <b>{escape_tg_html(item.get('status') or '')}</b>",
+        "",
+        escape_tg_html(preview),
+    ]
+    buttons: list[list[dict[str, str] | None]] = []
+    if item.get("status") == "pending":
+        ok_lbl = "✅ Duyệt vá Skill" if is_skill else "✅ Lưu vào Kho RAG"
+        buttons.append(
+            [
+                _signed_btn(ok_lbl, "s", candidate_id, "ok", secret=secret),
+                _signed_btn("❌ Loại bỏ", "s", candidate_id, "no", secret=secret),
+            ]
+        )
+    buttons.append(
+        [
+            _signed_btn("◀️ Danh sách Staging", "s", "lst", "p0", secret=secret),
+            _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+        ]
+    )
+    msg = frame_box(f"CHI TIẾT STAGING • {candidate_id}", lines, footer="Chỉ Quản trị viên được phép duyệt hoặc loại bỏ")
+    return {
+        "ok": True,
+        "allowed": True,
+        "kind": "staging_detail",
+        "entity_id": candidate_id,
+        "message": msg,
+        "reply": msg,
+        "parse_mode": "HTML",
+        "buttons": [[b for b in r if isinstance(b, dict)] for r in buttons if any(r)],
+        "edit_message": edit_message,
+    }
+
+
+def _handle_staging_cb(
+    gateway: Any,
+    entity_id: str,
+    action: str,
+    secret: str,
+) -> dict[str, Any]:
+    st_store = gateway._get_staging()
+    if entity_id == "lst" and action.startswith("p"):
+        page = int(action[1:]) if action[1:].isdigit() else 0
+        return render_staging_list(st_store, secret, page=page, edit_message=True)
+    if action == "vw":
+        return render_staging_detail(entity_id, st_store, secret, edit_message=True)
+    if action in ("ok", "no"):
+        decision = "approve" if action == "ok" else "reject"
+        rev = st_store.review_candidates(
+            [{"candidate_id": entity_id, "decision": decision}],
+            router=gateway._get_router(),
+        )
+        verb = "ĐÃ DUYỆT LƯU" if decision == "approve" else "ĐÃ LOẠI BỎ"
+        msg = frame_box(
+            f"{verb} • {entity_id}",
+            [
+                f"🆔 <b>Mã mục:</b> <code>{escape_tg_html(entity_id)}</code>",
+                f"📚 <b>Chunks nạp RAG:</b> +{rev['total_chunks_added']}",
+                f"🛠️ <b>Bản vá Skill áp dụng:</b> +{rev['skill_patches_applied']}",
+            ],
+        )
+        buttons = [
+            [
+                _signed_btn("📥 Danh sách Staging", "s", "lst", "p0", secret=secret),
+                _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+            ]
+        ]
+        return {
+            "ok": True,
+            "kind": "staging",
+            "entity_id": entity_id,
+            "decision": decision,
+            "result": rev,
+            "message": msg,
+            "reply": msg,
+            "parse_mode": "HTML",
+            "buttons": [[b for b in r if isinstance(b, dict)] for r in buttons],
+            "edit_message": True,
+        }
+    return {"ok": False, "error": f"Thao tác Staging không hợp lệ: {entity_id}:{action}"}
+
+
 def _handle_research_cb(
     user_id: str | int,
     entity_id: str,
@@ -374,6 +737,8 @@ def _handle_research_cb(
     secret: str,
 ) -> dict[str, Any]:
     tid = get_selected_task(user_id, store)
+    if entity_id == "sk17":
+        return _render_sk17_report_view(store, secret, edit_message=True)
     if entity_id == "run":
         from src.knowledge.autonomous_research_loop import run_autonomous_research_cycle
 
@@ -420,8 +785,18 @@ def _handle_next_cb(
     is_admin: bool = True,
     owner_ids: set[str] | None = None,
     owner_id: str = "",
+    permissions: Any = None,
+    principal: Any = None,
 ) -> dict[str, Any]:
     from src.agents.chat_memory_agent import run_chat_with_memory
+
+    if (
+        entity_id in {"docx", "chart", "deep", "tpl"}
+        and not is_admin
+        and permissions is not None
+        and not getattr(permissions, "can_use_chat", True)
+    ):
+        return {"ok": False, "error": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI."}
 
     session_id = f"TG-{str(user_id).strip()}"
     topic = get_last_topic(user_id, store) or "Quản lý chất lượng theo tiêu chuẩn ISO 9001:2026"
@@ -438,9 +813,19 @@ def _handle_next_cb(
     elif entity_id == "tpl":
         prompt = "Hãy gọi tool kiểm tra cây thư mục Google Drive hiện có và liệt kê ngắn gọn các file mẫu chính sẵn sàng điền."
     else:
-        return render_home_menu(user_id, store, secret, edit_message=False, is_admin=is_admin, owner_ids=owner_ids)
+        return _call_with_supported_kwargs(
+            render_home_menu,
+            user_id,
+            store,
+            secret,
+            edit_message=False,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+            permissions=permissions,
+        )
 
     full_prompt = prompt if entity_id == "deep" else (f"{ctx_prefix}\n\n{prompt}" if ctx_prefix else prompt)
+    can_sales = bool(is_admin or (True if permissions is None else getattr(permissions, "can_use_sales", True)))
     res = run_chat_with_memory(
         session_id=session_id,
         user_message=full_prompt,
@@ -452,6 +837,8 @@ def _handle_next_cb(
         owner_id=owner_id or f"tg:{str(user_id).strip()}",
         owner_ids=owner_ids,
         selected_task_id=get_selected_task(user_id, store),
+        can_use_sales=can_sales,
+        principal=principal,
     )
     html_reply = markdown_to_telegram_html(res["assistant_message"]["content"])
     artifacts = res.get("artifacts", [])
@@ -460,13 +847,17 @@ def _handle_next_cb(
         "message": html_reply,
         "parse_mode": "HTML",
         "artifacts": artifacts,
-        "buttons": build_chat_next_step_buttons(
+        "buttons": _call_with_supported_kwargs(
+            build_chat_next_step_buttons,
             user_id,
             artifacts=artifacts,
+            tool_calls_used=res.get("tool_calls_used", []),
+            reply_text=res["assistant_message"]["content"],
             store=store,
             secret=secret,
             is_admin=is_admin,
             owner_ids=owner_ids,
+            permissions=permissions,
         ),
     }
 
@@ -482,12 +873,24 @@ def handle_interactive_callback(
     is_admin: bool = True,
     owner_ids: set[str] | None = None,
     owner_id: str = "",
+    permissions: Any = None,
+    principal: Any = None,
 ) -> dict[str, Any]:
-    """Điều phối mọi nút bấm tương tác Telegram (`m`, `p`, `d`, `f`, `r`, `n`)."""
+    """Điều phối mọi nút bấm tương tác Telegram (`m`, `p`, `d`, `f`, `r`, `s`, `w`, `n`)."""
     st = store or get_web_memory_store()
     secret = gateway.config.hmac_secret
     if kind == "m":
-        return _handle_menu_cb(gateway, user_id, entity_id, action, st, secret, is_admin=is_admin, owner_ids=owner_ids)
+        return _handle_menu_cb(
+            gateway,
+            user_id,
+            entity_id,
+            action,
+            st,
+            secret,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+            permissions=permissions,
+        )
     if kind == "p":
         return _handle_project_cb(user_id, entity_id, action, st, secret, is_admin=is_admin, owner_ids=owner_ids)
     if kind == "d":
@@ -498,6 +901,10 @@ def handle_interactive_callback(
         if not is_admin:
             return {"ok": False, "error": "⛔ Chỉ Quản trị viên mới được giám sát và kích hoạt Nghiên cứu sâu / SK-18."}
         return _handle_research_cb(user_id, entity_id, st, secret)
+    if kind == "s":
+        if not is_admin:
+            return {"ok": False, "error": "⛔ Chỉ Quản trị viên mới được duyệt Hàng chờ Tự học (Staging / Tab 3)."}
+        return _handle_staging_cb(gateway, entity_id, action, secret)
     if kind == "w":
         from api.gateways.telegram_wizard import handle_wizard_callback
 
@@ -514,6 +921,41 @@ def handle_interactive_callback(
         )
     if kind == "n":
         return _handle_next_cb(
-            gateway, user_id, entity_id, st, secret, is_admin=is_admin, owner_ids=owner_ids, owner_id=owner_id
+            gateway,
+            user_id,
+            entity_id,
+            st,
+            secret,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+            owner_id=owner_id,
+            permissions=permissions,
+            principal=principal,
         )
     return {"ok": False, "error": f"Loại thao tác '{kind}' không được hỗ trợ."}
+
+
+def handle_delivery_media_intake(
+    gateway: Any,
+    user_id: str | int,
+    file_bytes: bytes,
+    filename: str,
+    *,
+    mime_type: str = "",
+    caption: str = "",
+    store: PersistentWebMemoryStore | None = None,
+    owner_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Ủy quyền xử lý PDF sơ đồ tổ chức / ảnh lưu đồ sản xuất về Delivery Wizard."""
+    from api.gateways.telegram_wizard import handle_delivery_media_intake as _wiz_media_intake
+
+    return _wiz_media_intake(
+        gateway,
+        user_id,
+        file_bytes,
+        filename,
+        mime_type=mime_type,
+        caption=caption,
+        store=store,
+        owner_ids=owner_ids,
+    )

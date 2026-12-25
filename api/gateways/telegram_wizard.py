@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+from pathlib import Path
 import re
+import tempfile
 from typing import Any
 
 from api.gateways.telegram_ui import (
@@ -14,6 +16,11 @@ from api.gateways.telegram_ui import (
     frame_box,
     set_selected_task,
 )
+
+try:
+    from api.gateways.telegram_media import render_hitl2_kpi_card
+except ImportError:  # pragma: no cover - isolated pre-merge fallback
+    render_hitl2_kpi_card = None  # type: ignore[assignment]
 from src.core.state import (
     CompanyProfile,
     ConformityStandardItem,
@@ -108,11 +115,28 @@ def has_active_wizard(user_id: str | int, store: PersistentWebMemoryStore | None
 
 
 def _wizard_nav_row(secret: str, *, allow_skip: bool = False) -> list[dict[str, str]]:
-    btns = [_signed_btn("⬅️ Quay lại", "w", "step", "back", secret=secret)]
+    """Thanh điều hướng Wizard tối đa 2 nút/hàng (chuẩn thumb-friendly trên di động)."""
     if allow_skip:
-        btns.append(_signed_btn("⏭️ Mặc định", "w", "step", "skip", secret=secret))
-    btns.append(_signed_btn("❌ Hủy", "w", "cancel", "go", secret=secret))
+        btns = [
+            _signed_btn("⬅️ Quay lại", "w", "step", "back", secret=secret),
+            _signed_btn("⏭️ Mặc định", "w", "step", "skip", secret=secret),
+        ]
+    else:
+        btns = [
+            _signed_btn("⬅️ Quay lại", "w", "step", "back", secret=secret),
+            _signed_btn("❌ Hủy", "w", "cancel", "go", secret=secret),
+        ]
     return [b for b in btns if isinstance(b, dict)]
+
+
+def _wizard_nav_rows(secret: str, *, allow_skip: bool = False) -> list[list[dict[str, str]]]:
+    """Trả về 1–2 hàng nút điều hướng Wizard, mỗi hàng tối đa 2 nút."""
+    rows: list[list[dict[str, str]]] = [_wizard_nav_row(secret, allow_skip=allow_skip)]
+    if allow_skip:
+        cancel_btn = _signed_btn("❌ Hủy", "w", "cancel", "go", secret=secret)
+        if isinstance(cancel_btn, dict):
+            rows.append([cancel_btn])
+    return [r for r in rows if r]
 
 
 def _resp(msg: str, buttons: list[list[dict[str, str] | None]], *, edit_message: bool = False, extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -163,8 +187,9 @@ def _render_existing_companies(store: PersistentWebMemoryStore, secret: str, *, 
         nav.append(_signed_btn("◀️ Trước", "w", "old", f"p{cur - 1}", secret=secret))
     if cur + 1 < total_pages:
         nav.append(_signed_btn("Sau ▶️", "w", "old", f"p{cur + 1}", secret=secret))
-    nav.extend([_signed_btn("🏢 Công ty mới", "w", "new", "go", secret=secret), _signed_btn("❌ Hủy", "w", "cancel", "go", secret=secret)])
-    buttons.append(nav)
+    if nav:
+        buttons.append(nav)
+    buttons.append([_signed_btn("🏢 Công ty mới", "w", "new", "go", secret=secret), _signed_btn("❌ Hủy", "w", "cancel", "go", secret=secret)])
     return _resp(frame_box(f"CHỌN CÔNG TY CŨ ({cur + 1}/{total_pages})", lines, footer="Chỉ hiển thị doanh nghiệp thuộc quyền của bạn"), buttons, edit_message=True)
 
 
@@ -186,7 +211,7 @@ def _render_sys_step(state: dict[str, Any], secret: str, *, edit_message: bool =
     chosen = list(state.get("management_systems") or [])
     buttons = _render_toggle_grid(MGMT_SYSTEMS, chosen, "sys", secret)
     buttons.append([_signed_btn("✍️ Thêm chuẩn khác", "w", "sysc", "ask", secret=secret), _signed_btn(f"➡️ Tiếp tục ({len(chosen)} chuẩn)", "w", "sys", "ok", secret=secret)])
-    buttons.append(_wizard_nav_row(secret))
+    buttons.extend(_wizard_nav_rows(secret))
     lines = [f"🏢 <b>Doanh nghiệp:</b> {escape_tg_html(state.get('company_full_name') or 'N/A')}", f"📌 <b>Đã chọn ({len(chosen)}):</b> {escape_tg_html(', '.join(chosen) or 'Chưa chọn')}", "", "Chạm vào từng nút để bật/tắt hệ thống quản lý:"]
     return _resp(frame_box("BƯỚC 6/11 • CHỌN HỆ THỐNG QUẢN LÝ (KHỐI B)", lines), buttons, edit_message=edit_message)
 
@@ -196,7 +221,7 @@ def _render_nscl_step(state: dict[str, Any], secret: str, *, edit_message: bool 
     buttons = _render_toggle_grid(NSCL_TOOLS, chosen, "nscl", secret)
     next_lbl = f"➡️ Tiếp tục ({len(chosen)} công cụ)" if chosen else "⏭️ Không áp dụng / Tiếp tục"
     buttons.append([_signed_btn(next_lbl, "w", "nscl", "ok", secret=secret)])
-    buttons.append(_wizard_nav_row(secret))
+    buttons.extend(_wizard_nav_rows(secret))
     lines = [f"🛠️ <b>Công cụ NSCL đã chọn:</b> {escape_tg_html(', '.join(chosen) or 'Không chọn')}", "Chạm để bật/tắt công cụ NSCL (5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, 7 QC):"]
     return _resp(frame_box("BƯỚC 7/11 • CÔNG CỤ NĂNG SUẤT CHẤT LƯỢNG (NSCL)", lines), buttons, edit_message=edit_message)
 
@@ -208,12 +233,12 @@ def _render_conformity_step(state: dict[str, Any], secret: str, *, edit_message:
         lines = ["Doanh nghiệp có xây dựng thêm <b>Tiêu chuẩn cơ sở (TCCS) / Tiêu chuẩn sản phẩm (TCVN) / Quy chuẩn bắt buộc (QCVN)</b> không?"]
         if items:
             lines.append(f"• Hiện đã nhập: <b>{len(items)}</b> tiêu chuẩn/quy chuẩn.")
-        return _resp(frame_box("BƯỚC 8/11 • TCCS / TIÊU CHUẨN SẢN PHẨM / QUY CHUẨN", lines), [[_signed_btn("✅ Có — Thêm TCCS / TCVN / QCVN", "w", "conf", "y", secret=secret), _signed_btn("❌ Không / Tiếp tục", "w", "conf", "n", secret=secret)], _wizard_nav_row(secret)], edit_message=edit_message)
+        return _resp(frame_box("BƯỚC 8/11 • TCCS / TIÊU CHUẨN SẢN PHẨM / QUY CHUẨN", lines), [[_signed_btn("✅ Có — Thêm TCCS / TCVN / QCVN", "w", "conf", "y", secret=secret), _signed_btn("❌ Không / Tiếp tục", "w", "conf", "n", secret=secret)], *_wizard_nav_rows(secret)], edit_message=edit_message)
     if step == "b_conf_type":
-        return _resp(frame_box("CHỌN LOẠI HỢP CHUẨN / HỢP QUY", ["Chọn loại tiêu chuẩn / quy chuẩn muốn thêm:"]), [[_signed_btn("📘 Hợp chuẩn (TCVN / TCCS)", "w", "cft", "hc", secret=secret), _signed_btn("📕 Hợp quy bắt buộc (QCVN)", "w", "cft", "hq", secret=secret)], _wizard_nav_row(secret)], edit_message=edit_message)
+        return _resp(frame_box("CHỌN LOẠI HỢP CHUẨN / HỢP QUY", ["Chọn loại tiêu chuẩn / quy chuẩn muốn thêm:"]), [[_signed_btn("📘 Hợp chuẩn (TCVN / TCCS)", "w", "cft", "hc", secret=secret), _signed_btn("📕 Hợp quy bắt buộc (QCVN)", "w", "cft", "hq", secret=secret)], *_wizard_nav_rows(secret)], edit_message=edit_message)
     ctype = state.get("pending_conf_type") or ConformityType.HOP_CHUAN.value
     lines = [f"Loại: <b>{escape_tg_html(ctype)}</b>", "Gõ 1 dòng: <code>Mã chuẩn | Sản phẩm áp dụng | Phương thức</code>", "VD: <code>QCVN 12-1:2011/BYT | Bao bì nhựa thực phẩm | PT5</code>"]
-    return _resp(frame_box("NHẬP CHI TIẾT TCCS / TCVN / QCVN", lines), [_wizard_nav_row(secret)], edit_message=edit_message)
+    return _resp(frame_box("NHẬP CHI TIẾT TCCS / TCVN / QCVN", lines), _wizard_nav_rows(secret), edit_message=edit_message)
 
 
 def _render_choice_steps(state: dict[str, Any], secret: str, *, edit_message: bool = True) -> dict[str, Any] | None:
@@ -226,7 +251,7 @@ def _render_choice_steps(state: dict[str, Any], secret: str, *, edit_message: bo
     if cfg is None:
         return None
     title, lines, (l1, e1, a1), (l2, e2, a2) = cfg
-    return _resp(frame_box(title, lines), [[_signed_btn(l1, "w", e1, a1, secret=secret), _signed_btn(l2, "w", e2, a2, secret=secret)], _wizard_nav_row(secret)], edit_message=edit_message)
+    return _resp(frame_box(title, lines), [[_signed_btn(l1, "w", e1, a1, secret=secret), _signed_btn(l2, "w", e2, a2, secret=secret)], *_wizard_nav_rows(secret)], edit_message=edit_message)
 
 
 def _render_review_card(state: dict[str, Any], secret: str, *, edit_message: bool = True) -> dict[str, Any]:
@@ -261,7 +286,7 @@ def render_wizard_step(state: dict[str, Any], store: PersistentWebMemoryStore, s
         return render_wizard_start(user_id, store, secret, edit_message=edit_message)
     if step in _SIMPLE_PROMPTS:
         title, lines, allow_skip = _SIMPLE_PROMPTS[step]
-        return _resp(frame_box(title, lines), [_wizard_nav_row(secret, allow_skip=allow_skip)], edit_message=edit_message)
+        return _resp(frame_box(title, lines), _wizard_nav_rows(secret, allow_skip=allow_skip), edit_message=edit_message)
     if step == "b_sys":
         return _render_sys_step(state, secret, edit_message=edit_message)
     if step == "b_nscl":
@@ -351,8 +376,58 @@ def _render_hitl1_card(result: dict[str, Any], secret: str) -> dict[str, Any]:
     )
 
 
-def render_hitl2_result_card(task_id: str, res: dict[str, Any], secret: str) -> dict[str, Any]:
-    """Thẻ kết quả sau khi chạy HITL #2, mở nút tải .zip/.docx và chuyển thẳng sang HITL #3."""
+def _extract_hitl2_profile_meta(res: dict[str, Any]) -> tuple[str, list[str] | None]:
+    prof = res.get("company_profile")
+    if isinstance(prof, CompanyProfile):
+        return prof.company_full_name, list(prof.management_systems or [])
+    if isinstance(prof, dict):
+        return str(prof.get("company_full_name") or "Doanh nghiệp"), list(prof.get("management_systems") or [])
+    return "Doanh nghiệp", None
+
+
+def _build_hitl2_visual_card(
+    task_id: str,
+    res: dict[str, Any],
+    *,
+    store: PersistentWebMemoryStore | None = None,
+) -> Any | None:
+    if render_hitl2_kpi_card is None:
+        return None
+    try:
+        rendered = res.get("rendered_files") or {}
+        qa_reports = res.get("qa_reports") or {}
+        docs_total = len(rendered) or len(qa_reports)
+        if qa_reports:
+            passed_flags = [r.passed if hasattr(r, "passed") else bool((r or {}).get("passed")) for r in qa_reports.values()]
+            docs_passed = sum(1 for ok in passed_flags if ok)
+        else:
+            docs_passed = docs_total if res.get("qa_passed_all") else 0
+        cname, systems = _extract_hitl2_profile_meta(res)
+        st = store or get_web_memory_store()
+        forms_count = len(st.list_operational_forms(task_id))
+        qa_pct = (docs_passed / docs_total * 100.0) if docs_total > 0 else (100.0 if res.get("qa_passed_all") else None)
+        return render_hitl2_kpi_card(
+            task_id,
+            cname,
+            docs_passed=docs_passed,
+            docs_total=docs_total,
+            forms_count=forms_count,
+            qa_score_pct=qa_pct,
+            systems=systems,
+        )
+    except Exception as exc:
+        logger.debug("Bỏ qua tạo HITL #2 Visual Card cho %s: %s", task_id, exc)
+        return None
+
+
+def render_hitl2_result_card(
+    task_id: str,
+    res: dict[str, Any],
+    secret: str,
+    *,
+    store: PersistentWebMemoryStore | None = None,
+) -> dict[str, Any]:
+    """Thẻ kết quả sau khi chạy HITL #2, đính kèm Visual KPI Card và mở nút tải .zip/.docx/HITL #3."""
     rendered = res.get("rendered_files") or {}
     qa_flag = "ĐẠT 100%" if res.get("qa_passed_all") else "Có cảnh báo QA (kiểm tra trước khi ban hành)"
     lines = [
@@ -366,7 +441,9 @@ def render_hitl2_result_card(task_id: str, res: dict[str, Any], secret: str) -> 
         [_signed_btn("📦 Tải trọn bộ .zip (HITL #2)", "p", task_id, "zip", secret=secret), _signed_btn("📄 Xem từng file .docx", "p", task_id, "d0", secret=secret)],
         [_signed_btn("✨ Sang HITL #3 — Đề xuất Biểu mẫu", "p", task_id, "fgen", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
     ]
-    return _resp(frame_box(f"HOÀN TẤT HITL #2 • {task_id}", lines, footer="Sẵn sàng tải hồ sơ hoặc tạo biểu mẫu HITL #3"), btns)
+    card = _build_hitl2_visual_card(task_id, res, store=store)
+    extra = {"photos_to_send": [card]} if card is not None else None
+    return _resp(frame_box(f"HOÀN TẤT HITL #2 • {task_id}", lines, footer="Sẵn sàng tải hồ sơ hoặc tạo biểu mẫu HITL #3"), btns, extra=extra)
 
 
 def _execute_wizard_plan(gateway: Any, user_id: str | int, state: dict[str, Any], store: PersistentWebMemoryStore, secret: str, *, owner_id: str) -> dict[str, Any]:
@@ -451,7 +528,7 @@ def _text_conformity_item(clean: str, state: dict[str, Any], secret: str) -> dic
     )
     return _resp(
         msg,
-        [[_signed_btn("➕ Thêm chuẩn/quy chuẩn nữa", "w", "conf", "add", secret=secret), _signed_btn("➡️ Tiếp tục sang IMS", "w", "conf", "ok", secret=secret)], _wizard_nav_row(secret)],
+        [[_signed_btn("➕ Thêm chuẩn/quy chuẩn nữa", "w", "conf", "add", secret=secret), _signed_btn("➡️ Tiếp tục sang IMS", "w", "conf", "ok", secret=secret)], *_wizard_nav_rows(secret)],
     )
 
 
@@ -493,11 +570,11 @@ def handle_wizard_text(user_id: str | int, text: str, store: PersistentWebMemory
     if step == "a_name":
         err = _text_a_name(clean, state, secret)
         if err:
-            return _resp(err, [_wizard_nav_row(secret)])
+            return _resp(err, _wizard_nav_rows(secret))
     elif step in ("a_tax", "a_addr", "a_scope", "a_depts"):
         err = _text_block_a_rest(step, clean, state)
         if err:
-            return _resp(err, [_wizard_nav_row(secret)])
+            return _resp(err, _wizard_nav_rows(secret))
     else:
         custom_resp = _text_block_bc(step, clean, state, secret)
         if custom_resp is not None:
@@ -596,3 +673,107 @@ def handle_wizard_callback(
     _apply_step_cb(entity_id, action, state)
     save_wizard_state(user_id, state, store)
     return render_wizard_step(state, store, secret, user_id=user_id, edit_message=True)
+
+
+def _normalize_delivery_media_name(filename: str, mime_type: str) -> tuple[str, str]:
+    safe_leaf = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(filename or "attachment").name).strip(". ") or "attachment"
+    suffix = Path(safe_leaf).suffix.lower()
+    mlow = (mime_type or "").lower()
+    if not suffix and "pdf" in mlow:
+        return f"{safe_leaf}.pdf", ".pdf"
+    if not suffix and mlow.startswith("image/"):
+        return f"{safe_leaf}.jpg", ".jpg"
+    return safe_leaf, suffix
+
+
+def _handle_delivery_pdf_org_chart(
+    tmp_path: Path,
+    safe_leaf: str,
+    user_id: str | int,
+    state: dict[str, Any],
+    st: PersistentWebMemoryStore,
+    secret: str,
+    router: Any,
+) -> dict[str, Any]:
+    from src.tools.multimodal_parsers import parse_org_chart_pdf
+
+    org_tree = parse_org_chart_pdf(tmp_path, router=router)
+    existing = [str(d).strip() for d in (state.get("departments_raw") or []) if str(d).strip()]
+    parsed = [str(n.name).strip() for n in (org_tree.nodes or []) if int(getattr(n, "level", 1)) >= 1 and str(n.name).strip()]
+    depts = list(dict.fromkeys([*existing, *parsed]))
+    if depts:
+        state["departments_raw"] = depts[:25]
+    if state.get("step") == "a_depts":
+        state["step"] = "b_sys"
+    save_wizard_state(user_id, state, st)
+    preview = [
+        f"📄 <b>Tệp sơ đồ tổ chức:</b> <code>{escape_tg_html(safe_leaf)}</code>",
+        f"🏛️ <b>Đã nhận diện {len(org_tree.nodes)} đơn vị/phòng ban</b> (gốc: {escape_tg_html(org_tree.root_title)}):",
+        f"• {', '.join(escape_tg_html(d) for d in (state.get('departments_raw') or [])[:8]) or 'Ban Giám đốc'}",
+    ]
+    next_card = render_wizard_step(state, st, secret, user_id=user_id, edit_message=False)
+    next_card["message"] = frame_box("ĐÃ ĐỌC SƠ ĐỒ TỔ CHỨC (DELIVERY)", preview) + "\n\n" + str(next_card["message"])
+    next_card["reply"] = next_card["message"]
+    return next_card
+
+
+def _handle_delivery_flowchart_image(
+    tmp_path: Path,
+    safe_leaf: str,
+    caption: str,
+    user_id: str | int,
+    state: dict[str, Any],
+    st: PersistentWebMemoryStore,
+    secret: str,
+    router: Any,
+) -> dict[str, Any]:
+    from src.tools.multimodal_parsers import extract_production_flowchart
+
+    flow = extract_production_flowchart(tmp_path, router=router)
+    steps = list(flow.steps or [])
+    if state.get("step") == "a_scope" and not str(state.get("assessment_scope") or "").strip() and flow.title:
+        state["assessment_scope"] = normalize_tcvn6909(flow.title)
+        state["step"] = "a_depts"
+    save_wizard_state(user_id, state, st)
+    preview = [
+        f"🖼️ <b>Lưu đồ quy trình:</b> <code>{escape_tg_html(safe_leaf)}</code>",
+        f"⚙️ <b>{escape_tg_html(flow.title)}</b> ({len(steps)} công đoạn)",
+        *[f"  {s.step_no}. {escape_tg_html(s.name)}" for s in steps[:5]],
+    ]
+    if caption:
+        preview.append(f"📝 Ghi chú: {escape_tg_html(caption[:160])}")
+    next_card = render_wizard_step(state, st, secret, user_id=user_id, edit_message=False)
+    next_card["message"] = frame_box("ĐÃ ĐỌC LƯU ĐỒ SẢN XUẤT (DELIVERY)", preview) + "\n\n" + str(next_card["message"])
+    next_card["reply"] = next_card["message"]
+    return next_card
+
+
+def handle_delivery_media_intake(
+    gateway: Any,
+    user_id: str | int,
+    file_bytes: bytes,
+    filename: str,
+    *,
+    mime_type: str = "",
+    caption: str = "",
+    store: PersistentWebMemoryStore | None = None,
+    owner_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Tiếp nhận PDF sơ đồ tổ chức hoặc ảnh lưu đồ sản xuất khi Wizard Delivery đang hoạt động."""
+    st = store or get_web_memory_store()
+    secret = gateway.config.hmac_secret
+    state = get_wizard_state(user_id, st)
+    if state is None:
+        return render_wizard_start(user_id, st, secret)
+
+    safe_leaf, suffix = _normalize_delivery_media_name(filename, mime_type)
+    router = gateway._get_router()
+    with tempfile.TemporaryDirectory(prefix="tg_deliv_media_") as td:
+        tmp_path = Path(td) / safe_leaf
+        tmp_path.write_bytes(file_bytes)
+        if suffix == ".pdf":
+            return _handle_delivery_pdf_org_chart(tmp_path, safe_leaf, user_id, state, st, secret, router)
+        if suffix in {".jpg", ".jpeg", ".png", ".webp"}:
+            return _handle_delivery_flowchart_image(tmp_path, safe_leaf, caption, user_id, state, st, secret, router)
+
+    return render_wizard_step(state, st, secret, user_id=user_id, edit_message=False)
