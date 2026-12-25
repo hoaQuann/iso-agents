@@ -11,10 +11,38 @@ from typing import Any
 from api.gateways.base_gateway import sign_callback_payload
 from src.core.live_graph_bus import live_graph_bus
 from src.core.state import OperationalFormDraft
+from src.core.user_auth import UserPermissions
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
 
 logger = logging.getLogger("iso_agent.telegram_ui")
+
+TG_MAX_TEXT_LEN = 4096
+TG_MAX_CAPTION_LEN = 1024
+TG_DOCX_OVERFLOW_THRESHOLD = 2500
+
+_TG_HTML_TAGS = frozenset(
+    {
+        "b",
+        "strong",
+        "i",
+        "em",
+        "u",
+        "ins",
+        "s",
+        "del",
+        "code",
+        "pre",
+        "a",
+        "blockquote",
+        "tg-spoiler",
+    }
+)
+_HTML_TOKEN_RE = re.compile(
+    r"</?([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>|&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);|.",
+    re.DOTALL,
+)
+_TAG_TOKEN_RE = re.compile(r"^<(/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>$", re.DOTALL)
 
 _KV_TASK_PREFIX = "tg_selected_task:"
 _KV_TOPIC_PREFIX = "tg_last_topic:"
@@ -29,9 +57,203 @@ _STATUS_ICONS = {
     "pending_review": "⏳",
 }
 
+_SALES_INTENT_KEYWORDS = (
+    "báo giá",
+    "bao gia",
+    "quotation",
+    "chiết khấu",
+    "chiet khau",
+    "mã hs",
+    "ma hs",
+    "crm",
+    "sales",
+    "tư vấn",
+    "đkkd",
+    "dkkd",
+)
+
 
 def escape_tg_html(text: Any) -> str:
     return html.escape(str(text or ""), quote=False)
+
+
+def _esc_nfc(text: Any) -> str:
+    return escape_tg_html(normalize_tcvn6909(str(text or "")))
+
+
+def _tokenize_tg_html(text: str) -> list[tuple[str, str, str]]:
+    """Tách chuỗi HTML Telegram thành token nguyên tử `(kind, raw, tag_name)` để không cắt giữa thẻ/entity."""
+    tokens: list[tuple[str, str, str]] = []
+    for match in _HTML_TOKEN_RE.finditer(text):
+        tok = match.group(0)
+        tag_m = _TAG_TOKEN_RE.match(tok)
+        if tag_m:
+            tname = tag_m.group(2).lower()
+            if tname in _TG_HTML_TAGS:
+                kind = "close_tag" if tag_m.group(1) else "open_tag"
+                tokens.append((kind, tok, tname))
+                continue
+        if tok.startswith("&") and tok.endswith(";") and len(tok) > 2:
+            tokens.append(("entity", tok, ""))
+        else:
+            tokens.append(("char", tok, ""))
+    return tokens
+
+
+def _apply_tag_token(stack: list[tuple[str, str]], kind: str, raw: str, tag_name: str) -> None:
+    if kind == "open_tag":
+        stack.append((tag_name, raw))
+    elif kind == "close_tag":
+        for idx in range(len(stack) - 1, -1, -1):
+            if stack[idx][0] == tag_name:
+                del stack[idx]
+                break
+
+
+def _closing_suffix(stack: list[tuple[str, str]]) -> str:
+    return "".join(f"</{tag_name}>" for tag_name, _ in reversed(stack))
+
+
+def _reopen_prefix(stack: list[tuple[str, str]]) -> str:
+    return "".join(full_open for _, full_open in stack)
+
+
+def split_telegram_html(text: str, max_len: int = 3900) -> list[str]:
+    """Tách HTML Telegram dài theo ranh giới sạch, đóng thẻ LIFO cuối đoạn và mở lại FIFO đầu đoạn sau."""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    budget = min(max(32, int(max_len)), TG_MAX_TEXT_LEN)
+    if len(raw) <= budget:
+        return [raw]
+
+    tokens = _tokenize_tg_html(raw)
+    chunks: list[str] = []
+    stack: list[tuple[str, str]] = []
+    idx = 0
+    n_tok = len(tokens)
+
+    while idx < n_tok:
+        prefix = _reopen_prefix(stack)
+        sim_stack = list(stack)
+        consumed_len = 0
+        best_para = -1
+        best_line = -1
+        best_space = -1
+        last_safe = idx
+
+        j = idx
+        while j < n_tok:
+            kind, tok_raw, tname = tokens[j]
+            cand_stack = list(sim_stack)
+            _apply_tag_token(cand_stack, kind, tok_raw, tname)
+            close_len = len(_closing_suffix(cand_stack))
+            projected = len(prefix) + consumed_len + len(tok_raw) + close_len
+            if projected > budget and j > idx:
+                break
+
+            sim_stack = cand_stack
+            consumed_len += len(tok_raw)
+            j += 1
+            last_safe = j
+
+            if kind == "char":
+                if tok_raw == "\n":
+                    prev_is_nl = j >= 2 and tokens[j - 2][1] == "\n"
+                    if prev_is_nl:
+                        best_para = j
+                    else:
+                        best_line = j
+                elif tok_raw in (" ", "\t"):
+                    best_space = j
+
+        if last_safe <= idx:
+            # Token đơn lẻ quá dài (hiếm gặp): buộc lấy 1 token để tiến lên
+            last_safe = idx + 1
+
+        span = last_safe - idx
+        if last_safe < n_tok:
+            min_pref = idx + max(1, int(span * 0.35))
+            if best_para >= min_pref:
+                cut = best_para
+            elif best_line >= min_pref:
+                cut = best_line
+            elif best_space >= min_pref:
+                cut = best_space
+            else:
+                cut = last_safe
+        else:
+            cut = last_safe
+
+        body_parts: list[str] = []
+        for k in range(idx, cut):
+            kind, tok_raw, tname = tokens[k]
+            _apply_tag_token(stack, kind, tok_raw, tname)
+            body_parts.append(tok_raw)
+
+        body = "".join(body_parts).rstrip()
+        closing = _closing_suffix(stack)
+        chunk = f"{prefix}{body}{closing}".strip()
+        if len(chunk) > TG_MAX_TEXT_LEN:
+            overflow = len(chunk) - TG_MAX_TEXT_LEN
+            if overflow < len(body):
+                chunk = f"{prefix}{body[: len(body) - overflow].rstrip()}{closing}".strip()
+        if chunk:
+            chunks.append(chunk)
+
+        inside_pre = any(t == "pre" for t, _ in stack)
+        idx = cut
+        while idx < n_tok and tokens[idx][0] == "char":
+            ch = tokens[idx][1]
+            if ch in ("\r", "\n") or (not inside_pre and ch in (" ", "\t")):
+                idx += 1
+            else:
+                break
+
+    return [c for c in chunks if c]
+
+
+def truncate_tg_caption(text: str, max_len: int = TG_MAX_CAPTION_LEN) -> str:
+    """Cắt ngắn caption HTML an toàn (<= max_len), đóng đủ thẻ mở và thêm hậu tố `…`."""
+    raw = str(text or "").strip()
+    limit = max(1, int(max_len))
+    if len(raw) <= limit:
+        return raw
+    if limit == 1:
+        return "…"
+
+    tokens = _tokenize_tg_html(raw)
+    stack: list[tuple[str, str]] = []
+    consumed_len = 0
+    last_fit = 0
+    last_space = -1
+
+    for idx, (kind, tok_raw, tname) in enumerate(tokens):
+        cand_stack = list(stack)
+        _apply_tag_token(cand_stack, kind, tok_raw, tname)
+        close_len = len(_closing_suffix(cand_stack))
+        if consumed_len + len(tok_raw) + 1 + close_len > limit:
+            break
+        stack = cand_stack
+        consumed_len += len(tok_raw)
+        last_fit = idx + 1
+        if kind == "char" and tok_raw in (" ", "\n", "\t"):
+            last_space = idx + 1
+
+    cut = last_space if last_space >= max(1, int(last_fit * 0.5)) else last_fit
+    final_stack: list[tuple[str, str]] = []
+    kept_parts: list[str] = []
+    for kind, tok_raw, tname in tokens[:cut]:
+        _apply_tag_token(final_stack, kind, tok_raw, tname)
+        kept_parts.append(tok_raw)
+
+    kept = "".join(kept_parts).rstrip()
+    closing = _closing_suffix(final_stack)
+    out = f"{kept}…{closing}"
+    if len(out) > limit:
+        max_kept = max(0, limit - 1 - len(closing))
+        out = f"{kept[:max_kept].rstrip()}…{closing}"
+    return out
 
 
 def markdown_to_telegram_html(text: str) -> str:
@@ -66,13 +288,32 @@ def markdown_to_telegram_html(text: str) -> str:
     return escaped
 
 
+def render_mobile_card(
+    title: str,
+    sections: list[str],
+    *,
+    subtitle: str = "",
+    footer: str = "",
+) -> str:
+    """Dựng thẻ HTML gọn nhẹ cho màn hình di động (không tường ASCII, ngắt đoạn thoáng)."""
+    parts = [f"<b>{_esc_nfc(title)}</b>"]
+    if str(subtitle or "").strip():
+        parts[0] = f"{parts[0]}\n<i>{_esc_nfc(subtitle)}</i>"
+    clean_sections = [normalize_tcvn6909(str(sec)).strip() for sec in (sections or []) if str(sec or "").strip()]
+    if clean_sections:
+        parts.extend(clean_sections)
+    if str(footer or "").strip():
+        parts.append(f"<i>{_esc_nfc(footer)}</i>")
+    return "\n\n".join(parts)
+
+
 def frame_box(title: str, lines: list[str], *, footer: str = "") -> str:
-    """Đóng khung nội dung trực quan dạng thẻ ASCII kết hợp HTML Telegram."""
-    body = [f"┃ {line}" if line else "┃" for line in lines]
-    out = [f"┏━━━ <b>{escape_tg_html(title)}</b>", *body]
-    if footer:
-        out.append(f"┣━━━ <i>{escape_tg_html(footer)}</i>")
-    out.append("┗━━━━━━━━━━━━━━━━━━━━")
+    """Đóng khung thẻ mobile: giữ header `┏━━━` (back-compat) và bỏ viền `┃ ` để chữ dài tự ngắt dòng."""
+    clean_title = _esc_nfc(title)
+    body = [normalize_tcvn6909(str(line)) if str(line or "").strip() else "" for line in (lines or [])]
+    out = [f"┏━━━ <b>{clean_title}</b>", "", *body]
+    if str(footer or "").strip():
+        out.extend(["", f"<i>{_esc_nfc(footer)}</i>"])
     return "\n".join(out)
 
 
@@ -95,11 +336,55 @@ def _short_time(iso_str: str) -> str:
         return raw[:10]
 
 
-def _signed_btn(text: str, kind: str, entity_id: str, action: str, *, secret: str) -> dict[str, str] | None:
+def make_signed_button(
+    text: str,
+    kind: str,
+    entity_id: str,
+    action: str,
+    *,
+    secret: str,
+) -> dict[str, str] | None:
     if not (secret or "").strip():
         return None
     tok = sign_callback_payload(kind, entity_id, action, secret=secret)
-    return {"text": text, "callback_data": tok}
+    return {"text": normalize_tcvn6909(str(text)), "callback_data": tok}
+
+
+def _signed_btn(text: str, kind: str, entity_id: str, action: str, *, secret: str) -> dict[str, str] | None:
+    return make_signed_button(text, kind, entity_id, action, secret=secret)
+
+
+def pack_thumb_rows(
+    buttons: list[dict[str, str] | None],
+    *,
+    max_per_row: int = 2,
+) -> list[list[dict[str, str]]]:
+    """Xếp nút bấm thân thiện ngón tay cái (tối đa 2 nút mỗi hàng)."""
+    cap = max(1, min(2, int(max_per_row)))
+    cleaned = [btn for btn in (buttons or []) if isinstance(btn, dict)]
+    return [cleaned[i : i + cap] for i in range(0, len(cleaned), cap)]
+
+
+def build_pagination_row(
+    kind: str,
+    entity_id: str,
+    *,
+    page: int,
+    total_pages: int,
+    secret: str,
+    page_prefix: str = "p",
+) -> list[dict[str, str]]:
+    """Tạo hàng điều hướng `[◀️ Trước, Sau ▶️]` tối đa 2 nút."""
+    row: list[dict[str, str]] = []
+    if page > 0:
+        btn_prev = make_signed_button("◀️ Trước", kind, entity_id, f"{page_prefix}{page - 1}", secret=secret)
+        if btn_prev:
+            row.append(btn_prev)
+    if page + 1 < total_pages:
+        btn_next = make_signed_button("Sau ▶️", kind, entity_id, f"{page_prefix}{page + 1}", secret=secret)
+        if btn_next:
+            row.append(btn_next)
+    return row
 
 
 def _clean_rows(rows: list[list[dict[str, str] | None]]) -> list[list[dict[str, str]]]:
@@ -107,8 +392,26 @@ def _clean_rows(rows: list[list[dict[str, str] | None]]) -> list[list[dict[str, 
     for row in rows:
         cleaned = [btn for btn in row if isinstance(btn, dict)]
         if cleaned:
-            out.append(cleaned)
+            for chunk in pack_thumb_rows(cleaned, max_per_row=2):
+                out.append(chunk)
     return out
+
+
+def _effective_permissions(is_admin: bool, permissions: UserPermissions | None) -> UserPermissions:
+    if is_admin:
+        return UserPermissions(
+            can_use_chat=True,
+            can_use_sales=True,
+            can_export_sales_files=True,
+            can_handoff_to_delivery=True,
+            can_use_delivery=True,
+            max_discount_pct=100.0,
+            can_view_pricing_catalog=True,
+            can_edit_pricing_catalog=True,
+            can_view_all_users_data=True,
+            can_manage_kb_and_users=True,
+        )
+    return permissions if isinstance(permissions, UserPermissions) else UserPermissions()
 
 
 def get_selected_task(user_id: str | int, store: PersistentWebMemoryStore | None = None) -> str:
@@ -183,46 +486,83 @@ def render_home_menu(
     edit_message: bool = False,
     is_admin: bool = True,
     owner_ids: set[str] | None = None,
+    permissions: UserPermissions | None = None,
 ) -> dict[str, Any]:
-    bundles = store.list_document_bundles(limit=20, owner_ids=owner_ids)
-    selected_tid = get_selected_task(user_id, store)
-    selected = _find_bundle(selected_tid, store, owner_ids=owner_ids) or (bundles[0] if bundles else None)
-    if selected and selected["task_id"] != selected_tid:
-        selected_tid = selected["task_id"]
-        set_selected_task(user_id, selected_tid, store)
-    elif not selected:
-        selected_tid = ""
+    perms = _effective_permissions(is_admin, permissions)
+    can_delivery = is_admin or bool(perms.can_use_delivery)
+    can_sales = is_admin or bool(perms.can_use_sales)
+    can_pricing = is_admin or bool(perms.can_view_pricing_catalog)
+
+    bundles = store.list_document_bundles(limit=20, owner_ids=owner_ids) if can_delivery else []
+    selected_tid = get_selected_task(user_id, store) if can_delivery else ""
+    selected = (_find_bundle(selected_tid, store, owner_ids=owner_ids) or (bundles[0] if bundles else None)) if can_delivery else None
+    if can_delivery:
+        if selected and selected["task_id"] != selected_tid:
+            selected_tid = selected["task_id"]
+            set_selected_task(user_id, selected_tid, store)
+        elif not selected:
+            selected_tid = ""
 
     scope_label = "Toàn hệ thống (Admin)" if is_admin else "Hồ sơ doanh nghiệp của bạn"
     lines = [
-        "Chào bạn! ISO Agent Platform (v3.0 Hybrid) đã kết nối trực tiếp với máy của bạn.",
-        f"Phạm vi ({scope_label}): <b>{len(bundles)} đợt hồ sơ</b>",
+        "ISO Agent Platform (v3.0 Hybrid) đã sẵn sàng trên Telegram.",
     ]
-    if selected:
-        sys_txt = ", ".join(selected.get("systems") or ["Chưa rõ chuẩn"])
-        lines.extend([
-            "",
-            f"📌 <b>Đang chọn:</b> <code>{escape_tg_html(selected['task_id'])}</code>",
-            f"🏢 <b>Công ty:</b> {escape_tg_html(selected.get('company_name') or 'Chưa đặt tên')}",
-            f"📅 <b>Thời gian:</b> {escape_tg_html(format_vn_datetime(selected.get('built_at', '')))}",
-            f"🏷️ <b>Hệ thống:</b> {escape_tg_html(sys_txt)}",
-            f"📄 <b>Tài liệu:</b> {selected.get('doc_count', 0)} file (QA đạt {selected.get('qa_passed_count', 0)})  •  📋 <b>Biểu mẫu:</b> {selected.get('form_count', 0)}",
-        ])
+    if can_delivery:
+        lines.append(f"Phạm vi ({scope_label}): <b>{len(bundles)} đợt hồ sơ</b>")
+        if selected:
+            sys_txt = ", ".join(selected.get("systems") or ["Chưa rõ chuẩn"])
+            lines.extend(
+                [
+                    "",
+                    f"📌 <b>Đang chọn:</b> <code>{_esc_nfc(selected['task_id'])}</code>",
+                    f"🏢 <b>Công ty:</b> {_esc_nfc(selected.get('company_name') or 'Chưa đặt tên')}",
+                    f"📅 <b>Thời gian:</b> {_esc_nfc(format_vn_datetime(selected.get('built_at', '')))}",
+                    f"🏷️ <b>Hệ thống:</b> {_esc_nfc(sys_txt)}",
+                    f"📄 <b>Tài liệu:</b> {selected.get('doc_count', 0)} file (QA đạt {selected.get('qa_passed_count', 0)})  •  📋 <b>Biểu mẫu:</b> {selected.get('form_count', 0)}",
+                ]
+            )
+        else:
+            lines.append("Chưa có bộ hồ sơ ISO nào thuộc tài khoản của bạn. Hãy hỏi đáp hoặc lập kế hoạch mới!")
     else:
-        lines.append("Chưa có bộ hồ sơ ISO nào thuộc tài khoản của bạn. Hãy hỏi đáp hoặc lập kế hoạch mới!")
+        lines.append(f"Phạm vi ({scope_label}): <b>Tư vấn Sales &amp; Hỏi đáp ISO</b>")
 
-    hint = "• Gõ câu hỏi bất kỳ hoặc gửi Voice/tệp <code>/import</code>." if is_admin else "• Gõ câu hỏi kiến thức ISO hoặc mô tả doanh nghiệp để lập hồ sơ & xuất Word."
-    lines.extend(["", hint, "• Bấm các ô bên dưới để duyệt hồ sơ, xuất Word/ZIP hoặc biểu mẫu HITL #3."])
+    hint = (
+        "• Gõ câu hỏi bất kỳ, gửi ảnh ĐKKD/tệp hoặc dùng <code>/import</code>."
+        if is_admin
+        else "• Gõ câu hỏi ISO hoặc dùng các nút chức năng bên dưới."
+    )
+    lines.extend(["", hint])
 
     msg = frame_box("ISO AGENT PLATFORM — TRẠM ĐIỀU HÀNH TELEGRAM", lines, footer="Chọn chức năng bên dưới")
     form_target = selected_tid if selected_tid else "none"
-    rows: list[list[dict[str, str] | None]] = [
-        [_signed_btn(f"📚 Kho Hồ sơ ({len(bundles)})", "m", "blds", "p0", secret=secret), _signed_btn("📋 Biểu mẫu HITL #3", "m", form_target, "frm", secret=secret)],
-        [_signed_btn("📝 Xây dựng Hồ sơ", "m", "newd", "go", secret=secret)],
-    ]
+    action_btns: list[dict[str, str] | None] = []
+    if can_delivery:
+        action_btns.extend(
+            [
+                make_signed_button(f"📚 Kho Hồ sơ ({len(bundles)})", "m", "blds", "p0", secret=secret),
+                make_signed_button("📋 Biểu mẫu HITL #3", "m", form_target, "frm", secret=secret),
+                make_signed_button("📝 Xây dựng Hồ sơ", "m", "newd", "go", secret=secret),
+            ]
+        )
+    if can_sales:
+        action_btns.extend(
+            [
+                make_signed_button("💼 Tư vấn & Sales", "q", "all", "menu", secret=secret),
+                make_signed_button("📂 CRM Sales", "q", "all", "crm", secret=secret),
+            ]
+        )
+        if can_pricing:
+            action_btns.append(make_signed_button("💰 Bảng giá ISO", "q", "all", "cat", secret=secret))
     if is_admin:
-        rows[1].append(_signed_btn("🔬 Giám sát Nghiên cứu", "m", "rsrc", "go", secret=secret))
-        rows.append([_signed_btn("📥 Duyệt Tự học (Staging)", "m", "dgst", "go", secret=secret), _signed_btn("📊 7 Kho Tri thức RAG", "m", "stat", "go", secret=secret)])
+        action_btns.extend(
+            [
+                make_signed_button("🔬 Giám sát Nghiên cứu", "m", "rsrc", "go", secret=secret),
+                make_signed_button("📥 Duyệt Tự học (Staging)", "m", "dgst", "go", secret=secret),
+                make_signed_button("📊 7 Kho Tri thức RAG", "m", "stat", "go", secret=secret),
+                make_signed_button("🩺 Sức khỏe SK-17", "r", "sk17", "go", secret=secret),
+            ]
+        )
+
     return {
         "ok": True,
         "allowed": True,
@@ -230,7 +570,7 @@ def render_home_menu(
         "reply": msg,
         "message": msg,
         "parse_mode": "HTML",
-        "buttons": _clean_rows(rows),
+        "buttons": pack_thumb_rows(action_btns, max_per_row=2),
         "edit_message": edit_message,
     }
 
@@ -252,7 +592,7 @@ def render_stats_view(
     for bid in rag.list_buckets():
         ch, fi = by_b.get(bid, (0, 0))
         tag = " <i>[mỏng]</i>" if ch < 10 else ""
-        lines.append(f"• <code>{escape_tg_html(bid)}</code>: <b>{ch}</b> chunks ({fi} file){tag}")
+        lines.append(f"• <code>{_esc_nfc(bid)}</code>: <b>{ch}</b> chunks ({fi} file){tag}")
 
     msg = frame_box("7 KHO TRI THỨC RAG (FTS5 + VECTOR)", lines, footer="Có thể gửi file kèm /import <bucket_id> để nạp")
     buttons = _clean_rows(
@@ -305,7 +645,7 @@ def render_bundles_list(
             "reply": msg,
             "message": msg,
             "parse_mode": "HTML",
-            "buttons": [[_signed_btn("📝 Tạo tài liệu mới", "m", "newd", "go", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]],
+            "buttons": _clean_rows([[_signed_btn("📝 Tạo tài liệu mới", "m", "newd", "go", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]]),
             "edit_message": edit_message,
         }
 
@@ -321,21 +661,21 @@ def render_bundles_list(
         mark = " ✅ <i>(đang chọn)</i>" if tid == selected_tid else ""
         lines.extend(
             [
-                f"<b>{idx}. {escape_tg_html(cname)}</b>{mark}",
-                f"   🆔 <code>{escape_tg_html(tid)}</code> • 📅 {escape_tg_html(ts)}",
-                f"   🏷️ {escape_tg_html(sys_txt)} • 📄 {item.get('doc_count', 0)} file • 📋 {item.get('form_count', 0)} form",
+                f"<b>{idx}. {_esc_nfc(cname)}</b>{mark}",
+                f"🆔 <code>{_esc_nfc(tid)}</code> • 📅 {_esc_nfc(ts)}",
+                f"🏷️ {_esc_nfc(sys_txt)} • 📄 {item.get('doc_count', 0)} file • 📋 {item.get('form_count', 0)} form",
             ]
         )
         btn_label = f"🏢 #{idx} {_short_company(cname, 18)} · {_short_time(item.get('built_at', ''))} ({item.get('doc_count', 0)}📄)"
-        buttons.append([_signed_btn(btn_label, "p", tid, "sel", secret=secret)])
+        btn = make_signed_button(btn_label, "p", tid, "sel", secret=secret)
+        if btn:
+            buttons.append([btn])
 
-    nav_row: list[dict[str, str]] = []
-    if cur_page > 0:
-        nav_row.append(_signed_btn("◀️ Trước", "m", "blds", f"p{cur_page - 1}", secret=secret))
-    if cur_page + 1 < total_pages:
-        nav_row.append(_signed_btn("Sau ▶️", "m", "blds", f"p{cur_page + 1}", secret=secret))
-    nav_row.append(_signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret))
-    buttons.append(nav_row)
+    nav_row = build_pagination_row("m", "blds", page=cur_page, total_pages=total_pages, secret=secret, page_prefix="p")
+    if nav_row:
+        buttons.append(nav_row)
+    footer_row = _clean_rows([[_signed_btn("📝 Tạo tài liệu mới", "m", "newd", "go", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]])
+    buttons.extend(footer_row)
 
     msg = frame_box(
         f"KHO HỒ SƠ & ĐỢT XÂY DỰNG (Trang {cur_page + 1}/{total_pages})",
@@ -370,11 +710,11 @@ def render_bundle_detail(
     set_selected_task(user_id, task_id, store)
     sys_txt = ", ".join(bundle.get("systems") or ["ISO"])
     lines = [
-        f"🏢 <b>Công ty:</b> {escape_tg_html(bundle.get('company_name') or 'N/A')}",
-        f"🧾 <b>Mã số thuế:</b> <code>{escape_tg_html(bundle.get('tax_code') or '—')}</code>",
-        f"🆔 <b>Mã đợt:</b> <code>{escape_tg_html(task_id)}</code>",
-        f"📅 <b>Thời gian xây:</b> {escape_tg_html(format_vn_datetime(bundle.get('built_at', '')))}",
-        f"🏷️ <b>Hệ thống:</b> {escape_tg_html(sys_txt)}",
+        f"🏢 <b>Công ty:</b> {_esc_nfc(bundle.get('company_name') or 'N/A')}",
+        f"🧾 <b>Mã số thuế:</b> <code>{_esc_nfc(bundle.get('tax_code') or '—')}</code>",
+        f"🆔 <b>Mã đợt:</b> <code>{_esc_nfc(task_id)}</code>",
+        f"📅 <b>Thời gian xây:</b> {_esc_nfc(format_vn_datetime(bundle.get('built_at', '')))}",
+        f"🏷️ <b>Hệ thống:</b> {_esc_nfc(sys_txt)}",
         f"📄 <b>Tài liệu Word:</b> <b>{bundle.get('doc_count', 0)}</b> file (QA đạt: {bundle.get('qa_passed_count', 0)})",
         (
             f"📋 <b>Biểu mẫu HITL #3:</b> <b>{bundle.get('form_count', 0)}</b> "
@@ -382,21 +722,23 @@ def render_bundle_detail(
         ),
     ]
     msg = frame_box(f"CHI TIẾT BỘ HỒ SƠ • {task_id}", lines, footer="Đã chọn bộ này làm ngữ cảnh cho chat & xuất file")
-    buttons = [
+    buttons = _clean_rows(
         [
-            _signed_btn(f"📄 Tải từng file ({bundle.get('doc_count', 0)})", "p", task_id, "d0", secret=secret),
-            _signed_btn("📦 Xuất trọn bộ (.zip)", "p", task_id, "zip", secret=secret),
-        ],
-        [
-            _signed_btn(f"📋 Biểu mẫu HITL #3 ({bundle.get('form_count', 0)})", "p", task_id, "f0", secret=secret),
-            _signed_btn("✨ Đề xuất biểu mẫu mới", "p", task_id, "fgen", secret=secret),
-        ],
-        [
-            _signed_btn("💬 Hỏi AI về bộ này", "p", task_id, "ask", secret=secret),
-            _signed_btn("📚 Đổi đợt khác", "m", "blds", "p0", secret=secret),
-        ],
-        [_signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
-    ]
+            [
+                _signed_btn(f"📄 Tải từng file ({bundle.get('doc_count', 0)})", "p", task_id, "d0", secret=secret),
+                _signed_btn("📦 Xuất trọn bộ (.zip)", "p", task_id, "zip", secret=secret),
+            ],
+            [
+                _signed_btn(f"📋 Biểu mẫu HITL #3 ({bundle.get('form_count', 0)})", "p", task_id, "f0", secret=secret),
+                _signed_btn("✨ Đề xuất biểu mẫu mới", "p", task_id, "fgen", secret=secret),
+            ],
+            [
+                _signed_btn("💬 Hỏi AI về bộ này", "p", task_id, "ask", secret=secret),
+                _signed_btn("📚 Đổi đợt khác", "m", "blds", "p0", secret=secret),
+            ],
+            [_signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
+        ]
+    )
     return {
         "ok": True,
         "message": msg,
@@ -421,7 +763,7 @@ def render_docs_page(
             "ok": True,
             "message": msg,
             "parse_mode": "HTML",
-            "buttons": [[_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]],
+            "buttons": _clean_rows([[_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]]),
             "edit_message": edit_message,
         }
 
@@ -432,31 +774,29 @@ def render_docs_page(
     slice_docs = docs[start : start + per_page]
 
     lines: list[str] = []
-    buttons: list[list[dict[str, str]]] = []
-    cur_row: list[dict[str, str]] = []
+    doc_btns: list[dict[str, str] | None] = []
     for offset, doc in enumerate(slice_docs):
         g_idx = start + offset
         icon = "✅" if doc.get("qa_passed") else "⚠️"
         fname = str(doc.get("file_name") or f"{doc.get('doc_code')}.docx")
         sub = str(doc.get("subfolder") or "").strip()
-        sub_tag = f" <i>[{escape_tg_html(sub.split('/')[-1])}]</i>" if sub else ""
-        lines.append(f"{g_idx + 1}. {icon} <b>{escape_tg_html(fname)}</b>{sub_tag}")
+        sub_tag = f" <i>[{_esc_nfc(sub.split('/')[-1])}]</i>" if sub else ""
+        lines.append(f"{g_idx + 1}. {icon} <b>{_esc_nfc(fname)}</b>{sub_tag}")
         short_lbl = f"📄 {g_idx + 1}. {str(doc.get('doc_code') or fname)[:14]}"
-        cur_row.append(_signed_btn(short_lbl, "d", f"{task_id}|{g_idx}", "dl", secret=secret))
-        if len(cur_row) == 2:
-            buttons.append(cur_row)
-            cur_row = []
-    if cur_row:
-        buttons.append(cur_row)
+        doc_btns.append(make_signed_button(short_lbl, "d", f"{task_id}|{g_idx}", "dl", secret=secret))
 
-    nav: list[dict[str, str]] = []
-    if cur_page > 0:
-        nav.append(_signed_btn("◀️ Trước", "p", task_id, f"d{cur_page - 1}", secret=secret))
-    if cur_page + 1 < total_pages:
-        nav.append(_signed_btn("Sau ▶️", "p", task_id, f"d{cur_page + 1}", secret=secret))
-    nav.append(_signed_btn("📦 Xuất cả .zip", "p", task_id, "zip", secret=secret))
-    buttons.append(nav)
-    buttons.append([_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)])
+    buttons = pack_thumb_rows(doc_btns, max_per_row=2)
+    nav_row = build_pagination_row("p", task_id, page=cur_page, total_pages=total_pages, secret=secret, page_prefix="d")
+    if nav_row:
+        buttons.append(nav_row)
+    buttons.extend(
+        _clean_rows(
+            [
+                [_signed_btn("📦 Xuất cả .zip", "p", task_id, "zip", secret=secret), _signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret)],
+                [_signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
+            ]
+        )
+    )
 
     msg = frame_box(
         f"DANH SÁCH TÀI LIỆU WORD ({task_id} • {cur_page + 1}/{total_pages})",
@@ -495,10 +835,12 @@ def render_forms_page(
             "reply": msg,
             "message": msg,
             "parse_mode": "HTML",
-            "buttons": [
-                [_signed_btn("✨ Đề xuất biểu mẫu mới", "p", task_id, "fgen", secret=secret)],
-                [_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
-            ],
+            "buttons": _clean_rows(
+                [
+                    [_signed_btn("✨ Đề xuất biểu mẫu mới", "p", task_id, "fgen", secret=secret)],
+                    [_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
+                ]
+            ),
             "edit_message": edit_message,
         }
 
@@ -509,32 +851,28 @@ def render_forms_page(
     slice_forms = forms[start : start + per_page]
 
     lines: list[str] = []
-    buttons: list[list[dict[str, str]]] = []
-    cur_row: list[dict[str, str]] = []
+    form_btns: list[dict[str, str] | None] = []
     for offset, form in enumerate(slice_forms, start=start + 1):
         ic = _STATUS_ICONS.get(form.status, "⏳")
         lines.append(
-            f"{offset}. {ic} <b>{escape_tg_html(form.form_code)}</b> — {escape_tg_html(form.form_title[:48])} "
+            f"{offset}. {ic} <b>{_esc_nfc(form.form_code)}</b> — {_esc_nfc(form.form_title[:48])} "
             f"<i>({len(form.fields)} trường)</i>"
         )
-        cur_row.append(_signed_btn(f"📋 {offset}. {form.form_code[:12]} {ic}", "f", form.form_id, "vw", secret=secret))
-        if len(cur_row) == 2:
-            buttons.append(cur_row)
-            cur_row = []
-    if cur_row:
-        buttons.append(cur_row)
+        form_btns.append(make_signed_button(f"📋 {offset}. {form.form_code[:12]} {ic}", "f", form.form_id, "vw", secret=secret))
 
-    nav: list[dict[str, str]] = []
-    if cur_page > 0:
-        nav.append(_signed_btn("◀️ Trước", "p", task_id, f"f{cur_page - 1}", secret=secret))
-    if cur_page + 1 < total_pages:
-        nav.append(_signed_btn("Sau ▶️", "p", task_id, f"f{cur_page + 1}", secret=secret))
-    nav.append(_signed_btn("✨ Làm mới HITL #3", "p", task_id, "fgen", secret=secret))
-    buttons.append(nav)
+    buttons = pack_thumb_rows(form_btns, max_per_row=2)
+    nav_row = build_pagination_row("p", task_id, page=cur_page, total_pages=total_pages, secret=secret, page_prefix="f")
+    if nav_row:
+        buttons.append(nav_row)
+
     pending_n = sum(1 for f in forms if f.status == "pending_review")
+    extra_rows: list[list[dict[str, str] | None]] = [
+        [_signed_btn("✨ Làm mới HITL #3", "p", task_id, "fgen", secret=secret), _signed_btn("📦 Tải trọn bộ .zip (gồm BM)", "p", task_id, "zip", secret=secret)],
+    ]
     if pending_n > 0:
-        buttons.append([_signed_btn(f"✅ Duyệt tất cả ({pending_n} biểu mẫu)", "p", task_id, "fall", secret=secret)])
-    buttons.append([_signed_btn("📦 Tải .zip (gồm BM duyệt)", "p", task_id, "zip", secret=secret), _signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret)])
+        extra_rows.append([_signed_btn(f"✅ Duyệt tất cả ({pending_n} biểu mẫu)", "p", task_id, "fall", secret=secret)])
+    extra_rows.append([_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)])
+    buttons.extend(_clean_rows(extra_rows))
 
     approved_n = sum(1 for f in forms if f.status == "approved")
     msg = frame_box(
@@ -560,38 +898,38 @@ def render_form_detail(
     edit_message: bool = True,
 ) -> dict[str, Any]:
     lines = [
-        f"🏷️ <b>Mã biểu mẫu:</b> <code>{escape_tg_html(form.form_code)}</code>",
-        f"📝 <b>Tên:</b> {escape_tg_html(form.form_title)}",
-        f"🏢 <b>Công ty:</b> {escape_tg_html(form.company_name or 'N/A')}",
-        f"📎 <b>Tài liệu nguồn:</b> <code>{escape_tg_html(form.source_doc_code)}</code>",
-        f"🏛️ <b>Bộ phận lưu:</b> {escape_tg_html(form.responsible_department or 'Chưa ghi rõ')}",
-        f"⏳ <b>Thời hạn lưu:</b> {escape_tg_html(form.retention_period or 'Chưa ghi rõ')}",
-        f"🚦 <b>Trạng thái:</b> {_STATUS_LABELS.get(form.status, form.status)}",
+        f"🏷️ <b>Mã biểu mẫu:</b> <code>{_esc_nfc(form.form_code)}</code>",
+        f"📝 <b>Tên:</b> {_esc_nfc(form.form_title)}",
+        f"🏢 <b>Công ty:</b> {_esc_nfc(form.company_name or 'N/A')}",
+        f"📎 <b>Tài liệu nguồn:</b> <code>{_esc_nfc(form.source_doc_code)}</code>",
+        f"🏛️ <b>Bộ phận lưu:</b> {_esc_nfc(form.responsible_department or 'Chưa ghi rõ')}",
+        f"⏳ <b>Thời hạn lưu:</b> {_esc_nfc(form.retention_period or 'Chưa ghi rõ')}",
+        f"🚦 <b>Trạng thái:</b> {_STATUS_LABELS.get(form.status, _esc_nfc(form.status))}",
         "",
         f"<b>Các trường dữ liệu ({len(form.fields)}):</b>",
     ]
     for idx, fld in enumerate(form.fields[:12], start=1):
         req = " *" if fld.required else ""
-        lines.append(f"  {idx}. {escape_tg_html(fld.field_name)} <i>[{escape_tg_html(fld.field_type)}{req}]</i>")
+        lines.append(f"{idx}. {_esc_nfc(fld.field_name)} <i>[{_esc_nfc(fld.field_type)}{req}]</i>")
     if len(form.fields) > 12:
-        lines.append(f"  <i>... và {len(form.fields) - 12} trường nữa</i>")
+        lines.append(f"<i>... và {len(form.fields) - 12} trường nữa</i>")
 
-    buttons: list[list[dict[str, str]]] = []
+    rows: list[list[dict[str, str] | None]] = []
     if form.status == "pending_review":
-        buttons.append(
+        rows.append(
             [
                 _signed_btn("✅ Duyệt & Xuất DOCX/XLSX", "f", form.form_id, "ok", secret=secret),
                 _signed_btn("❌ Từ chối", "f", form.form_id, "no", secret=secret),
             ]
         )
     elif form.status == "approved":
-        buttons.append(
+        rows.append(
             [
                 _signed_btn("📄 Tải Word (.docx)", "f", form.form_id, "dx", secret=secret),
                 _signed_btn("📊 Tải Excel (.xlsx)", "f", form.form_id, "xl", secret=secret),
             ]
         )
-    buttons.append(
+    rows.append(
         [
             _signed_btn("◀️ Danh sách biểu mẫu", "p", form.task_id, "f0", secret=secret),
             _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
@@ -603,7 +941,7 @@ def render_form_detail(
         "ok": True,
         "message": msg,
         "parse_mode": "HTML",
-        "buttons": buttons,
+        "buttons": _clean_rows(rows),
         "edit_message": edit_message,
     }
 
@@ -677,14 +1015,14 @@ def render_research_monitor(
     m = _query_monitor_metrics(store)
     lines = []
     if status_banner:
-        lines.extend([f"🔔 <b>{escape_tg_html(status_banner)}</b>", ""])
+        lines.extend([f"🔔 <b>{_esc_nfc(status_banner)}</b>", ""])
     lines.extend(
         [
-            f"🧠 <b>Kho RAG:</b> <b>{m['rag_chunks']}</b> chunks <i>({escape_tg_html(m['rag_model'])})</i>",
+            f"🧠 <b>Kho RAG:</b> <b>{m['rag_chunks']}</b> chunks <i>({_esc_nfc(m['rag_model'])})</i>",
             f"❓ <b>Câu hỏi Nghiên cứu:</b> ⏳ Chờ: {m['q_pending']} • ✅ Xong: {m['q_done']} • ⚠️ Khác: {m['q_failed']}",
             f"🌐 <b>Nguồn Web (Allowlist):</b> ✅ Đã duyệt: {m['web_approved']} • ⏳ Chờ: {m['web_pending']}",
             f"📥 <b>Hàng chờ Tự học (Staging):</b> <b>{m['staging_pending']}</b> mục chờ duyệt",
-            f"🛡️ <b>Kiểm duyệt SK-18 gần nhất:</b> <b>{escape_tg_html(str(m['gov_score']))}</b> ({escape_tg_html(m['gov_status'])}) • {escape_tg_html(m['gov_time'])}",
+            f"🛡️ <b>Kiểm duyệt SK-18 gần nhất:</b> <b>{_esc_nfc(m['gov_score'])}</b> ({_esc_nfc(m['gov_status'])}) • {_esc_nfc(m['gov_time'])}",
         ]
     )
     if selected_task_id:
@@ -692,29 +1030,32 @@ def render_research_monitor(
         if snap:
             last_ev = snap[-1]
             lines.append(
-                f"📡 <b>Live Topology ({escape_tg_html(selected_task_id)}):</b> "
-                f"<code>{escape_tg_html(last_ev.get('node_id'))}</code> → <b>{escape_tg_html(last_ev.get('status'))}</b>"
+                f"📡 <b>Live Topology ({_esc_nfc(selected_task_id)}):</b> "
+                f"<code>{_esc_nfc(last_ev.get('node_id'))}</code> → <b>{_esc_nfc(last_ev.get('status'))}</b>"
             )
 
     msg = frame_box(
         "GIÁM SÁT NGHIÊN CỨU & TỰ HỌC LIÊN TỤC",
         lines,
-        footer="Có thể kích hoạt 1 lượt nghiên cứu hoặc quét SK-18 ngay tại đây",
+        footer="Có thể kích hoạt 1 lượt nghiên cứu hoặc quét SK-18/SK-17 ngay tại đây",
     )
-    buttons = [
+    buttons = _clean_rows(
         [
-            _signed_btn("🚀 Chạy 1 lượt Nghiên cứu", "r", "run", "go", secret=secret),
-            _signed_btn("🛡️ Kiểm duyệt SK-18", "r", "gov", "go", secret=secret),
-        ],
-        [
-            _signed_btn("📥 Duyệt Hàng chờ", "m", "dgst", "go", secret=secret),
-            _signed_btn("🔄 Làm mới số liệu", "r", "mon", "go", secret=secret),
-        ],
-        [
-            _signed_btn("📊 7 Kho RAG", "m", "stat", "go", secret=secret),
-            _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
-        ],
-    ]
+            [
+                _signed_btn("🚀 Chạy 1 lượt Nghiên cứu", "r", "run", "go", secret=secret),
+                _signed_btn("🛡️ Kiểm duyệt SK-18", "r", "gov", "go", secret=secret),
+            ],
+            [
+                _signed_btn("🩺 Sức khỏe SK-17", "r", "sk17", "go", secret=secret),
+                _signed_btn("📥 Duyệt Hàng chờ", "m", "dgst", "go", secret=secret),
+            ],
+            [
+                _signed_btn("🔄 Làm mới số liệu", "r", "mon", "go", secret=secret),
+                _signed_btn("📊 7 Kho RAG", "m", "stat", "go", secret=secret),
+            ],
+            [_signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
+        ]
+    )
     return {
         "ok": True,
         "allowed": True,
@@ -738,54 +1079,92 @@ def render_new_doc_guide(
     if tid and _find_bundle(tid, store, owner_ids=owner_ids) is None:
         tid = ""
     lines = [
-        "Bạn có <b>3 cách</b> tạo tài liệu & biểu mẫu trực tiếp ngay trên Telegram:",
+        "Bạn có <b>3 cách</b> tạo tài liệu &amp; biểu mẫu trực tiếp ngay trên Telegram:",
         "",
         "1️⃣ <b>Tạo nhanh 1 file Word / Biểu đồ:</b> Nhắn trực tiếp yêu cầu, VD: <i>\"Soạn quy trình kiểm soát chất lượng ISO 9001:2026 và xuất file Word\"</i> hoặc <i>\"Điền mẫu Biên bản họp cho Công ty X\"</i>.",
         "2️⃣ <b>Lập kế hoạch trọn bộ hồ sơ (HITL #1):</b> Nhắn <i>\"Lập kế hoạch bộ hồ sơ ISO 9001 cho Công ty [Tên], MST [Mã], ngành [Lĩnh vực]\"</i> → bot trả nút <b>Duyệt chạy</b>.",
         "3️⃣ <b>Tạo Biểu mẫu vận hành (HITL #3):</b> Rút tự động từ các tài liệu QA đạt của đợt hồ sơ đang chọn.",
     ]
-    row0 = [_signed_btn("🏢 Công ty mới (Wizard)", "w", "new", "go", secret=secret), _signed_btn("🔄 Công ty cũ (Xây thêm)", "w", "old", "p0", secret=secret)]
-    row1 = [_signed_btn("📄 Xuất 1 Word nhanh", "n", "docx", "go", secret=secret), _signed_btn("🗂️ Xem mẫu Drive", "n", "tpl", "go", secret=secret)]
-    rows = [row0, row1]
+    rows: list[list[dict[str, str] | None]] = [
+        [_signed_btn("🏢 Công ty mới (Wizard)", "w", "new", "go", secret=secret), _signed_btn("🔄 Công ty cũ (Xây thêm)", "w", "old", "p0", secret=secret)],
+        [_signed_btn("📄 Xuất 1 Word nhanh", "n", "docx", "go", secret=secret), _signed_btn("🗂️ Xem mẫu Drive", "n", "tpl", "go", secret=secret)],
+    ]
     if tid:
         rows.append([_signed_btn(f"✨ Tạo biểu mẫu ({tid})", "p", tid, "fgen", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)])
     else:
         rows.append([_signed_btn("📚 Chọn đợt hồ sơ", "m", "blds", "p0", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)])
 
     msg = frame_box("TRỢ LÝ TẠO TÀI LIỆU & BIỂU MẪU", lines, footer="Hoặc nhập tin nhắn mô tả yêu cầu của bạn ngay")
-    return {"ok": True, "message": msg, "parse_mode": "HTML", "buttons": rows, "edit_message": edit_message}
+    return {"ok": True, "message": msg, "parse_mode": "HTML", "buttons": _clean_rows(rows), "edit_message": edit_message}
+
+
+def _has_sales_context(tool_calls_used: list[str] | None, reply_text: str) -> bool:
+    for tc in tool_calls_used or []:
+        low = str(tc or "").lower()
+        if any(k in low for k in ("sales", "quote", "quotation", "hs_code", "crm", "pricing")):
+            return True
+    low_reply = normalize_tcvn6909(str(reply_text or "")).lower()
+    return any(kw in low_reply for kw in _SALES_INTENT_KEYWORDS)
 
 
 def build_chat_next_step_buttons(
     user_id: str | int,
     *,
     artifacts: list[dict[str, Any]] | None = None,
+    tool_calls_used: list[str] | None = None,
+    reply_text: str = "",
     store: PersistentWebMemoryStore | None = None,
     secret: str,
     is_admin: bool = True,
     owner_ids: set[str] | None = None,
+    permissions: UserPermissions | None = None,
 ) -> list[list[dict[str, str]]]:
-    """Đề xuất nút Next-Step ngữ cảnh ngay dưới câu trả lời chat."""
+    """Đề xuất 2–4 nút Next-Step ngữ cảnh theo RBAC (tối đa 2 nút/hàng) dưới câu trả lời chat."""
+    perms = _effective_permissions(is_admin, permissions)
+    can_chat = is_admin or bool(perms.can_use_chat)
+    can_sales = is_admin or bool(perms.can_use_sales)
+    can_delivery = is_admin or bool(perms.can_use_delivery)
+
     st = store or get_web_memory_store()
     kinds = {str(a.get("kind") or "") for a in (artifacts or []) if isinstance(a, dict)}
-    row1: list[dict[str, str]] = []
-    if "docx" not in kinds and "chat_docx" not in kinds:
-        row1.append(_signed_btn("📄 Xuất file Word (.docx)", "n", "docx", "go", secret=secret))
-    if "chart_png" not in kinds:
-        row1.append(_signed_btn("📊 Vẽ biểu đồ minh họa", "n", "chart", "go", secret=secret))
-    if len(row1) < 2:
-        row1.append(_signed_btn("🔍 Phân tích chuyên sâu", "n", "deep", "go", secret=secret))
+    candidates: list[dict[str, str] | None] = []
 
-    tid = get_selected_task(user_id, st)
-    if tid and _find_bundle(tid, st, owner_ids=owner_ids) is None:
-        tid = ""
-    row2: list[dict[str, str]] = []
-    if len(row1) >= 2 and all(b["text"] != "🔍 Phân tích chuyên sâu" for b in row1):
-        row2.append(_signed_btn("🔍 Phân tích sâu", "n", "deep", "go", secret=secret))
-    if tid:
-        row2.append(_signed_btn(f"📋 Biểu mẫu ({tid})", "p", tid, "f0", secret=secret))
-    else:
-        row2.append(_signed_btn("📚 Chọn bộ hồ sơ", "m", "blds", "p0", secret=secret))
-    home_lbl = "🔬 Nghiên cứu & Menu" if is_admin else "🏠 Menu chính"
-    row2.append(_signed_btn(home_lbl, "m", "home", "go", secret=secret))
-    return [r for r in _clean_rows([row1, row2[:3]])]
+    if can_chat:
+        if "docx" not in kinds and "chat_docx" not in kinds:
+            candidates.append(make_signed_button("📄 Xuất file Word (.docx)", "n", "docx", "go", secret=secret))
+        if "chart_png" not in kinds:
+            candidates.append(make_signed_button("📊 Vẽ biểu đồ minh họa", "n", "chart", "go", secret=secret))
+
+    if can_sales and _has_sales_context(tool_calls_used, reply_text):
+        candidates.append(make_signed_button("💼 Tư vấn & Báo giá Sales", "q", "all", "menu", secret=secret))
+        candidates.append(make_signed_button("📂 CRM Sales", "q", "all", "crm", secret=secret))
+
+    if can_chat:
+        candidates.append(make_signed_button("🔍 Phân tích chuyên sâu", "n", "deep", "go", secret=secret))
+
+    if can_delivery:
+        tid = get_selected_task(user_id, st)
+        if tid and _find_bundle(tid, st, owner_ids=owner_ids) is None:
+            tid = ""
+        if tid:
+            candidates.append(make_signed_button(f"📋 Biểu mẫu ({tid})", "p", tid, "f0", secret=secret))
+        else:
+            candidates.append(make_signed_button("📚 Chọn bộ hồ sơ", "m", "blds", "p0", secret=secret))
+
+    home_btn = make_signed_button("🏠 Menu chính", "m", "home", "go", secret=secret)
+    filtered = [b for b in candidates if isinstance(b, dict)]
+    selected: list[dict[str, str]] = []
+    seen_cb: set[str] = set()
+    for btn in filtered:
+        cb = btn["callback_data"]
+        if cb in seen_cb:
+            continue
+        seen_cb.add(cb)
+        selected.append(btn)
+        if len(selected) >= 3:
+            break
+
+    if home_btn and home_btn["callback_data"] not in seen_cb:
+        selected.append(home_btn)
+
+    return pack_thumb_rows(selected[:4], max_per_row=2)
