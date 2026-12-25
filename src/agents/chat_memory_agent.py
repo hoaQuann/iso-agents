@@ -93,6 +93,50 @@ def normalize_chat_depth(response_depth: str | None) -> str:
     return val if val in CHAT_DEPTH_PROFILES else "standard"
 
 
+TG_DOCX_OVERFLOW_THRESHOLD = 2500
+TG_MOBILE_SUMMARY_MAX_CHARS = 1800
+BANNED_ROBOTIC_OPENINGS_VI: tuple[str, ...] = (
+    "Chào bạn, dựa trên dữ liệu",
+    "Dưới đây là câu trả lời",
+    "Theo thông tin được cung cấp",
+    "Với tư cách là trợ lý AI",
+)
+
+
+def build_telegram_persona_guidance() -> str:
+    """Chỉ dẫn phong cách tiếng Việt tự nhiên & điều phối đa phương tiện riêng cho Telegram (chỉ gắn vào system_instruction)."""
+    banned = ", ".join(f'"{p}..."' for p in BANNED_ROBOTIC_OPENINGS_VI)
+    return (
+        "## Phong Cách Giao Tiếp & Đa Phương Tiện Trên Telegram (Mobile UX)\n"
+        "- **Giọng văn tự nhiên như chuyên gia ISO Việt Nam:** đi thẳng vào trọng tâm ngay từ câu đầu tiên (chuẩn TCVN 6909:2001 NFC). "
+        f"**CẤM TUYỆT ĐỐI** các câu mở đầu máy móc: {banned}.\n"
+        "- **Nhịp đọc trên màn hình điện thoại:** chia đoạn ngắn 2–3 dòng, gạch đầu dòng rõ ràng, **in đậm** các con số/điều khoản/kết luận then chốt, "
+        "và tránh kẻ bảng Markdown quá rộng nhiều cột (ưu tiên danh sách gạch đầu dòng theo cặp khóa–giá trị).\n"
+        "- **Khi câu hỏi còn mơ hồ:** trả lời rõ phần đã chắc chắn **trước**, sau đó chỉ hỏi lại **1–2 câu ngắn gọn, cụ thể** (không đoán mò và không liệt kê bảng hỏi dài).\n"
+        "- **Chủ động vẽ biểu đồ (`render_chart_artifact`):** gợi ý và gọi `render_chart_artifact` khi so sánh >= 2 phương án / KPI / tiêu chuẩn, "
+        "khi trình bày xu hướng, Pareto, phân bố rủi ro / lỗ hổng tuân thủ, hoặc khi trực quan hóa kết quả từ `python_tool_vault` (`run_saved_python_tool` / `run_python_analysis`). "
+        "Luôn tính chính xác số liệu bằng Python Tool Vault trước khi vẽ.\n"
+        f"- **Chống tràn màn hình bằng `.docx` (`export_chat_docx`):** khi phân tích chi tiết vượt `{TG_DOCX_OVERFLOW_THRESHOLD}` ký tự "
+        "(quy trình đầy đủ, ma trận lỗ hổng pháp lý, checklist/báo cáo dài), chỉ gửi bản tóm tắt điều hành súc tích trên Telegram "
+        f"(`<= {TG_MOBILE_SUMMARY_MAX_CHARS}` ký tự) và gọi `export_chat_docx` để xuất file `.docx` đầy đủ "
+        "(truyền `embedded_chart_ids_json` nếu đã tạo biểu đồ PNG trong lượt)."
+    )
+
+
+def _parse_json_arg(raw: str, default: Any) -> Any:
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        return raw
+    txt = raw.strip()
+    if not txt:
+        return default
+    try:
+        return json.loads(txt)
+    except Exception:
+        return default
+
+
 def _emit_chat_progress(progress_cb: Any, event_type: str, data: dict[str, Any]) -> None:
     if progress_cb is None:
         return
@@ -258,6 +302,391 @@ def _build_blocks_for_chat_docx(
     return blocks
 
 
+def _parse_markdown_table_at(lines: list[str], start_idx: int) -> tuple[dict[str, Any] | None, int]:
+    """Đọc bảng Markdown tại vị trí `start_idx`; trả về `(table_dict, next_index)`."""
+    if start_idx + 1 >= len(lines):
+        return None, start_idx
+    header_line = lines[start_idx].strip()
+    sep_line = lines[start_idx + 1].strip()
+    if not (header_line.startswith("|") and re.match(r"^\|[\s:\-|]+\|$", sep_line)):
+        return None, start_idx
+    headers = [c.strip() for c in header_line.strip("|").split("|")]
+    idx = start_idx + 2
+    rows: list[list[str]] = []
+    while idx < len(lines) and lines[idx].strip().startswith("|"):
+        cells = [c.strip() for c in lines[idx].strip().strip("|").split("|")]
+        rows.append((cells + [""] * len(headers))[: len(headers)])
+        idx += 1
+    return ({"headers": headers, "rows": rows} if headers else None), idx
+
+
+def _markdown_to_docx_sections(markdown_text: str) -> tuple[str, list[dict[str, Any]]]:
+    """Chuyển đổi câu trả lời Markdown dài sang danh sách sections chuẩn cho `_build_blocks_for_chat_docx`."""
+    lines = normalize_tcvn6909(markdown_text or "").splitlines()
+    title = ""
+    sections: list[dict[str, Any]] = []
+    cur: dict[str, Any] = {"heading": "Nội dung phân tích chi tiết", "level": 1, "paragraphs": [], "bullets": []}
+    para_buf: list[str] = []
+
+    def _flush_para() -> None:
+        if para_buf:
+            txt = " ".join(para_buf).strip()
+            if txt:
+                cur["paragraphs"].append(txt)
+            para_buf.clear()
+
+    def _push_cur() -> None:
+        _flush_para()
+        if cur["paragraphs"] or cur["bullets"] or cur.get("table") or (sections and cur["heading"]):
+            sections.append(cur)
+
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if not stripped:
+            _flush_para()
+            i += 1
+            continue
+
+        h_match = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if h_match:
+            _push_cur()
+            lvl = len(h_match.group(1))
+            h_txt = h_match.group(2).strip().strip("*")
+            title = title or (h_txt if lvl == 1 else "")
+            cur = {"heading": h_txt, "level": lvl, "paragraphs": [], "bullets": []}
+            i += 1
+            continue
+
+        tbl, next_i = _parse_markdown_table_at(lines, i)
+        if tbl is not None:
+            _flush_para()
+            cur["table"] = tbl
+            _push_cur()
+            cur = {"heading": "", "level": 2, "paragraphs": [], "bullets": []}
+            i = next_i
+            continue
+
+        b_match = re.match(r"^(?:[-*•]|\d+[.)])\s+(.+)$", stripped)
+        if b_match:
+            _flush_para()
+            cur["bullets"].append(b_match.group(1).strip())
+            i += 1
+            continue
+
+        para_buf.append(stripped)
+        i += 1
+
+    _push_cur()
+    if not title:
+        title = next((str(s["heading"]) for s in sections if s.get("heading")), "")
+    return (title or "Báo cáo phân tích chuyên môn ISO")[:120], sections
+
+
+def _condense_telegram_mobile_summary(
+    text: str,
+    *,
+    max_chars: int = TG_MOBILE_SUMMARY_MAX_CHARS,
+    docx_meta: dict[str, Any] | None = None,
+) -> str:
+    """Rút gọn bản phân tích dài thành tóm tắt di động <= max_chars kèm ghi chú file .docx đính kèm."""
+    clean = normalize_tcvn6909((text or "").strip())
+    footer = ""
+    if docx_meta:
+        fname = str(docx_meta.get("filename") or "Bao-cao-ISO.docx")
+        aid = str(docx_meta.get("artifact_id") or "")
+        footer = f"\n\n📄 **Bản đầy đủ đính kèm:** `{fname}`" + (f" (`{aid}`)" if aid else "")
+
+    if len(clean) + len(footer) <= max_chars:
+        return f"{clean}{footer}".strip()
+
+    budget = max(200, max_chars - len(footer) - 24)
+    snippet = clean[:budget]
+    cut = -1
+    for sep in ("\n\n", "\n", ". ", " "):
+        idx = snippet.rfind(sep)
+        if idx >= int(budget * 0.55):
+            cut = idx
+            break
+    if cut > 0:
+        snippet = snippet[:cut]
+    snippet = snippet.rstrip(" \t\r\n-*•")
+
+    # Đóng khối code/in đậm nếu bị cắt ngang
+    if snippet.count("```") % 2 == 1:
+        snippet += "\n```"
+    if snippet.count("**") % 2 == 1:
+        snippet += "**"
+
+    out = normalize_tcvn6909(f"{snippet}…{footer}")
+    if len(out) > max_chars:
+        trim_len = max(120, max_chars - len(footer) - 4)
+        out = normalize_tcvn6909(f"{clean[:trim_len].rstrip()}…{footer}")[:max_chars]
+    return out
+
+
+def _export_chat_docx_core(
+    *,
+    mem: PersistentWebMemoryStore,
+    session_id: str,
+    client_key: str,
+    mem_company_name: str,
+    profile: CompanyProfile | None,
+    rag_dicts_acc: list[dict[str, Any]],
+    llm_router: GeminiRouter | None,
+    long_term_facts: list[str] | None,
+    artifacts_acc: list[dict[str, Any]] | None,
+    progress_cb: Any = None,
+    title: str,
+    doc_code: str = "",
+    sections_json: str = "[]",
+    template_keyword_or_id: str = "",
+    custom_instructions: str = "",
+    company_name: str = "",
+    tax_code: str = "",
+    hq_address: str = "",
+    scope: str = "",
+    include_signature_block: bool = True,
+    embedded_chart_ids_json: str = "[]",
+) -> dict[str, Any]:
+    """Triển khai lõi xuất file Word (.docx) trong Chat (dùng chung cho tool `export_chat_docx` và auto-overflow Telegram)."""
+    from docx import Document
+    from src.formatting.docx_template_tailor import (
+        build_template_edit_plan,
+        clone_and_apply_template_edits,
+        detect_legacy_company_names,
+        extract_full_text_from_docx,
+    )
+    from src.formatting.tcvn6909_docx_engine import TCVN6909DocxEngine, audit_docx_xml_compliance
+
+    clean_title = normalize_tcvn6909(title.strip() or "Tài liệu tư vấn ISO")
+    safe_code = _safe_chat_slug(doc_code.strip() or clean_title, "CHAT-DOC").upper()
+    aid = f"ART-{uuid4().hex[:10].upper()}"
+    art_dir = get_settings().resolved_output_dir / "chat_artifacts"
+    art_dir.mkdir(parents=True, exist_ok=True)
+    fname = f"{_safe_chat_slug(safe_code, 'doc')}_{aid[-6:]}.docx"
+    out_path = art_dir / fname
+
+    eff_profile = _build_effective_company_profile(
+        profile,
+        company_name=company_name,
+        tax_code=tax_code,
+        hq_address=hq_address,
+        scope=scope,
+        fallback_company_name=mem_company_name,
+        fallback_tax_code=client_key or "0000000000",
+    )
+    tpl_query = (template_keyword_or_id or "").strip()
+    mode_used = "tcvn6909_new"
+    template_used_name = ""
+    qa_warnings: list[str] = []
+    qa_passed = True
+
+    if tpl_query:
+        try:
+            d_client = DriveMCPClient()
+            tree = d_client.get_directory_tree(max_depth=10)
+            nodes = tree.get("nodes") or []
+            matched_node: dict[str, Any] | None = None
+            for n in nodes:
+                if str(n.get("id") or "") == tpl_query and str(n.get("name") or "").lower().endswith(".docx"):
+                    matched_node = n
+                    break
+            if matched_node is None:
+                kws = [w for w in re.split(r"[\s_/.-]+", tpl_query) if w]
+                cands = d_client.search_tree_nodes(nodes, keywords=kws or [tpl_query], top_k=5, role_filter="template")
+                if not cands:
+                    cands = d_client.search_tree_nodes(nodes, keywords=kws or [tpl_query], top_k=5, role_filter=None)
+                for cand in cands:
+                    if str(cand.get("name") or "").lower().endswith(".docx"):
+                        matched_node = cand
+                        break
+            if matched_node is not None:
+                local_tpl = d_client.download_file_to_local(str(matched_node["id"]))
+                if local_tpl is not None and Path(local_tpl).is_file():
+                    template_used_name = str(matched_node.get("name") or Path(local_tpl).name)
+                    guidance_parts = [custom_instructions.strip()] if custom_instructions.strip() else []
+                    if long_term_facts:
+                        guidance_parts.append("Thông tin bổ sung của khách hàng:\n- " + "\n- ".join(long_term_facts[:8]))
+                    doc_item = DocumentPlanItem(
+                        doc_code=safe_code,
+                        doc_title=clean_title,
+                        doc_type="chat_template_fill",
+                        owner_specialist="specialist_iso",
+                        action="CLONE_TEMPLATE",
+                        standards_covered=list(eff_profile.management_systems or ["ISO 9001:2015"]),
+                        selected_template_id=str(matched_node.get("id") or ""),
+                        selected_template_path=str(matched_node.get("path") or template_used_name),
+                    )
+                    edit_plan, _, legacy_names = build_template_edit_plan(
+                        template_docx_path=Path(local_tpl),
+                        profile=eff_profile,
+                        doc_item=doc_item,
+                        rag_hits=rag_dicts_acc[:4],
+                        router=llm_router,
+                        research_brief_vi="\n\n".join(guidance_parts),
+                        tier="flash",
+                    )
+                    clone_and_apply_template_edits(
+                        source_docx_path=Path(local_tpl),
+                        output_docx_path=out_path,
+                        edit_plan=edit_plan,
+                        target_company_name=eff_profile.company_full_name,
+                    )
+                    full_txt = extract_full_text_from_docx(out_path)
+                    leaked = detect_legacy_company_names(full_txt, eff_profile.company_full_name)
+                    for lk in leaked:
+                        if lk not in legacy_names:
+                            qa_warnings.append(f"Nghi còn sót tên mẫu cũ: {lk}")
+                            qa_passed = False
+                    tcvn_chk = validate_tcvn6909(full_txt)
+                    if not tcvn_chk.valid:
+                        qa_warnings.extend(tcvn_chk.warnings[:3])
+                    Document(str(out_path))
+                    mode_used = "drive_template_clone"
+                else:
+                    qa_warnings.append(f"Không tải được file mẫu '{matched_node.get('name')}' về cục bộ; chuyển sang tạo mới chuẩn TCVN 6909.")
+            else:
+                qa_warnings.append(f"Không tìm thấy mẫu .docx khớp '{tpl_query}' trên Google Drive; chuyển sang tạo mới chuẩn TCVN 6909.")
+        except Exception as exc:
+            logger.warning("Clone mẫu Drive trong chat gặp lỗi (%s) — chuyển sang tạo mới chuẩn TCVN 6909.", exc)
+            qa_warnings.append(f"Lỗi khi điền mẫu Drive ({exc}); đã tự tạo mới chuẩn TCVN 6909.")
+
+    if mode_used != "drive_template_clone":
+        sections_raw = _parse_json_arg(sections_json, [])
+        if not isinstance(sections_raw, list):
+            sections_raw = []
+        chart_ids_raw = _parse_json_arg(embedded_chart_ids_json, [])
+        if not isinstance(chart_ids_raw, list):
+            chart_ids_raw = []
+        blocks = _build_blocks_for_chat_docx(
+            sections=sections_raw,
+            custom_instructions=custom_instructions,
+            embedded_chart_ids=[str(x) for x in chart_ids_raw],
+            mem=mem,
+            art_dir=art_dir,
+        )
+        if include_signature_block:
+            blocks.append(DocumentBlock(block_type="signature_block"))
+
+        ast = DocumentAST(
+            doc_code=safe_code,
+            doc_title=clean_title,
+            doc_type="chat_report",
+            banner=BannerMetadata(
+                company_name=eff_profile.company_full_name,
+                company_short_name=eff_profile.company_short_name,
+                document_title=clean_title,
+                doc_code=safe_code,
+            ),
+            blocks=blocks,
+            rag_citations=[f"[{h['bucket']}] {h['source_file']}" for h in rag_dicts_acc[:4]],
+            drafted_by="llm" if (llm_router and not llm_router.is_dry_run) else "dry_run",
+        )
+        TCVN6909DocxEngine().render(ast, out_path)
+        xml_issues = audit_docx_xml_compliance(out_path, safe_code)
+        err_issues = [iss.message for iss in xml_issues if iss.severity == "error"]
+        warn_issues = [iss.message for iss in xml_issues if iss.severity == "warning"]
+        if err_issues:
+            qa_passed = False
+            qa_warnings.extend(err_issues[:4])
+        qa_warnings.extend(warn_issues[:3])
+        mode_used = "tcvn6909_fallback" if tpl_query else "tcvn6909_new"
+
+    docx_bytes = out_path.read_bytes()
+    meta = mem.save_chat_artifact(
+        session_id=session_id or "chat_session",
+        client_key=client_key,
+        kind="docx",
+        title=clean_title,
+        filename=fname,
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        artifact_bytes=docx_bytes,
+        file_path=str(out_path),
+        qa_passed=qa_passed,
+        metadata={
+            "doc_code": safe_code,
+            "mode": mode_used,
+            "template_used": template_used_name,
+            "qa_warnings": qa_warnings,
+        },
+        artifact_id=aid,
+    )
+    if artifacts_acc is not None:
+        artifacts_acc.append(meta)
+    _emit_chat_progress(progress_cb, "artifact", meta)
+    return {
+        "ok": True,
+        "artifact_id": meta["artifact_id"],
+        "filename": fname,
+        "download_path": meta["download_path"],
+        "mode": mode_used,
+        "template_used": template_used_name,
+        "qa_passed": qa_passed,
+        "qa_warnings": qa_warnings,
+    }
+
+
+def _maybe_apply_telegram_docx_overflow(
+    *,
+    reply_text: str,
+    is_telegram: bool,
+    mem: PersistentWebMemoryStore,
+    session_id: str,
+    client_key: str,
+    company_name: str,
+    profile: CompanyProfile | None,
+    rag_dicts_acc: list[dict[str, Any]],
+    llm_router: GeminiRouter | None,
+    long_term_facts: list[str] | None,
+    artifacts_acc: list[dict[str, Any]],
+    tool_trace: list[dict[str, Any]],
+    progress_cb: Any = None,
+) -> str:
+    """Khi phản hồi Telegram vượt 2500 ký tự, tự động xuất .docx (nhúng chart nếu có) và rút gọn tin nhắn <= 1800 ký tự."""
+    if not is_telegram or len(reply_text or "") <= TG_DOCX_OVERFLOW_THRESHOLD:
+        return reply_text
+
+    docx_meta = next((a for a in reversed(artifacts_acc) if a.get("kind") == "docx"), None)
+    if docx_meta is None:
+        try:
+            doc_title, sections = _markdown_to_docx_sections(reply_text)
+            chart_ids = [
+                str(a["artifact_id"])
+                for a in artifacts_acc
+                if a.get("kind") == "chart_png" and a.get("artifact_id")
+            ]
+            _export_chat_docx_core(
+                mem=mem,
+                session_id=session_id,
+                client_key=client_key,
+                mem_company_name=company_name,
+                profile=profile,
+                rag_dicts_acc=rag_dicts_acc,
+                llm_router=llm_router,
+                long_term_facts=long_term_facts,
+                artifacts_acc=artifacts_acc,
+                progress_cb=progress_cb,
+                title=doc_title,
+                doc_code="TG-REPORT",
+                sections_json=json.dumps(sections, ensure_ascii=False),
+                custom_instructions=reply_text,
+                include_signature_block=False,
+                embedded_chart_ids_json=json.dumps(chart_ids, ensure_ascii=False),
+            )
+            docx_meta = next((a for a in reversed(artifacts_acc) if a.get("kind") == "docx"), None)
+            if not any(t.get("tool") == "export_chat_docx" for t in tool_trace):
+                tool_trace.append({"tool": "export_chat_docx", "ok": True, "auto_overflow": True})
+        except Exception as exc:
+            logger.warning("Không thể tự xuất .docx khi Telegram tràn ngưỡng %d ký tự: %s", TG_DOCX_OVERFLOW_THRESHOLD, exc)
+
+    return _condense_telegram_mobile_summary(
+        reply_text,
+        max_chars=TG_MOBILE_SUMMARY_MAX_CHARS,
+        docx_meta=docx_meta,
+    )
+
+
 class _ConsolidatedMemoryList(BaseModel):
     facts: list[str] = Field(default_factory=list, description="Danh sách ghi nhớ ngắn gọn đã gộp trùng & giải quyết mâu thuẫn (giữ thông tin mới nhất).")
 
@@ -363,19 +792,6 @@ def _build_chat_tools(
         from src.tools.python_tool_vault import PythonToolVault
 
         return PythonToolVault(adapter=mem.db)
-
-    def _parse_json_arg(raw: str, default: Any) -> Any:
-        if raw is None:
-            return default
-        if not isinstance(raw, str):
-            return raw
-        txt = raw.strip()
-        if not txt:
-            return default
-        try:
-            return json.loads(txt)
-        except Exception:
-            return default
 
     declarations: list[dict[str, Any]] = [
         {
@@ -588,6 +1004,7 @@ def _build_chat_tools(
             "description": (
                 "Vẽ biểu đồ báo cáo NSCL/ISO (bar, horizontal_bar, line, pie, pareto, radar) thành ảnh PNG chất lượng cao, "
                 "lưu DB để tải xuống/gửi Telegram và trả về `artifact_id` dùng để nhúng thẳng vào file Word qua `export_chat_docx`. "
+                "Chủ động gọi khi so sánh >= 2 phương án/KPI/tiêu chuẩn, trình bày xu hướng/Pareto/phân bố rủi ro, hoặc trực quan hóa kết quả từ Python Vault. "
                 "Luôn tính chính xác số liệu qua Python Vault trước khi vẽ."
             ),
             "parameters": {
@@ -617,6 +1034,7 @@ def _build_chat_tools(
                 "Tạo và xuất trực tiếp 01 file Word (.docx) ngay trong khung Chat (hỗ trợ cả Web và Telegram). "
                 "Hỗ trợ 2 chế độ: (A) Điền trực tiếp vào file mẫu `.docx` có sẵn trên Google Drive khi truyền `template_keyword_or_id`; "
                 "(B) Tạo mới chuẩn A4 TCVN 6909:2001 từ `sections_json` và nhúng kèm ảnh biểu đồ qua `embedded_chart_ids_json`. "
+                "Trên Telegram, khi phân tích dài vượt 2500 ký tự, hãy giữ tin nhắn tóm tắt <= 1800 ký tự và gọi `export_chat_docx` (kèm `embedded_chart_ids_json` nếu có biểu đồ). "
                 "Nếu người dùng cần trọn bộ nhiều hồ sơ (10–30 file), tiếp tục dùng `propose_iso_plan_hitl1`."
             ),
             "parameters": {
@@ -1055,183 +1473,29 @@ def _build_chat_tools(
         include_signature_block: bool = True,
         embedded_chart_ids_json: str = "[]",
     ) -> dict[str, Any]:
-        from docx import Document
-        from src.formatting.docx_template_tailor import (
-            build_template_edit_plan,
-            clone_and_apply_template_edits,
-            detect_legacy_company_names,
-            extract_full_text_from_docx,
-        )
-        from src.formatting.tcvn6909_docx_engine import TCVN6909DocxEngine, audit_docx_xml_compliance
-
-        clean_title = normalize_tcvn6909(title.strip() or "Tài liệu tư vấn ISO")
-        safe_code = _safe_chat_slug(doc_code.strip() or clean_title, "CHAT-DOC").upper()
-        aid = f"ART-{uuid4().hex[:10].upper()}"
-        art_dir = get_settings().resolved_output_dir / "chat_artifacts"
-        art_dir.mkdir(parents=True, exist_ok=True)
-        fname = f"{_safe_chat_slug(safe_code, 'doc')}_{aid[-6:]}.docx"
-        out_path = art_dir / fname
-
-        eff_profile = _build_effective_company_profile(
-            profile,
+        return _export_chat_docx_core(
+            mem=mem,
+            session_id=session_id,
+            client_key=client_key,
+            mem_company_name=mem_company_name,
+            profile=profile,
+            rag_dicts_acc=rag_dicts_acc,
+            llm_router=llm_router,
+            long_term_facts=long_term_facts,
+            artifacts_acc=artifacts_acc,
+            progress_cb=progress_cb,
+            title=title,
+            doc_code=doc_code,
+            sections_json=sections_json,
+            template_keyword_or_id=template_keyword_or_id,
+            custom_instructions=custom_instructions,
             company_name=company_name,
             tax_code=tax_code,
             hq_address=hq_address,
             scope=scope,
-            fallback_company_name=mem_company_name,
-            fallback_tax_code=client_key or "0000000000",
+            include_signature_block=include_signature_block,
+            embedded_chart_ids_json=embedded_chart_ids_json,
         )
-        tpl_query = (template_keyword_or_id or "").strip()
-        mode_used = "tcvn6909_new"
-        template_used_name = ""
-        qa_warnings: list[str] = []
-        qa_passed = True
-
-        # Mode A: Điền trực tiếp vào file mẫu .docx trên Google Drive (nếu có yêu cầu)
-        if tpl_query:
-            try:
-                d_client = DriveMCPClient()
-                tree = d_client.get_directory_tree(max_depth=10)
-                nodes = tree.get("nodes") or []
-                matched_node: dict[str, Any] | None = None
-                for n in nodes:
-                    if str(n.get("id") or "") == tpl_query and str(n.get("name") or "").lower().endswith(".docx"):
-                        matched_node = n
-                        break
-                if matched_node is None:
-                    kws = [w for w in re.split(r"[\s_/.-]+", tpl_query) if w]
-                    cands = d_client.search_tree_nodes(nodes, keywords=kws or [tpl_query], top_k=5, role_filter="template")
-                    if not cands:
-                        cands = d_client.search_tree_nodes(nodes, keywords=kws or [tpl_query], top_k=5, role_filter=None)
-                    for cand in cands:
-                        if str(cand.get("name") or "").lower().endswith(".docx"):
-                            matched_node = cand
-                            break
-                if matched_node is not None:
-                    local_tpl = d_client.download_file_to_local(str(matched_node["id"]))
-                    if local_tpl is not None and Path(local_tpl).is_file():
-                        template_used_name = str(matched_node.get("name") or Path(local_tpl).name)
-                        guidance_parts = [custom_instructions.strip()] if custom_instructions.strip() else []
-                        if long_term_facts:
-                            guidance_parts.append("Thông tin bổ sung của khách hàng:\n- " + "\n- ".join(long_term_facts[:8]))
-                        doc_item = DocumentPlanItem(
-                            doc_code=safe_code,
-                            doc_title=clean_title,
-                            doc_type="chat_template_fill",
-                            owner_specialist="specialist_iso",
-                            action="CLONE_TEMPLATE",
-                            standards_covered=list(eff_profile.management_systems or ["ISO 9001:2015"]),
-                            selected_template_id=str(matched_node.get("id") or ""),
-                            selected_template_path=str(matched_node.get("path") or template_used_name),
-                        )
-                        edit_plan, _, legacy_names = build_template_edit_plan(
-                            template_docx_path=Path(local_tpl),
-                            profile=eff_profile,
-                            doc_item=doc_item,
-                            rag_hits=rag_dicts_acc[:4],
-                            router=llm_router,
-                            research_brief_vi="\n\n".join(guidance_parts),
-                            tier="flash",
-                        )
-                        clone_and_apply_template_edits(
-                            source_docx_path=Path(local_tpl),
-                            output_docx_path=out_path,
-                            edit_plan=edit_plan,
-                            target_company_name=eff_profile.company_full_name,
-                        )
-                        full_txt = extract_full_text_from_docx(out_path)
-                        leaked = detect_legacy_company_names(full_txt, eff_profile.company_full_name)
-                        for lk in leaked:
-                            if lk not in legacy_names:
-                                qa_warnings.append(f"Nghi còn sót tên mẫu cũ: {lk}")
-                                qa_passed = False
-                        tcvn_chk = validate_tcvn6909(full_txt)
-                        if not tcvn_chk.valid:
-                            qa_warnings.extend(tcvn_chk.warnings[:3])
-                        Document(str(out_path))
-                        mode_used = "drive_template_clone"
-                    else:
-                        qa_warnings.append(f"Không tải được file mẫu '{matched_node.get('name')}' về cục bộ; chuyển sang tạo mới chuẩn TCVN 6909.")
-                else:
-                    qa_warnings.append(f"Không tìm thấy mẫu .docx khớp '{tpl_query}' trên Google Drive; chuyển sang tạo mới chuẩn TCVN 6909.")
-            except Exception as exc:
-                logger.warning("Clone mẫu Drive trong chat gặp lỗi (%s) — chuyển sang tạo mới chuẩn TCVN 6909.", exc)
-                qa_warnings.append(f"Lỗi khi điền mẫu Drive ({exc}); đã tự tạo mới chuẩn TCVN 6909.")
-
-        # Mode B (hoặc fallback khi không tải được mẫu Drive): Tạo mới chuẩn A4 TCVN 6909:2001
-        if mode_used != "drive_template_clone":
-            sections_raw = _parse_json_arg(sections_json, [])
-            if not isinstance(sections_raw, list):
-                sections_raw = []
-            chart_ids_raw = _parse_json_arg(embedded_chart_ids_json, [])
-            if not isinstance(chart_ids_raw, list):
-                chart_ids_raw = []
-            blocks = _build_blocks_for_chat_docx(
-                sections=sections_raw,
-                custom_instructions=custom_instructions,
-                embedded_chart_ids=[str(x) for x in chart_ids_raw],
-                mem=mem,
-                art_dir=art_dir,
-            )
-            if include_signature_block:
-                blocks.append(DocumentBlock(block_type="signature_block"))
-
-            ast = DocumentAST(
-                doc_code=safe_code,
-                doc_title=clean_title,
-                doc_type="chat_report",
-                banner=BannerMetadata(
-                    company_name=eff_profile.company_full_name,
-                    company_short_name=eff_profile.company_short_name,
-                    document_title=clean_title,
-                    doc_code=safe_code,
-                ),
-                blocks=blocks,
-                rag_citations=[f"[{h['bucket']}] {h['source_file']}" for h in rag_dicts_acc[:4]],
-                drafted_by="llm" if (llm_router and not llm_router.is_dry_run) else "dry_run",
-            )
-            TCVN6909DocxEngine().render(ast, out_path)
-            xml_issues = audit_docx_xml_compliance(out_path, safe_code)
-            err_issues = [iss.message for iss in xml_issues if iss.severity == "error"]
-            warn_issues = [iss.message for iss in xml_issues if iss.severity == "warning"]
-            if err_issues:
-                qa_passed = False
-                qa_warnings.extend(err_issues[:4])
-            qa_warnings.extend(warn_issues[:3])
-            mode_used = "tcvn6909_fallback" if tpl_query else "tcvn6909_new"
-
-        docx_bytes = out_path.read_bytes()
-        meta = mem.save_chat_artifact(
-            session_id=session_id or "chat_session",
-            client_key=client_key,
-            kind="docx",
-            title=clean_title,
-            filename=fname,
-            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            artifact_bytes=docx_bytes,
-            file_path=str(out_path),
-            qa_passed=qa_passed,
-            metadata={
-                "doc_code": safe_code,
-                "mode": mode_used,
-                "template_used": template_used_name,
-                "qa_warnings": qa_warnings,
-            },
-            artifact_id=aid,
-        )
-        if artifacts_acc is not None:
-            artifacts_acc.append(meta)
-        _emit_chat_progress(progress_cb, "artifact", meta)
-        return {
-            "ok": True,
-            "artifact_id": meta["artifact_id"],
-            "filename": fname,
-            "download_path": meta["download_path"],
-            "mode": mode_used,
-            "template_used": template_used_name,
-            "qa_passed": qa_passed,
-            "qa_warnings": qa_warnings,
-        }
 
     def _tool_query_legal_vertical_and_matrix(
         sector_code: str = "",
@@ -1602,9 +1866,10 @@ def run_chat_with_memory(
     fallback_usage_delta: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     settings = get_settings()
     skill = get_skill_registry().get("SK-11")
+    is_telegram = session_id.startswith("TG-")
 
     _emit_chat_progress(progress_cb, "status", {"stage": "memory", "text": "Đang nạp trí nhớ dài hạn & ngữ cảnh phiên..."})
-    emit_agent_flow(session_id, "gateway", "done", view="chat_research", meta={"channel": "telegram" if session_id.startswith("TG-") else "web"})
+    emit_agent_flow(session_id, "gateway", "done", view="chat_research", meta={"channel": "telegram" if is_telegram else "web"})
     emit_agent_flow(session_id, "chat_memory", "running", view="chat_research", edge_from="gateway", edge_to="chat_memory", meta={"depth": depth_key})
     clean_msg = normalize_tcvn6909(sanitize_prompt_input(user_message.strip()))
     ses_meta = mem.ensure_session(session_id, owner_id=(owner_id or None))
@@ -1805,6 +2070,8 @@ def run_chat_with_memory(
 
         full_system = skill.build_system_prompt()
         full_system += "\n\n" + build_dispatch_guidance_block(dispatch_plan)
+        if is_telegram:
+            full_system += "\n\n" + build_telegram_persona_guidance()
         if depth_key == "deep":
             full_system += (
                 "\n\n## Chế Độ Trả Lời Chuyên Sâu (`deep`)\n"
@@ -1993,6 +2260,22 @@ def run_chat_with_memory(
             drive_tree_preview=drive_tree_preview,
             cold_session_hits=cold_session_hits,
         )
+
+    reply_text = _maybe_apply_telegram_docx_overflow(
+        reply_text=reply_text,
+        is_telegram=is_telegram,
+        mem=mem,
+        session_id=session_id,
+        client_key=client_key,
+        company_name=company_key_name,
+        profile=profile,
+        rag_dicts_acc=rag_dicts,
+        llm_router=llm,
+        long_term_facts=long_term_facts,
+        artifacts_acc=artifacts_acc,
+        tool_trace=tool_trace,
+        progress_cb=progress_cb,
+    )
 
     # 5. Chế độ ghi nhớ hội thoại:
     # - Mặc định `direct_long_term`: KHÔNG lưu tạm 7 ngày, KHÔNG hỏi duyệt, giữ 7 kho RAG sạch chỉ chứa tài liệu/luật gốc!
