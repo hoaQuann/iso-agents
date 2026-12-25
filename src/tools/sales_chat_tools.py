@@ -196,7 +196,7 @@ def execute_calculate_iso_quotation(
     )
     profile = run_intake_agent(intake)
     analysis = run_classifier_agent(profile)
-    fx = get_vietcombank_usd_rate(allow_network=False)
+    fx = get_vietcombank_usd_rate(allow_network=True, timeout_s=3.5)
     pricing_cfg = SessionPricingConfig(
         discount_pct=max(0.0, min(50.0, float(discount_pct or 0.0))),
         currency_mode="BOTH",
@@ -235,7 +235,7 @@ def execute_search_sales_hs_catalog(
 
 
 def execute_get_vietcombank_usd_rate() -> dict[str, Any]:
-    fx = get_vietcombank_usd_rate(allow_network=False)
+    fx = get_vietcombank_usd_rate(allow_network=True, timeout_s=3.5)
     if hasattr(fx, "model_dump"):
         return {"ok": True, **fx.model_dump(), "sell_formatted_vnd": format_vnd(fx.sell)}
     return {
@@ -245,7 +245,7 @@ def execute_get_vietcombank_usd_rate() -> dict[str, Any]:
         "transfer": getattr(fx, "transfer", 0.0),
         "sell": getattr(fx, "sell", 0.0),
         "source": getattr(fx, "source", "FALLBACK_OFFLINE"),
-        "updated_at": getattr(fx, "updated_at", ""),
+        "vcb_updated_at": getattr(fx, "vcb_updated_at", ""),
     }
 
 

@@ -324,7 +324,7 @@ def test_wave3_sales_api_rbac_webhook_sse_and_tools(tmp_path: Path, monkeypatch:
 
         # 7. A2A card parity
         card = build_agent_card()
-        assert len(card["skills"]) == 24
+        assert len(card["skills"]) == 25
         assert set(card["sales_tools"]) == SALES_CHAT_TOOL_NAMES
         assert "isocert://pricing/catalog" in card["resources"]
     finally:

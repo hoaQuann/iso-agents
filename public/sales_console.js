@@ -206,7 +206,8 @@
       ? `<span class="pill pill-ok">Admin (Toàn quyền)</span>`
       : `<span class="pill pill-info">Member (Trần CK: ${_esc(_maxDiscountPct())}%)</span>`;
     const fxSell = Number(_state.vcbRate?.sell || 25940);
-    const fxPill = `<span class="pill ${_state.vcbRate?.is_live ? "pill-ok" : "pill-muted-dark"}" title="Tỷ giá bán ra Vietcombank">VCB: 1 USD = ${_esc(_fmtVnd(fxSell))}</span>`;
+    const fxUpdated = _state.vcbRate?.vcb_updated_at || "Tham chiếu";
+    const fxPill = `<span class="pill ${_state.vcbRate?.is_live ? "pill-ok" : "pill-muted-dark"}" title="Tỷ giá bán ra Vietcombank • Cập nhật: ${_esc(fxUpdated)}">VCB: 1 USD = ${_esc(_fmtVnd(fxSell))}</span>`;
     const sessPill = active
       ? `<span class="pill ${_stagePillClass(active.lifecycle_status)}">${_esc(active.session_id)} • ${_esc(activeCompany)} (${_esc(active.lifecycle_status)})</span>`
       : `<span class="pill pill-muted-dark">Chưa chọn phiên Sales</span>`;
@@ -1117,8 +1118,16 @@
         <div>
           <div class="card" style="margin-bottom:12px;">
             <div class="sub-box-header">
-              <h4 style="margin:0;">Copilot AI Tinh chỉnh Báo giá &amp; Lộ trình (SSE)</h4>
-              <span class="pill pill-info">${_esc(s.llm_provider_used || "mock")}</span>
+              <h4 style="margin:0;">Copilot AI Tinh chỉnh Báo giá &amp; Phương pháp luận (SSE)</h4>
+              <div class="inline-checks" style="gap:6px;">
+                <select id="salesLlmProviderSelect" class="studio-select" style="padding:3px 6px;font-size:12px;" title="Chọn mô hình AI cho Sales Copilot (mặc định ưu tiên ChatGPT -> Gemini -> Ollama)">
+                  <option value="auto">Tự động (ChatGPT → Gemini)</option>
+                  <option value="openai">ChatGPT (OpenAI)</option>
+                  <option value="gemini">Gemini</option>
+                  <option value="ollama">Ollama Local</option>
+                </select>
+                <span class="pill pill-info" id="salesActiveLlmPill">${_esc(s.llm_provider_used || "auto")}</span>
+              </div>
             </div>
             <div class="chip-row" style="margin-bottom:8px;">
               <button type="button" class="chip s-chip" data-prompt="Đổi sang Phương án 1 Chuyên sâu và áp dụng Combo Chuyên sâu">Chọn PA1</button>
@@ -1134,7 +1143,7 @@
             </div>
             <div id="salesSseStatus" class="hint-text" style="min-height:18px;"></div>
             <div class="inline-checks" style="gap:8px;margin-top:6px;">
-              <input id="salesRefineInput" type="text" style="flex:1;" placeholder="VD: Chọn PA1, thêm dấu IAF, chuyển tiền tệ BOTH, giảm giá 5%..." />
+              <input id="salesRefineInput" type="text" style="flex:1;" placeholder="VD: Giảm phí chứng nhận xuống 15 triệu, tổng 45 triệu, viết lại tóm tắt ngắn gọn, bổ sung Layout 2 xưởng..." />
               <button type="button" id="btnSalesRefineSend" class="btn btn-primary btn-sm">Gửi Copilot</button>
             </div>
           </div>
@@ -1293,15 +1302,19 @@
       const msg = (refineInp?.value || "").trim();
       const sseStatus = document.getElementById("salesSseStatus");
       if (!msg) return;
+      const provSel = document.getElementById("salesLlmProviderSelect")?.value || "auto";
+      const reqBody = provSel && provSel !== "auto"
+        ? { message: msg, llm_provider_override: provSel }
+        : { message: msg };
       if (refineInp) refineInp.value = "";
-      sseStatus.textContent = "Đang kết nối SSE Copilot...";
+      sseStatus.textContent = `Đang kết nối SSE Copilot (${provSel === "auto" ? "ChatGPT → Gemini" : provSel})...`;
       try {
         const headers = new Headers({ "Content-Type": "application/json" });
         if (typeof window.applyAuthHeaders === "function") window.applyAuthHeaders(headers);
         let res = await fetch(window.apiUrl(`/api/v1/sales/sessions/${encodeURIComponent(s.session_id)}/chat/stream`), {
           method: "POST",
           headers,
-          body: JSON.stringify({ message: msg }),
+          body: JSON.stringify(reqBody),
         });
         if (res.status === 401 && typeof window.openLoginModal === "function") {
           const ok = await window.openLoginModal("Phiên đăng nhập hết hạn.");
@@ -1311,7 +1324,7 @@
             res = await fetch(window.apiUrl(`/api/v1/sales/sessions/${encodeURIComponent(s.session_id)}/chat/stream`), {
               method: "POST",
               headers: retryHdrs,
-              body: JSON.stringify({ message: msg }),
+              body: JSON.stringify(reqBody),
             });
           }
         }
@@ -1370,6 +1383,11 @@
           _setSession(lastResult.session);
           await loadSalesData();
           _renderShell();
+          const pill = document.getElementById("salesActiveLlmPill");
+          if (pill && (lastResult.llm_model_used || lastResult.llm_provider_used)) {
+            const fbTag = lastResult.llm_fallback_warning ? " (fallback)" : "";
+            pill.textContent = `${lastResult.llm_provider_used || "ai"}:${lastResult.llm_model_used || ""}${fbTag}`;
+          }
         } else {
           await _openSessionById(s.session_id, "demo");
         }

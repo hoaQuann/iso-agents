@@ -28,7 +28,7 @@ from src.sales.exporters.methodology_charts import (
     generate_methodology_chart_pngs,
     generate_methodology_charts,
 )
-from src.sales.exporters.tcvn6909 import normalize_nfc, run_pdca_qc_gate
+from src.sales.exporters.tcvn6909 import normalize_nfc, run_pdca_qc_gate, sanitize_client_facing_text
 from src.sales.pricing_calculator import load_pricing_catalog
 from src.sales.schemas import (
     DeploymentOption,
@@ -249,7 +249,7 @@ def render_methodology_markdown(
         testing_section = (
             "#### 3. Lưu ý về Kiểm tra, Hiệu chuẩn và Yêu cầu Chuyên ngành (Nếu phát sinh)\n\n"
             f"{extra_ind_note}"
-            f"- Đối với lĩnh vực **{analysis.primary_group_name_vi}** *(Nhóm `{analysis.primary_group_key}`)*, doanh nghiệp rà soát danh mục thiết bị đo lường cần hiệu chuẩn hoặc yêu cầu hợp chuẩn/hợp quy riêng (nếu có) trước khi bước vào Đánh giá Giai đoạn 2.\n"
+            f"- Đối với lĩnh vực **{analysis.primary_group_name_vi}**, doanh nghiệp rà soát danh mục thiết bị đo lường cần hiệu chuẩn hoặc yêu cầu hợp chuẩn/hợp quy riêng (nếu có) trước khi bước vào Đánh giá Giai đoạn 2.\n"
             "- Các công việc thử nghiệm/hiệu chuẩn tại bên thứ 3 (nếu phát sinh theo quy định chuyên ngành) không nằm trong phạm vi thời gian và chi phí của Phương pháp luận này.\n"
         )
 
@@ -295,10 +295,22 @@ def render_methodology_markdown(
             "c. **Hướng dẫn chỉnh sửa & Ban hành Sơ đồ mặt bằng chuẩn:** Chuyên gia đánh dấu chi tiết các điểm cần điều chỉnh/bổ sung vách ngăn, biển báo, khu biệt trữ và đồng hành rà soát đến khi hoàn thiện **Bản vẽ Layout chuẩn** sẵn sàng đưa vào hồ sơ Đánh giá chứng nhận.\n"
         )
 
-    objectives_md = "\n".join(f"{chr(ord('a') + idx)}. {obj}" for idx, obj in enumerate(ctx["objectives"]))
+    custom_scope_md = ""
+    custom_method_md = ""
+    custom_appendix_md = ""
+    for csec in (roadmap.custom_sections or []):
+        blk = f"\n#### {sanitize_client_facing_text(csec.title)}\n\n{sanitize_client_facing_text(csec.content_md)}\n"
+        if csec.placement == "scope":
+            custom_scope_md += blk
+        elif csec.placement == "appendix":
+            custom_appendix_md += blk
+        else:
+            custom_method_md += blk
+
+    objectives_md = "\n".join(f"{chr(ord('a') + idx)}. {sanitize_client_facing_text(obj)}" for idx, obj in enumerate(ctx["objectives"]))
     depts_md = ", ".join(ctx["depts"])
-    docs_md = "\n".join(f"   - {doc}" for doc in ctx["docs_list"])
-    highlights_md = "\n".join(f"- {h}" for h in ctx["highlights"])
+    docs_md = "\n".join(f"   - {sanitize_client_facing_text(doc)}" for doc in ctx["docs_list"])
+    highlights_md = "\n".join(f"- {sanitize_client_facing_text(h)}" for h in ctx["highlights"])
 
     show_pa1 = roadmap.selected_option in (DeploymentOption.OPTION_1_INTENSIVE, DeploymentOption.COMPARE_BOTH)
     show_pa2 = roadmap.selected_option in (DeploymentOption.OPTION_2_BASIC, DeploymentOption.COMPARE_BOTH)
@@ -489,7 +501,7 @@ Dự án được thiết kế linh hoạt theo `02` gói phương án để ph�
 - **Phương án 2 — Phương án Triển khai Cơ bản:** Tập trung tinh gọn vào Khảo sát tài liệu, Thành lập Ban ISO quy mô nhỏ, Đào tạo xây dựng Quy trình hệ thống, Hướng dẫn áp dụng thực tế và Đánh giá chứng nhận + Giám sát định kỳ (không bao gồm gói Đào tạo Nhận thức chung và Đào tạo Đánh giá nội bộ chuyên sâu).
 {iaf_disclosure}
 
-{testing_section}{layout_section}
+{testing_section}{layout_section}{custom_scope_md}
 ---
 
 <!-- PAGE_BREAK -->
@@ -528,7 +540,7 @@ d. **Phương pháp quản trị theo chu trình PDCA (Plan – Do – Check –
 #### 2. Điểm nhấn Triển khai Cá nhân hóa theo Quy mô `{scale_name}`
 
 {highlights_md}
-
+{custom_method_md}
 ---
 
 <!-- PAGE_BREAK -->
@@ -609,7 +621,7 @@ d. **Phương pháp quản trị theo chu trình PDCA (Plan – Do – Check –
 | **Bước 6** | **Cấp Giấy chứng nhận và Thanh toán giá trị còn lại** *(Hiệu lực `03 năm`)* | - **Tổ chức chứng nhận:** Gửi Bản mẫu (Demo) Giấy chứng nhận cho Khách hàng xác nhận và trình ký ban hành bản gốc.<br>- **Khách hàng:** Xác nhận bản Demo và hoàn thành thanh toán phần còn lại theo hợp đồng để nhận Giấy chứng nhận bản gốc. |
 | **Bước 7** | **Đánh giá giám sát định kỳ** *(Không quá `12 tháng/01 lần`)* | - **Tổ chức chứng nhận & Khách hàng:** Trong chu kỳ `03 năm`, thực hiện đánh giá giám sát thường niên mỗi năm `01 lần` (tổng cộng `02 lần / 03 năm`) để duy trì hiệu lực chứng chỉ. |
 | **Bước 8** | **Đánh giá chứng nhận lại** *(`02 tháng` trước khi hết hiệu lực)* | - **Tổ chức chứng nhận & Khách hàng:** Trước khi kết thúc chu kỳ `03 năm` tối thiểu `02 tháng`, Tổ chức chứng nhận chủ động liên hệ lập kế hoạch đánh giá tái chứng nhận để bảo đảm tính liên tục. |
-
+{custom_appendix_md}
 ---
 
 > **[FOOTER_BANNER — Căn giữa, bề rộng tối đa 6.50 inch (Portrait)]**

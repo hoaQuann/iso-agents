@@ -7,7 +7,7 @@ VN/US country-specific number formatting, and `VND` / `USD` / `BOTH` display mod
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
@@ -25,6 +25,28 @@ logger = logging.getLogger("iso_agent.sales_fx")
 VCB_PAGE_URL = "https://www.vietcombank.com.vn/vi-VN/KHCN/Cong-cu-Tien-ich/Ty-gia"
 VCB_JSON_API_TEMPLATE = "https://www.vietcombank.com.vn/api/exchangerates?date={date_str}"
 VCB_XML_API_URL = "https://portal.vietcombank.com.vn/UserControls/TVPortal.TyGia/pXML.aspx?b=10"
+VN_TZ = timezone(timedelta(hours=7))
+
+
+def _format_vn_datetime(raw: str) -> str:
+    """Chuẩn hóa thời điểm cập nhật VCB (XML hoặc ISO-8601) sang `DD/MM/YYYY HH:MM:SS (UTC+7)`."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    try:
+        iso_cand = s[:-1] + "+00:00" if s.endswith("Z") else s
+        dt = datetime.fromisoformat(iso_cand)
+        dt_vn = dt.replace(tzinfo=VN_TZ) if dt.tzinfo is None else dt.astimezone(VN_TZ)
+        return dt_vn.strftime("%d/%m/%Y %H:%M:%S (UTC+7)")
+    except ValueError:
+        pass
+    for fmt in ("%m/%d/%Y %I:%M:%S %p", "%m/%d/%Y %H:%M:%S", "%d/%m/%Y %H:%M:%S"):
+        try:
+            dt_vn = datetime.strptime(s, fmt).replace(tzinfo=VN_TZ)
+            return dt_vn.strftime("%d/%m/%Y %H:%M:%S (UTC+7)")
+        except ValueError:
+            continue
+    return s
 
 DEFAULT_FALLBACK_BUY = 25530.0
 DEFAULT_FALLBACK_TRANSFER = 25560.0
@@ -172,8 +194,8 @@ def parse_vcb_xml(xml_bytes: bytes | str) -> ExchangeRateInfo | None:
                 buy_cash=_parse_float_any(ex.get("Buy")),
                 buy_transfer=_parse_float_any(ex.get("Transfer")),
                 sell=sell,
-                vcb_updated_at=dt_str,
-                fetched_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                vcb_updated_at=_format_vn_datetime(dt_str),
+                fetched_at=datetime.now(VN_TZ).isoformat(timespec="seconds"),
                 source="VIETCOMBANK_LIVE_XML",
                 is_live=True,
                 source_url=VCB_PAGE_URL,
@@ -196,8 +218,8 @@ def parse_vcb_json(payload: dict[str, Any]) -> ExchangeRateInfo | None:
                 buy_cash=_parse_float_any(item.get("cash") or item.get("Buy")),
                 buy_transfer=_parse_float_any(item.get("transfer") or item.get("Transfer")),
                 sell=sell,
-                vcb_updated_at=str(item.get("date") or dt_str),
-                fetched_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                vcb_updated_at=_format_vn_datetime(str(item.get("date") or dt_str)),
+                fetched_at=datetime.now(VN_TZ).isoformat(timespec="seconds"),
                 source="VIETCOMBANK_LIVE_JSON",
                 is_live=True,
                 source_url=VCB_PAGE_URL,
@@ -247,17 +269,9 @@ class VietcombankRateService:
             "Accept": "application/json, application/xml, text/xml, */*",
             "Referer": VCB_PAGE_URL,
         }
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        today_str = datetime.now(VN_TZ).strftime("%Y-%m-%d")
         with httpx.Client(timeout=timeout_s, follow_redirects=True, headers=headers) as client:
-            try:
-                resp = client.get(VCB_JSON_API_TEMPLATE.format(date_str=today_str))
-                if resp.status_code == 200:
-                    parsed = parse_vcb_json(resp.json())
-                    if parsed and parsed.sell > 15000:
-                        return parsed
-            except Exception as exc:
-                logger.debug("VCB JSON API offline/error: %s", exc)
-
+            # Ưu tiên VCB XML Portal trước vì DateTime phản ánh mốc đồng bộ mới nhất trên trang web VCB
             try:
                 resp_xml = client.get(VCB_XML_API_URL)
                 if resp_xml.status_code == 200 and b"Exrate" in resp_xml.content:
@@ -266,6 +280,15 @@ class VietcombankRateService:
                         return parsed
             except Exception as exc:
                 logger.debug("VCB XML API offline/error: %s", exc)
+
+            try:
+                resp = client.get(VCB_JSON_API_TEMPLATE.format(date_str=today_str))
+                if resp.status_code == 200:
+                    parsed = parse_vcb_json(resp.json())
+                    if parsed and parsed.sell > 15000:
+                        return parsed
+            except Exception as exc:
+                logger.debug("VCB JSON API offline/error: %s", exc)
         return None
 
     def get_usd_rate(
@@ -277,7 +300,7 @@ class VietcombankRateService:
     ) -> ExchangeRateInfo:
         now = time.time()
         if not force_refresh and self._mem_cache is not None and (now - self._mem_ts) < self.cache_ttl_seconds:
-            if allow_network or not self._mem_cache.is_live:
+            if (not allow_network) or self._mem_cache.is_live:
                 return self._mem_cache
 
         if allow_network:
@@ -306,7 +329,7 @@ class VietcombankRateService:
             buy_transfer=DEFAULT_FALLBACK_TRANSFER,
             sell=DEFAULT_FALLBACK_SELL,
             vcb_updated_at="Tham chiếu ngoại tuyến",
-            fetched_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            fetched_at=datetime.now(VN_TZ).isoformat(timespec="seconds"),
             source="FALLBACK_OFFLINE",
             is_live=False,
             source_url=VCB_PAGE_URL,

@@ -30,6 +30,7 @@ from src.sales.agents import (
     run_sales_qa_critic,
 )
 from src.sales.agents.proposal_agents import apply_copilot_decision, parse_copilot_decision
+from src.agents.intent_dispatcher_agent import run_intent_dispatcher
 from src.sales.delivery_handoff import handoff_sales_session_to_delivery
 from src.sales.exchange_rate import ExchangeRateInfo, format_vnd, get_vietcombank_usd_rate
 from src.sales.exporters import export_sales_bundle
@@ -216,6 +217,32 @@ class SalesAdvisorOrchestrator:
 
     def router_summary(self, provider_override: str | None = None) -> dict[str, str]:
         return self._effective_bridge(provider_override).summary()
+
+    def _build_addon_rag_query(
+        self,
+        profile: Any,
+        analysis: Any,
+        pricing_cfg: SessionPricingConfig | None,
+        extra_query: str = "",
+    ) -> str:
+        parts = [
+            str(getattr(profile, "business_scope", "") or ""),
+            " ".join(getattr(analysis, "recommended_standards", None) or getattr(profile, "requested_standards", None) or []),
+        ]
+        if (
+            (pricing_cfg is not None and pricing_cfg.include_layout_consulting)
+            or getattr(profile, "include_layout_consulting", False)
+        ):
+            parts.append("bố trí mặt bằng layout nhà xưởng kho phân luồng một chiều 5S")
+        if int((pricing_cfg.tccs_product_count if pricing_cfg is not None else 0) or getattr(profile, "tccs_product_count", 0) or 0) > 0:
+            parts.append("xây dựng công bố tiêu chuẩn cơ sở TCCS")
+        if int((pricing_cfg.conformity_product_groups if pricing_cfg is not None else 0) or getattr(profile, "conformity_product_groups", 0) or 0) > 0:
+            parts.append("chứng nhận công bố hợp quy QCVN hợp chuẩn TCVN PT5 PT7 Thông tư 28")
+        if int((pricing_cfg.ocop_product_count if pricing_cfg is not None else 0) or getattr(profile, "ocop_product_count", 0) or 0) > 0:
+            parts.append("đánh giá phân hạng sản phẩm OCOP hồ sơ")
+        if extra_query:
+            parts.append(extra_query)
+        return " ".join(p for p in parts if p).strip()
 
     def _retrieve_rag_context(
         self,
@@ -477,13 +504,16 @@ class SalesAdvisorOrchestrator:
             fx = self.get_fx_rate()
             emit_sales_topology(chs, "sales_roadmap", "running", edge_from="sales_code_verifier", meta={"option": selected_opt.value})
             t_step = time.perf_counter()
+            addon_q = self._build_addon_rag_query(profile, analysis, p_cfg)
+            rag_hits_full = self._retrieve_rag_context(principal, addon_q, top_k=6) if addon_q else rag_hits
             roadmap = run_roadmap_agent(
                 profile,
                 analysis,
                 selected_option=selected_opt,
                 selected_standards=analysis.recommended_standards,
                 session_id=sid,
-                rag_hits=rag_hits,
+                rag_hits=rag_hits_full or rag_hits,
+                pricing_cfg=p_cfg,
                 llm_bridge=bridge,
                 catalog=self.catalog,
             )
@@ -723,16 +753,45 @@ class SalesAdvisorOrchestrator:
 
         clean_msg = _nfc(gr.sanitized_text)
         result = SalesSessionResult.model_validate(sess["payload"])
+        dispatch_plan = run_intent_dispatcher(
+            clean_msg,
+            channel="sales",
+            principal=principal,
+            session_context={
+                "standards": result.analysis.recommended_standards,
+                "include_layout": bool(
+                    result.pricing_config.include_layout_consulting
+                    or result.customer_profile.include_layout_consulting
+                ),
+            },
+        )
         bridge = self._effective_bridge(llm_provider_override)
         chs = _sales_topo_channels(principal, session_id)
         emit_sales_topology(chs, "sales_guardrails", "done", meta={"message": clean_msg[:80]})
-        emit_sales_topology(chs, "sales_copilot", "running", edge_from="sales_guardrails", meta={"session_id": session_id, "provider": bridge.provider})
+        emit_sales_topology(
+            chs,
+            "sales_copilot",
+            "running",
+            edge_from="sales_guardrails",
+            meta={
+                "session_id": session_id,
+                "provider": bridge.provider,
+                "dispatch_subtasks": [st.task_id for st in dispatch_plan.subtasks],
+                "dispatch_zones": sorted({st.zone for st in dispatch_plan.subtasks}),
+            },
+        )
         actor = _nfc(sales_user or principal.display_name or principal.username or "Sales")
 
         sales_msg = ChatMessage(id=f"msg-{uuid4().hex[:8]}", role="sales", content=clean_msg)
         result.chat_history.append(sales_msg)
 
         mem_facts = self.repo.list_sales_memory_facts(principal, company_key=result.company_key, limit=6)
+        addon_refine_q = self._build_addon_rag_query(
+            result.customer_profile,
+            result.analysis,
+            result.pricing_config,
+            extra_query=f"{result.customer_profile.company_name} {clean_msg}",
+        )
         rag_hits = [
             {
                 "source_type": "MEMORY_FACT",
@@ -743,8 +802,8 @@ class SalesAdvisorOrchestrator:
             for m in mem_facts
         ] + self._retrieve_rag_context(
             principal,
-            f"{result.customer_profile.company_name} {clean_msg}",
-            top_k=5,
+            addon_refine_q,
+            top_k=6,
         )
 
         decision, prov_used, model_used, fallback_warn = parse_copilot_decision(
@@ -785,6 +844,7 @@ class SalesAdvisorOrchestrator:
             selected_standards=stds_cur,
             session_id=session_id,
             rag_hits=rag_hits,
+            pricing_cfg=result.pricing_config,
             llm_bridge=bridge,
             catalog=self.catalog,
         )
@@ -951,6 +1011,7 @@ class SalesAdvisorOrchestrator:
             "llm_provider_used": prov_used,
             "llm_model_used": model_used,
             "llm_fallback_warning": fallback_warn,
+            "dispatch_plan": dispatch_plan.model_dump(),
             "session": result.model_dump(mode="json"),
         }
 

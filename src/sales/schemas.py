@@ -440,6 +440,32 @@ class QuotationOptionTotals(BaseModel):
         return self.surveillance_year3_vnd
 
 
+class MandayOverrideEntry(BaseModel):
+    service_key: str = Field(description="Mã hạng mục dịch vụ, VD: process_building_training, awareness_training, internal_audit_training, implementation_training")
+    mandays: float = Field(description="Số ngày công mandays mới (> 0)")
+
+
+class UnitPriceOverrideEntry(BaseModel):
+    service_key: str = Field(
+        description=(
+            "Mã đơn giá chuẩn: training_retail_rate | system_standardization_fee | "
+            "initial_certification_fee | iaf_mark | layout_consulting | "
+            "technical_standard_tccs | product_conformity | special_program | annual_surveillance_fee"
+        )
+    )
+    unit_price_vnd: int = Field(description="Đơn giá mới bằng VND (>= 0)")
+
+
+class CustomMethodologySection(BaseModel):
+    section_id: str = Field(default="", description="Mã ngắn định danh mục (VD: layout_detail, tccs_flow)")
+    title: str = Field(description="Tiêu đề mục bổ sung cho Phương pháp luận gửi khách hàng")
+    content_md: str = Field(description="Nội dung chuyên môn đầy đủ bằng Markdown sạch gửi khách (KHÔNG nhắc RAG/Agent/kb_)")
+    placement: Literal["scope", "methodology", "appendix"] = Field(
+        default="methodology",
+        description="Vị trí chèn trong Phương pháp luận: scope | methodology | appendix",
+    )
+
+
 class SessionPricingConfig(BaseModel):
     discount_pct: float = 0.0
     combo_code: str = "COMBO_NONE"
@@ -460,6 +486,14 @@ class SessionPricingConfig(BaseModel):
     custom_unit_price_overrides: dict[str, int] = Field(default_factory=dict)
     custom_objective_note: str = ""
     exchange_rate_vnd_per_usd: float | None = None
+    # Các trường tùy biến Phương pháp luận / Điều khoản thanh toán được giữ bền vững qua mọi lượt chat
+    custom_executive_summary: str = ""
+    custom_objectives_additions: list[str] = Field(default_factory=list)
+    custom_documents_additions: list[str] = Field(default_factory=list)
+    custom_highlights_additions: list[str] = Field(default_factory=list)
+    custom_methodology_sections: list[CustomMethodologySection] = Field(default_factory=list)
+    custom_payment_terms: list[str] = Field(default_factory=list)
+    custom_user_instructions: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -559,6 +593,8 @@ class MethodologyRoadmap(BaseModel):
     methodology_highlights: list[str] = Field(default_factory=list)
     expected_documents_list: list[str] = Field(default_factory=list)
     legal_and_testing_notes: list[str] = Field(default_factory=list)
+    custom_sections: list[CustomMethodologySection] = Field(default_factory=list)
+    addon_modules_applied: list[str] = Field(default_factory=list)
 
 
 RoadmapNarrative = MethodologyRoadmap
@@ -607,13 +643,15 @@ PresentationDeckPlan = SlideDeckProposal
 
 
 class CopilotRefinementDecision(BaseModel):
-    reply: str = Field(description="Câu trả lời tự nhiên, súc tích, chuyên nghiệp cho Sales bằng tiếng Việt")
+    reply: str = Field(description="Câu trả lời tự nhiên, súc tích, chuyên nghiệp cho Sales bằng tiếng Việt; nếu Sales yêu cầu viết lại/xem trước nội dung thì trình bày luôn bản viết lại ở đây")
     new_selected_option: str | None = None
     add_standards: list[str] = Field(default_factory=list)
     remove_standards: list[str] = Field(default_factory=list)
     new_combo_code: str | None = None
     new_extra_discount_percent: float | None = None
-    custom_mandays_overrides: dict[str, float] = Field(default_factory=dict)
+    target_total_vnd: int | None = Field(default=None, description="Tổng ngân sách mục tiêu sau thuế/phí nếu Sales yêu cầu chốt tổng (VND)")
+    manday_overrides: list[MandayOverrideEntry] = Field(default_factory=list)
+    unit_price_overrides: list[UnitPriceOverrideEntry] = Field(default_factory=list)
     tccs_product_count: int | None = None
     conformity_product_groups: int | None = None
     ocop_product_count: int | None = None
@@ -627,7 +665,33 @@ class CopilotRefinementDecision(BaseModel):
     layout_facility_count: int | None = None
     pricing_note: str | None = None
     custom_objective_note: str | None = None
+    rewrite_executive_summary: str | None = Field(default=None, description="Đoạn tóm tắt điều hành viết lại hoàn chỉnh cho Phương pháp luận (nếu Sales yêu cầu)")
+    add_objectives: list[str] = Field(default_factory=list)
+    add_documents: list[str] = Field(default_factory=list)
+    add_highlights: list[str] = Field(default_factory=list)
+    upsert_methodology_sections: list[CustomMethodologySection] = Field(default_factory=list)
+    remove_methodology_section_titles: list[str] = Field(default_factory=list)
+    custom_payment_terms: list[str] = Field(default_factory=list)
+    methodology_instruction: str | None = Field(default=None, description="Chỉ dẫn biên soạn Phương pháp luận giữ xuyên suốt cho các lượt tạo lại")
     extracted_memory_facts: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_manday_dict(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        legacy_md = out.pop("custom_mandays_overrides", None)
+        if isinstance(legacy_md, dict) and not out.get("manday_overrides"):
+            out["manday_overrides"] = [
+                {"service_key": str(k), "mandays": float(v)} for k, v in legacy_md.items()
+            ]
+        legacy_up = out.pop("custom_unit_price_overrides", None)
+        if isinstance(legacy_up, dict) and not out.get("unit_price_overrides"):
+            out["unit_price_overrides"] = [
+                {"service_key": str(k), "unit_price_vnd": int(v)} for k, v in legacy_up.items()
+            ]
+        return out
 
 
 class QACriticResult(BaseModel):

@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from src.core.user_auth import AuthPrincipal
 from src.sales.exchange_rate import convert_vnd_to_usd, format_currency_amount
+from src.sales.exporters.tcvn6909 import find_internal_leaks, sanitize_client_facing_text
 from src.sales.pricing_calculator import DEFAULT_LAYOUT_FEE_PER_SITE_VND
 from src.sales.schemas import (
     IndustryAnalysis,
@@ -154,9 +155,14 @@ def _repair_pricing_invariants(
                 totals.iaf_mark_vnd = 0
                 changed = True
 
-        # INV-4: Layout fee consistency
+        # INV-4: Layout fee consistency (tôn trọng đơn giá ghi đè từ Copilot nếu có)
         if layout_on and items:
-            expected_layout = layout_fac * DEFAULT_LAYOUT_FEE_PER_SITE_VND
+            layout_unit = int(
+                (pricing_cfg.custom_unit_price_overrides.get("layout_consulting") if pricing_cfg is not None else None)
+                if (pricing_cfg is not None and "layout_consulting" in pricing_cfg.custom_unit_price_overrides)
+                else DEFAULT_LAYOUT_FEE_PER_SITE_VND
+            )
+            expected_layout = layout_fac * layout_unit
             layout_items = [it for it in items if it.service_key == "layout_consulting"]
             if not layout_items:
                 issues.append(f"INV-4 ({label}): Đã bật Tư vấn Layout nhưng thiếu hạng mục `layout_consulting`.")
@@ -271,10 +277,49 @@ def _repair_nfc_and_completeness(
         roadmap.expected_documents_list = [_nfc(d) for d in roadmap.expected_documents_list]
         roadmap.legal_and_testing_notes = [_nfc(n) for n in roadmap.legal_and_testing_notes]
 
+        # Cổng vệ sinh tài liệu gửi khách hàng: gỡ toàn bộ dấu vết RAG / kb_* / SK-* / mã nhóm nội bộ
+        leaks_found = 0
+        def _clean_field(val: str) -> str:
+            nonlocal leaks_found
+            if find_internal_leaks(val):
+                leaks_found += 1
+                return sanitize_client_facing_text(val)
+            return val
+
+        roadmap.executive_summary = _clean_field(roadmap.executive_summary)
+        roadmap.tailored_objectives = [x for x in (_clean_field(o) for o in roadmap.tailored_objectives) if x]
+        roadmap.methodology_highlights = [x for x in (_clean_field(h) for h in roadmap.methodology_highlights) if x]
+        roadmap.expected_documents_list = [x for x in (_clean_field(d) for d in roadmap.expected_documents_list) if x]
+        roadmap.legal_and_testing_notes = [x for x in (_clean_field(n) for n in roadmap.legal_and_testing_notes) if x]
+        for sec in roadmap.custom_sections:
+            sec.title = _clean_field(sec.title)
+            sec.content_md = _clean_field(sec.content_md)
+        if leaks_found > 0:
+            repairs.append(f"Đã lọc sạch {leaks_found} cụm dấu vết nội bộ khỏi Phương pháp luận gửi khách.")
+
         if len(roadmap.stages) < 5:
             issues.append(f"INV-7: Lộ trình PDCA thiếu giai đoạn ({len(roadmap.stages)} < 5).")
         if len(roadmap.milestones) < 10:
             issues.append(f"INV-7: Lộ trình thiếu mốc kiểm soát M1–M10 ({len(roadmap.milestones)} < 10).")
+
+    # Lọc sạch slide deck gửi khách hàng
+    deck_leaks = 0
+    for sl in deck.slides:
+        if find_internal_leaks(sl.callout):
+            sl.callout = sanitize_client_facing_text(sl.callout)
+            deck_leaks += 1
+        new_bullets = []
+        for b in sl.bullets:
+            if find_internal_leaks(b):
+                deck_leaks += 1
+                cb = sanitize_client_facing_text(b)
+                if cb:
+                    new_bullets.append(cb)
+            else:
+                new_bullets.append(b)
+        sl.bullets = new_bullets
+    if deck_leaks > 0:
+        repairs.append(f"Đã lọc sạch {deck_leaks} cụm dấu vết nội bộ khỏi bộ Slide gửi khách.")
 
 
 def _check_once(

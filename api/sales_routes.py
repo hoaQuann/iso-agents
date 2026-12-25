@@ -837,7 +837,8 @@ async def sales_get_usd_rate(request: Request, force_refresh: bool = Query(defau
     info = await asyncio.to_thread(
         get_vietcombank_usd_rate,
         force_refresh=force_refresh,
-        allow_network=bool(force_refresh),
+        allow_network=True,
+        timeout_s=4.0,
     )
     return {
         "ok": True,

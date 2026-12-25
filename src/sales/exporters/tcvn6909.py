@@ -36,6 +36,69 @@ def is_strict_nfc(text: str) -> bool:
     return text == unicodedata.normalize("NFC", text)
 
 
+_INTERNAL_RAG_LINE_RE = re.compile(
+    r"^\s*[-*•]?\s*Tham chiếu tri thức RAG\b[^\n]*$",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
+_INTERNAL_RAG_INLINE_RE = re.compile(
+    r"Tham chiếu tri thức RAG\s*(?:\([^\)]*\))?\s*:?",
+    flags=re.IGNORECASE,
+)
+_INTERNAL_GROUP_TAG_RE = re.compile(
+    r"\s*\*?\(\s*Nhóm\s+`?(?:thuc_pham|nong_nghiep|cntt|yte|co_ban|moi_truong|xay_dung|giao_duc|dich_vu|san_xuat|thuong_mai)`?\s*\)\*?",
+    flags=re.IGNORECASE,
+)
+_INTERNAL_LEGAL_PREFIX_RE = re.compile(
+    r"(Bối cảnh pháp lý chuyên ngành)\s*\(\s*[a-z_]+\s*\)\s*:",
+    flags=re.IGNORECASE,
+)
+_INTERNAL_TECH_TOKENS_RE = re.compile(
+    r"\b(?:kb_(?:iso_standards|productivity_tools|conformity_regulations|training_audit|doc_control_and_ims|formatting_tcvn6909|vietnam_laws|org_products|sales_playbook|[a-z0-9_]+)|"
+    r"sales_hs_catalog_fts|RAG_DOC:[A-Za-z0-9_:-]+|source_file|chunk_id|FTS5|SK-\d{2})\b",
+    flags=re.IGNORECASE,
+)
+_LEAK_DETECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("tham_chieu_rag", re.compile(r"Tham chiếu tri thức RAG", re.IGNORECASE)),
+    ("bucket_id", re.compile(r"\bkb_[a-z0-9_]+\b", re.IGNORECASE)),
+    ("rag_doc_tag", re.compile(r"\bRAG_DOC:", re.IGNORECASE)),
+    ("hs_fts_table", re.compile(r"\bsales_hs_catalog_fts\b", re.IGNORECASE)),
+    ("skill_code", re.compile(r"\bSK-\d{2}\b")),
+    ("fts5_term", re.compile(r"\bFTS5\b", re.IGNORECASE)),
+    ("internal_group_key", re.compile(r"\(\s*Nhóm\s+`?(?:thuc_pham|nong_nghiep|cntt|yte|co_ban|moi_truong|xay_dung|giao_duc|dich_vu)`?\s*\)", re.IGNORECASE)),
+    ("internal_legal_group_key", re.compile(r"Bối cảnh pháp lý chuyên ngành\s*\(\s*[a-z_]+\s*\)\s*:", re.IGNORECASE)),
+)
+
+
+def find_internal_leaks(text: str) -> list[str]:
+    """Phát hiện dấu vết kỹ thuật nội bộ (RAG/kb_*/SK-*/FTS5/mã nhóm) trong nội dung gửi khách."""
+    s = text or ""
+    if not s:
+        return []
+    hits: list[str] = []
+    for label, pat in _LEAK_DETECT_PATTERNS:
+        if pat.search(s):
+            hits.append(label)
+    return hits
+
+
+def sanitize_client_facing_text(text: str) -> str:
+    """Lọc sạch dấu vết nội bộ của Agent/RAG/kho tri thức khỏi văn bản gửi khách hàng, giữ Unicode NFC."""
+    if not text:
+        return ""
+    s = normalize_nfc(str(text))
+    s = _INTERNAL_RAG_LINE_RE.sub("", s)
+    s = _INTERNAL_RAG_INLINE_RE.sub("", s)
+    s = _INTERNAL_GROUP_TAG_RE.sub("", s)
+    s = _INTERNAL_LEGAL_PREFIX_RE.sub(r"\1:", s)
+    s = _INTERNAL_TECH_TOKENS_RE.sub("", s)
+    # Dọn dấu ngoặc rỗng / khoảng trắng kép / dòng trống thừa sau khi lọc
+    s = re.sub(r"\[\s*\]", "", s)
+    s = re.sub(r"\(\s*\)", "", s)
+    s = re.sub(r"[ \t]{2,}", " ", s)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return normalize_nfc(s.strip())
+
+
 def verify_heading_sequence(md_text: str) -> tuple[bool, str]:
     """Verify Level-1 headings follow continuous A., B., C., ... sequence."""
     level1 = re.findall(r"^##\s+([A-Z])\.\s+", md_text, flags=re.MULTILINE)

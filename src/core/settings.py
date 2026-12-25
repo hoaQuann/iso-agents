@@ -298,32 +298,36 @@ class PlatformSettings(BaseSettings):
 
     @property
     def effective_sales_llm_provider(self) -> str:
-        """Trả về provider cho phân hệ Sales: 'mock' | 'gemini' | 'openai' | 'ollama'."""
+        """Trả về provider cho phân hệ Sales: 'mock' | 'openai' | 'gemini' | 'ollama'."""
         if self.dry_run:
             return "mock"
         raw = (self.sales_llm_provider or "auto").strip().lower()
         if raw in ("mock", "dry_run", "offline"):
             return "mock"
-        if raw in ("openai", "gpt"):
-            return "openai" if self.has_valid_openai_api_key else "mock"
-        if raw in ("gemini", "cloud", "google"):
+        if raw in ("openai", "gpt", "chatgpt", "openai_gemini"):
+            if self.has_valid_openai_api_key:
+                return "openai"
+            if raw == "openai_gemini" and self.has_valid_gemini_api_key:
+                return "gemini"
             return "gemini" if self.has_valid_gemini_api_key else "mock"
+        if raw in ("gemini", "cloud", "google"):
+            if self.has_valid_gemini_api_key:
+                return "gemini"
+            return "openai" if self.has_valid_openai_api_key else "mock"
         if raw in ("ollama", "local", "local_ollama", "llama_cpp", "llama-server"):
             base = self.llama_cpp_base_url if self.effective_local_backend == "llama_cpp" else self.ollama_base_url
             return "ollama" if bool((base or "").strip()) else "mock"
-        # "auto" / "": follow global LLM_PROVIDER without breaking existing effective_llm_provider semantics
+        # "auto" / "": ưu tiên chuỗi ChatGPT (OpenAI) -> Gemini -> Ollama cho Sales Copilot
         raw_global = (self.llm_provider or "auto").strip().lower()
         if raw_global in ("mock", "dry_run", "offline"):
             return "mock"
-        if raw_global in ("openai", "gpt"):
-            return "openai" if self.has_valid_openai_api_key else "mock"
+        if self.has_valid_openai_api_key:
+            return "openai"
+        if self.has_valid_gemini_api_key:
+            return "gemini"
         if self.effective_llm_provider == "ollama":
             base = self.llama_cpp_base_url if self.effective_local_backend == "llama_cpp" else self.ollama_base_url
             return "ollama" if bool((base or "").strip()) else "mock"
-        if self.has_valid_gemini_api_key:
-            return "gemini"
-        if self.has_valid_openai_api_key:
-            return "openai"
         return "mock"
 
     @property

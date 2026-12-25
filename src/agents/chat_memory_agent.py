@@ -1713,9 +1713,20 @@ def run_chat_with_memory(
         )
 
     # 3. Truy xuất đa kho RAG phân luồng (chỉ truy xuất khi câu hỏi có tín hiệu chuyên môn / chọn kho rõ ràng — giữ hội thoại tự nhiên)
+    from src.agents.intent_dispatcher_agent import (
+        build_dispatch_guidance_block,
+        run_intent_dispatcher,
+    )
+
+    dispatch_plan = run_intent_dispatcher(
+        clean_msg,
+        channel="chat",
+        principal=principal,
+        user_role=user_role,
+    )
     should_query_rag = bool(selected_buckets) or llm.is_dry_run or rag_engine.has_domain_bucket_match(clean_msg)
     if should_query_rag:
-        _emit_chat_progress(progress_cb, "status", {"stage": "rag", "text": "Đang tra cứu 7 kho tri thức RAG..."})
+        _emit_chat_progress(progress_cb, "status", {"stage": "rag", "text": "Đang tra cứu các kho tri thức RAG..."})
         allowed_rag_set = set(allowed_buckets_for_principal(principal, rag_engine.kb_cfg)) if principal is not None else None
         if allowed_rag_set is None and str(user_role or "admin").strip().lower() != "admin":
             from src.core.user_auth import AuthPrincipal, normalize_permissions_for_role
@@ -1725,10 +1736,17 @@ def run_chat_with_memory(
                 permissions=normalize_permissions_for_role("member", {"can_use_sales": bool(can_use_sales)}),
             )
             allowed_rag_set = set(allowed_buckets_for_principal(tmp_p, rag_engine.kb_cfg))
-        raw_routed = selected_buckets or _expand_combined_legal_buckets(
-            clean_msg,
-            rag_engine.route_buckets_for_query(clean_msg, allowed_buckets=allowed_rag_set),
+        raw_routed = list(
+            selected_buckets
+            or _expand_combined_legal_buckets(
+                clean_msg,
+                rag_engine.route_buckets_for_query(clean_msg, allowed_buckets=allowed_rag_set),
+            )
         )
+        if not selected_buckets:
+            for dbk in dispatch_plan.requires_rag_buckets:
+                if (allowed_rag_set is None or dbk in allowed_rag_set) and dbk not in raw_routed:
+                    raw_routed.append(dbk)
         routed_buckets = [b for b in raw_routed if allowed_rag_set is None or b in allowed_rag_set]
         emit_agent_flow(session_id, "tool_dispatcher", "waiting_tool", view="chat_research", edge_from="chat_memory", edge_to="rag_7_buckets", meta={"buckets": routed_buckets})
         rag_chunks = rag_engine.multi_bucket_search(
@@ -1786,6 +1804,7 @@ def run_chat_with_memory(
             context_parts.append(f"Trích đoạn liên quan từ các phiên cũ cùng khách hàng:\n{cold_block}")
 
         full_system = skill.build_system_prompt()
+        full_system += "\n\n" + build_dispatch_guidance_block(dispatch_plan)
         if depth_key == "deep":
             full_system += (
                 "\n\n## Chế Độ Trả Lời Chuyên Sâu (`deep`)\n"
@@ -2114,4 +2133,5 @@ def run_chat_with_memory(
             "total_pending": pending_count,
             "expiring_soon_count": expiring_soon_count,
         },
+        "dispatch_plan": dispatch_plan.model_dump(),
     }

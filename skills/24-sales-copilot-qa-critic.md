@@ -32,6 +32,7 @@ Vận hành Trợ lý Sales Copilot (`CopilotRefinementDecision`), vòng đời 
 ## 3. QA Critic 7 Bất Biến & PDCA QC Gate 8/8
 - Kiểm tra 7 bất biến tất định (nhất quán ngành – cảnh báo thử nghiệm Thực phẩm/Nông sản & tự động gỡ rò rỉ `ISO 22003` khỏi ngành phi thực phẩm, số địa điểm multi-site >= 1, khóa dấu IAF = 0 khi tắt, khớp phí Layout theo số cơ sở, định mức học viên & trần chiết khấu RBAC, toàn vẹn toán học tổng PA1/PA2 trước & sau VAT, cấu trúc Deck 12 slide/Lộ trình M1–M10 & Unicode NFC) với vòng lặp tự sửa tối đa 3 lần (`max_critic_retries=3`).
 - Kiểm định `run_pdca_qc_gate` 8/8 tiêu chí TCVN 6909:2001 (NFC, font, lề A4 Portrait & Landscape, đề mục bậc thang A.->I.->1.->a., banner header/footer, ngắt trang/biểu đồ).
+- Phối hợp nhận task phân rã 3 lớp từ `SK-25` (`intent_dispatcher_agent`): tách bạch vùng số liệu tất định (`fixed_deterministic`), vùng biên soạn chuyên gia AI (`ai_expert_synthesis`) và cổng lọc sạch dấu vết nội bộ (`client_hygiene_qa` — gỡ `RAG`, `kb_*`, `SK-*`, `FTS5`, mã nhóm kỹ thuật khỏi văn bản gửi khách).
 
 ## 4. Ràng buộc an toàn
 - Tuyệt đối không cho phép người dùng `member` bàn giao phiên của người khác sang `HITL #1`, ký hợp đồng vượt `max_discount_pct`, hoặc chốt `/agree`/`/contract`/`/project`/`/finalize` khi còn yêu cầu duyệt chiết khấu `pending`.

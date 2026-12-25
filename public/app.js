@@ -894,7 +894,7 @@ function renderChatMessages(messages) {
     wrap.innerHTML = `
       <div class="empty-chat">
         <h3>Trợ lý ISO AI có trí nhớ bền vững</h3>
-        <p>Hãy bắt đầu trò chuyện hoặc chuyển sang tab <strong>Biểu mẫu 3 Khối & HITL</strong> để lập bộ hồ sơ ISO. Toàn bộ hội thoại của bạn sẽ được lưu vĩnh viễn theo phiên này.</p>
+        <p>Hãy bắt đầu trò chuyện hoặc chuyển sang tab <strong>Tư vấn, đào tạo</strong> để lập bộ hồ sơ ISO. Toàn bộ hội thoại của bạn sẽ được lưu vĩnh viễn theo phiên này.</p>
       </div>`;
     return;
   }
@@ -1993,8 +1993,8 @@ async function loadStagingDigest() {
 
     if (tabBtn) {
       tabBtn.textContent = digest.total_pending > 0
-        ? `3. Drive, RAG & Vá Skill (${digest.total_pending})`
-        : "3. Drive, RAG & Vá Skill";
+        ? `3. Admin zone (${digest.total_pending})`
+        : "3. Admin zone";
     }
 
     // Duyệt tay thầm lặng cho bản vá Skill — luôn ẩn thanh cảnh báo spam ở đầu trang

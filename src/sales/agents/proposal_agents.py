@@ -15,12 +15,14 @@ from src.core.guardrails_pii import check_user_input_guardrails
 from src.core.user_auth import AuthPrincipal
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.sales.exchange_rate import ExchangeRateInfo, format_vnd
+from src.sales.exporters.tcvn6909 import sanitize_client_facing_text
 from src.sales.llm_bridge import SalesLLMBridge
 from src.sales.pricing_calculator import calculate_quotation, evaluate_discount_policy
 from src.sales.prompts_loader import SalesKnowledgeCatalog, get_sales_knowledge_catalog
 from src.sales.repository import SalesRepository
 from src.sales.schemas import (
     CopilotRefinementDecision,
+    CustomMethodologySection,
     DeploymentOption,
     IndustryAnalysis,
     MethodologyRoadmap,
@@ -187,7 +189,15 @@ def _default_departments(tier: ScaleTier) -> list[str]:
     ]
 
 
-def _build_milestones(option: DeploymentOption, requires_testing: bool) -> list[dict[str, str]]:
+def _build_milestones(
+    option: DeploymentOption,
+    requires_testing: bool,
+    *,
+    include_layout: bool = False,
+    has_tccs: bool = False,
+    has_conformity: bool = False,
+    has_ocop: bool = False,
+) -> list[dict[str, str]]:
     is_pa2 = option == DeploymentOption.OPTION_2_BASIC
     raw: list[tuple[str, str, str, str]] = [
         ("M1", "Tiếp nhận & chốt phạm vi, khảo sát hiện trạng Gap Analysis", "Giai đoạn I", "Tuần 1–2"),
@@ -199,9 +209,22 @@ def _build_milestones(option: DeploymentOption, requires_testing: bool) -> list[
             "Giai đoạn I",
             "Tuần 2–3",
         ),
-        ("M3", "Khảo sát chi tiết & Đào tạo nhận thức chung (PA1)", "Giai đoạn I", "Tuần 2–4"),
-        ("M4", "Hoàn thiện & Ban hành Bộ tài liệu hệ thống ISO", "Giai đoạn I", "Tuần 3–6"),
     ]
+    if include_layout:
+        raw.append(
+            (
+                "M2B",
+                "Khảo sát hiện trường & Thiết kế Sơ đồ mặt bằng Layout Xưởng/Kho đạt chuẩn phân luồng",
+                "Giai đoạn I (Mặt bằng)",
+                "Tuần 2–4",
+            )
+        )
+    raw.extend(
+        [
+            ("M3", "Khảo sát chi tiết & Đào tạo nhận thức chung (PA1)", "Giai đoạn I", "Tuần 2–4"),
+            ("M4", "Hoàn thiện & Ban hành Bộ tài liệu hệ thống ISO", "Giai đoạn I", "Tuần 3–6"),
+        ]
+    )
     if requires_testing:
         raw.append(
             (
@@ -209,6 +232,22 @@ def _build_milestones(option: DeploymentOption, requires_testing: bool) -> list[
                 "Doanh nghiệp gửi mẫu thử nghiệm độc lập bên thứ 3 (ISO/IEC 17025) — Bắt buộc Thực phẩm/Nông sản",
                 "Giai đoạn II (Bên thứ 3)",
                 "Tuần 6–9",
+            )
+        )
+    addon_parts: list[str] = []
+    if has_tccs:
+        addon_parts.append("Hồ sơ Tiêu chuẩn Cơ sở (TCCS)")
+    if has_conformity:
+        addon_parts.append("Hồ sơ Chứng nhận & Công bố Hợp quy (QCVN/CR)")
+    if has_ocop:
+        addon_parts.append("Hồ sơ đánh giá sản phẩm OCOP")
+    if addon_parts:
+        raw.append(
+            (
+                "M4C",
+                f"Xây dựng & hoàn thiện {', '.join(addon_parts)}",
+                "Giai đoạn II (Hồ sơ SP)",
+                "Tuần 5–8",
             )
         )
     raw.extend(
@@ -249,11 +288,12 @@ def run_roadmap_agent(
     selected_standards: list[str] | None = None,
     session_id: str = "",
     rag_hits: list[dict[str, Any]] | None = None,
+    pricing_cfg: SessionPricingConfig | None = None,
     llm_bridge: SalesLLMBridge | None = None,
     router: Any = None,
     catalog: SalesKnowledgeCatalog | None = None,
 ) -> MethodologyRoadmap:
-    """Build a personalized 5-stage PDCA methodology roadmap + milestones M1–M10 (+ M4B if testing)."""
+    """Build a personalized 5-stage PDCA methodology roadmap + dynamic milestones (Layout/TCCS/QCVN/OCOP) & Copilot overrides."""
     kb = catalog or get_sales_knowledge_catalog()
     today = datetime.now().strftime("%d/%m/%Y")
     year = datetime.now().strftime("%Y")
@@ -262,6 +302,31 @@ def run_roadmap_agent(
 
     stds = [_nfc(s) for s in (selected_standards or analysis.recommended_standards or ["ISO 9001:2015"]) if _nfc(s)]
     stds_str = " / ".join(stds)
+
+    has_layout = bool(
+        (pricing_cfg.include_layout_consulting if (pricing_cfg is not None and pricing_cfg.include_layout_consulting is not None) else profile.include_layout_consulting)
+        or any("layout" in s.lower() for s in stds)
+    )
+    layout_fac = max(
+        1,
+        int(
+            (pricing_cfg.layout_facility_count if (pricing_cfg is not None and pricing_cfg.layout_facility_count is not None) else profile.layout_facility_count)
+            or 1
+        ),
+    )
+    tccs_n = max(0, int((pricing_cfg.tccs_product_count if pricing_cfg is not None else profile.tccs_product_count) or 0))
+    conf_n = max(0, int((pricing_cfg.conformity_product_groups if pricing_cfg is not None else profile.conformity_product_groups) or 0))
+    ocop_n = max(0, int((pricing_cfg.ocop_product_count if pricing_cfg is not None else profile.ocop_product_count) or 0))
+
+    addon_modules_applied: list[str] = []
+    if has_layout:
+        addon_modules_applied.append(f"LAYOUT_CONSULTING ({layout_fac} cơ sở)")
+    if tccs_n > 0:
+        addon_modules_applied.append(f"TCCS ({tccs_n} bộ)")
+    if conf_n > 0:
+        addon_modules_applied.append(f"CONFORMITY_QCVN ({conf_n} nhóm SP)")
+    if ocop_n > 0:
+        addon_modules_applied.append(f"OCOP ({ocop_n} hồ sơ)")
 
     tier = analysis.scale.scale_tier
     weeks_map = {"SMALL": 10, "SMALL_TO_MEDIUM": 12, "MEDIUM_TO_LARGE": 16, "LARGE": 20}
@@ -277,18 +342,29 @@ def run_roadmap_agent(
         or "Ban ISO tinh gọn đại diện các bộ phận chủ chốt"
     )
 
+    p1_deliverables = ["Báo cáo khảo sát hiện trạng", "Kế hoạch dự án & Thành lập Ban ISO"]
+    if has_layout:
+        p1_deliverables.append(f"Sơ đồ mặt bằng Layout đề xuất ({layout_fac:02d} cơ sở)")
+    p2_deliverables = ["Hồ sơ đào tạo nhận thức", "Sổ tay, Quy trình & Biểu mẫu vận hành"]
+    if tccs_n > 0:
+        p2_deliverables.append(f"Bộ hồ sơ Tiêu chuẩn Cơ sở (TCCS — {tccs_n} sản phẩm)")
+    if conf_n > 0:
+        p2_deliverables.append(f"Hồ sơ đăng ký & công bố Hợp quy/Hợp chuẩn ({conf_n} nhóm SP)")
+    if ocop_n > 0:
+        p2_deliverables.append(f"Hồ sơ sản phẩm OCOP ({ocop_n} bộ)")
+
     stages = [
         MethodologyStage(
             stage_code="P1",
-            title_vi="Khảo sát hiện trạng & Phân tích khoảng cách (Gap Analysis)",
+            title_vi="Khảo sát hiện trạng & Phân tích khoảng cách (Gap Analysis)" + (" + Mặt bằng Layout" if has_layout else ""),
             duration_weeks=2,
-            deliverables=["Báo cáo khảo sát hiện trạng", "Kế hoạch dự án & Thành lập Ban ISO"],
+            deliverables=p1_deliverables,
         ),
         MethodologyStage(
             stage_code="P2",
             title_vi="Đào tạo nhận thức & Xây dựng hệ thống tài liệu",
             duration_weeks=max(2, total_w // 4),
-            deliverables=["Hồ sơ đào tạo nhận thức", "Sổ tay, Quy trình & Biểu mẫu vận hành"],
+            deliverables=p2_deliverables,
         ),
         MethodologyStage(
             stage_code="D1",
@@ -314,7 +390,14 @@ def run_roadmap_agent(
             deliverables=["Báo cáo đóng hành động khắc phục (CAR)", "Giấy chứng nhận chính thức (hiệu lực 03 năm)"],
         ),
     ]
-    milestones = _build_milestones(selected_option, analysis.requires_product_testing)
+    milestones = _build_milestones(
+        selected_option,
+        analysis.requires_product_testing,
+        include_layout=has_layout,
+        has_tccs=(tccs_n > 0),
+        has_conformity=(conf_n > 0),
+        has_ocop=(ocop_n > 0),
+    )
 
     exec_summary = (
         f"Dự án được thiết kế chuyên biệt cho {profile.company_name} ({analysis.scale.scale_label_vi}, "
@@ -351,7 +434,6 @@ def run_roadmap_agent(
     else:
         expected_docs = _default_documents_for_industry(analysis.primary_group_key, stds)
 
-    has_layout = bool(profile.include_layout_consulting) or any("layout" in s.lower() for s in stds)
     if has_layout:
         layout_doc = (
             "Bản vẽ Sơ đồ mặt bằng tổng thể (Layout) Xưởng sản xuất & Kho bãi: phân luồng 01 chiều, tách khu sạch/bẩn, "
@@ -360,9 +442,24 @@ def run_roadmap_agent(
         if layout_doc not in expected_docs:
             expected_docs.insert(0, layout_doc)
         highlights.append(
-            f"Hạng mục bán kèm Tư vấn & Hướng dẫn bố trí Layout Xưởng/Kho ({max(1, profile.layout_facility_count):02d} cơ sở): "
+            f"Hạng mục bán kèm Tư vấn & Hướng dẫn bố trí Layout Xưởng/Kho ({layout_fac:02d} cơ sở): "
             f"rà soát mặt bằng thực tế, hướng dẫn thiết kế/điều chỉnh sơ đồ mặt bằng xưởng và kho đáp ứng đúng yêu cầu đặc thù của {stds_str} trước khi đánh giá chứng nhận."
         )
+    if tccs_n > 0:
+        tccs_doc = f"Bộ hồ sơ xây dựng & công bố Tiêu chuẩn Cơ sở (TCCS) cho {tccs_n:02d} sản phẩm/nhóm sản phẩm"
+        if tccs_doc not in expected_docs:
+            expected_docs.append(tccs_doc)
+        highlights.append(f"Xây dựng trọn gói {tccs_n:02d} bộ Tiêu chuẩn Cơ sở (TCCS) đồng bộ với hệ thống kiểm soát chất lượng và nhãn hàng hóa.")
+    if conf_n > 0:
+        conf_doc = f"Hồ sơ đăng ký Chứng nhận & Công bố Hợp quy/Hợp chuẩn (CR/CS) cho {conf_n:02d} nhóm sản phẩm"
+        if conf_doc not in expected_docs:
+            expected_docs.append(conf_doc)
+        highlights.append(f"Tích hợp lộ trình đánh giá chứng nhận & công bố Hợp quy/Hợp chuẩn cho {conf_n:02d} nhóm sản phẩm theo đúng phương thức quy định.")
+    if ocop_n > 0:
+        ocop_doc = f"Bộ hồ sơ tham gia đánh giá, phân hạng sản phẩm OCOP ({ocop_n:02d} bộ sản phẩm)"
+        if ocop_doc not in expected_docs:
+            expected_docs.append(ocop_doc)
+        highlights.append(f"Hoàn thiện bộ hồ sơ sản phẩm OCOP ({ocop_n:02d} bộ) gắn liền với minh chứng quản lý chất lượng và nguồn gốc.")
 
     participating = list(analysis.participating_departments) or _default_departments(tier)
 
@@ -371,7 +468,7 @@ def run_roadmap_agent(
     ]
     legal_ctx = analysis.legal_context or (str(ind_spec.get("legal_context") or "") if ind_spec else "")
     if legal_ctx:
-        legal_notes.insert(0, f"Bối cảnh pháp lý chuyên ngành ({analysis.primary_group_key}): {_nfc(legal_ctx)}")
+        legal_notes.insert(0, f"Bối cảnh pháp lý chuyên ngành: {sanitize_client_facing_text(str(legal_ctx))}")
     if analysis.requires_product_testing:
         alert = _nfc(
             analysis.testing_alert_vi
@@ -380,33 +477,45 @@ def run_roadmap_agent(
         )
         legal_notes.append(alert)
 
+    # TUYỆT ĐỐI KHÔNG bơm nguyên chuỗi "Tham chiếu tri thức RAG ([tên file])..." vào văn bản gửi khách.
+    # Tri thức nền chỉ dùng làm ngữ cảnh chuyên môn nội bộ cho LLM biên soạn lại bằng văn phong tư vấn tự nhiên.
     rag_list = list(rag_hits or [])
-    for h in rag_list[:2]:
-        snippet = str(h.get("content", "")).replace("\n", " ").strip()[:220]
-        if snippet:
-            highlights.append(f"Tham chiếu tri thức RAG ([{_nfc(h.get('title') or h.get('source_file') or 'Tài liệu nội bộ')}]): {snippet}...")
-
     bridge = llm_bridge or (SalesLLMBridge(router=router) if router is not None else None)
     if bridge is not None and bridge.is_live_llm:
         try:
-            rag_ctx = ""
+            ref_ctx = ""
             if rag_list:
-                rag_ctx = (
-                    "\n\n<external_rag_knowledge>\n"
+                ref_ctx = (
+                    "\n\n<domain_expertise_reference>\n"
                     + "\n".join(
-                        f"- [{_nfc(h.get('title') or h.get('source_file') or 'RAG')}]: {_nfc(h.get('content', ''))[:500]}"
-                        for h in rag_list[:4]
+                        f"- {sanitize_client_facing_text(str(h.get('content', '')))[:550]}"
+                        for h in rag_list[:6]
+                        if str(h.get("content", "")).strip()
                     )
-                    + "\n</external_rag_knowledge>"
+                    + "\n</domain_expertise_reference>"
                 )
-            sys_prompt = (kb.get_prompt("master_doc_standard") + "\n\n" + kb.get_prompt("agent_03_roadmap") + rag_ctx).strip()
+            user_inst_block = ""
+            if pricing_cfg is not None and pricing_cfg.custom_user_instructions:
+                user_inst_block = (
+                    "\n\n<sales_instructions_to_honor>\n"
+                    + "\n".join(f"- {_nfc(x)}" for x in pricing_cfg.custom_user_instructions[-6:])
+                    + "\n</sales_instructions_to_honor>"
+                )
+            hygiene_rule = (
+                "\n\nQUY TẮC BẮT BUỘC VĂN BẢN GỬI KHÁCH HÀNG:\n"
+                "- Đóng vai Chuyên gia tư vấn ISO giàu kinh nghiệm viết trực tiếp cho Ban Lãnh đạo doanh nghiệp đọc.\n"
+                "- TUYỆT ĐỐI KHÔNG nhắc tới từ 'RAG', 'kho tri thức', 'kb_', 'Agent', 'SK-', 'FTS5', tên file (.pdf/.md/.docx) hoặc mã nhóm kỹ thuật nội bộ.\n"
+                "- Nếu có hạng mục bán kèm (Layout xưởng/kho, TCCS, Hợp quy QCVN, OCOP), PHẢI lồng ghép tự nhiên giải pháp kỹ thuật thực tế vào mục tiêu, điểm nhấn và danh mục tài liệu.\n"
+            )
+            sys_prompt = (kb.get_prompt("master_doc_standard") + "\n\n" + kb.get_prompt("agent_03_roadmap") + hygiene_rule + ref_ctx + user_inst_block).strip()
             usr_prompt = (
-                f"Hãy cá nhân hóa nội dung Phương pháp luận triển khai cho doanh nghiệp sau:\n"
+                f"Hãy biên soạn cá nhân hóa nội dung Phương pháp luận triển khai cho khách hàng đọc:\n"
                 f"- Khách hàng: {profile.company_name} ({profile.legal_entity_type})\n"
                 f"- Lĩnh vực & sản phẩm: {profile.business_scope}\n"
                 f"- Quy mô: {analysis.scale.scale_label_vi} ({profile.total_employees} nhân sự, {profile.department_count} phòng ban)\n"
                 f"- Phương án lựa chọn: {selected_option.value}\n"
                 f"- Tiêu chuẩn áp dụng: {stds_str}\n"
+                f"- Hạng mục bán kèm: Layout={has_layout} ({layout_fac} cơ sở), TCCS={tccs_n}, Hợp quy/Hợp chuẩn={conf_n}, OCOP={ocop_n}\n"
                 f"- Yêu cầu thử nghiệm thực phẩm/nông sản: {analysis.requires_product_testing}\n"
             )
             custom = bridge.generate_structured(
@@ -417,31 +526,63 @@ def run_roadmap_agent(
             )
             if custom is not None:
                 if custom.executive_summary:
-                    exec_summary = _nfc(custom.executive_summary)
+                    exec_summary = sanitize_client_facing_text(custom.executive_summary)
                 if custom.tailored_objectives:
-                    objectives = [_nfc(o) for o in custom.tailored_objectives if _nfc(o)]
+                    objectives = [sanitize_client_facing_text(o) for o in custom.tailored_objectives if sanitize_client_facing_text(o)]
                 if custom.methodology_highlights:
-                    highlights = [_nfc(h) for h in custom.methodology_highlights if _nfc(h)]
+                    highlights = [sanitize_client_facing_text(h) for h in custom.methodology_highlights if sanitize_client_facing_text(h)]
                 if custom.expected_documents_list:
-                    expected_docs = [_nfc(d) for d in custom.expected_documents_list if _nfc(d)]
+                    expected_docs = [sanitize_client_facing_text(d) for d in custom.expected_documents_list if sanitize_client_facing_text(d)]
         except Exception as exc:
             logger.warning("Roadmap LLM enrichment fallback deterministic: %s", exc)
+
+    # Giữ bền vững mọi chỉnh sửa/bổ sung trực tiếp từ Sales qua Copilot
+    custom_sections: list[CustomMethodologySection] = []
+    if pricing_cfg is not None:
+        if pricing_cfg.custom_executive_summary.strip():
+            exec_summary = sanitize_client_facing_text(pricing_cfg.custom_executive_summary)
+        for obj_add in pricing_cfg.custom_objectives_additions:
+            co = sanitize_client_facing_text(obj_add)
+            if co and co not in objectives:
+                objectives.append(co)
+        for doc_add in pricing_cfg.custom_documents_additions:
+            cd = sanitize_client_facing_text(doc_add)
+            if cd and cd not in expected_docs:
+                expected_docs.append(cd)
+        for hi_add in pricing_cfg.custom_highlights_additions:
+            ch = sanitize_client_facing_text(hi_add)
+            if ch and ch not in highlights:
+                highlights.append(ch)
+        for sec in pricing_cfg.custom_methodology_sections:
+            ct = sanitize_client_facing_text(sec.title)
+            cc = sanitize_client_facing_text(sec.content_md)
+            if ct and cc:
+                custom_sections.append(
+                    CustomMethodologySection(
+                        section_id=sec.section_id or re.sub(r"[^a-z0-9]+", "_", ct.lower()).strip("_")[:32],
+                        title=ct,
+                        content_md=cc,
+                        placement=sec.placement,
+                    )
+                )
 
     return MethodologyRoadmap(
         total_weeks=total_w,
         stages=stages,
         milestones=milestones,
-        summary_vi=_nfc(f"Lộ trình PDCA 5 giai đoạn ({total_w} tuần) cho {profile.company_name} ({analysis.scale.scale_label_vi})."),
+        summary_vi=sanitize_client_facing_text(f"Lộ trình PDCA 5 giai đoạn ({total_w} tuần) cho {profile.company_name} ({analysis.scale.scale_label_vi})."),
         project_code=project_code,
         issue_date=today,
         selected_option=selected_option,
         selected_standards=stds,
-        executive_summary=_nfc(exec_summary),
-        tailored_objectives=[_nfc(o) for o in objectives],
+        executive_summary=sanitize_client_facing_text(exec_summary),
+        tailored_objectives=[sanitize_client_facing_text(o) for o in objectives if sanitize_client_facing_text(o)],
         participating_departments=[_nfc(d) for d in participating],
-        methodology_highlights=[_nfc(h) for h in highlights],
-        expected_documents_list=[_nfc(d) for d in expected_docs],
-        legal_and_testing_notes=[_nfc(n) for n in legal_notes],
+        methodology_highlights=[sanitize_client_facing_text(h) for h in highlights if sanitize_client_facing_text(h)],
+        expected_documents_list=[sanitize_client_facing_text(d) for d in expected_docs if sanitize_client_facing_text(d)],
+        legal_and_testing_notes=[sanitize_client_facing_text(n) for n in legal_notes if sanitize_client_facing_text(n)],
+        custom_sections=custom_sections,
+        addon_modules_applied=addon_modules_applied,
     )
 
 
@@ -499,7 +640,9 @@ def run_quotation_agent(
         quote.quotation_code = f"BG-{year}-{sid_slug}"
     if not quote.issue_date:
         quote.issue_date = today
-    if not quote.payment_terms:
+    if pricing_cfg.custom_payment_terms:
+        quote.payment_terms = [sanitize_client_facing_text(t) for t in pricing_cfg.custom_payment_terms if sanitize_client_facing_text(t)]
+    elif not quote.payment_terms:
         quote.payment_terms = [
             "Đợt 1 (50% giá trị hợp đồng): Tạm ứng ngay sau khi hai bên ký kết Hợp đồng dịch vụ.",
             "Đợt 2 (50% giá trị hợp đồng còn lại): Thanh toán trước khi nhận Giấy chứng nhận bản gốc.",
@@ -615,14 +758,22 @@ def run_deck_agent(
     ]
 
     exec_pitch_bullets = [
-        roadmap.executive_summary or f"Lộ trình triển khai {stds_str} thiết kế riêng cho {profile.company_name}.",
-        *roadmap.tailored_objectives[:2],
+        sanitize_client_facing_text(roadmap.executive_summary or f"Lộ trình triển khai {stds_str} thiết kế riêng cho {profile.company_name}."),
+        *[sanitize_client_facing_text(o) for o in roadmap.tailored_objectives[:2]],
         "Cam kết tách bạch 100% giữa Bộ phận Đào tạo và Đoàn Đánh giá / Ban Thẩm xét theo ISO/IEC 17021-1.",
     ]
+    if roadmap.addon_modules_applied:
+        exec_pitch_bullets.append(
+            sanitize_client_facing_text(f"Hạng mục tích hợp đồng bộ: {', '.join(roadmap.addon_modules_applied)}.")
+        )
+    if roadmap.custom_sections:
+        exec_pitch_bullets.append(
+            sanitize_client_facing_text(f"Nội dung bổ sung theo yêu cầu: {roadmap.custom_sections[0].title}.")
+        )
     industry_bullets = [
         f"Nhóm ngành: {analysis.primary_group_name_vi}",
         f"Thử nghiệm sản phẩm ISO/IEC 17025: {'Bắt buộc theo ngành Thực phẩm/Nông sản' if analysis.requires_product_testing else 'Theo yêu cầu QCVN/TCVN chuyên ngành (nếu có)'}",
-        *(roadmap.legal_and_testing_notes[:2]),
+        *[sanitize_client_facing_text(n) for n in roadmap.legal_and_testing_notes[:2]],
     ]
     cover_note = (
         f"Mở đầu chào Ban Lãnh đạo {profile.company_name}. Bài trình bày hỗ trợ chuyển nhanh giữa Phương án 1 (Chuyên sâu) và Phương án 2 (Cơ bản)."
@@ -982,9 +1133,45 @@ def _offline_parse_copilot(
         val_md = float(md_m.group(1).replace(",", "."))
         for alias, svc_key in SERVICE_KEY_ALIASES.items():
             if alias in low:
-                decision.custom_mandays_overrides[svc_key] = val_md
+                from src.sales.schemas import MandayOverrideEntry
+                decision.manday_overrides.append(MandayOverrideEntry(service_key=svc_key, mandays=val_md))
                 actions.append(f"điều chỉnh hạng mục '{alias}' thành {val_md:g} mandays")
                 break
+
+    # 5a. Chỉnh đơn giá từng hạng mục & tổng ngân sách mục tiêu (offline rule helper)
+    from src.sales.schemas import UnitPriceOverrideEntry
+
+    def _parse_vnd_amount(num_str: str, unit_str: str) -> int:
+        val = float(num_str.replace(".", "").replace(",", ".")) if ("," in num_str and "." in num_str) else float(num_str.replace(",", "."))
+        u = (unit_str or "").lower()
+        if u in ("tr", "triệu", "m"):
+            return int(round(val * 1_000_000))
+        if u in ("k", "nghìn", "ngàn"):
+            return int(round(val * 1_000))
+        return int(round(val))
+
+    unit_price_patterns: tuple[tuple[str, str, str], ...] = (
+        ("initial_certification_fee", r"(?:phí|giá|đơn giá)\s*(?:đánh giá\s*)?chứng nhận[^\d]{0,18}(\d+(?:[.,]\d+)?)\s*(triệu|tr|k|nghìn|ngàn|vnd|đ)?", "chứng nhận lần đầu"),
+        ("system_standardization_fee", r"(?:phí|giá|đơn giá)\s*(?:chuẩn hóa|pa2)[^\d]{0,18}(\d+(?:[.,]\d+)?)\s*(triệu|tr|k|nghìn|ngàn|vnd|đ)?", "chuẩn hóa hệ thống PA2"),
+        ("training_retail_rate", r"(?:đơn giá|giá)\s*(?:đào tạo|manday)[^\d]{0,18}(\d+(?:[.,]\d+)?)\s*(triệu|tr|k|nghìn|ngàn|vnd|đ)?", "đơn giá đào tạo/manday"),
+        ("layout_consulting", r"(?:phí|giá|đơn giá)\s*layout[^\d]{0,18}(\d+(?:[.,]\d+)?)\s*(triệu|tr|k|nghìn|ngàn|vnd|đ)?", "tư vấn Layout"),
+        ("technical_standard_tccs", r"(?:phí|giá|đơn giá)\s*tccs[^\d]{0,18}(\d+(?:[.,]\d+)?)\s*(triệu|tr|k|nghìn|ngàn|vnd|đ)?", "xây dựng TCCS"),
+        ("iaf_mark", r"(?:phí|giá|đơn giá)\s*(?:dấu\s*)?iaf[^\d]{0,18}(\d+(?:[.,]\d+)?)\s*(triệu|tr|k|nghìn|ngàn|vnd|đ)?", "dấu IAF"),
+    )
+    for svc_key, pat, lbl in unit_price_patterns:
+        um = re.search(pat, low)
+        if um:
+            amt = _parse_vnd_amount(um.group(1), um.group(2) or "triệu" if float(um.group(1).replace(",", ".")) < 500 else "")
+            if amt >= 0:
+                decision.unit_price_overrides.append(UnitPriceOverrideEntry(service_key=svc_key, unit_price_vnd=amt))
+                actions.append(f"cập nhật đơn giá {lbl} -> {format_vnd(amt)}")
+
+    tot_m = re.search(r"(?:tổng(?:\s+giá|\s+báo giá|\s+tiền|\s+ngân sách)?|chốt\s+giá|về\s+mức)\s*(?:xuống|còn|là|=|:)?\s*(\d+(?:[.,]\d+)?)\s*(triệu|tr|k|vnd|đ)", low)
+    if tot_m and not decision.unit_price_overrides:
+        tgt = _parse_vnd_amount(tot_m.group(1), tot_m.group(2))
+        if tgt > 0:
+            decision.target_total_vnd = tgt
+            actions.append(f"đặt mục tiêu tổng ngân sách -> {format_vnd(tgt)}")
 
     # 5b. TCCS / Conformity / OCOP
     tccs_m = re.search(r"(\d+)\s*(?:bộ|sản phẩm)?\s*(?:tccs|tiêu chuẩn cơ sở)", low)
@@ -1141,8 +1328,9 @@ def parse_copilot_decision(
     if bridge is not None and bridge.is_live_llm:
         try:
             rag_block = "\n".join(
-                f"- [{_nfc(h.get('source_type') or 'RAG')}] {_nfc(h.get('title') or '')}: {_nfc(h.get('content') or '')[:360]}"
+                f"- {sanitize_client_facing_text(str(h.get('content') or ''))[:380]}"
                 for h in hits[:6]
+                if str(h.get("content") or "").strip()
             )
             history_block = "\n".join(
                 f"{m.role.upper()}: {m.content}" for m in session_res.chat_history[-12:]
@@ -1152,11 +1340,19 @@ def parse_copilot_decision(
             quot_summary = session_res.quotation.model_dump_json(ensure_ascii=False) if session_res.quotation else "Chưa có báo giá"
             stds_cur = session_res.roadmap.selected_standards if session_res.roadmap else session_res.analysis.recommended_standards
             sys_prompt = (
-                "Bạn là Trợ lý AI Copilot chuyên sâu về tư vấn chứng nhận ISO/Hợp quy/VietGAP/Hữu cơ/OCOP và báo giá ISOCERT.\n"
-                "Trả về JSON có cấu trúc `CopilotRefinementDecision` để cập nhật bản Demo Phương pháp luận, Báo giá & Slide.\n"
-                "Nếu Sales chia sẻ thông tin quan trọng về khách hàng (ngân sách, hạn chót, xuất khẩu, ưu tiên), "
-                "trích xuất vào `extracted_memory_facts`.\n"
-                f"Danh mục Combo: {combos_json}\n{kb_context}\n<rag_memory_context>\n{rag_block}\n</rag_memory_context>"
+                "Bạn là Chuyên gia Tư vấn & Sales Copilot cấp cao về hệ thống ISO, NSCL, Hợp chuẩn/Hợp quy QCVN, TCCS, VietGAP/Hữu cơ/OCOP và bố trí mặt bằng Layout.\n"
+                "Hãy đọc kỹ tin nhắn Sales và trả về JSON có cấu trúc `CopilotRefinementDecision` để cập nhật ĐỒNG BỘ cả Báo giá, Phương pháp luận, Lộ trình và Slide Deck.\n\n"
+                "NGUYÊN TẮC CỐT LÕI:\n"
+                "1. CHỈNH GIÁ: Nếu Sales yêu cầu chỉnh đơn giá từng hạng mục (VD: phí chứng nhận, đơn giá đào tạo/manday, phí Layout, TCCS, dấu IAF, phí chuẩn hóa PA2, phí giám sát) -> điền `unit_price_overrides` với đúng `service_key`. "
+                "Nếu Sales yêu cầu chốt tổng ngân sách mục tiêu (VD: 'giảm tổng xuống 45 triệu') -> điền `target_total_vnd`. "
+                "Nếu Sales yêu cầu % giảm giá -> điền `new_extra_discount_percent`.\n"
+                "2. VIẾT LẠI / BỔ SUNG PHƯƠNG PHÁP LUẬN: Nếu Sales yêu cầu viết lại tóm tắt -> điền `rewrite_executive_summary`. "
+                "Nếu yêu cầu bổ sung mục mới (VD: chi tiết bố trí Layout, kế hoạch TCCS/QCVN, cam kết tiến độ, phạm vi loại trừ) -> điền `upsert_methodology_sections`. "
+                "Nếu yêu cầu thêm mục tiêu/tài liệu/điểm nhấn/điều khoản thanh toán -> điền `add_objectives`, `add_documents`, `add_highlights`, `custom_payment_terms`. "
+                "Nếu yêu cầu viết lại để Sales xem trước -> trình bày rõ ràng bản viết lại ngay trong `reply`!\n"
+                "3. GIỮ SẠCH TÀI LIỆU KHÁCH HÀNG: TUYỆT ĐỐI KHÔNG nhắc tới từ 'RAG', 'kho tri thức', 'kb_', 'Agent', 'SK-', 'FTS5', tên file (.pdf/.md) hoặc mã nhóm kỹ thuật nội bộ trong mọi nội dung gửi khách.\n"
+                "4. GHI NHỚ: Nếu Sales chia sẻ thông tin quan trọng về khách hàng (ngân sách, hạn chót, xuất khẩu, ưu tiên), trích xuất vào `extracted_memory_facts`.\n"
+                f"Danh mục Combo: {combos_json}\n{kb_context}\n<domain_expertise_context>\n{rag_block}\n</domain_expertise_context>"
             )
             usr_prompt = (
                 f"Khách hàng: {session_res.customer_profile.company_name} (MST: {session_res.customer_profile.tax_code})\n"
@@ -1237,11 +1433,36 @@ def apply_copilot_decision(
         p_cfg.discount_pct = min(50.0, max(0.0, float(decision.new_extra_discount_percent)))
         applied_changes.append(f"Chiết khấu bổ sung {p_cfg.discount_pct:g}%")
 
-    if decision.custom_mandays_overrides:
-        p_cfg.custom_mandays_overrides.update(
-            {str(k): float(v) for k, v in decision.custom_mandays_overrides.items()}
+    if decision.manday_overrides:
+        for entry in decision.manday_overrides:
+            if entry.service_key and entry.mandays > 0:
+                p_cfg.custom_mandays_overrides[str(entry.service_key)] = float(entry.mandays)
+        applied_changes.append(
+            f"Cập nhật mandays: { {e.service_key: e.mandays for e in decision.manday_overrides} }"
         )
-        applied_changes.append(f"Cập nhật mandays: {decision.custom_mandays_overrides}")
+
+    if decision.unit_price_overrides:
+        for entry in decision.unit_price_overrides:
+            if entry.service_key and entry.unit_price_vnd >= 0:
+                p_cfg.custom_unit_price_overrides[str(entry.service_key)] = int(entry.unit_price_vnd)
+                applied_changes.append(f"Cập nhật đơn giá {entry.service_key} -> {format_vnd(entry.unit_price_vnd)}")
+
+    if decision.target_total_vnd is not None and decision.target_total_vnd > 0 and session_res.quotation is not None:
+        base_totals = (
+            session_res.quotation.option_2_totals
+            if session_res.selected_option == DeploymentOption.OPTION_2_BASIC
+            else session_res.quotation.option_1_totals
+        )
+        if base_totals and base_totals.subtotal_vnd > 0:
+            vat_mult = (1.0 + float(p_cfg.vat_rate or 0.05)) if p_cfg.include_vat else 1.0
+            target_before_vat = float(decision.target_total_vnd) / max(1.0, vat_mult)
+            combo_pct = float(base_totals.combo_discount_percent or 0.0)
+            needed_total_pct = max(0.0, (1.0 - (target_before_vat / float(base_totals.subtotal_vnd))) * 100.0)
+            needed_extra_pct = round(min(50.0, max(0.0, needed_total_pct - combo_pct)), 2)
+            p_cfg.discount_pct = needed_extra_pct
+            applied_changes.append(
+                f"Điều chỉnh chiết khấu mục tiêu {needed_extra_pct:g}% để hướng tới tổng {format_vnd(decision.target_total_vnd)}"
+            )
 
     if decision.tccs_product_count is not None:
         p_cfg.tccs_product_count = max(0, int(decision.tccs_product_count))
@@ -1323,7 +1544,67 @@ def apply_copilot_decision(
         applied_changes.append("Cập nhật ghi chú báo giá")
 
     if decision.custom_objective_note:
-        p_cfg.custom_objective_note = _nfc(decision.custom_objective_note)
+        p_cfg.custom_objective_note = sanitize_client_facing_text(decision.custom_objective_note)
+
+    if decision.rewrite_executive_summary:
+        p_cfg.custom_executive_summary = sanitize_client_facing_text(decision.rewrite_executive_summary)
+        applied_changes.append("Viết lại Tóm tắt điều hành Phương pháp luận")
+
+    for obj_s in decision.add_objectives:
+        co = sanitize_client_facing_text(obj_s)
+        if co and co not in p_cfg.custom_objectives_additions:
+            p_cfg.custom_objectives_additions.append(co)
+            applied_changes.append(f"Bổ sung mục tiêu dự án: {co[:60]}")
+
+    for doc_s in decision.add_documents:
+        cd = sanitize_client_facing_text(doc_s)
+        if cd and cd not in p_cfg.custom_documents_additions:
+            p_cfg.custom_documents_additions.append(cd)
+            applied_changes.append(f"Bổ sung tài liệu dự kiến: {cd[:60]}")
+
+    for hi_s in decision.add_highlights:
+        ch = sanitize_client_facing_text(hi_s)
+        if ch and ch not in p_cfg.custom_highlights_additions:
+            p_cfg.custom_highlights_additions.append(ch)
+            applied_changes.append(f"Bổ sung điểm nhấn Phương pháp luận: {ch[:60]}")
+
+    if decision.remove_methodology_section_titles:
+        rm_low = {t.strip().lower() for t in decision.remove_methodology_section_titles if t.strip()}
+        before_n = len(p_cfg.custom_methodology_sections)
+        p_cfg.custom_methodology_sections = [
+            sec for sec in p_cfg.custom_methodology_sections if sec.title.strip().lower() not in rm_low
+        ]
+        if len(p_cfg.custom_methodology_sections) < before_n:
+            applied_changes.append(f"Gỡ {before_n - len(p_cfg.custom_methodology_sections)} mục Phương pháp luận tùy chỉnh")
+
+    for sec in decision.upsert_methodology_sections:
+        ct = sanitize_client_facing_text(sec.title)
+        cc = sanitize_client_facing_text(sec.content_md)
+        if not ct or not cc:
+            continue
+        sid = sec.section_id or re.sub(r"[^a-z0-9]+", "_", ct.lower()).strip("_")[:32]
+        clean_sec = CustomMethodologySection(section_id=sid, title=ct, content_md=cc, placement=sec.placement)
+        replaced = False
+        for i_s, existing_s in enumerate(p_cfg.custom_methodology_sections):
+            if existing_s.section_id == sid or existing_s.title.strip().lower() == ct.lower():
+                p_cfg.custom_methodology_sections[i_s] = clean_sec
+                replaced = True
+                break
+        if not replaced:
+            p_cfg.custom_methodology_sections.append(clean_sec)
+        applied_changes.append(f"{'Cập nhật' if replaced else 'Bổ sung'} mục Phương pháp luận: {ct}")
+
+    if decision.custom_payment_terms:
+        clean_terms = [sanitize_client_facing_text(t) for t in decision.custom_payment_terms if sanitize_client_facing_text(t)]
+        if clean_terms:
+            p_cfg.custom_payment_terms = clean_terms
+            applied_changes.append("Cập nhật điều khoản thanh toán trên Báo giá")
+
+    if decision.methodology_instruction:
+        inst_c = _nfc(decision.methodology_instruction)
+        if inst_c and inst_c not in p_cfg.custom_user_instructions:
+            p_cfg.custom_user_instructions.append(inst_c)
+            applied_changes.append("Lưu chỉ dẫn biên soạn Phương pháp luận xuyên suốt")
 
     policy = evaluate_discount_policy(principal, p_cfg.discount_pct)
     return applied_changes, policy

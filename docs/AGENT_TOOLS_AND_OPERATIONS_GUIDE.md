@@ -2,14 +2,14 @@
 
 Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tích hợp, kiểm định và mở rộng** toàn bộ hệ thống Multi-Agent AI (`iso-agent-platform`, **Blueprint v3.0 Hybrid — Self-Evolving Agentic System**).
 
-> **Cập nhật Self-Evolving v0.4 + Chat Rich Output v2 + HITL #3 + Live Agents + Sales Multi-Agent & RBAC:** hệ thống hiện có **18 module Agent** (`src/agents/`) + phân hệ **`src/sales/` (8 Sales Agents & QA Critic)**, **24 Markdown Skills (`SK-01` → `SK-24`, `v1.0.0`)**, **22 Chat Tools** *(gồm 5 Sales Tools có RBAC)*, **10 builtin ISO Python Tools**, **83 FastAPI endpoints** trong `api/main.py` (+ **`api/sales_routes.py`** cho `/api/v1/sales/*` & `/api/v1/webhooks/lead`), **25+ bảng DB** *(kèm 8 bảng `sales_*` & `sales_hs_catalog_fts`)*, **20+ loại sự kiện JSONL Telemetry v2**, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio + Tab 5 Sales Console**.
+> **Cập nhật Self-Evolving v0.4 + Chat Rich Output v2 + HITL #3 + Live Agents + Sales Multi-Agent & RBAC:** hệ thống hiện có **19 module Agent** (`src/agents/`) + phân hệ **`src/sales/` (8 Sales Agents & QA Critic)**, **25 Markdown Skills (`SK-01` → `SK-25`, `v1.0.0`)**, **22 Chat Tools** *(gồm 5 Sales Tools có RBAC)*, **10 builtin ISO Python Tools**, **83 FastAPI endpoints** trong `api/main.py` (+ **`api/sales_routes.py`** cho `/api/v1/sales/*` & `/api/v1/webhooks/lead`), **25+ bảng DB** *(kèm 8 bảng `sales_*` & `sales_hs_catalog_fts`)*, **20+ loại sự kiện JSONL Telemetry v2**, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio + Tab 5 Sales Console**.
 
 ---
 
 ## Mục Lục
 
 1. [Kiến Trúc 6 Lớp & Luồng Phối Hợp Agents](#1-kiến-trúc-6-lớp--luồng-phối-hợp-agents)
-2. [Danh Mục 18 Module Agents & 24 Markdown Skills (`SK-01` → `SK-24`)](#2-danh-mục-18-module-agents--24-markdown-skills-sk-01--sk-24)
+2. [Danh Mục 19 Module Agents & 25 Markdown Skills (`SK-01` → `SK-25`)](#2-danh-mục-19-module-agents--25-markdown-skills-sk-01--sk-25)
 3. [15 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)](#3-15-công-cụ-tự-chủ-cho-gemini-chat-sk-11-native-function-calling)
 4. [Self-Growing Python Tool Vault v2 & Sandbox (`SK-16`, `SK-19`)](#4-self-growing-python-tool-vault-v2--sandbox-sk-16-sk-19)
 5. [Công Cụ Nội Bộ Luồng Workflow, RAG, OCR & Xuất Word](#5-công-cụ-nội-bộ-luồng-workflow-rag-ocr--xuất-word)
@@ -49,7 +49,7 @@ flowchart TB
         HITL3 -->|Duyệt| FORMS["Lưu & tải DOCX / XLSX"]
     end
 
-    subgraph L3["Lớp 3 — Hybrid LLM Router & 24 Skills"]
+    subgraph L3["Lớp 3 — Hybrid LLM Router & 25 Skills"]
         RTR["GeminiRouter\ngemini-2.5-flash -> gemini-4-hydrogen\nOllama qwen2.5:7b + bge-m3"]
         HWP["HardwareProfiler\ngreen / yellow / red / cloud_managed"]
         SKL["SkillRegistry (skills/01..20-*.md)\nKhóa SHA-256 Frontmatter + v1.0.0"]
@@ -84,9 +84,9 @@ flowchart TB
 
 ---
 
-## 2. Danh Mục 18 Module Agents & 24 Markdown Skills (`SK-01` → `SK-24`)
+## 2. Danh Mục 19 Module Agents & 25 Markdown Skills (`SK-01` → `SK-25`)
 
-### 2.1. 18 Module Agent (`src/agents/`)
+### 2.1. 19 Module Agent (`src/agents/`)
 
 | # | Tệp Python (`src/agents/`) | Skills sử dụng | Trách nhiệm cốt lõi |
 | :-: | :--- | :---: | :--- |
@@ -109,7 +109,7 @@ flowchart TB
 | 17 | `secretary_reporter_agent.py` | — | Báo cáo Tầng 3 Thư ký: tổng hợp digest định kỳ, `architecture-tiers`, triage đề xuất |
 | 18 | `form_builder_agent.py` | — | Trích xuất bản nháp biểu mẫu vận hành **HITL #3** từ `DocumentAST` / `.docx` Clone đã đạt QA, kiểm SHA-256 nguồn |
 
-### 2.2. 24 Markdown Skills (`skills/01..24-*.md`, `version: "1.0.0"`)
+### 2.2. 25 Markdown Skills (`skills/01..25-*.md`, `version: "1.0.0"`)
 
 Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ (`skill_id`, `name`, `owner_agent`, `model_tier`, `allowed_tools`, `knowledge_buckets`, `handoff_targets`, `max_iterations`). Khi vá tự động qua `apply_skill_patch_safely()`, hệ thống **sao lưu bản gốc vào `skills/_history/`** và **khóa cứng SHA-256 của YAML Frontmatter** (cấm tuyệt đối sửa `allowed_tools` / `knowledge_buckets` — *No Privilege Escalation*).
 
@@ -258,8 +258,8 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | Nhóm | Method & Đường dẫn | Chức năng |
 | :--- | :--- | :--- |
 | **Hệ thống & A2A** | `GET /health` | Trạng thái DB, LLM provider, model chính, `chat_model_fallback_chain`, Drive mode, Hardware profile |
-| | `GET /.well-known/agent.json` | A2A AgentCard chuẩn (phiên bản `0.3.0`, 24 skills) |
-| | `GET /api/v1/skills` | Danh sách đầy đủ 24 Markdown Skills (`version: "1.0.0"`) |
+| | `GET /.well-known/agent.json` | A2A AgentCard chuẩn (phiên bản `0.3.0`, 25 skills) |
+| | `GET /api/v1/skills` | Danh sách đầy đủ 25 Markdown Skills (`version: "1.0.0"`) |
 | | `GET /api/v1/projects` | 20 dự án gần nhất từ `client_projects` |
 | **Hội thoại & Trí nhớ** | `GET /api/v1/conversations` | Liệt kê các phiên trò chuyện |
 | | `POST /api/v1/conversations` | Tạo phiên mới |

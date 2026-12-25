@@ -151,7 +151,7 @@ def test_e2e_fastapi_sales_lifecycle_exports_protocols_and_agent_card(isolated_s
     assert r_card.status_code == 200
     card = r_card.json()
     assert card["capabilities"]["streaming"] is True
-    assert len(card["skills"]) == 24
+    assert len(card["skills"]) == 25
     assert card["endpoints"]["sales_mcp"] == "/api/v1/sales/mcp"
     assert card["endpoints"]["sales_a2a"] == "/api/v1/sales/a2a"
 

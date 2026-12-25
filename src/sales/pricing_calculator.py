@@ -947,7 +947,30 @@ def calculate_option_pricing(
                 stt += 1
         else:
             std_fee_raw = sched_row.get("system_standardization_fee")
-            if std_fee_raw is not None and float(std_fee_raw) > 0:
+            ov_std = cfg.custom_unit_price_overrides.get("system_standardization_fee")
+            if ov_std is not None and int(ov_std) >= 0:
+                std_fee = int(ov_std)
+                subtotal_year1 += std_fee
+                system_standardization_vnd = std_fee
+                implementation_subtotal_vnd = std_fee
+                desc_txt = _nfc(f"Chi phí chuẩn hóa hệ thống / Tư vấn tinh gọn PA2 [{std_names_tag}]")
+                line_items.append(
+                    QuotationLineItem(
+                        stt=stt,
+                        service_key="system_standardization_fee",
+                        service_name=desc_txt,
+                        category="TRAINING",
+                        unit="Trọn gói (PA2 — Đã điều chỉnh)",
+                        mandays=0.0,
+                        unit_price=std_fee,
+                        quantity=1.0,
+                        line_total=std_fee,
+                        amount_display=_fmt(std_fee),
+                        notes="Đơn giá điều chỉnh theo thỏa thuận phiên tư vấn (gói tinh gọn chuẩn hóa hệ thống).",
+                    )
+                )
+                stt += 1
+            elif std_fee_raw is not None and float(std_fee_raw) > 0:
                 std_fee = _round_100k(float(std_fee_raw) * ims_md_multiplier)
                 subtotal_year1 += std_fee
                 system_standardization_vnd = std_fee
@@ -990,7 +1013,9 @@ def calculate_option_pricing(
 
         # 1b. Initial certification, Multi-site & IAF mark
         iaf_cfg = pricing_data.get("iaf_config") or {}
-        default_iaf_fee = int(iaf_cfg.get("default_fee_per_mark", DEFAULT_IAF_MARK_VND))
+        default_iaf_fee = int(cfg.custom_unit_price_overrides.get("iaf_mark", iaf_cfg.get("default_fee_per_mark", DEFAULT_IAF_MARK_VND)))
+        ov_cert_fee = cfg.custom_unit_price_overrides.get("initial_certification_fee")
+        ov_surv_fee = cfg.custom_unit_price_overrides.get("annual_surveillance_fee")
         ms_cfg = pricing_data.get("multi_site_config") or {}
         effective_sites = max(1, int(cfg.audit_sites_count_override or audit_sites_count or 1))
         extra_sites = max(0, effective_sites - 1)
@@ -1002,7 +1027,11 @@ def calculate_option_pricing(
         for idx, iso in enumerate(sorted_isos):
             cell = (iso.get("scales") or {}).get(scale_tier.value, {})
             cert_base = int(cell.get("certification_fee", 12_000_000))
-            cert_amt = cert_base if idx == 0 else _round_100k(cert_base * 0.80)
+            if ov_cert_fee is not None and int(ov_cert_fee) >= 0 and idx == 0:
+                cert_base = int(ov_cert_fee)
+                cert_amt = cert_base
+            else:
+                cert_amt = cert_base if idx == 0 else _round_100k(cert_base * 0.80)
             total_cert_base_year1 += cert_amt
             certification_vnd += cert_amt
             subtotal_year1 += cert_amt
@@ -1029,7 +1058,8 @@ def calculate_option_pricing(
             )
             short_lbl = str(iso.get("short_label") or iso["code"])
             if is_elig and iaf_unit_fee > 0:
-                total_iaf_fee += iaf_unit_fee
+                eff_iaf_unit = default_iaf_fee if "iaf_mark" in cfg.custom_unit_price_overrides else iaf_unit_fee
+                total_iaf_fee += eff_iaf_unit
                 iaf_eligible_labels.append(short_lbl)
                 if warn_msg and warn_msg not in iaf_scope_warnings:
                     iaf_scope_warnings.append(warn_msg)
@@ -1037,7 +1067,10 @@ def calculate_option_pricing(
                 iaf_ineligible_labels.append(short_lbl)
 
             surv_base = int(cell.get("annual_surveillance_fee", 0))
-            iso_surv_amt = surv_base if idx == 0 else _round_100k(surv_base * 0.80)
+            if ov_surv_fee is not None and int(ov_surv_fee) >= 0 and idx == 0:
+                iso_surv_amt = int(ov_surv_fee)
+            else:
+                iso_surv_amt = surv_base if idx == 0 else _round_100k(surv_base * 0.80)
             total_iso_surv_base += iso_surv_amt
             surveillance_per_year += iso_surv_amt
 
@@ -1180,6 +1213,7 @@ def calculate_option_pricing(
         note_text = str(p.get("notes", ""))
         if cat == "TECHNICAL_STANDARD_TCCS":
             qty = max(1, int(cfg.tccs_product_count or 0))
+            unit_p = int(cfg.custom_unit_price_overrides.get("technical_standard_tccs", unit_p))
             tccs_added = True
             line_total = unit_p * qty
             tccs_total_vnd += line_total
@@ -1187,6 +1221,7 @@ def calculate_option_pricing(
             unit_str = f"{qty} sản phẩm/phạm vi SP × {_fmt(unit_p)}"
         elif cat == "LAYOUT_CONSULTING":
             qty = max(1, int(cfg.layout_facility_count or 1))
+            unit_p = int(cfg.custom_unit_price_overrides.get("layout_consulting", unit_p))
             layout_added = True
             line_total = unit_p * qty
             layout_consulting_vnd += line_total
@@ -1195,6 +1230,7 @@ def calculate_option_pricing(
             note_text = _build_layout_standard_guidance(iso_codes_list)
         elif cat == "SPECIAL_PROGRAM":
             qty = max(1, int(cfg.ocop_product_count or 0))
+            unit_p = int(cfg.custom_unit_price_overrides.get("special_program", unit_p))
             ocop_added = True
             line_total = unit_p * qty
             ocop_total_vnd += line_total
@@ -1202,6 +1238,7 @@ def calculate_option_pricing(
             unit_str = f"{qty} bộ hồ sơ OCOP × {_fmt(unit_p)}"
         elif cat == "PRODUCT_CONFORMITY":
             qty = max(1, int(cfg.conformity_product_groups or 0))
+            unit_p = int(cfg.custom_unit_price_overrides.get("product_conformity", unit_p))
             conf_added = True
             line_total = unit_p * qty
             conformity_total_vnd += line_total
@@ -1236,7 +1273,7 @@ def calculate_option_pricing(
 
     if cfg.include_layout_consulting and not layout_added:
         _, layout_p = resolve_service_entry(pricing_data, "LAYOUT_CONSULTING")
-        unit_p = int(layout_p.get("unit_price", DEFAULT_LAYOUT_FEE_PER_SITE_VND))
+        unit_p = int(cfg.custom_unit_price_overrides.get("layout_consulting", layout_p.get("unit_price", DEFAULT_LAYOUT_FEE_PER_SITE_VND)))
         qty = max(1, int(cfg.layout_facility_count or 1))
         line_total = unit_p * qty
         layout_consulting_vnd += line_total
@@ -1261,7 +1298,7 @@ def calculate_option_pricing(
 
     if int(cfg.tccs_product_count or 0) > 0 and not tccs_added:
         _, tccs_p = resolve_service_entry(pricing_data, "TCCS")
-        unit_p = int(tccs_p.get("unit_price", 5_000_000))
+        unit_p = int(cfg.custom_unit_price_overrides.get("technical_standard_tccs", tccs_p.get("unit_price", 5_000_000)))
         qty = int(cfg.tccs_product_count)
         line_total = unit_p * qty
         tccs_total_vnd += line_total
@@ -1285,7 +1322,7 @@ def calculate_option_pricing(
 
     if int(cfg.conformity_product_groups or 0) > 0 and not conf_added:
         _, conf_p = resolve_service_entry(pricing_data, "Chứng nhận & Công bố Hợp quy (CR / QCVN)")
-        unit_p = int(conf_p.get("unit_price", 22_000_000))
+        unit_p = int(cfg.custom_unit_price_overrides.get("product_conformity", conf_p.get("unit_price", 22_000_000)))
         qty = int(cfg.conformity_product_groups)
         line_total = unit_p * qty
         conformity_total_vnd += line_total
@@ -1311,7 +1348,7 @@ def calculate_option_pricing(
 
     if int(cfg.ocop_product_count or 0) > 0 and not ocop_added:
         _, ocop_p = resolve_service_entry(pricing_data, "OCOP")
-        unit_p = int(ocop_p.get("unit_price", 18_000_000))
+        unit_p = int(cfg.custom_unit_price_overrides.get("special_program", ocop_p.get("unit_price", 18_000_000)))
         qty = int(cfg.ocop_product_count)
         line_total = unit_p * qty
         ocop_total_vnd += line_total

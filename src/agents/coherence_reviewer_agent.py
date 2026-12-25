@@ -147,6 +147,12 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "verify_sales_invariants",
         "save_sales_memory_fact",
         "run_pdca_qc_gate",
+        # Intent Dispatcher & 3-Zone Task Router (SK-25)
+        "classify_user_intent_and_zone",
+        "decompose_and_route_tasks",
+        "dispatch_sales_subagents",
+        "dispatch_chat_or_delivery_subagents",
+        "enforce_client_facing_hygiene",
     }
 )
 
