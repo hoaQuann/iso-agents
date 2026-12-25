@@ -4,8 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ISO Agent Platform — Multi-Agent Hồ Sơ ISO & Trí Nhớ Bền Vững (TCVN 6909:2001)</title>
-  <link rel="stylesheet" href="/styles.css?v=enterprise-dark-6" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;500;600;700;800&display=swap" />
+  <link rel="stylesheet" href="/styles.css?v=enterprise-dark-7" />
   <link rel="stylesheet" href="/live_topology.css?v=live-topo-1" />
+  <link rel="stylesheet" href="/static/sky_studio.css?v=sky-studio-9" />
   <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
 </head>
@@ -52,23 +56,44 @@
     <!-- MAIN WORKSPACE -->
     <main class="main-area">
       <header class="topbar">
-        <div class="topbar-left">
-          <h2 id="activeSessionTitle">Phiên tư vấn ISO</h2>
-          <span id="activeSessionMeta" class="meta-text">Bộ nhớ đồng bộ tự động</span>
+        <div class="topbar-head-row">
+          <div class="topbar-left">
+            <h2 id="activeSessionTitle">Phiên tư vấn ISO</h2>
+            <span id="activeSessionMeta" class="meta-text">Bộ nhớ đồng bộ tự động</span>
+          </div>
+          <div class="topbar-utilities">
+            <button id="vnClockBadge" class="vn-clock-badge" type="button" title="Giờ Việt Nam thực tế (UTC+7) — Tự động đồng bộ Ngày/Đêm. Nhấn để bật lại đồng bộ tự động.">
+              <span class="vn-clock-dot" aria-hidden="true"></span>
+              <span id="vnClockPeriod" aria-hidden="true">☀️</span>
+              <span id="vnClockTime" class="vn-clock-time">--:--:--</span>
+              <span class="vn-clock-zone">VN</span>
+            </button>
+            <button id="themeToggle" class="theme-toggle sky-pill-toggle" type="button" aria-label="Chuyển sang giao diện sáng" title="Chuyển sang giao diện sáng" aria-pressed="true">
+              <span class="sky-pill-stars" aria-hidden="true">✦·</span>
+              <span class="sky-pill-cloud" aria-hidden="true"></span>
+              <span class="sky-pill-thumb" aria-hidden="true">
+                <svg class="theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"></path></svg>
+                <svg class="theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 15.4A8.5 8.5 0 0 1 8.6 3.8 8.5 8.5 0 1 0 20.2 15.4Z"></path></svg>
+              </span>
+            </button>
+            <button id="motionToggle" class="motion-toggle" type="button" aria-pressed="false" title="Giảm chuyển động nền để tập trung">Tập trung</button>
+            <button id="chibiOrbBtn" class="chibi-orb-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="Xem chi tiết Chibi Agent" title="Nhấn để xem chi tiết Chibi & chế độ di chuyển">
+              <span id="chibiOrbAvatar" class="chibi-orb-avatar"></span>
+              <span class="chibi-orb-status-dot" aria-hidden="true"></span>
+            </button>
+          </div>
         </div>
-        <div class="topbar-tools">
-          <nav class="tabs" role="tablist" aria-label="Khu vực làm việc">
+        <div class="topbar-nav-row">
+          <nav class="tabs sky-tabs" role="tablist" aria-label="Khu vực làm việc">
+            <span class="tab-sliding-indicator" aria-hidden="true"></span>
             <button id="tabBtnChat" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-chat" tabindex="0" data-tab="chat">1. Trò chuyện (Có trí nhớ)</button>
             <button id="tabBtnBuilder" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-builder" tabindex="-1" data-tab="builder">2. Biểu mẫu 3 Khối & HITL</button>
             <button class="tab-btn" data-tab="knowledge" id="tabBtnKnowledge" role="tab" aria-selected="false" aria-controls="tab-knowledge" tabindex="-1">3. Drive, RAG & Vá Skill</button>
             <button id="tabBtnSkills" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-skills" tabindex="-1" data-tab="skills">4. 24 Skills &amp; Trí nhớ dài hạn</button>
             <button id="tabBtnSales" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-sales" tabindex="-1" data-tab="sales">5. Tư vấn &amp; Bán hàng (Sales)</button>
           </nav>
-          <button id="themeToggle" class="theme-toggle" type="button" aria-label="Chuyển sang giao diện sáng" title="Chuyển sang giao diện sáng" aria-pressed="true">
-            <svg class="theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"></path></svg>
-            <svg class="theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 15.4A8.5 8.5 0 0 1 8.6 3.8 8.5 8.5 0 1 0 20.2 15.4Z"></path></svg>
-          </button>
         </div>
+        <div id="topbarChibiRunway" class="topbar-chibi-runway" aria-hidden="true"></div>
       </header>
 
       <!-- THANH CẢNH BÁO BỘ NHỚ TẠM 7 NGÀY SẮP HẾT HẠN -->
@@ -814,15 +839,24 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
     </main>
   </div>
 
-  <div id="loginModal" class="auth-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+  <div id="loginModal" class="auth-modal-backdrop sky-login-gate hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
     <div class="auth-modal-card card">
+      <div id="loginChibiStage" class="login-chibi-stage" aria-hidden="true">
+        <div id="loginChibiGuardian" class="login-chibi-slot"></div>
+        <div id="loginChibiAdvisor" class="login-chibi-slot secondary"></div>
+        <span id="loginChibiBubble" class="login-chibi-bubble">Xin chào! Đăng nhập nhé</span>
+      </div>
+      <button type="button" id="loginThemeToggle" class="login-theme-corner" aria-label="Đổi giao diện Bình minh / Đêm sao">☀️ Bình minh</button>
       <h3 id="loginModalTitle">Đăng nhập ISO Agent Platform</h3>
       <p class="hint-text">Nhập <strong>Username &amp; Mật khẩu</strong> được cấp. Tài khoản thường chỉ xem được doanh nghiệp của mình ở Tab 1 &amp; Tab 2.</p>
       <form id="loginForm" class="field">
         <label for="loginUsername">Tên đăng nhập (Username)</label>
         <input id="loginUsername" type="text" autocomplete="username" placeholder="admin hoặc username của bạn" required />
         <label for="loginPassword" style="margin-top: 8px;">Mật khẩu</label>
-        <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu" required />
+        <div class="password-input-wrap">
+          <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu" required />
+          <button type="button" id="btnToggleLoginPassword" class="password-eye-btn" aria-label="Hiện mật khẩu" title="Hiện/ẩn mật khẩu">👁</button>
+        </div>
         <div id="loginErrorText" class="hint-text" style="color: #f87171; min-height: 18px; margin-top: 6px;"></div>
         <div class="action-bar" style="margin-top: 10px;">
           <button type="submit" id="btnLoginSubmit" class="btn btn-primary full-width">Đăng nhập</button>
@@ -855,5 +889,6 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
   <script src="/app.js?v=enterprise-dark-13"></script>
   <script src="/live_topology.js?v=live-topo-4" defer></script>
   <script src="/static/sales_console.js?v=sales-6"></script>
+  <script src="/static/chibi_cast.js?v=sky-studio-5" defer></script>
 </body>
 </html>

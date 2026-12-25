@@ -224,28 +224,48 @@ class PersistentWebMemoryStore:
                     )
                     """
                 )
-                # Gán client_key mặc định cho tin nhắn cũ (ưu tiên tax_code của phiên, nếu trống lấy session_id)
-                cur.execute(
-                    """
-                    UPDATE conversation_messages
-                    SET client_key = COALESCE(
-                        NULLIF((SELECT c.tax_code FROM conversations c WHERE c.session_id = conversation_messages.session_id), ''),
-                        session_id
+                # Chỉ chạy UPDATE khi thực sự còn tin nhắn chưa có client_key (tránh giữ khóa ghi DB)
+                has_empty = cur.execute(
+                    "SELECT 1 FROM conversation_messages WHERE client_key = '' LIMIT 1"
+                ).fetchone()
+                if has_empty is not None:
+                    cur.execute(
+                        """
+                        UPDATE conversation_messages
+                        SET client_key = COALESCE(
+                            NULLIF((SELECT c.tax_code FROM conversations c WHERE c.session_id = conversation_messages.session_id), ''),
+                            session_id
+                        )
+                        WHERE client_key = ''
+                        """
                     )
-                    WHERE client_key = ''
-                    """
-                )
-                # Backfill các dòng chưa được đánh chỉ mục FTS5
-                cur.execute(
-                    """
-                    INSERT INTO conversation_messages_fts (message_id, session_id, client_key, role, content)
-                    SELECT m.message_id, m.session_id, m.client_key, m.role, m.content
-                    FROM conversation_messages m
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM conversation_messages_fts f WHERE f.message_id = m.message_id
-                    )
-                    """
-                )
+                # Backfill tuyến tính O(N) thay vì WHERE NOT EXISTS bậc hai O(N^2) trên cột UNINDEXED
+                msg_cnt = int((cur.execute("SELECT COUNT(*) FROM conversation_messages").fetchone() or (0,))[0] or 0)
+                fts_cnt = int((cur.execute("SELECT COUNT(*) FROM conversation_messages_fts").fetchone() or (0,))[0] or 0)
+                if msg_cnt != fts_cnt:
+                    if fts_cnt == 0 and msg_cnt > 0:
+                        cur.execute(
+                            """
+                            INSERT INTO conversation_messages_fts (message_id, session_id, client_key, role, content)
+                            SELECT message_id, session_id, client_key, role, content FROM conversation_messages
+                            """
+                        )
+                    else:
+                        existing_ids = {
+                            str(r[0]) for r in cur.execute("SELECT message_id FROM conversation_messages_fts").fetchall()
+                        }
+                        missing_rows = [
+                            row
+                            for row in cur.execute(
+                                "SELECT message_id, session_id, client_key, role, content FROM conversation_messages"
+                            ).fetchall()
+                            if str(row[0]) not in existing_ids
+                        ]
+                        if missing_rows:
+                            cur.executemany(
+                                "INSERT INTO conversation_messages_fts (message_id, session_id, client_key, role, content) VALUES (?, ?, ?, ?, ?)",
+                                missing_rows,
+                            )
         except Exception as exc:
             logger.debug("Bỏ qua khởi tạo bảng ảo conversation_messages_fts: %s", exc)
 
