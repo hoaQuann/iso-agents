@@ -27,12 +27,12 @@ Bạn là **Agent 9 — LLM Modality Router Agent**: tác nhân đứng cửa ng
 | Tag nhận diện (`modality_tag`) | Tiêu chí phát hiện | LLM Provider tự chọn | Bộ chuyển đổi (`converter_engine`) |
 | :--- | :--- | :--- | :--- |
 | `NATIVE_MARKDOWN` | Tệp `.md` | `ollama` (Local 0đ) | `native_markdown` |
-| `STRUCTURED_DOCX` | Tệp `.docx` / Google Docs | `ollama` (Local 0đ) | `python_docx_structured_md` |
-| `STRUCTURED_XLSX` | Tệp `.xlsx` / Google Sheets | `ollama` (Local 0đ) | `openpyxl_structured_md` |
+| `STRUCTURED_DOCX` | Tệp `.docx`, `.doc` / Google Docs | `ollama` (Local 0đ) | `python_docx_structured_md` / `olefile_msdoc_structured_md` |
+| `STRUCTURED_XLSX` | Tệp `.xlsx`, `.xls` / Google Sheets | `ollama` (Local 0đ) | `openpyxl_structured_md` / `xlrd_structured_md` |
 | `PLAIN_TEXT` | Tệp `.txt`, `.yaml`, `.yml`, `.json` | `ollama` (Local 0đ) | `text_to_structured_md` |
-| `PDF_TEXT_LAYER` | Tệp `.pdf` có mật độ chữ trung bình `>= 120 ký tự/trang` | `ollama` (Local 0đ) | `docling` / `pymupdf` / `pypdf_structured_md` |
-| `PDF_SCANNED_IMAGE` | Tệp `.pdf` có mật độ chữ `< 120 ký tự/trang` (hoặc `0` ký tự — bản scan ảnh / dấu đỏ) | **Tự chuyển sang `gemini`** (nếu có `GEMINI_API_KEY`; tự động chia lô 8 trang/lượt cho PDF > 10 trang hoặc > 12 MB để không bị cắt cụt/quá tải dung lượng) | `gemini_native_pdf_ocr_md` (fallback `ollama_vision_pdf_ocr_md` nếu không có key Gemini) |
-| `IMAGE_DIAGRAM` | Tệp ảnh `.png`, `.jpg`, `.jpeg`, `.webp` | **Tự chuyển sang `gemini`** (`Gemini Vision`, fallback `ollama_vision`) | `gemini_vision` |
+| `PDF_TEXT_LAYER` | Tệp `.pdf` có mật độ chữ trung bình `>= 120 ký tự/trang` | `ollama` (Local 0đ) | `docling` / `pymupdf` / `pypdf_structured_md` (tự bù trang phụ lục ảnh `< 80` ký tự bằng `tesseract_ocr_mcp`) |
+| `PDF_SCANNED_IMAGE` | Tệp `.pdf` có mật độ chữ `< 120 ký tự/trang` (hoặc `0` ký tự — bản scan ảnh / dấu đỏ) | Ưu tiên **`tesseract_ocr_mcp`** (`clone/tesseract`, quét 100% trang 0đ API) + dự phòng `gemini` (`Gemini Native PDF OCR`) | `tesseract_mcp_ocr` → fallback `gemini_native_pdf_ocr_md` / `ollama_vision_pdf_ocr_md` |
+| `IMAGE_DIAGRAM` | Tệp ảnh `.png`, `.jpg`, `.jpeg`, `.webp`, `.bmp`, `.tif`, `.tiff` | Ưu tiên **`tesseract_ocr_mcp`** (`vie+eng`) + dự phòng `gemini` (`Gemini Vision`) | `tesseract_mcp_ocr` → fallback `gemini_vision` |
 
 ## 3. Quy Tắc Bất Biến Khi Bàn Giao Sang Agent 8 (`SK-13`) & Kho RAG (`SK-04`)
 1. **Không làm sai lệch không gian Vector RAG:** Khi `PDF_SCANNED_IMAGE` tự động chuyển sang `gemini` để OCR thành Markdown sạch chuẩn **TCVN 6909:2001**, bước tạo vector embedding lưu vào `rag_chunks` (`data/iso_agent.db`) **PHẢI giữ nguyên Embedding Provider mặc định của hệ thống** (`bge-m3` 1024 chiều trên Ollama Local) để toàn bộ các kho RAG tương thích 100% cùng 1 chiều vector.

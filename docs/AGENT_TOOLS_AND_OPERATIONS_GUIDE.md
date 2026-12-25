@@ -2,14 +2,14 @@
 
 Tài liệu tham chiếu kỹ thuật đầy đủ cho việc **vận hành, tích hợp, kiểm định và mở rộng** toàn bộ hệ thống Multi-Agent AI (`iso-agent-platform`, **Blueprint v3.0 Hybrid — Self-Evolving Agentic System**).
 
-> **Cập nhật Self-Evolving v0.4 + Chat Rich Output v2 + HITL #3 + Live Agents:** hệ thống hiện có **18 module Agent** (`src/agents/`), **20 Markdown Skills (`SK-01` → `SK-20`, `v1.0.0`)**, **15 Chat Tools**, **10 builtin ISO Python Tools**, **83 FastAPI endpoints** *(gồm HITL #3 Forms, Live Topology SSE, Streaming & tải Chat Artifacts)*, **25 bảng DB** *(23 chính + 2 FTS5)*, **20+ loại sự kiện JSONL Telemetry v2**, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio**.
+> **Cập nhật Self-Evolving v0.4 + Chat Rich Output v2 + HITL #3 + Live Agents + Sales Multi-Agent & RBAC:** hệ thống hiện có **18 module Agent** (`src/agents/`) + phân hệ **`src/sales/` (8 Sales Agents & QA Critic)**, **24 Markdown Skills (`SK-01` → `SK-24`, `v1.0.0`)**, **22 Chat Tools** *(gồm 5 Sales Tools có RBAC)*, **10 builtin ISO Python Tools**, **83 FastAPI endpoints** trong `api/main.py` (+ **`api/sales_routes.py`** cho `/api/v1/sales/*` & `/api/v1/webhooks/lead`), **25+ bảng DB** *(kèm 8 bảng `sales_*` & `sales_hs_catalog_fts`)*, **20+ loại sự kiện JSONL Telemetry v2**, **Housekeeping tự động + catch-up cron khi mở máy trễ**, và **Tab 3 Diff & Governance Studio + Tab 5 Sales Console**.
 
 ---
 
 ## Mục Lục
 
 1. [Kiến Trúc 6 Lớp & Luồng Phối Hợp Agents](#1-kiến-trúc-6-lớp--luồng-phối-hợp-agents)
-2. [Danh Mục 18 Module Agents & 20 Markdown Skills (`SK-01` → `SK-20`)](#2-danh-mục-18-module-agents--20-markdown-skills-sk-01--sk-20)
+2. [Danh Mục 18 Module Agents & 24 Markdown Skills (`SK-01` → `SK-24`)](#2-danh-mục-18-module-agents--24-markdown-skills-sk-01--sk-24)
 3. [15 Công Cụ Tự Chủ Cho Gemini Chat (`SK-11` Native Function Calling)](#3-15-công-cụ-tự-chủ-cho-gemini-chat-sk-11-native-function-calling)
 4. [Self-Growing Python Tool Vault v2 & Sandbox (`SK-16`, `SK-19`)](#4-self-growing-python-tool-vault-v2--sandbox-sk-16-sk-19)
 5. [Công Cụ Nội Bộ Luồng Workflow, RAG, OCR & Xuất Word](#5-công-cụ-nội-bộ-luồng-workflow-rag-ocr--xuất-word)
@@ -49,7 +49,7 @@ flowchart TB
         HITL3 -->|Duyệt| FORMS["Lưu & tải DOCX / XLSX"]
     end
 
-    subgraph L3["Lớp 3 — Hybrid LLM Router & 20 Skills"]
+    subgraph L3["Lớp 3 — Hybrid LLM Router & 24 Skills"]
         RTR["GeminiRouter\ngemini-2.5-flash -> gemini-4-hydrogen\nOllama qwen2.5:7b + bge-m3"]
         HWP["HardwareProfiler\ngreen / yellow / red / cloud_managed"]
         SKL["SkillRegistry (skills/01..20-*.md)\nKhóa SHA-256 Frontmatter + v1.0.0"]
@@ -84,7 +84,7 @@ flowchart TB
 
 ---
 
-## 2. Danh Mục 18 Module Agents & 20 Markdown Skills (`SK-01` → `SK-20`)
+## 2. Danh Mục 18 Module Agents & 24 Markdown Skills (`SK-01` → `SK-24`)
 
 ### 2.1. 18 Module Agent (`src/agents/`)
 
@@ -97,7 +97,7 @@ flowchart TB
 | 5 | `specialist_agents.py` | `SK-05`..`SK-08` | 4 chuyên gia soạn thảo `DocumentAST` (ISO/IMS, NSCL, Hợp chuẩn/Hợp quy, Đào tạo/ĐGNB); nhận `research_brief_vi`, gắn cờ `drafted_by` (`llm \| deterministic_fallback \| dry_run`) |
 | 6 | `formatter_agent.py` | `SK-09` | Chuyển `DocumentAST` → file `.docx` chuẩn **TCVN 6909:2001**, tự xoay ngang Landscape cho bảng `≥ 7` cột |
 | 7 | `qa_critic_agent.py` | `SK-10` | Kiểm duyệt 3 tầng (rò rỉ mẫu cũ, XML `.docx` & TCVN 6909, Gemini Vision PNG) + **Semantic Compliance Critic** (`gemini_flash`), vòng sửa tối đa 3 lần |
-| 8 | `chat_memory_agent.py` | `SK-11`, `SK-12` | Trợ lý Web/Telegram multi-turn, **2 tầng tri thức**, trí nhớ dài hạn `direct_long_term` + nén nền khử mâu thuẫn + **15 native chat tools** *(chọn độ chi tiết `fast/standard/deep`, vẽ biểu đồ PNG & xuất `.docx` trực tiếp)* |
+| 8 | `chat_memory_agent.py` | `SK-11`, `SK-12` | Trợ lý Web/Telegram multi-turn, **2 tầng tri thức**, trí nhớ dài hạn `direct_long_term` + nén nền khử mâu thuẫn + **22 native chat tools** *(chọn độ chi tiết `fast/standard/deep`, 5 Sales Tools, vẽ biểu đồ PNG & xuất `.docx` trực tiếp)* |
 | 9 | `drive_markdown_agent.py` | `SK-13` | Chuyển DOCX/XLSX/PDF/OCR → Markdown chuẩn TCVN 6909 kèm YAML Frontmatter, lưu bản sao `knowledge_base/_converted_markdown/` |
 | 10 | `llm_modality_router_agent.py` | `SK-14` | Nhận diện `modality_tag` (`NATIVE_MARKDOWN`, `STRUCTURED_DOCX`, `PDF_TEXT_LAYER`, `PDF_SCANNED_IMAGE`...); PDF scan tự chuyển Gemini OCR |
 | 11 | `skill_reflector.py` | `SK-15` | Chỉ chạy khi `retry_count ≥ 1` & `qa_passed_all=True`; rút bài học đề xuất `skill_patch` vào `knowledge_staging_buffer` (**không tự sửa file**) |
@@ -109,7 +109,7 @@ flowchart TB
 | 17 | `secretary_reporter_agent.py` | — | Báo cáo Tầng 3 Thư ký: tổng hợp digest định kỳ, `architecture-tiers`, triage đề xuất |
 | 18 | `form_builder_agent.py` | — | Trích xuất bản nháp biểu mẫu vận hành **HITL #3** từ `DocumentAST` / `.docx` Clone đã đạt QA, kiểm SHA-256 nguồn |
 
-### 2.2. 20 Markdown Skills (`skills/01..20-*.md`, `version: "1.0.0"`)
+### 2.2. 24 Markdown Skills (`skills/01..24-*.md`, `version: "1.0.0"`)
 
 Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ (`skill_id`, `name`, `owner_agent`, `model_tier`, `allowed_tools`, `knowledge_buckets`, `handoff_targets`, `max_iterations`). Khi vá tự động qua `apply_skill_patch_safely()`, hệ thống **sao lưu bản gốc vào `skills/_history/`** và **khóa cứng SHA-256 của YAML Frontmatter** (cấm tuyệt đối sửa `allowed_tools` / `knowledge_buckets` — *No Privilege Escalation*).
 
@@ -157,6 +157,15 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | 13 | `optimize_or_repair_python_tool` | `tool_name`, `action="inspect"`, `candidate_code=""`, `target_version=0`, `reason=""` | Gọi `SK-19` kiểm tra sức khỏe/lỗi, đề xuất sửa lỗi/Challenger (qua `SK-18` → Staging), hoặc rollback 1 chạm Python tool |
 | 14 | `render_chart_artifact` | `chart_type*`, `title*`, `labels_json*`, `datasets_json*`, `unit=""` | Vẽ biểu đồ NSCL/ISO (`bar`, `horizontal_bar`, `line`, `pie`, `pareto`, `radar`) thành ảnh PNG lưu `chat_artifacts` & trả `artifact_id` để tải/gửi Telegram/nhúng vào Word |
 | 15 | `export_chat_docx` | `title*`, `doc_code=""`, `sections_json="[]"`, `template_keyword_or_id=""`, `custom_instructions=""`, `embedded_chart_ids_json="[]"` | Tạo 01 file `.docx` ngay trong Chat (tạo mới A4 TCVN 6909 kèm nhúng ảnh biểu đồ PNG **hoặc** điền trực tiếp file mẫu `.docx` có sẵn trên Google Drive), chạy Fast QA Tầng 1–2 & trả link tải |
+| 16 | `query_legal_vertical_and_matrix` | `sector_code=""`, `iso_standard=""`, `clause_ref=""`, `as_of_date=""` | Tra cứu ma trận pháp lý SQL Multi-CTE (ngành dọc hiệu lực × ngành ngang 3 bậc kế thừa × điều khoản ISO) |
+| 17 | `audit_enterprise_legal_gap` | `task_id=""`, `sector_code=""`, `iso_standards_csv=""` | Đối chiếu lỗ hổng pháp lý trên hồ sơ doanh nghiệp theo RBAC phiên |
+| 18 | `scan_product_hs_and_industry_codes` | `business_description*`, `product_names_csv=""` | Quét mã HS FTS5 + ánh xạ VSIC / IAF EA / ISO 22003 (ẩn khi `can_use_sales=false`) |
+| 19 | `calculate_iso_quotation` | `company_name*`, `business_description=""`, `employee_count=30`, `department_count=4`, `farming_area_ha=0`, `site_count=1`, `standards_csv="ISO 9001:2015"`, `discount_pct=0`, `include_iaf=true`, `need_layout=false`, `trainee_count=0` | Tính báo giá khung dual-scale + kiểm soát trần chiết khấu RBAC (`principal` do Python tiêm vào) |
+| 20 | `search_sales_hs_catalog` | `query*`, `top_k=5` | Tìm kiếm trực tiếp FTS5 trên `sales_hs_catalog_fts` (`2.424` đoạn — **Kiến thức Tổng quát dùng chung**) |
+| 21 | `get_vietcombank_usd_rate` | *(không có)* | Lấy tỷ giá bán USD/VND Vietcombank (cache/fallback an toàn offline) |
+| 22 | `list_crm_companies` | `stage=""`, `limit=20` | Liệt kê doanh nghiệp CRM Sales cô lập cứng theo `owner_id` của `principal` |
+
+> **Phân tầng Kho Tri Thức 2 Lớp (`configs/knowledge_buckets.yaml`):** 9 kho RAG active — **Tổng quát (dùng chung):** `kb_vietnam_laws` (+ `legal_documents` CTE), `kb_iso_standards`, `kb_conformity_regulations`, `kb_productivity_tools`, `kb_training_audit`, `kb_org_products` + `sales_hs_catalog_fts` (HS-code); **Nghiệp vụ (RBAC):** Chuyên gia (`can_use_delivery`: `kb_doc_control_and_ims`, `kb_formatting_tcvn6909`), Sales (`can_use_sales`: `kb_sales_playbook`), Marketing *(dự kiến)*.
 
 ---
 
@@ -249,8 +258,8 @@ Mọi tệp Skill đều bắt buộc có khối **YAML Frontmatter** hợp lệ
 | Nhóm | Method & Đường dẫn | Chức năng |
 | :--- | :--- | :--- |
 | **Hệ thống & A2A** | `GET /health` | Trạng thái DB, LLM provider, model chính, `chat_model_fallback_chain`, Drive mode, Hardware profile |
-| | `GET /.well-known/agent.json` | A2A AgentCard chuẩn (phiên bản `0.3.0`, 20 skills) |
-| | `GET /api/v1/skills` | Danh sách đầy đủ 20 Markdown Skills (`version: "1.0.0"`) |
+| | `GET /.well-known/agent.json` | A2A AgentCard chuẩn (phiên bản `0.3.0`, 24 skills) |
+| | `GET /api/v1/skills` | Danh sách đầy đủ 24 Markdown Skills (`version: "1.0.0"`) |
 | | `GET /api/v1/projects` | 20 dự án gần nhất từ `client_projects` |
 | **Hội thoại & Trí nhớ** | `GET /api/v1/conversations` | Liệt kê các phiên trò chuyện |
 | | `POST /api/v1/conversations` | Tạo phiên mới |

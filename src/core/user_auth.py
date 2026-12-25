@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import hmac
@@ -15,6 +15,8 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from pydantic import BaseModel
+
 from src.core.settings import PlatformSettings, get_settings
 from src.knowledge.db_adapter import DualDatabaseAdapter
 
@@ -24,6 +26,83 @@ _USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,40}$")
 _VALID_ROLES = {"admin", "member"}
 _TOKEN_PREFIX = "iso1."
 _PBKDF2_ROUNDS = 210_000
+
+
+class UserPermissions(BaseModel):
+    """Granular RBAC permissions synchronized across Web, API, Chat Tools, and Telegram."""
+
+    can_use_chat: bool = True
+    can_use_sales: bool = True
+    can_export_sales_files: bool = True
+    can_handoff_to_delivery: bool = True
+    can_use_delivery: bool = True
+    max_discount_pct: float = 10.0
+    can_view_pricing_catalog: bool = True
+    can_edit_pricing_catalog: bool = False
+    can_view_all_users_data: bool = False
+    can_manage_kb_and_users: bool = False
+
+
+_ADMIN_LOCKED_FALSE_FIELDS: tuple[str, ...] = (
+    "can_edit_pricing_catalog",
+    "can_view_all_users_data",
+    "can_manage_kb_and_users",
+)
+_MEMBER_BOOL_FIELDS: tuple[str, ...] = (
+    "can_use_chat",
+    "can_use_sales",
+    "can_export_sales_files",
+    "can_handoff_to_delivery",
+    "can_use_delivery",
+    "can_view_pricing_catalog",
+)
+
+
+def normalize_permissions_for_role(
+    role: str,
+    raw: dict[str, Any] | UserPermissions | str | None = None,
+) -> UserPermissions:
+    """Normalize permissions and hard-lock admin-only flags off for members."""
+    if str(role or "member").strip().lower() == "admin":
+        return UserPermissions(
+            can_use_chat=True,
+            can_use_sales=True,
+            can_export_sales_files=True,
+            can_handoff_to_delivery=True,
+            can_use_delivery=True,
+            max_discount_pct=100.0,
+            can_view_pricing_catalog=True,
+            can_edit_pricing_catalog=True,
+            can_view_all_users_data=True,
+            can_manage_kb_and_users=True,
+        )
+    data: dict[str, Any] = {}
+    if isinstance(raw, UserPermissions):
+        data = raw.model_dump()
+    elif isinstance(raw, dict):
+        data = dict(raw)
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except Exception:
+            data = {}
+
+    defaults = UserPermissions()
+    merged: dict[str, Any] = defaults.model_dump()
+    for fname in _MEMBER_BOOL_FIELDS:
+        if fname in data and data[fname] is not None:
+            merged[fname] = bool(data[fname])
+    raw_disc = data.get("max_discount_pct")
+    if raw_disc is not None:
+        try:
+            merged["max_discount_pct"] = max(0.0, min(50.0, float(raw_disc)))
+        except (TypeError, ValueError):
+            merged["max_discount_pct"] = 10.0
+    for locked in _ADMIN_LOCKED_FALSE_FIELDS:
+        merged[locked] = False
+    return UserPermissions(**merged)
 
 
 @dataclass(frozen=True)
@@ -37,10 +116,36 @@ class AuthPrincipal:
     telegram_user_id: str
     owner_keys: frozenset[str]
     primary_owner_id: str
+    permissions: UserPermissions = field(default_factory=UserPermissions)
 
     @property
     def is_admin(self) -> bool:
         return self.role == "admin"
+
+    @property
+    def canonical_owner_id(self) -> str:
+        return self.primary_owner_id
+
+    @property
+    def allowed_owner_ids(self) -> frozenset[str]:
+        return self.owner_keys
+
+
+def assert_owner_access(principal: AuthPrincipal, resource_owner_id: str) -> None:
+    """Raise PermissionError if non-admin principal attempts to access another owner's resource."""
+    if principal.is_admin:
+        return
+    clean_owner = str(resource_owner_id or "").strip()
+    if not clean_owner or clean_owner not in principal.allowed_owner_ids:
+        raise PermissionError("Bạn không có quyền truy cập dữ liệu của tài khoản khác.")
+
+
+def assert_permission(principal: AuthPrincipal, perm_name: str) -> None:
+    """Raise PermissionError if non-admin principal lacks the requested granular permission."""
+    if principal.is_admin:
+        return
+    if not bool(getattr(principal.permissions, perm_name, False)):
+        raise PermissionError(f"Tài khoản không được cấp quyền `{perm_name}`.")
 
 
 ADMIN_PRINCIPAL = AuthPrincipal(
@@ -51,6 +156,7 @@ ADMIN_PRINCIPAL = AuthPrincipal(
     telegram_user_id="",
     owner_keys=frozenset({"admin"}),
     primary_owner_id="admin",
+    permissions=normalize_permissions_for_role("admin", None),
 )
 
 
@@ -105,6 +211,7 @@ class UserAuthStore:
                     password_hash TEXT NOT NULL,
                     role TEXT NOT NULL DEFAULT 'member',
                     telegram_user_id TEXT NOT NULL DEFAULT '',
+                    permissions_json TEXT NOT NULL DEFAULT '{}',
                     is_active INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -121,36 +228,56 @@ class UserAuthStore:
                 )
                 """
             )
+        self.db.ensure_column("platform_users", "permissions_json", "TEXT NOT NULL DEFAULT '{}'")
+        try:
+            with self.db.connect() as conn:
+                conn.cursor().execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_users_tg_unique "
+                    "ON platform_users(telegram_user_id) "
+                    "WHERE telegram_user_id IS NOT NULL AND telegram_user_id != ''"
+                )
+        except Exception as exc:
+            logger.warning("Không thể tạo partial unique index idx_platform_users_tg_unique: %s", exc)
 
     @staticmethod
     def _row_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
+        role = str(row[3] or "member")
+        raw_perm = row[8] if len(row) > 8 else "{}"
+        perms = normalize_permissions_for_role(role, raw_perm)
         return {
             "user_id": str(row[0]),
             "username": str(row[1]),
             "display_name": str(row[2] or ""),
-            "role": str(row[3] or "member"),
+            "role": role,
             "telegram_user_id": str(row[4] or ""),
             "is_active": bool(row[5]),
             "created_at": str(row[6] or ""),
             "updated_at": str(row[7] or ""),
+            "permissions": perms.model_dump(),
         }
 
     @staticmethod
     def to_principal(user_row: dict[str, Any]) -> AuthPrincipal:
         uid = str(user_row["user_id"])
+        uname = str(user_row["username"]).strip()
+        role = "admin" if user_row.get("role") == "admin" else "member"
         tg_id = str(user_row.get("telegram_user_id") or "").strip()
-        keys = {uid}
+        canonical = f"usr:{uname}"
+        keys = {canonical, uid}
         if tg_id:
             keys.update({f"tg:{tg_id}", f"TG-{tg_id}"})
-        primary = f"tg:{tg_id}" if tg_id else uid
+        if role == "admin":
+            keys.add("admin")
+        perms = normalize_permissions_for_role(role, user_row.get("permissions"))
         return AuthPrincipal(
             user_id=uid,
-            username=str(user_row["username"]),
-            display_name=str(user_row.get("display_name") or user_row["username"]),
-            role="admin" if user_row.get("role") == "admin" else "member",
+            username=uname,
+            display_name=str(user_row.get("display_name") or uname),
+            role=role,
             telegram_user_id=tg_id,
             owner_keys=frozenset(keys),
-            primary_owner_id=primary,
+            primary_owner_id=canonical,
+            permissions=perms,
         )
 
     def has_any_users(self) -> bool:
@@ -160,7 +287,7 @@ class UserAuthStore:
     def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
         row = self.db.fetchone(
             """
-            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, COALESCE(permissions_json, '{}')
             FROM platform_users WHERE user_id = ?
             """,
             (str(user_id).strip(),),
@@ -170,7 +297,7 @@ class UserAuthStore:
     def get_user_by_username(self, username: str) -> dict[str, Any] | None:
         row = self.db.fetchone(
             """
-            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, COALESCE(permissions_json, '{}')
             FROM platform_users WHERE LOWER(username) = LOWER(?)
             """,
             (str(username or "").strip(),),
@@ -183,7 +310,7 @@ class UserAuthStore:
             return None
         row = self.db.fetchone(
             """
-            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, COALESCE(permissions_json, '{}')
             FROM platform_users WHERE telegram_user_id = ?
             ORDER BY updated_at DESC LIMIT 1
             """,
@@ -194,7 +321,7 @@ class UserAuthStore:
     def list_users(self) -> list[dict[str, Any]]:
         rows = self.db.fetchall(
             """
-            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, COALESCE(permissions_json, '{}')
             FROM platform_users
             ORDER BY role ASC, username ASC
             """
@@ -216,6 +343,7 @@ class UserAuthStore:
         role: str = "member",
         telegram_user_id: str | int = "",
         is_active: bool = True,
+        permissions: dict[str, Any] | UserPermissions | None = None,
     ) -> dict[str, Any]:
         uname = str(username or "").strip()
         if not _USERNAME_RE.fullmatch(uname):
@@ -229,20 +357,63 @@ class UserAuthStore:
         if clean_tg and self.get_user_by_telegram_id(clean_tg) is not None:
             raise ValueError(f"Telegram ID `{clean_tg}` đã được gắn cho tài khoản khác.")
 
+        norm_perms = normalize_permissions_for_role(clean_role, permissions)
+        perms_json = json.dumps(norm_perms.model_dump(), ensure_ascii=False)
         pw_hash = hash_password(password)
         uid = f"USR-{uuid4().hex[:10].upper()}"
         now = datetime.now().isoformat(timespec="seconds")
         self.db.execute(
             """
             INSERT INTO platform_users
-            (user_id, username, display_name, password_hash, role, telegram_user_id, is_active, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (user_id, username, display_name, password_hash, role, telegram_user_id, permissions_json, is_active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (uid, uname, str(display_name or uname).strip(), pw_hash, clean_role, clean_tg, 1 if is_active else 0, now, now),
+            (uid, uname, str(display_name or uname).strip(), pw_hash, clean_role, clean_tg, perms_json, 1 if is_active else 0, now, now),
         )
         created = self.get_user_by_id(uid)
         assert created is not None
         return created
+
+    def _resolve_updated_fields(
+        self,
+        user_id: str,
+        cur_row: tuple[Any, ...],
+        *,
+        display_name: str | None,
+        role: str | None,
+        telegram_user_id: str | int | None,
+        is_active: bool | None,
+        new_password: str | None,
+        permissions: dict[str, Any] | UserPermissions | None,
+    ) -> tuple[str, str, str, int, str, str]:
+        cur_username, cur_name, cur_role, cur_tg, cur_active, cur_hash, cur_perms_raw = cur_row
+        next_name = (str(display_name).strip() or str(cur_username)) if display_name is not None else str(cur_name or "")
+        next_role = self._validate_next_role(cur_role, role)
+        next_tg = self._validate_next_tg(user_id, cur_tg, telegram_user_id)
+        next_active = (1 if is_active else 0) if is_active is not None else int(cur_active or 0)
+        next_hash = hash_password(new_password) if new_password else str(cur_hash or "")
+        perm_source = permissions if permissions is not None else str(cur_perms_raw or "{}")
+        next_perms_json = json.dumps(normalize_permissions_for_role(next_role, perm_source).model_dump(), ensure_ascii=False)
+        return next_name, next_role, next_tg, next_active, next_hash, next_perms_json
+
+    @staticmethod
+    def _validate_next_role(cur_role: Any, role: str | None) -> str:
+        if role is None:
+            return str(cur_role or "member")
+        clean_role = str(role).strip().lower()
+        if clean_role not in _VALID_ROLES:
+            raise ValueError("Vai trò phải là `admin` hoặc `member`.")
+        return clean_role
+
+    def _validate_next_tg(self, user_id: str, cur_tg: Any, telegram_user_id: str | int | None) -> str:
+        if telegram_user_id is None:
+            return str(cur_tg or "")
+        next_tg = _normalize_tg_id(telegram_user_id)
+        if next_tg:
+            other = self.get_user_by_telegram_id(next_tg)
+            if other is not None and other["user_id"] != user_id:
+                raise ValueError(f"Telegram ID `{next_tg}` đã thuộc về tài khoản `{other['username']}`.")
+        return next_tg
 
     def update_user(
         self,
@@ -253,41 +424,35 @@ class UserAuthStore:
         telegram_user_id: str | int | None = None,
         is_active: bool | None = None,
         new_password: str | None = None,
+        permissions: dict[str, Any] | UserPermissions | None = None,
     ) -> dict[str, Any] | None:
         row = self.db.fetchone(
             """
-            SELECT display_name, role, telegram_user_id, is_active, password_hash
+            SELECT username, display_name, role, telegram_user_id, is_active, password_hash, COALESCE(permissions_json, '{}')
             FROM platform_users WHERE user_id = ?
             """,
             (user_id,),
         )
         if row is None:
             return None
-        cur_name, cur_role, cur_tg, cur_active, cur_hash = row
-        next_name = (str(display_name).strip() or existing["username"]) if display_name is not None else str(cur_name or "")
-        next_role = str(cur_role or "member")
-        if role is not None:
-            clean_role = str(role).strip().lower()
-            if clean_role not in _VALID_ROLES:
-                raise ValueError("Vai trò phải là `admin` hoặc `member`.")
-            next_role = clean_role
-        next_tg = str(cur_tg or "")
-        if telegram_user_id is not None:
-            next_tg = _normalize_tg_id(telegram_user_id)
-            if next_tg:
-                other = self.get_user_by_telegram_id(next_tg)
-                if other is not None and other["user_id"] != user_id:
-                    raise ValueError(f"Telegram ID `{next_tg}` đã thuộc về tài khoản `{other['username']}`.")
-        next_active = (1 if is_active else 0) if is_active is not None else int(cur_active or 0)
-        next_hash = hash_password(new_password) if new_password else str(cur_hash or "")
+        next_name, next_role, next_tg, next_active, next_hash, next_perms_json = self._resolve_updated_fields(
+            user_id,
+            row,
+            display_name=display_name,
+            role=role,
+            telegram_user_id=telegram_user_id,
+            is_active=is_active,
+            new_password=new_password,
+            permissions=permissions,
+        )
         now = datetime.now().isoformat(timespec="seconds")
         self.db.execute(
             """
             UPDATE platform_users
-            SET display_name = ?, role = ?, telegram_user_id = ?, is_active = ?, password_hash = ?, updated_at = ?
+            SET display_name = ?, role = ?, telegram_user_id = ?, is_active = ?, password_hash = ?, permissions_json = ?, updated_at = ?
             WHERE user_id = ?
             """,
-            (next_name, next_role, next_tg, next_active, next_hash, now, user_id),
+            (next_name, next_role, next_tg, next_active, next_hash, next_perms_json, now, user_id),
         )
         return self.get_user_by_id(user_id)
 
@@ -310,16 +475,16 @@ class UserAuthStore:
             return None
         row = self.db.fetchone(
             """
-            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, password_hash
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, COALESCE(permissions_json, '{}'), password_hash
             FROM platform_users WHERE LOWER(username) = LOWER(?)
             """,
             (uname,),
         )
         if row is not None:
-            user_dict = self._row_to_dict(row[:8])
+            user_dict = self._row_to_dict(row[:9])
             if not user_dict["is_active"]:
                 return None
-            if not verify_password(pw, str(row[8] or "")):
+            if not verify_password(pw, str(row[9] or "")):
                 return None
             return self.to_principal(user_dict)
 
@@ -335,6 +500,7 @@ class UserAuthStore:
                 telegram_user_id="",
                 owner_keys=frozenset({"admin"}),
                 primary_owner_id="admin",
+                permissions=normalize_permissions_for_role("admin", None),
             )
         return None
 
@@ -349,31 +515,43 @@ class UserAuthStore:
         if not uid:
             return None
         db_user = self.get_user_by_telegram_id(uid)
-        if db_user is not None and not db_user["is_active"]:
-            return None
-        is_admin = (uid in admin_ids) or (db_user is not None and db_user["role"] == "admin")
-        is_allowed = is_admin or (uid in allowed_ids) or (db_user is not None and bool(db_user["is_active"]))
-        if not is_allowed:
+        if db_user is not None:
+            if not db_user["is_active"]:
+                return None
+            is_admin = (uid in admin_ids) or (db_user["role"] == "admin")
+            canonical = f"usr:{db_user['username']}"
+            keys = {canonical, db_user["user_id"], f"tg:{uid}", f"TG-{uid}"}
+            if is_admin:
+                keys.add("admin")
+            role = "admin" if is_admin else "member"
+            perms = normalize_permissions_for_role(role, db_user.get("permissions"))
+            return AuthPrincipal(
+                user_id=db_user["user_id"],
+                username=db_user["username"],
+                display_name=db_user["display_name"] or db_user["username"],
+                role=role,
+                telegram_user_id=uid,
+                owner_keys=frozenset(keys),
+                primary_owner_id=canonical,
+                permissions=perms,
+            )
+
+        is_admin = uid in admin_ids
+        if not (is_admin or (uid in allowed_ids)):
             return None
         keys = {f"tg:{uid}", f"TG-{uid}"}
-        username = f"tg_{uid}"
-        display_name = f"Telegram {uid}"
-        user_id = f"tg:{uid}"
-        if db_user is not None:
-            keys.add(db_user["user_id"])
-            username = db_user["username"]
-            display_name = db_user["display_name"] or username
-            user_id = db_user["user_id"]
         if is_admin:
             keys.add("admin")
+        role = "admin" if is_admin else "member"
         return AuthPrincipal(
-            user_id=user_id,
-            username=username,
-            display_name=display_name,
-            role="admin" if is_admin else "member",
+            user_id=f"tg:{uid}",
+            username=f"tg_{uid}",
+            display_name=f"Telegram {uid}",
+            role=role,
             telegram_user_id=uid,
             owner_keys=frozenset(keys),
             primary_owner_id=f"tg:{uid}",
+            permissions=normalize_permissions_for_role(role, None),
         )
 
 
@@ -475,6 +653,7 @@ def verify_session_token(
             telegram_user_id="",
             owner_keys=frozenset({"admin"}),
             primary_owner_id="admin",
+            permissions=normalize_permissions_for_role("admin", None),
         )
     row = store.get_user_by_id(uid)
     if row is None or not row["is_active"]:
@@ -489,21 +668,83 @@ _MEMBER_ANY_PATHS = {
     "/api/v1/auth/me",
     "/api/v1/auth/change-password",
 }
-_MEMBER_GET_PATHS = {"/api/v1/rag/buckets", "/api/v1/memory/clients", "/api/v1/projects"}
-_MEMBER_POST_PATHS = {"/api/v1/upload/org-pdf", "/api/v1/upload/flowchart-image", "/api/v1/upload/trainees", "/api/v1/plan"}
-_MEMBER_GET_PREFIXES = ("/api/v1/stream/", "/api/v1/topology/", "/api/v1/download/")
+_MEMBER_CHAT_GET_PATHS = {"/api/v1/rag/buckets", "/api/v1/memory/clients"}
+_MEMBER_DELIVERY_GET_PATHS = {"/api/v1/projects"}
+_MEMBER_DELIVERY_POST_PATHS = {
+    "/api/v1/upload/org-pdf",
+    "/api/v1/upload/flowchart-image",
+    "/api/v1/upload/trainees",
+    "/api/v1/plan",
+}
+_MEMBER_DELIVERY_GET_PREFIXES = ("/api/v1/stream/", "/api/v1/topology/", "/api/v1/download/")
 
 
-def is_member_route_allowed(method: str, path: str) -> bool:
-    """Fail-Closed Allowlist: Member chỉ được dùng Auth + Tab 1 + Tab 2; khóa hoàn toàn Tab 3/Admin/Swagger."""
+def _is_sales_member_allowed(m: str, p: str, perms: UserPermissions) -> bool:
+    if not perms.can_use_sales:
+        return False
+    if m == "GET" and (p.startswith("/api/v1/topology/") or (p.startswith("/api/v1/stream/") and p.endswith("/topology"))):
+        return True
+    if not p.startswith("/api/v1/sales"):
+        return False
+    if (
+        p.startswith("/api/v1/sales/discount-approvals")
+        or p.startswith("/api/v1/sales/traces")
+        or p == "/api/v1/sales/evals"
+        or p.startswith("/api/v1/sales/evals/")
+        or p == "/api/v1/sales/rag/docs"
+        or p.startswith("/api/v1/sales/rag/docs/")
+        or p.startswith("/api/v1/sales/knowledge/reload")
+    ):
+        return False
+    if p == "/api/v1/sales/pricing-catalog":
+        return m == "GET" and perms.can_view_pricing_catalog
+    if p.endswith("/handoff"):
+        return perms.can_handoff_to_delivery
+    if p.endswith("/finalize") or "/export" in p or "/files/" in p:
+        return perms.can_export_sales_files
+    if "/preview/" in p:
+        return True
+    if p in ("/api/v1/sales/mcp", "/api/v1/sales/a2a"):
+        return True
+    return True
+
+
+def _is_chat_member_path(m: str, p: str) -> bool:
+    if p == "/api/v1/conversations" or p.startswith("/api/v1/conversations/"):
+        return True
+    if m != "GET":
+        return False
+    return p in _MEMBER_CHAT_GET_PATHS or (p.startswith("/api/v1/chat-artifacts/") and p.endswith("/download"))
+
+
+def _is_delivery_member_path(m: str, p: str) -> bool:
+    if p.startswith("/api/v1/forms/"):
+        return True
+    if m == "GET":
+        return p in _MEMBER_DELIVERY_GET_PATHS or p.startswith(_MEMBER_DELIVERY_GET_PREFIXES)
+    if m == "POST":
+        return p in _MEMBER_DELIVERY_POST_PATHS or p.startswith("/api/v1/execute/")
+    return False
+
+
+def is_member_route_allowed(
+    method: str,
+    path: str,
+    principal: AuthPrincipal | None = None,
+) -> bool:
+    """Fail-Closed Allowlist enforcing granular permissions for Member across Chat/Delivery/Sales."""
     m = str(method or "GET").upper()
     p = str(path or "").rstrip("/") or "/"
-    if p in _MEMBER_ANY_PATHS or p == "/api/v1/conversations" or p.startswith("/api/v1/conversations/") or p.startswith("/api/v1/forms/"):
+    if p in _MEMBER_ANY_PATHS:
         return True
-    if m == "GET" and (p in _MEMBER_GET_PATHS or p.startswith(_MEMBER_GET_PREFIXES) or (p.startswith("/api/v1/chat-artifacts/") and p.endswith("/download"))):
-        return True
-    if m == "POST" and (p in _MEMBER_POST_PATHS or p.startswith("/api/v1/execute/")):
-        return True
+    perms = principal.permissions if principal is not None else normalize_permissions_for_role("member", None)
+
+    if _is_chat_member_path(m, p):
+        return perms.can_use_chat
+    if _is_delivery_member_path(m, p):
+        return perms.can_use_delivery
+    if p.startswith("/api/v1/sales/"):
+        return _is_sales_member_allowed(m, p, perms)
     return False
 
 

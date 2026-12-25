@@ -22,6 +22,7 @@ def build_agent_card(base_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
         }
         for sk in registry.list_all()
     ]
+    base = (base_url or "http://127.0.0.1:8000").rstrip("/")
     return {
         "name": "ISO Agent Platform",
         "description": (
@@ -31,11 +32,35 @@ def build_agent_card(base_url: str = "http://127.0.0.1:8000") -> dict[str, Any]:
         "url": base_url,
         "version": __version__,
         "protocol": "A2A-JSON-RPC-1.0",
+        "endpoints": {
+            "agent_card": "/.well-known/agent.json",
+            "sales_mcp": "/api/v1/sales/mcp",
+            "sales_a2a": "/api/v1/sales/a2a",
+            "sales_mcp_url": f"{base}/api/v1/sales/mcp",
+            "sales_a2a_url": f"{base}/api/v1/sales/a2a",
+        },
         "capabilities": {
             "streaming": True,
             "human_in_the_loop": True,
             "multimodal_inputs": ["application/pdf", "image/png", "image/jpeg", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
-            "outputs": ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+            "outputs": [
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                "text/html",
+            ],
         },
+        "sales_tools": [
+            "scan_product_hs_and_industry_codes",
+            "calculate_iso_quotation",
+            "search_sales_hs_catalog",
+            "get_vietcombank_usd_rate",
+            "list_crm_companies",
+        ],
+        "resources": [
+            "gdrive://tree/index",
+            "isocert://pricing/catalog",
+            "isocert://scales/rules",
+            "isocert://exchange-rate/vcb-usd",
+        ],
         "skills": skills_list,
     }

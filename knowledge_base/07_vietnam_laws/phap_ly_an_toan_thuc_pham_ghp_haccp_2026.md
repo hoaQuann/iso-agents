@@ -1,0 +1,78 @@
+---
+doc_id: "phap_ly_an_toan_thuc_pham_ghp_haccp_2026"
+title: "Tổng hợp Quy định Pháp luật về An toàn Thực phẩm, Thẩm định Cơ sở, Kiểm tra Nhập khẩu, GHP/HACCP và Chất thải Thực phẩm"
+doc_type: "LEGAL_REGULATION"
+group_keys: ["thuc_pham"]
+standards: ["ISO 22000", "HACCP", "GMP", "FSSC 22000", "BRC", "IFS", "GHP", "QCVN 01-150:2017/BNNPTNT", "QCVN 02-09:2009", "QCVN 02-12:2009/BNNPTNT", "QCVN 02-01", "QCVN 02-17"]
+applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+effective_date: "2026-04-29"
+source_reference: "Luật An toàn thực phẩm; Nghị định số 15/2018/NĐ-CP; Công báo số 1325-1332 (12/12/2024); Công báo số 317-318 (16/02/2025) và 325-326 (18/02/2025); Thông tư số 02/2022/TT-BTNMT; Nghị định số 08/2022/NĐ-CP; Hướng dẫn GHP/HACCP Codex"
+requires_product_testing: true
+keywords: ["an toàn thực phẩm", "Nghị định 15/2018/NĐ-CP", "kiểm tra giảm thực phẩm nhập khẩu", "ISO 22000", "HACCP", "FSSC 22000", "thẩm định cơ sở đủ điều kiện ATTP", "truy xuất nguồn gốc thực phẩm", "kho lạnh bảo quản thực phẩm", "chất thải chế biến thực phẩm"]
+---
+
+# Tổng hợp Quy định Pháp luật về An toàn Thực phẩm, Thẩm định Cơ sở, Kiểm tra Nhập khẩu, GHP/HACCP và Chất thải Thực phẩm
+
+## CHUNK: Tóm tắt điều hành và Phạm vi áp dụng
+- **Nguồn trích dẫn:** Luật An toàn thực phẩm (các Điều 11, 18, 19, 20, 23, 24, 25, 27, 55, 56, 63); Nghị định số 15/2018/NĐ-CP ngày 02/02/2018; Hệ thống hướng dẫn và biên bản thẩm định điều kiện bảo đảm ATTP nông, lâm, thủy sản, muối đăng Công báo số 1325+1326, 1327+1328, 1329+1330, 1331+1332 ngày 12/12/2024 (và tài liệu tham chiếu năm 2019, 2023); Hướng dẫn Thực hành Vệ sinh Tốt (GHP) và HACCP Codex; Quy định quản lý chất thải thực phẩm tại Nghị định số 08/2022/NĐ-CP, Thông tư số 02/2022/TT-BTNMT và Công báo số 317+318 (16/02/2025), số 325+326 (18/02/2025).
+- **Đối tượng áp dụng:** Các cơ sở sản xuất ban đầu, thu gom, giết mổ tập trung, sơ chế, chế biến, bảo quản kho lạnh, vận chuyển, kinh doanh, xuất khẩu và nhập khẩu thực phẩm (đặc biệt là thực phẩm nông, lâm, thủy sản, đồ hộp, thủy sản khô, muối thực phẩm/muối i-ốt và thực phẩm chế biến).
+- **Ý nghĩa thực tiễn cho Sales tư vấn:** Tài liệu cung cấp căn cứ pháp lý trực tiếp để Sales tư vấn giải pháp **ISO 22000, HACCP, GMP, FSSC 22000, BRC, IFS** cho doanh nghiệp thực phẩm. Việc áp dụng các tiêu chuẩn này vừa giúp doanh nghiệp vượt qua thẩm định điều kiện ATTP (theo chế độ phân loại ĐẠT/KHÔNG ĐẠT nghiêm ngặt từ 12/2024), vừa mở khóa chế độ **kiểm tra giảm tối đa 5% hồ sơ** khi nhập khẩu thực phẩm theo Điều 17 Nghị định 15/2018/NĐ-CP, đồng thời đáp ứng điều kiện xuất khẩu sang các thị trường yêu cầu cao như EU, New Zealand, Ukraina.
+
+## CHUNK: Ba phương thức kiểm tra nhà nước về ATTP nhập khẩu và Lợi thế chứng nhận ISO 22000, HACCP, GMP, FSSC 22000 (Nghị định 15/2018/NĐ-CP)
+- **Phân công quản lý thực phẩm (Điều 38 Nghị định 15/2018/NĐ-CP & Điều 32 Nghị định sửa đổi 2018):**
+  - **Bộ Y tế** chịu trách nhiệm về ATTP đối với thực phẩm chức năng, thực phẩm tăng cường vi chất dinh dưỡng, thực phẩm bổ sung, chất hỗ trợ chế biến, phụ gia thực phẩm, nước uống, nước sinh hoạt, nước khoáng thiên nhiên và dụng cụ/vật liệu bao gói chứa đựng các thực phẩm này (trừ phần thuộc Bộ NN&PTNT, Bộ Công Thương).
+  - **Bộ Nông nghiệp và Phát triển nông thôn** (nay hợp nhất trong Bộ Nông nghiệp và Môi trường theo các văn bản năm 2025–2026) quản lý ATTP đối với sản xuất ban đầu nông, lâm, thủy sản, muối; chuỗi thu gom, giết mổ, sơ chế, chế biến, bảo quản, vận chuyển, XNK các nhóm sản phẩm tại Phụ lục III; chợ đầu mối/đấu giá nông sản; cấp Giấy chứng nhận lưu hành tự do (CFS) và Giấy chứng nhận cơ sở đủ điều kiện ATTP.
+- **Ba phương thức kiểm tra nhà nước về ATTP nhập khẩu (Điều 16, 17, 19 Nghị định 15/2018/NĐ-CP):**
+  1. **Kiểm tra giảm:** Cơ quan hải quan chọn ngẫu nhiên tối đa **5%** tổng số lô hàng nhập khẩu trong vòng **01 năm** để kiểm tra hồ sơ; thời hạn kiểm tra và thông quan là **03 ngày làm việc**. Được áp dụng nếu thuộc một trong 03 trường hợp:
+     - (a) Có xác nhận đạt ATTP của nước ký Điều ước quốc tế thừa nhận lẫn nhau với Việt Nam;
+     - (b) Đã có **03 lần liên tiếp trong vòng 12 tháng** đạt yêu cầu nhập khẩu theo phương thức kiểm tra thông thường;
+     - (c) **Được sản xuất tại cơ sở áp dụng một trong các hệ thống quản lý chất lượng: `GMP`, `HACCP`, `ISO 22000`, `IFS`, `BRC`, `FSSC 22000` hoặc tương đương.**
+  2. **Kiểm tra thông thường:** Chỉ kiểm tra hồ sơ lô hàng; chủ hàng nộp hồ sơ trước hoặc khi hàng đến cửa khẩu tại cơ quan kiểm tra nhà nước hoặc Cổng thông tin một cửa quốc gia (phân hệ Bộ Y tế, Bộ NN&PTNT, Bộ Công Thương); thời hạn giải quyết là **03 ngày làm việc** để ra Thông báo đạt/không đạt theo Mẫu số 05 Phụ lục I.
+  3. **Kiểm tra chặt:** Kiểm tra hồ sơ kết hợp **lấy mẫu kiểm nghiệm** các chỉ tiêu ATTP; thời hạn giải quyết là **07 ngày làm việc**. Áp dụng khi lô hàng không đạt ở lần kiểm tra trước, không đạt qua thanh/kiểm tra hoặc có cảnh báo từ Bộ Y tế, Bộ NN&PTNT, Bộ Công Thương, UBND cấp tỉnh, cơ quan nước ngoài hoặc nhà sản xuất. Để chuyển từ kiểm tra chặt về kiểm tra thông thường, lô hàng phải đạt yêu cầu **03 lần liên tiếp** theo phương thức kiểm tra chặt.
+  - Nếu lô hàng không đạt yêu cầu nhập khẩu, cơ quan kiểm tra quyết định xử lý theo khoản 3 Điều 55 Luật An toàn thực phẩm.
+
+## CHUNK: Thẩm định và phân loại điều kiện bảo đảm ATTP đối với cơ sở sản xuất, sơ chế, chế biến, giết mổ và kinh doanh thực phẩm (Cập nhật 12/2024)
+- **Nguyên tắc phân loại ĐẠT / KHÔNG ĐẠT (Công báo số 1325–1332 ngày 12/12/2024):**
+  - **ĐẠT:** Cơ sở đáp ứng đầy đủ yêu cầu và được đánh giá "ĐẠT" đối với **tất cả** các nhóm chỉ tiêu được thẩm định.
+  - **KHÔNG ĐẠT:** Có **ít nhất 01 nhóm chỉ tiêu** đánh giá "Không đạt". Nếu lỗi có thể khắc phục trong thời hạn cấp Giấy chứng nhận, cơ sở phải nộp báo cáo kèm bằng chứng khắc phục sao cho cơ quan thẩm quyền cấp Giấy chứng nhận hoặc Thông báo không đạt trong tổng thời hạn **15 ngày** kể từ ngày nhận đủ hồ sơ hợp lệ. *(Lưu ý: Cơ chế cũ năm 2019 tại Công báo 209–212 chia 4 mức Ac/Mi/Ma/Se đã được thay thế bằng cơ chế Đạt/Không đạt rõ ràng trong bộ biên bản mới năm 2024).*
+- **Các nhóm chỉ tiêu thẩm định cốt lõi theo từng loại hình cơ sở (tham chiếu Luật ATTP Điều 11, 18, 19, 20, 23, 24, 25, 27):**
+  - **Cơ sở trồng trọt / sản xuất ban đầu (BB 1.1 — 10 nhóm chỉ tiêu):** Địa điểm có khoảng cách an toàn với nguồn ô nhiễm (giao thông, công nghiệp, bệnh viện, khu chăn nuôi, giết mổ, nghĩa trang, bãi rác); thu gom xử lý bao bì thuốc BVTV, chất thải, nước thải; thu hoạch bảo đảm thời gian cách ly thuốc BVTV; nước sơ chế đạt quy định nước sinh hoạt; bao bì không thôi nhiễm độc hại/mùi lạ; công nhân bảo đảm sức khỏe và kiến thức ATTP; ghi chép thuốc BVTV, phân bón, thu hoạch và nơi tiêu thụ để truy xuất nguồn gốc.
+  - **Trang trại chăn nuôi (BB 1.2):** Vật nuôi tuân thủ kiểm dịch, tiêm phòng, có chứng nhận vệ sinh thú y, cách ly khi có dấu hiệu bệnh; phòng chống động vật gây hại; vệ sinh sát trùng chuồng trại bằng chất trong danh mục cho phép; xử lý chất thải rắn và nước thải đạt quy định trước khi xả.
+  - **Cơ sở giết mổ tập trung (BB 2.1 — tham chiếu Điều 69 Luật Thú y và `QCVN 01-150:2017/BNNPTNT`):** Địa điểm phù hợp quy hoạch, không ngập đọng nước; nhà xưởng bố trí theo **nguyên tắc 01 chiều** tránh ô nhiễm chéo, không có hiện tượng ngưng tụ hơi nước.
+  - **Cơ sở thu gom, sơ chế, chế biến thực phẩm nông, lâm, thủy sản (BB 2.2):** Kiểm soát nguyên liệu/phụ gia có nguồn gốc xuất xứ rõ ràng, còn hạn sử dụng, nước và nước đá đạt QCKT; phân công người kiểm soát vệ sinh và chương trình quản lý chất lượng (`GMP`, `SOP`, `HACCP`); khu vực bao gói sản phẩm ăn liền tách biệt với khu vực bao gói sản phẩm khác; có hồ sơ theo dõi nguyên liệu đầu vào (ngày mua, tên, người bán, khối lượng, tình trạng), phân phối đầu ra (ngày, tên sản phẩm, người mua, khối lượng) và quy trình truy xuất nguồn gốc, thu hồi xử lý sản phẩm không an toàn.
+  - **Cơ sở kinh doanh thực phẩm (BB 2.4):** Tách riêng khu vực đồ tươi sống với đồ chín/đã chế biến và giữa các nhóm sản phẩm (thịt, thủy sản, rau); dụng cụ tiếp xúc trực tiếp thực phẩm bền, không thấm nước, không gây độc, dễ vệ sinh.
+
+## CHUNK: Yêu cầu kỹ thuật đặc thù cho kho lạnh, thủy sản, đồ hộp, muối và Xuất khẩu thủy sản sang New Zealand, Ukraina
+- **Kho lạnh, xe lạnh bảo quản đông lạnh và sản xuất nước đá (BB 2.3, BB 1.6, Công báo 1327–1332 ngày 12/12/2024):**
+  - Môi chất làm lạnh thuộc loại được phép sử dụng, không ảnh hưởng môi trường; kho lạnh cách nhiệt tốt, vật liệu bền, nhẵn, không thấm nước, không gỉ sét; có **phòng đệm/khu vực bốc dỡ** hạn chế dao động nhiệt độ (`QCVN 02-09:2009`); lắp đặt **nhiệt kế tự ghi** tại vị trí phù hợp.
+  - **Nhiệt độ bảo quản trên xe lạnh chuyên dụng phải duy trì ở mức nhỏ hơn hoặc bằng $-18^\circ\text{C}$** và được theo dõi hữu hiệu suốt quá trình vận chuyển. Công nhân được trang bị quần áo chống lạnh, mũ, ủng, găng tay, khẩu trang đầy đủ.
+  - Thiết bị cấp đông trên tàu/cơ sở thủy sản chỉ được dùng các tác nhân lạnh bay hơi tiếp xúc trực tiếp với thủy sản gồm: **không khí, nitơ lỏng, điôxyt cacbon rắn**; nước muối làm lạnh phải thay mới trước mỗi chuyến biển. Cơ sở sản xuất nước đá phải lắng lọc, làm sạch dung dịch nước muối trước khi đưa vào bể đá. Cảng cá tham chiếu `QCVN 02-12:2009/BNNPTNT` (khu bốc dỡ thủy sản tách biệt khu dịch vụ hậu cần và kho xăng dầu).
+- **Sản xuất thủy sản khô và đồ hộp (Công báo số 1331+1332 ngày 12/12/2024):**
+  - Khu vực sản xuất thủy sản khô tham chiếu `QCVN 02-01` và `QCVN 02-17` (trần, tường, nền không thấm nước, dễ vệ sinh).
+  - Sản xuất đồ hộp: có hồ sơ kiểm soát từng lô vỏ hộp, loại bỏ hộp khuyết tật, rửa sạch vỏ hộp bằng nước nóng/hơi nước và làm khô trước khi vào hộp; có hồ sơ **khảo sát sự phân bố nhiệt độ bên trong nồi thanh trùng**; mỗi thiết bị thanh trùng trang bị đầy đủ đồng hồ đo áp suất, nhiệt kế thủy ngân, nhiệt kế tự ghi, biểu đồ nhiệt độ – thời gian được kiểm định, hiệu chỉnh định kỳ; kiểm soát nhiệt độ tâm sản phẩm sau làm nguội, phân biệt lô đã thanh trùng và kiểm soát nước làm lạnh.
+- **Sản xuất, chế biến, kinh doanh muối thực phẩm và muối i-ốt (BB 2.6, BB 2.7, BB 2.8):** Tách biệt khu vực ô nhiễm; kiểm soát nguồn gốc muối nguyên liệu, kim loại nặng trong giới hạn cho phép, nước chế biến đạt QCKT và phụ gia đúng danh mục Bộ Y tế.
+- **Yêu cầu xuất khẩu thủy sản sang thị trường đặc thù (Công báo 1331+1332 trang 84):**
+  - **New Zealand:** Mọi sản phẩm thủy sản thuộc Tiêu chuẩn sức khỏe động vật thủy sản nhập khẩu vào New Zealand (`AQUAPROD.GEN IHS`, ban hành 23/12/2022; Thỏa thuận hợp tác 22/01/2010 giữa Cơ quan ATTP New Zealand và NAFIQAD) bắt buộc kèm **Chứng thư** do cơ quan thẩm quyền nước xuất khẩu cấp.
+  - **Ukraina:** Theo Điều 55 Luật Ukraina về kiểm soát nhà nước đối với thực phẩm và thức ăn chăn nuôi, cơ sở có tên trong **danh sách được phép xuất khẩu vào EU** sẽ được phép xuất khẩu thủy sản vào Ukraina.
+
+## CHUNK: Nguyên tắc Thực hành Vệ sinh Tốt (GHP), Đào tạo HACCP và Quản lý chất thải từ chế biến thực phẩm
+- **Hướng dẫn Thực hành Vệ sinh Tốt (GHP) và Đào tạo nhân sự (Tài liệu Codex tiếng Việt):**
+  - GHP là nền tảng bắt buộc trước và song hành cùng HACCP cho mọi doanh nghiệp thực phẩm không phân biệt quy mô, kiểm soát mối nguy từ nhân sự, nguyên liệu nhà cung cấp, thiết kế/vệ sinh nhà xưởng, lưu trữ, trưng bày và vận chuyển.
+  - Chương trình đào tạo ATTP phải thiết kế theo trình độ nhân sự và dựa trên: bản chất mối nguy (vi sinh vật gây bệnh/hư hỏng, tạp chất vật lý, **chất gây dị ứng**), quy trình chế biến/đóng gói, điều kiện bảo quản và thời gian chờ tiêu thụ. Nhân viên bán lẻ và dịch vụ thực phẩm tiếp xúc trực tiếp khách hàng phải được đào tạo cách truyền đạt thông tin **chất gây dị ứng**. Khi phát sinh sai lệch tại điểm kiểm soát tới hạn (HACCP), cần xem xét đào tạo lại nhân sự như một phần hành động khắc phục.
+  - Truyền thông người tiêu dùng cần cung cấp rõ mối quan hệ giữa kiểm soát thời gian/nhiệt độ, nhiễm chéo, sự hiện diện chất gây dị ứng và **5 Chìa khóa của WHO đối với Thực phẩm An toàn hơn**.
+- **Quản lý và phân loại chất thải trong cơ sở chế biến thực phẩm (Thông tư 02/2022/TT-BTNMT; Nghị định 08/2022/NĐ-CP; Công báo 317+318 và 325+326 tháng 02/2025):**
+  - Mã chất thải từ sơ chế, chế biến thịt, cá và sản phẩm động vật (**Nhóm `14 03`**, mã EC `02 02`): `14 03 01` (bùn thải vệ sinh, tẩy rửa — loại `TT`); `14 03 02` (chất thải mô động vật — loại `TT-R`); `14 03 03` (sản phẩm, nguyên liệu chế biến hỏng — loại `TT-R`); `14 03 04` (bùn thải hệ thống XLNT — loại `TT`).
+  - Mã chất thải từ chế biến nông sản rau quả, dầu ăn, ngũ cốc, chè, cà phê, sản phẩm lên men (**Nhóm `14 04`**): `14 04 01` (bùn, cặn sơ chế, làm sạch, XLNT — `TT`); `14 04 02` (chất thải từ chất bảo quản — `TT`); `14 04 03` (sản phẩm, nguyên liệu chế biến hỏng — `TT-R`).
+  - Theo điểm e khoản 2 Điều 58 Nghị định số 08/2022/NĐ-CP, **chất thải thực phẩm** được phép chuyển giao cho cơ sở sản xuất thức ăn chăn nuôi, thủy sản hoặc sản xuất phân bón phù hợp. Cơ sở xử lý chất thải thực phẩm thành mùn vận hành theo 04 công đoạn (tiếp nhận sơ chế, ủ mùn, tinh chế đóng gói lưu kho, thu gom tuần hoàn tái sử dụng nước thải) với 03 dải định mức công suất: đến 100 tấn/ngày (`XL.1.1`), trên 100 đến 200 tấn/ngày (`XL.1.2`) và trên 200 đến 500 tấn/ngày (`XL.1.3`).
+
+## CHUNK: Hỏi – Đáp nhanh cho Sales và Cảnh báo giới hạn (Chống bịa đặt)
+- **Hỏi:** Doanh nghiệp nhập khẩu thực phẩm có cần làm ISO 22000 hoặc HACCP cho nhà máy sản xuất ở nước ngoài không? Lợi ích thực tế là gì?
+  **Đáp:** Rất có lợi. Theo điểm c khoản 1 Điều 17 Nghị định số 15/2018/NĐ-CP, lô hàng thực phẩm được sản xuất tại cơ sở áp dụng một trong các hệ thống quản lý chất lượng **GMP, HACCP, ISO 22000, IFS, BRC, FSSC 22000** hoặc tương đương sẽ được áp dụng **phương thức kiểm tra giảm** (Hải quan chỉ chọn ngẫu nhiên kiểm tra hồ sơ tối đa 5% tổng số lô hàng nhập khẩu trong vòng 01 năm, thời hạn xử lý tối đa 03 ngày làm việc), thay vì phải kiểm tra hồ sơ 100% lô hàng hoặc bị lấy mẫu kiểm nghiệm 07 ngày làm việc. *(Nguồn: Nghị định số 15/2018/NĐ-CP)*
+- **Hỏi:** Khi đoàn thẩm định cấp Giấy chứng nhận cơ sở đủ điều kiện ATTP nông, lâm, thủy sản phát hiện 01 chỉ tiêu chưa đạt thì cơ sở có bị rớt luôn không?
+  **Đáp:** Theo hướng dẫn phân loại mới (Công báo số 1325–1332 ngày 12/12/2024), chỉ cần có từ 01 nhóm chỉ tiêu "Không đạt" thì xếp loại Không đạt. Tuy nhiên, nếu đoàn thẩm định đánh giá lỗi **có thể khắc phục** được trong thời hạn cấp Giấy chứng nhận, cơ sở được yêu cầu gửi báo cáo kèm bằng chứng khắc phục về cơ quan thẩm quyền để thẩm tra lại, bảo đảm tổng thời hạn cấp Giấy chứng nhận hoặc Thông báo không đạt là **15 ngày** kể từ ngày nhận đủ hồ sơ hợp lệ. *(Nguồn: Công báo số 1325–1332 ngày 12/12/2024)*
+- **Hỏi:** Kho lạnh và xe lạnh chở thủy sản/thực phẩm đông lạnh bắt buộc phải đảm bảo nhiệt độ bao nhiêu?
+  **Đáp:** Theo Biên bản thẩm định BB 2.3 (Công báo số 1329+1330 ngày 12/12/2024), nhiệt độ bảo quản trên xe lạnh chuyên dụng phải duy trì ở mức nhỏ hơn hoặc bằng $-18^\circ\text{C}$ và có thiết bị theo dõi liên tục; kho lạnh phải có phòng đệm hạn chế dao động nhiệt độ và lắp đặt nhiệt kế tự ghi theo `QCVN 02-09:2009`. *(Nguồn: Công báo số 1329+1330 ngày 12/12/2024)*
+- **Giới hạn phạm vi (Không được tự suy diễn):**
+  - Danh mục chi tiết các nhóm sản phẩm tại Phụ lục II, III, IV của Nghị định 15/2018/NĐ-CP, thủ tục tự công bố/đăng ký bản công bố sản phẩm thực phẩm và phí thẩm định cấp Giấy chứng nhận ATTP: `Chưa nêu trong tài liệu gốc`.
+  - Chi tiết chỉ tiêu vi sinh, kim loại nặng, độc tố vi nấm của từng sản phẩm thực phẩm cụ thể trong các QCVN thực phẩm của Bộ Y tế: `Chưa nêu trong tài liệu gốc`.
+  - Thời hạn hiệu lực của Giấy chứng nhận cơ sở đủ điều kiện ATTP và mức phạt cụ thể cho từng hành vi vi phạm ATTP: `Chưa nêu trong tài liệu gốc`.

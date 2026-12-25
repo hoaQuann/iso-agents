@@ -30,10 +30,24 @@ from src.core.state import (
 )
 from src.formatting.tcvn6909_validator import normalize_tcvn6909, validate_tcvn6909
 from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_memory_store
-from src.knowledge.rag_pipeline import PartitionedAgenticRAG, get_rag_pipeline
+from src.knowledge.rag_pipeline import PartitionedAgenticRAG, allowed_buckets_for_principal, get_rag_pipeline
 from src.knowledge.session_compressor import build_bounded_hot_memory, maybe_compress_session_lineage
 from src.knowledge.staging_memory import KnowledgeStagingStore, get_staging_store
 from src.protocols.mcp_client import DriveMCPClient
+from src.tools.legal_chat_tools import (
+    LEGAL_CHAT_TOOL_DECLARATIONS,
+    execute_audit_enterprise_legal_gap,
+    execute_query_legal_vertical_and_matrix,
+)
+from src.tools.sales_chat_tools import (
+    SALES_CHAT_TOOL_DECLARATIONS,
+    SALES_ONLY_CHAT_TOOL_NAMES,
+    execute_calculate_iso_quotation,
+    execute_get_vietcombank_usd_rate,
+    execute_list_crm_companies,
+    execute_scan_product_hs_and_industry_codes,
+    execute_search_sales_hs_catalog,
+)
 
 logger = logging.getLogger("iso_agent.chat_memory")
 
@@ -321,9 +335,26 @@ def _build_chat_tools(
     progress_cb: Any = None,
     user_role: str = "admin",
     owner_id: str = "",
+    owner_ids: set[str] | None = None,
+    can_use_sales: bool = True,
+    principal: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Khai báo 15 công cụ tự chủ an toàn (RAG, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19, Biểu đồ PNG & Xuất Word .docx) cho Gemini Native Function Calling."""
+    """Khai báo 22 công cụ tự chủ an toàn (RAG, SQL Multi-CTE Pháp lý, Sales Multi-Agent, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19, Biểu đồ PNG & Xuất Word .docx) cho Gemini Native Function Calling."""
     valid_buckets = list(rag_engine.list_buckets().keys())
+    eff_role = str(user_role or "admin").strip().lower()
+    if principal is not None:
+        allowed_rag_buckets = allowed_buckets_for_principal(principal, rag_engine.kb_cfg)
+    elif eff_role == "admin":
+        allowed_rag_buckets = list(valid_buckets)
+    else:
+        from src.core.user_auth import AuthPrincipal, normalize_permissions_for_role
+        tmp_p = AuthPrincipal(
+            user_id="_chat", username="_chat", display_name="_chat", role="member",
+            telegram_user_id="", owner_keys=frozenset(), primary_owner_id="",
+            permissions=normalize_permissions_for_role("member", {"can_use_sales": bool(can_use_sales)}),
+        )
+        allowed_rag_buckets = allowed_buckets_for_principal(tmp_p, rag_engine.kb_cfg)
+    allowed_rag_set = set(allowed_rag_buckets)
     mem_company_name = company_name.strip() or f"Phiên {session_id or client_key}"
 
     def _get_vault():
@@ -626,8 +657,17 @@ def _build_chat_tools(
 
     def _tool_search_kb(query: str, bucket: str = "", top_k: int = 3) -> dict[str, Any]:
         k = max(1, min(5, int(top_k or 3)))
-        bkts = [bucket.strip()] if (bucket and bucket.strip() in valid_buckets) else rag_engine.route_buckets_for_query(query)
-        hits = rag_engine.multi_bucket_search(query, buckets=bkts, top_k_per_bucket=k)[:k]
+        req_b = bucket.strip() if bucket else ""
+        if req_b and req_b in valid_buckets and req_b not in allowed_rag_set:
+            return {"ok": False, "error": f"Tài khoản không có quyền truy cập kho tri thức nghiệp vụ `{req_b}`."}
+        bkts = (
+            [req_b]
+            if (req_b and req_b in allowed_rag_set)
+            else rag_engine.route_buckets_for_query(query, allowed_buckets=allowed_rag_set)
+        )
+        hits = rag_engine.multi_bucket_search(
+            query, buckets=bkts, top_k_per_bucket=k, allowed_buckets=allowed_rag_set
+        )[:k]
         seen_ids = {d.get("chunk_id") for d in rag_dicts_acc}
         for b in bkts:
             if b not in routed_buckets_acc:
@@ -1193,6 +1233,74 @@ def _build_chat_tools(
             "qa_warnings": qa_warnings,
         }
 
+    def _tool_query_legal_vertical_and_matrix(
+        sector_code: str = "",
+        law_keyword: str = "",
+        iso_standards_csv: str = "",
+    ) -> dict[str, Any]:
+        return execute_query_legal_vertical_and_matrix(
+            mem.db, sector_code=sector_code, law_keyword=law_keyword, iso_standards_csv=iso_standards_csv
+        )
+
+    def _tool_audit_enterprise_legal_gap(
+        task_id: str = "",
+        sector_code: str = "",
+        iso_standards_csv: str = "",
+    ) -> dict[str, Any]:
+        scope = _resolve_chat_owner_scope(user_role, owner_id, session_id, owner_ids)
+        return execute_audit_enterprise_legal_gap(
+            mem.db, task_id=task_id, sector_code=sector_code, iso_standards_csv=iso_standards_csv, owner_scope=scope
+        )
+
+    def _tool_scan_product_hs_and_industry_codes(business_description: str, product_names_csv: str = "") -> dict[str, Any]:
+        return execute_scan_product_hs_and_industry_codes(
+            mem.db, business_description=business_description, product_names_csv=product_names_csv
+        )
+
+    def _tool_calculate_iso_quotation(
+        company_name: str,
+        business_description: str = "",
+        employee_count: int = 30,
+        department_count: int = 4,
+        farming_area_ha: float = 0.0,
+        site_count: int = 1,
+        standards_csv: str = "ISO 9001:2015",
+        discount_pct: float = 0.0,
+        include_iaf: bool = True,
+        need_layout: bool = False,
+        trainee_count: int = 0,
+    ) -> dict[str, Any]:
+        return execute_calculate_iso_quotation(
+            principal=principal,
+            company_name=company_name,
+            business_description=business_description,
+            employee_count=employee_count,
+            department_count=department_count,
+            farming_area_ha=farming_area_ha,
+            site_count=site_count,
+            standards_csv=standards_csv,
+            discount_pct=discount_pct,
+            include_iaf=include_iaf,
+            need_layout=need_layout,
+            trainee_count=trainee_count,
+            user_role=user_role,
+            owner_id=owner_id,
+            owner_ids=owner_ids,
+        )
+
+    def _tool_search_sales_hs_catalog(query: str, top_k: int = 5) -> dict[str, Any]:
+        return execute_search_sales_hs_catalog(mem.db, query=query, top_k=top_k)
+
+    def _tool_get_vietcombank_usd_rate() -> dict[str, Any]:
+        return execute_get_vietcombank_usd_rate()
+
+    def _tool_list_crm_companies(stage: str = "", limit: int = 20) -> dict[str, Any]:
+        return execute_list_crm_companies(
+            mem.db, principal=principal, stage=stage, limit=limit, user_role=user_role, owner_id=owner_id, owner_ids=owner_ids
+        )
+
+    declarations.extend(LEGAL_CHAT_TOOL_DECLARATIONS)
+    declarations.extend(SALES_CHAT_TOOL_DECLARATIONS)
     handlers = {
         "search_knowledge_base": _tool_search_kb,
         "search_long_term_memory": _tool_search_mem,
@@ -1209,11 +1317,20 @@ def _build_chat_tools(
         "optimize_or_repair_python_tool": _tool_optimize_or_repair_python_tool,
         "render_chart_artifact": _tool_render_chart_artifact,
         "export_chat_docx": _tool_export_chat_docx,
+        "query_legal_vertical_and_matrix": _tool_query_legal_vertical_and_matrix,
+        "audit_enterprise_legal_gap": _tool_audit_enterprise_legal_gap,
+        "scan_product_hs_and_industry_codes": _tool_scan_product_hs_and_industry_codes,
+        "calculate_iso_quotation": _tool_calculate_iso_quotation,
+        "search_sales_hs_catalog": _tool_search_sales_hs_catalog,
+        "get_vietcombank_usd_rate": _tool_get_vietcombank_usd_rate,
+        "list_crm_companies": _tool_list_crm_companies,
     }
     if str(user_role or "admin").strip().lower() != "admin":
-        admin_only = {"review_learning_governance", "optimize_or_repair_python_tool", "register_python_tool"}
-        declarations = [d for d in declarations if d.get("name") not in admin_only]
-        handlers = {k: v for k, v in handlers.items() if k not in admin_only}
+        blocked = {"review_learning_governance", "optimize_or_repair_python_tool", "register_python_tool"}
+        if not can_use_sales:
+            blocked |= SALES_ONLY_CHAT_TOOL_NAMES
+        declarations = [d for d in declarations if d.get("name") not in blocked]
+        handlers = {k: v for k, v in handlers.items() if k not in blocked}
     return declarations, handlers
 
 
@@ -1470,6 +1587,8 @@ def run_chat_with_memory(
     owner_id: str = "",
     owner_ids: set[str] | None = None,
     selected_task_id: str = "",
+    can_use_sales: bool = True,
+    principal: Any | None = None,
 ) -> dict[str, Any]:
     """Xử lý 1 lượt trò chuyện có đầy đủ trí nhớ phiên (DB), trí nhớ dài hạn, 7 kho RAG, biểu đồ, xuất Word và Native Tool-Calling."""
     t_start = time.perf_counter()
@@ -1597,15 +1716,26 @@ def run_chat_with_memory(
     should_query_rag = bool(selected_buckets) or llm.is_dry_run or rag_engine.has_domain_bucket_match(clean_msg)
     if should_query_rag:
         _emit_chat_progress(progress_cb, "status", {"stage": "rag", "text": "Đang tra cứu 7 kho tri thức RAG..."})
-        routed_buckets = selected_buckets or _expand_combined_legal_buckets(
+        allowed_rag_set = set(allowed_buckets_for_principal(principal, rag_engine.kb_cfg)) if principal is not None else None
+        if allowed_rag_set is None and str(user_role or "admin").strip().lower() != "admin":
+            from src.core.user_auth import AuthPrincipal, normalize_permissions_for_role
+            tmp_p = AuthPrincipal(
+                user_id="_chat", username="_chat", display_name="_chat", role="member",
+                telegram_user_id="", owner_keys=frozenset(), primary_owner_id="",
+                permissions=normalize_permissions_for_role("member", {"can_use_sales": bool(can_use_sales)}),
+            )
+            allowed_rag_set = set(allowed_buckets_for_principal(tmp_p, rag_engine.kb_cfg))
+        raw_routed = selected_buckets or _expand_combined_legal_buckets(
             clean_msg,
-            rag_engine.route_buckets_for_query(clean_msg),
+            rag_engine.route_buckets_for_query(clean_msg, allowed_buckets=allowed_rag_set),
         )
+        routed_buckets = [b for b in raw_routed if allowed_rag_set is None or b in allowed_rag_set]
         emit_agent_flow(session_id, "tool_dispatcher", "waiting_tool", view="chat_research", edge_from="chat_memory", edge_to="rag_7_buckets", meta={"buckets": routed_buckets})
         rag_chunks = rag_engine.multi_bucket_search(
             clean_msg,
             buckets=routed_buckets,
             top_k_per_bucket=depth_cfg["rag_top_k_per_bucket"],
+            allowed_buckets=allowed_rag_set,
         )
         rag_dicts = [c.to_dict() for c in rag_chunks]
     else:
@@ -1779,6 +1909,9 @@ def run_chat_with_memory(
                     progress_cb=progress_cb,
                     user_role=user_role,
                     owner_id=owner_id,
+                    owner_ids=owner_ids,
+                    can_use_sales=can_use_sales,
+                    principal=principal,
                 )
                 raw_reply, tool_trace = llm.generate_chat_with_tools(
                     chat_turns,

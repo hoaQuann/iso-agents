@@ -213,12 +213,50 @@ class BaseMessagingGateway(ABC):
         *,
         is_admin: bool = True,
         owner_ids: set[str] | None = None,
+        permissions: Any = None,
+        principal: Any = None,
     ) -> dict[str, Any] | None:
         cmd = clean.lower().split()[0] if clean else ""
+        can_delivery = is_admin or (True if permissions is None else bool(getattr(permissions, "can_use_delivery", True)))
+        can_sales = is_admin or (True if permissions is None else bool(getattr(permissions, "can_use_sales", True)))
+        if cmd in ("/sales", "/tuvan", "/quote", "/baogia", "/hs", "/crm"):
+            if not can_sales:
+                return {
+                    "allowed": True,
+                    "ok": False,
+                    "session_id": session_id,
+                    "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng phân hệ Tư vấn & Bán hàng (Sales).",
+                }
+            if principal is None:
+                principal = self.get_user_principal(user_id)
+            if principal is None:
+                return {"allowed": False, "ok": False, "session_id": session_id, "reply": ""}
+            from api.gateways.telegram_sales import (
+                handle_hs_command,
+                handle_quote_command,
+                render_crm_view,
+                render_sales_menu,
+            )
+
+            arg_text = clean[len(cmd) :].strip()
+            if cmd in ("/sales", "/tuvan"):
+                return render_sales_menu(principal, session_id, self.config.hmac_secret)
+            if cmd == "/hs":
+                return handle_hs_command(principal, session_id, arg_text, self.config.hmac_secret)
+            if cmd in ("/quote", "/baogia"):
+                return handle_quote_command(principal, session_id, arg_text, self.config.hmac_secret)
+            return render_crm_view(principal, session_id, self.config.hmac_secret)
         if cmd in ("/start", "/help", "/menu"):
             from api.gateways.telegram_ui import render_home_menu
 
             return render_home_menu(user_id, get_web_memory_store(), self.config.hmac_secret, is_admin=is_admin, owner_ids=owner_ids)
+        if cmd in ("/build", "/taohoso", "/xaydung", "/projects", "/hoso", "/duan", "/forms", "/bieumau") and not can_delivery:
+            return {
+                "allowed": True,
+                "ok": False,
+                "session_id": session_id,
+                "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng chức năng Sản xuất hồ sơ ISO (Delivery / Tab 2).",
+            }
         if cmd in ("/build", "/taohoso", "/xaydung"):
             from api.gateways.telegram_wizard import render_wizard_start
 
@@ -316,10 +354,24 @@ class BaseMessagingGateway(ABC):
         session_id = f"TG-{str(user_id).strip()}"
         clean = (text or "").strip()
         cmd_res = self._dispatch_slash_command(
-            user_id, session_id, clean, is_admin=principal.is_admin, owner_ids=owner_ids
+            user_id,
+            session_id,
+            clean,
+            is_admin=principal.is_admin,
+            owner_ids=owner_ids,
+            permissions=principal.permissions,
+            principal=principal,
         )
         if cmd_res is not None:
             return cmd_res
+
+        if not principal.is_admin and not principal.permissions.can_use_chat:
+            return {
+                "allowed": True,
+                "ok": False,
+                "session_id": session_id,
+                "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI.",
+            }
 
         from api.gateways.telegram_ui import (
             build_chat_next_step_buttons,
@@ -347,6 +399,8 @@ class BaseMessagingGateway(ABC):
             owner_id=principal.primary_owner_id,
             owner_ids=owner_ids,
             selected_task_id=get_selected_task(user_id, st),
+            can_use_sales=bool(principal.is_admin or principal.permissions.can_use_sales),
+            principal=principal,
         )
         artifacts = res.get("artifacts", [])
         out: dict[str, Any] = {
@@ -509,6 +563,8 @@ class BaseMessagingGateway(ABC):
             router=self._router,
             user_role=principal.role,
             owner_id=principal.primary_owner_id,
+            can_use_sales=bool(principal.is_admin or principal.permissions.can_use_sales),
+            principal=principal,
         )
         return {
             "allowed": True,
@@ -544,6 +600,8 @@ class BaseMessagingGateway(ABC):
         action = payload["action"]
 
         if kind in {"m", "p", "d", "f", "r", "n", "w"}:
+            if kind in {"p", "d", "f", "w"} and not principal.is_admin and not principal.permissions.can_use_delivery:
+                return {"ok": False, "error": "⛔ Tài khoản của bạn không có quyền truy cập chức năng Sản xuất hồ sơ ISO (Delivery)."}
             from api.gateways.telegram_actions import handle_interactive_callback
 
             return handle_interactive_callback(
@@ -555,6 +613,17 @@ class BaseMessagingGateway(ABC):
                 is_admin=principal.is_admin,
                 owner_ids=owner_ids,
                 owner_id=principal.primary_owner_id,
+            )
+
+        if kind == "q":
+            from api.gateways.telegram_sales import handle_sales_callback
+
+            return handle_sales_callback(
+                principal,
+                f"TG-{str(user_id).strip()}",
+                entity_id,
+                action,
+                self.config.hmac_secret,
             )
 
         if kind == "s":
@@ -576,6 +645,8 @@ class BaseMessagingGateway(ABC):
             }
 
         if kind == "h":
+            if not principal.is_admin and not principal.permissions.can_use_delivery:
+                return {"ok": False, "error": "⛔ Tài khoản của bạn không có quyền thực thi kế hoạch HITL #1."}
             if not get_web_memory_store().can_access_task(entity_id, owner_ids):
                 return {"ok": False, "error": "⛔ Bạn không có quyền thực thi kế hoạch HITL #1 của người dùng khác."}
             if action == "ok":

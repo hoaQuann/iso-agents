@@ -1,4 +1,4 @@
-# Cấu hình MCP Servers (Lớp 5 - Chuẩn kết nối Agent <-> Công cụ / Google Drive)
+# Cấu hình MCP Servers (Lớp 5 - Chuẩn kết nối Agent <-> Công cụ ngoài / Google Drive / Tesseract OCR)
 servers:
   google_drive_iso:
     description: "MCP Server truy cập kho mẫu Google Drive theo cơ chế Tree-First (đọc cây trước, lấy file sau)"
@@ -23,7 +23,62 @@ servers:
       tree_cache_ttl_seconds: 600
       supported_extensions:
         - .docx
+        - .doc
         - .xlsx
+        - .xls
         - .pdf
+        - .png
+        - .jpg
+        - .jpeg
+        - .webp
+        - .tif
+        - .tiff
         - .md
         - .txt
+
+  tesseract_ocr_mcp:
+    description: "MCP Server công cụ ngoài Tesseract OCR (kết nối repo clone/tesseract + pypdfium2 quét 100% trang PDF scan & ảnh tiếng Việt)"
+    transport: stdio
+    command: uv
+    args:
+      - run
+      - python
+      - -m
+      - src.protocols.tesseract_ocr_mcp_server
+    external_repo:
+      path: 'C:\Users\hoang\.gemini\antigravity\scratch\clone\tesseract'
+      tessdata_subdir: tessdata
+      default_lang: vie
+      default_dpi: 300
+    capabilities:
+      tools:
+        - tesseract_ocr_health
+        - tesseract_ocr_local_file
+        - tesseract_ocr_drive_file
+        - tesseract_ocr_ingest_to_rag
+        - tesseract_ocr_start_job
+        - tesseract_ocr_job_status
+      resources:
+        - tesseract://status/health
+    security:
+      local_execution_only: true
+      zero_cloud_data_leakage: true
+
+  sales_iso_mcp:
+    description: "MCP Server nghiệp vụ Tư vấn & Bán hàng ISO (HS Code FTS5, Báo giá khung, Tỷ giá VCB, CRM RBAC)"
+    transport: in_process
+    module: src.tools.sales_chat_tools
+    capabilities:
+      tools:
+        - scan_product_hs_and_industry_codes
+        - calculate_iso_quotation
+        - search_sales_hs_catalog
+        - get_vietcombank_usd_rate
+        - list_crm_companies
+      resources:
+        - isocert://pricing/catalog
+        - isocert://scales/rules
+        - isocert://exchange-rate/vcb-usd
+    security:
+      rbac_enforced: true
+      owner_scope_injected_by_python: true

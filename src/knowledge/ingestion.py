@@ -110,6 +110,46 @@ def _infer_metadata(file_path: Path, bucket_id: str, text_preview: str) -> dict[
     return meta
 
 
+def _sync_rag_fts5_linear(db: DualDatabaseAdapter) -> None:
+    """Đồng bộ bảng ảo `rag_chunks_fts` tuyến tính O(N), 0 khóa ghi khi đã khớp số dòng."""
+    with db.connect() as conn:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
+                chunk_id UNINDEXED,
+                bucket UNINDEXED,
+                source_file,
+                content,
+                tokenize = 'unicode61 remove_diacritics 2'
+            )
+            """
+        )
+        rag_cnt = int((cur.execute("SELECT COUNT(*) FROM rag_chunks").fetchone() or (0,))[0] or 0)
+        fts_cnt = int((cur.execute("SELECT COUNT(*) FROM rag_chunks_fts").fetchone() or (0,))[0] or 0)
+        if rag_cnt == fts_cnt:
+            return
+        if fts_cnt == 0 and rag_cnt > 0:
+            cur.execute(
+                """
+                INSERT INTO rag_chunks_fts (chunk_id, bucket, source_file, content)
+                SELECT chunk_id, bucket, source_file, content FROM rag_chunks
+                """
+            )
+            return
+        existing_ids = {str(r[0]) for r in cur.execute("SELECT chunk_id FROM rag_chunks_fts").fetchall()}
+        missing_rows = [
+            row
+            for row in cur.execute("SELECT chunk_id, bucket, source_file, content FROM rag_chunks").fetchall()
+            if str(row[0]) not in existing_ids
+        ]
+        if missing_rows:
+            cur.executemany(
+                "INSERT INTO rag_chunks_fts (chunk_id, bucket, source_file, content) VALUES (?, ?, ?, ?)",
+                missing_rows,
+            )
+
+
 def init_rag_schema(db: DualDatabaseAdapter) -> None:
     with db.connect() as conn:
         cur = conn.cursor()
@@ -143,32 +183,10 @@ def init_rag_schema(db: DualDatabaseAdapter) -> None:
     db.ensure_column("rag_chunks", "embedding_model", "TEXT NOT NULL DEFAULT ''")
     db.ensure_column("rag_chunks", "embedding_dim", "INTEGER NOT NULL DEFAULT 0")
 
-    # P1.1: Chỉ mục SQLite FTS5 khớp tiếng Việt KHÔNG DẤU (unicode61 remove_diacritics 2) cho truy xuất < 5ms
+    # P1.1: Chỉ mục SQLite FTS5 khớp tiếng Việt KHÔNG DẤU (tuyến tính O(N), tránh O(N^2) giữ khóa ghi DB)
     if not db.is_postgres:
         try:
-            with db.connect() as conn:
-                cur = conn.cursor()
-                cur.execute(
-                    """
-                    CREATE VIRTUAL TABLE IF NOT EXISTS rag_chunks_fts USING fts5(
-                        chunk_id UNINDEXED,
-                        bucket UNINDEXED,
-                        source_file,
-                        content,
-                        tokenize = 'unicode61 remove_diacritics 2'
-                    )
-                    """
-                )
-                cur.execute(
-                    """
-                    INSERT INTO rag_chunks_fts (chunk_id, bucket, source_file, content)
-                    SELECT r.chunk_id, r.bucket, r.source_file, r.content
-                    FROM rag_chunks r
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM rag_chunks_fts f WHERE f.chunk_id = r.chunk_id
-                    )
-                    """
-                )
+            _sync_rag_fts5_linear(db)
         except Exception as exc:
             logger.debug("Bỏ qua khởi tạo bảng ảo SQLite rag_chunks_fts (môi trường không hỗ trợ FTS5): %s", exc)
 
@@ -208,6 +226,8 @@ def classify_document_to_bucket(
     # Tầng 1: Ưu tiên khớp chính xác nhánh thư mục / tên mã tài liệu theo ngữ nghĩa (không khớp cứng số thứ tự thư mục)
     path_rules: list[tuple[str, tuple[str, ...]]] = [
         ("kb_formatting_tcvn6909", ("6909", "tcvn6909", "tcvn_6909", "banner", "trinh_bay", "formatting", "dinh_dang")),
+        ("kb_sales_playbook", ("sales_playbook", "09_sales_playbook", "hop_dong", "bao_gia", "pitch_deck", "pitchdeck", "phuong_phap_luan", "combo_ban_hang", "goi_san_pham")),
+        ("kb_org_products", ("org_products", "08_org_products", "san_pham_to_chuc", "ho_so_nang_luc", "nang_luc_chi_dinh", "dich_vu_isocert")),
         ("kb_vietnam_laws", ("van_ban_phap_luat", "phap_luat", "luat_", "nd_", "tt_", "nghi_dinh", "thong_tu", "nđ-cp", "tt-bkhcn", "tt-btnmt")),
         ("kb_training_audit", ("dao_tao", "training", "19011", "danh_gia_noi_bo", "hoc_vien", "diem_danh", "dt-iso")),
         ("kb_conformity_regulations", ("hop_chuan", "hop_quy", "qcvn", "cong_bo", "hs-hchq", "pt5", "pt7", "tt28", "tt02", "tieu_chuan_san_pham")),
@@ -326,6 +346,7 @@ def ingest_text_to_bucket(
                 embedding_dim = excluded.embedding_dim
             """
         )
+        seen_cids: set[str] = set()
         for idx, (chunk_text, emb) in enumerate(zip(chunks, embeddings)):
             cid = hashlib.sha1(f"{bucket_id}:{source_name}:{idx}:{chunk_text[:80]}".encode("utf-8")).hexdigest()[:20]
             emb_dim = len(emb)
@@ -344,9 +365,9 @@ def ingest_text_to_bucket(
                     emb_dim,
                 ),
             )
-            if not adapter.is_postgres:
+            if not adapter.is_postgres and cid not in seen_cids:
+                seen_cids.add(cid)
                 try:
-                    cur.execute("DELETE FROM rag_chunks_fts WHERE chunk_id = ?", (cid,))
                     cur.execute(
                         "INSERT INTO rag_chunks_fts (chunk_id, bucket, source_file, content) VALUES (?, ?, ?, ?)",
                         (cid, bucket_id, source_name, chunk_text),
@@ -552,7 +573,7 @@ def sync_drive_folder_to_rag(
             embedding_degraded = (not getattr(llm_router, "is_dry_run", False)) and used_emb_model.startswith("hash_fallback")
             ocr_warning = ""
             embedding_warning = ""
-            if conv_res.get("used_gemini_ocr") and not ocr_is_complete:
+            if (conv_res.get("used_gemini_ocr") or conv_res.get("converter_engine") == "tesseract_mcp_ocr") and not ocr_is_complete:
                 # KHÔNG chốt `drive_sync_registry` khi OCR thiếu trang để lần đồng bộ kế tiếp tự động thử lại!
                 ocr_warning = (
                     f"OCR thiếu trang ({', '.join(ocr_missing_pages)}) — chưa khóa `drive_sync_registry` "
@@ -688,7 +709,8 @@ def ingest_all_knowledge_buckets(
             for f in sorted(src_dir.rglob("*"))
             if f.is_file()
             and "_converted_markdown" not in f.parts
-            and f.suffix.lower() in (".md", ".txt", ".docx", ".pdf", ".xlsx")
+            and f.suffix.lower()
+            in (".md", ".txt", ".docx", ".doc", ".pdf", ".xlsx", ".xls", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff")
         ]
         for fpath in files:
             bucket_chunks += ingest_single_file_to_bucket(fpath, bucket_id, db=adapter, router=llm_router)

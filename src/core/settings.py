@@ -35,6 +35,11 @@ class PlatformSettings(BaseSettings):
     # ("auto" = theo LLM_PROVIDER | "gemini" = dùng tri thức chung Gemini cho chat tự nhiên | "ollama" = Local)
     chat_llm_provider: str = Field(default="auto", alias="CHAT_LLM_PROVIDER")
     chat_model_tier: str = Field(default="gemini_flash", alias="CHAT_MODEL_TIER")
+    # Sales Multi-Agent Provider ("auto" | "mock" | "gemini" | "openai" | "ollama")
+    sales_llm_provider: str = Field(default="auto", alias="SALES_LLM_PROVIDER")
+    openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
+    openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
+    openai_vision_model: str = Field(default="gpt-4o-mini", alias="OPENAI_VISION_MODEL")
     # P1.2 / P4B: Bật Native Tool-Calling (11 tools) khi Chat dùng Gemini
     enable_chat_tool_calling: bool = Field(default=True, alias="ENABLE_CHAT_TOOL_CALLING")
     # P4B: Kiểm duyệt tuân thủ ngữ nghĩa nhẹ (gemini_flash) trong QA Critic (tự bỏ qua khi dry_run hoặc Ollama Local)
@@ -114,6 +119,9 @@ class PlatformSettings(BaseSettings):
     # Token xác thực riêng (tùy chọn) cho Node.js Crawler Worker gọi POST /api/v1/learning/web-ingest (header X-Worker-Token)
     web_ingest_token: str = Field(default="", alias="WEB_INGEST_TOKEN")
     web_ingest_verify_dns: bool = Field(default=False, alias="WEB_INGEST_VERIFY_DNS")
+    # Sales Lead Webhook (tùy chọn — bắt buộc đặt token để mở POST /api/v1/webhooks/lead)
+    sales_webhook_token: str = Field(default="", alias="SALES_WEBHOOK_TOKEN")
+    sales_default_owner_id: str = Field(default="admin", alias="SALES_DEFAULT_OWNER_ID")
     # Deep Research R2 — Chuỗi 3 API tìm kiếm web mở hợp pháp tự động fallback (KHÔNG scrape SERP)
     # 1) Tavily (1,000 credit/tháng miễn phí, không cần thẻ) | 2) Gemini Grounding (dùng sẵn GEMINI_API_KEY) | 3) SearXNG (tự host Docker)
     tavily_api_key: str = Field(default="", alias="TAVILY_API_KEY")
@@ -149,6 +157,21 @@ class PlatformSettings(BaseSettings):
         description="Chuỗi JSON Service Account nạp qua Vercel Env Var (không cần commit file lên GitHub)",
     )
     gdrive_local_mirror_dir: str = Field(default="sample_drive_templates", alias="GDRIVE_LOCAL_MIRROR_DIR")
+
+    # External Tesseract OCR MCP (kết nối repo tesseract-ocr ngoài + binary Tesseract cục bộ 0đ API)
+    tesseract_repo_dir: str = Field(
+        default=r"C:\Users\hoang\.gemini\antigravity\scratch\clone\tesseract",
+        alias="TESSERACT_REPO_DIR",
+    )
+    tesseract_cmd: str = Field(default="", alias="TESSERACT_CMD")
+    tesseract_tessdata_dir: str = Field(default="", alias="TESSERACT_TESSDATA_DIR")
+    tesseract_lang: str = Field(default="vie", alias="TESSERACT_LANG")
+    tesseract_dpi: int = Field(default=300, alias="TESSERACT_DPI")
+    ocr_prefer_tesseract: bool = Field(default=True, alias="OCR_PREFER_TESSERACT")
+    tesseract_max_workers: int = Field(default=3, alias="TESSERACT_MAX_WORKERS")
+    tesseract_checkpoint_batch_pages: int = Field(default=25, alias="TESSERACT_CHECKPOINT_BATCH_PAGES")
+    tesseract_enable_checkpoint: bool = Field(default=True, alias="TESSERACT_ENABLE_CHECKPOINT")
+    max_ocr_upload_size_mb: int = Field(default=250, alias="MAX_OCR_UPLOAD_SIZE_MB")
 
     # Storage, Cloud PostgreSQL (Neon / Supabase / Vercel Postgres) & RAG
     rag_backend: str = Field(default="local_sqlite", alias="RAG_BACKEND")
@@ -238,6 +261,12 @@ class PlatformSettings(BaseSettings):
         return bool(key) and key != "your_gemini_api_key_here"
 
     @property
+    def has_valid_openai_api_key(self) -> bool:
+        """Kiểm tra có OPENAI_API_KEY thật cho phân hệ Sales (khi dùng SALES_LLM_PROVIDER=openai)."""
+        key = (self.openai_api_key or "").strip()
+        return bool(key) and not key.startswith("your_")
+
+    @property
     def effective_local_backend(self) -> str:
         raw = (self.local_backend or "ollama").strip().lower()
         if raw in ("llama_cpp", "llama-server", "llamacpp"):
@@ -266,6 +295,36 @@ class PlatformSettings(BaseSettings):
         if raw in ("ollama", "local", "local_ollama", "llama_cpp", "llama-server"):
             return "ollama"
         return self.effective_llm_provider
+
+    @property
+    def effective_sales_llm_provider(self) -> str:
+        """Trả về provider cho phân hệ Sales: 'mock' | 'gemini' | 'openai' | 'ollama'."""
+        if self.dry_run:
+            return "mock"
+        raw = (self.sales_llm_provider or "auto").strip().lower()
+        if raw in ("mock", "dry_run", "offline"):
+            return "mock"
+        if raw in ("openai", "gpt"):
+            return "openai" if self.has_valid_openai_api_key else "mock"
+        if raw in ("gemini", "cloud", "google"):
+            return "gemini" if self.has_valid_gemini_api_key else "mock"
+        if raw in ("ollama", "local", "local_ollama", "llama_cpp", "llama-server"):
+            base = self.llama_cpp_base_url if self.effective_local_backend == "llama_cpp" else self.ollama_base_url
+            return "ollama" if bool((base or "").strip()) else "mock"
+        # "auto" / "": follow global LLM_PROVIDER without breaking existing effective_llm_provider semantics
+        raw_global = (self.llm_provider or "auto").strip().lower()
+        if raw_global in ("mock", "dry_run", "offline"):
+            return "mock"
+        if raw_global in ("openai", "gpt"):
+            return "openai" if self.has_valid_openai_api_key else "mock"
+        if self.effective_llm_provider == "ollama":
+            base = self.llama_cpp_base_url if self.effective_local_backend == "llama_cpp" else self.ollama_base_url
+            return "ollama" if bool((base or "").strip()) else "mock"
+        if self.has_valid_gemini_api_key:
+            return "gemini"
+        if self.has_valid_openai_api_key:
+            return "openai"
+        return "mock"
 
     @property
     def effective_embedding_provider(self) -> str:

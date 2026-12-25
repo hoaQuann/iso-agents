@@ -99,7 +99,7 @@ def normalize_hostname(hostname: str) -> str:
         return raw
 
 
-ALLOWED_ATTACHMENT_EXTS: tuple[str, ...] = (".pdf", ".docx", ".xlsx", ".md", ".txt")
+ALLOWED_ATTACHMENT_EXTS: tuple[str, ...] = (".pdf", ".docx", ".doc", ".xlsx", ".xls", ".md", ".txt")
 
 _TRACKING_QUERY_PARAMS: frozenset[str] = frozenset(
     {

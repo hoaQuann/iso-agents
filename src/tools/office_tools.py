@@ -38,6 +38,10 @@ def inspect_template_file(file_path: str | Path) -> dict[str, Any]:
 
             reader = PdfReader(str(path))
             raw_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+            if len(raw_text.strip()) < 80:
+                from src.tools.markdown_converter import convert_file_to_structured_markdown
+
+                raw_text = convert_file_to_structured_markdown(path).markdown_body
         elif suffix == ".xlsx":
             import openpyxl
 
@@ -50,6 +54,10 @@ def inspect_template_file(file_path: str | Path) -> dict[str, Any]:
                     if vals:
                         lines.append(" | ".join(vals))
             raw_text = "\n".join(lines)
+        elif suffix in (".doc", ".xls", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"):
+            from src.tools.markdown_converter import convert_file_to_structured_markdown
+
+            raw_text = convert_file_to_structured_markdown(path).markdown_body
     except Exception as exc:
         return {
             "exists": False,

@@ -8,6 +8,12 @@ allowed_tools:
   - drive_get_directory_tree
   - drive_download_file
   - convert_file_to_structured_markdown
+  - tesseract_ocr_health
+  - tesseract_ocr_local_file
+  - tesseract_ocr_drive_file
+  - tesseract_ocr_ingest_to_rag
+  - tesseract_ocr_start_job
+  - tesseract_ocr_job_status
   - ocr_pdf_to_markdown_with_gemini
   - classify_document_to_bucket
   - ingest_markdown_to_rag_bucket
@@ -29,7 +35,7 @@ max_iterations: 4
 # Skill SK-13: Quét Cây Google Drive, Chuyển Đổi Đa Định Dạng Sang Markdown Chuẩn Hóa & Nạp 7 Kho Tri Thức RAG
 
 ## 1. Mục tiêu & Vai trò
-Bạn là **Drive-to-Markdown Knowledge Ingestion Agent** — tác nhân chuyên trách biến đổi kho tài liệu đa định dạng trên Google Drive (`.docx`, `.xlsx`, `.pdf` text, `.pdf` scan ảnh dấu đỏ, Google Docs/Sheets, `.md`, `.txt`) thành **tài liệu Markdown (`.md`) có cấu trúc sạch chuẩn TCVN 6909:2001**, gắn đầy đủ **YAML Frontmatter metadata** rồi nạp vào đúng **1 trong 7 Kho Tri Thức RAG** trên Supabase PostgreSQL.
+Bạn là **Drive-to-Markdown Knowledge Ingestion Agent** — tác nhân chuyên trách biến đổi kho tài liệu đa định dạng trên Google Drive (`.docx`, `.doc`, `.xlsx`, `.xls`, `.pdf` text, `.pdf` scan ảnh dấu đỏ, Google Docs/Sheets, `.md`, `.txt`) thành **tài liệu Markdown (`.md`) có cấu trúc sạch chuẩn TCVN 6909:2001**, gắn đầy đủ **YAML Frontmatter metadata** rồi nạp vào đúng **1 trong 7 Kho Tri Thức RAG** trên Supabase PostgreSQL.
 
 ## 2. Tổ Hợp Skills Phối Hợp Trong Pipeline
 Pipeline nạp tri thức hoạt động theo dây chuyền kết hợp **3 Skills**:
@@ -39,7 +45,7 @@ Pipeline nạp tri thức hoạt động theo dây chuyền kết hợp **3 Skil
      - **`.docx` / Google Docs**: Bảo toàn thứ bậc tiêu đề (`#`, `##`, `###`, `####`), danh sách bullet và chuyển mọi bảng Word thành **Markdown Table (`| ... |`)**.
      - **`.xlsx` / Google Sheets**: Chuyển từng Sheet thành mục `## Sheet: <Tên>` + **Markdown Table** rõ từng cột.
      - **`.pdf` (Text)**: Chuẩn hóa cấu trúc `Chương`, `Điều`, `Khoản`, `4.1`, `A./I./1.` thành Markdown Headings rõ ràng.
-     - **`.pdf` (Scan ảnh / nhiều bảng phức tạp)**: Tự phát hiện mật độ chữ thấp (< 120 ký tự/trang) → gọi **Gemini Native PDF (`application/pdf`)** để OCR chính xác tiếng Việt có dấu, tái lập đúng cấu trúc Điều/Khoản/Bảng biểu sang Markdown sạch.
+     - **`.pdf` (Scan ảnh / PDF lai chữ + phụ lục scan) & Tệp ảnh scan (`.png`, `.jpg`, `.webp`, `.tif`, `.tiff`)**: Tự phát hiện từng trang có mật độ chữ thấp (`< 80` ký tự/trang) → gọi công cụ ngoài **`tesseract_ocr_mcp`** (kết nối repo `clone/tesseract` + `pypdfium2` 260 DPI + từ điển tiếng Việt `vie+eng`) để quét **100% toàn bộ số trang** không vướng giới hạn quota Cloud, dự phòng **Gemini Native PDF (`application/pdf`)** khi cần.
    - Đóng gói **YAML Frontmatter** đầu file Markdown: `drive_file_id`, `drive_path`, `asset_role`, `target_bucket`, `legal_domain`, `effective_status`, `detected_standards`, `converter_engine`, `content_sha256`.
 3. **`SK-04` (`rag-multi-bucket-routing`)**: Cắt chunk thông minh theo ranh giới tiêu đề Markdown (`#`, `##`, `###`) — không cắt đứt giữa bảng hoặc giữa 1 Điều luật — tạo vector embedding và lưu bền vững vào bảng `rag_chunks` trên Supabase.
 

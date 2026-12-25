@@ -584,6 +584,29 @@ function Wait-BackendHealthy {
     return $null
 }
 
+function Sync-CloudflareKvTunnel {
+    param([string]$Status, [string]$TunnelUrl = "")
+    $cfAccount = if ($env:CF_ACCOUNT_ID) { $env:CF_ACCOUNT_ID.Trim() } else { (Read-DotEnvValue "CF_ACCOUNT_ID").Trim() }
+    $cfNamespace = if ($env:CF_KV_NAMESPACE_ID) { $env:CF_KV_NAMESPACE_ID.Trim() } else { (Read-DotEnvValue "CF_KV_NAMESPACE_ID").Trim() }
+    $cfToken = if ($env:CF_API_TOKEN) { $env:CF_API_TOKEN.Trim() } else { (Read-DotEnvValue "CF_API_TOKEN").Trim() }
+    if (-not $cfAccount -or -not $cfNamespace -or -not $cfToken) {
+        return
+    }
+    $endpoint = "https://api.cloudflare.com/client/v4/accounts/$cfAccount/storage/kv/namespaces/$cfNamespace/values/ACTIVE_TUNNEL"
+    $payload = @{
+        status     = $Status
+        url        = $TunnelUrl
+        updated_at = [DateTime]::UtcNow.ToString("o")
+    } | ConvertTo-Json -Compress
+    try {
+        $null = Invoke-RestMethod -Uri $endpoint -Method Put -Headers @{ Authorization = "Bearer $cfToken" } -ContentType "text/plain; charset=utf-8" -Body $payload -TimeoutSec 10
+        $destLabel = if ($TunnelUrl) { $TunnelUrl } else { "N/A" }
+        Write-BootLog "[KV SYNC OK] Trạng thái: $($Status.ToUpper()) | Đích: $destLabel" "Green"
+    } catch {
+        Write-BootLog "[KV SYNC WARNING] Không thể cập nhật Cloudflare KV: $($_.Exception.Message)" "Yellow"
+    }
+}
+
 function Start-BackgroundTunnel {
     $cfLog = New-TimestampedLogPath -Prefix "tunnel"
     $urlFile = Join-Path $LogDir "tunnel_url.txt"
@@ -623,6 +646,7 @@ function Start-BackgroundTunnel {
                 $pubUrl = $m.Matches[0].Value
                 Set-Content -Path $urlFile -Value $pubUrl -Encoding UTF8
                 Write-BootLog "[3/3] Quick Tunnel URL: $pubUrl (đã lưu vào $urlFile)" "Green"
+                Sync-CloudflareKvTunnel -Status "online" -TunnelUrl $pubUrl
                 break
             }
         }
@@ -831,6 +855,7 @@ if ($attachedOrphan) {
         Write-BootLog "Đang tắt FastAPI Backend..." "Yellow"
         if ($tunnelProc) {
             try {
+                Sync-CloudflareKvTunnel -Status "offline" -TunnelUrl ""
                 $tunnelProc.Refresh()
                 if (-not $tunnelProc.HasExited) {
                     & taskkill /PID $tunnelProc.Id /T /F 2>$null | Out-Null

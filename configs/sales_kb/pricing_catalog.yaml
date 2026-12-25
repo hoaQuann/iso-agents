@@ -1,0 +1,547 @@
+version: '4.0'
+encoding: UTF-8 (Unicode NFC — TCVN 6909:2001)
+status: ACTIVE_FRAMEWORK
+notice: "BẢNG GIÁ KHUNG CHUẨN THEO NGHIỆP VỤ THỰC TẾ: 1) Khung Manday Đào tạo phân\
+  \ bổ theo 04 quy mô (6 / 8 / 12 / 15 mandays), đơn giá đào tạo bán lẻ & gói Chuẩn\
+  \ hóa hệ thống PA2. 2) Ma trận Giá Chứng nhận, Dấu IAF & Giám sát thường niên:\n\
+  \   - Chiều dọc: 04 Quy mô (10–50, 51–100, 101–200, >200 người).\n   - Chiều ngang:\
+  \ Từng dịch vụ ISO / Hệ thống khác nhau (ISO 9001, ISO 14001, ISO 45001, ISO 22000,\
+  \ HACCP, VietGAP, ISO 13485, ISO/IEC 27001, FSSC 22000, GMP, GlobalG.A.P., Organic,\
+  \ ISO 50001, ISO 14064-1...).\n3) Dịch vụ sản phẩm riêng: Xây dựng Tiêu chuẩn Cơ\
+  \ sở (TCCS — 5.000.000 VNĐ / 01 sản phẩm hoặc 01 phạm vi sản phẩm; VD: Yến sào +\
+  \ Yến nước = 02 TCCS = 10.000.000 VNĐ), Chứng nhận Hợp quy (QCVN), Hợp chuẩn (TCVN),\
+  \ OCOP. Mọi chỉnh sửa của Sales trên Tab 4 tự động lưu vào tệp này và đồng bộ ngay\
+  \ vào Bộ nhớ RAG."
+currency: VND
+vat_rate_percent: 5
+quotation_validity_days: 30
+ims_additional_standard_factor: 0.6
+iaf_config:
+  default_fee_per_mark: 6000000
+  optional_by_customer: true
+  default_include_in_quotation: false
+  accreditation_status: PENDING_OFFICIAL_SCOPE_DOCS
+  scope_policy_note: Phí sử dụng dấu Công nhận quốc tế IAF mặc định là 6.000.000 VND
+    / 01 dấu (tùy chọn tick chọn theo nhu cầu doanh nghiệp). Hiện tại dấu IAF chỉ
+    được công nhận cho một số hệ thống quản lý và một số danh mục sản phẩm / lĩnh
+    vực nhất định; cần đối chiếu Quyết định công nhận chính thức khi doanh nghiệp
+    đăng ký sử dụng dấu IAF.
+payment_terms:
+  installment_1_percent: 50
+  installment_1_milestone: Tạm ứng ngay sau khi hai bên ký kết Hợp đồng dịch vụ (hoặc
+    trước khi tiến hành Khảo sát / Đánh giá Giai đoạn 1).
+  installment_2_percent: 50
+  installment_2_milestone: Thanh toán giá trị còn lại sau khi hoàn tất thẩm xét hồ
+    sơ, hai bên thống nhất Bản Demo Giấy chứng nhận và trước khi bàn giao Giấy chứng
+    nhận bản gốc.
+training_components:
+- key: process_building_training
+  name: Đào tạo xây dựng quy trình hệ thống
+  description: Tư vấn xây dựng tài liệu hệ thống -> Ban hành tài liệu hệ thống (nền
+    tảng trước khi áp dụng).
+- key: awareness_training
+  name: Đào tạo nhận thức chung
+  description: Đào tạo nhận thức chung về tiêu chuẩn, cấp chứng chỉ và thành lập Ban
+    ISO.
+- key: implementation_training
+  name: Đào tạo áp dụng thực tế bộ tài liệu đã ban hành
+  description: Đồng hành cố vấn, hướng dẫn vận hành thực tế bộ tài liệu và lập hồ
+    sơ minh chứng.
+- key: internal_audit_training
+  name: Đào tạo đánh giá nội bộ / Tập huấn Nông nghiệp
+  description: Đào tạo đánh giá viên nội bộ (hoặc Tập huấn mảng Nông nghiệp), cấp
+    chứng chỉ và tiền đánh giá.
+base_training_schedule:
+  SMALL:
+    scale_label: Quy mô nhỏ (10 đến 50 người)
+    training_mandays_breakdown:
+      process_building_training: 2
+      awareness_training: 1
+      implementation_training: 2
+      internal_audit_training: 1
+    training_retail_rate: 6000000
+    system_standardization_fee: 6000000
+  SMALL_TO_MEDIUM:
+    scale_label: Quy mô nhỏ -> vừa (51 đến 100 người)
+    training_mandays_breakdown:
+      process_building_training: 3
+      awareness_training: 1.5
+      implementation_training: 2
+      internal_audit_training: 1.5
+    training_retail_rate: 6000000
+    system_standardization_fee: 8000000
+  MEDIUM_TO_LARGE:
+    scale_label: Quy mô vừa -> lớn (101 đến 200 người)
+    training_mandays_breakdown:
+      process_building_training: 4
+      awareness_training: 2
+      implementation_training: 4
+      internal_audit_training: 2
+    training_retail_rate: 6000000
+    system_standardization_fee: 10000000
+  LARGE:
+    scale_label: Quy mô lớn (> 200 người — Tập đoàn)
+    training_mandays_breakdown:
+      process_building_training: 5
+      awareness_training: 3
+      implementation_training: 4
+      internal_audit_training: 3
+    training_retail_rate: 6000000
+    system_standardization_fee: 20000000
+iso_pricing_matrix:
+- code: ISO 9001:2015
+  short_label: ISO 9001 (9K)
+  name: Hệ thống Quản lý Chất lượng (ISO 9001:2015)
+  training_retail_rate: 6000000
+  scales:
+    SMALL:
+      certification_fee: 15000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 7000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 18000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 8000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 24000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 10000000
+    LARGE:
+      certification_fee: 30000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 12000000
+  iaf_eligible: true
+  iaf_fee_per_mark: 6000000
+  iaf_accredited_categories: []
+  iaf_scope_note: Chờ cập nhật danh mục sản phẩm / mã ngành công nhận IAF từ văn bản
+    Quyết định công nhận chính thức.
+- code: ISO 14001:2015
+  short_label: ISO 14001 (14K)
+  name: Hệ thống Quản lý Môi trường (ISO 14001:2015)
+  training_retail_rate: 6000000
+  scales:
+    SMALL:
+      certification_fee: 15000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 7000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 20000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 8000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 26000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 11000000
+    LARGE:
+      certification_fee: 34000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 14000000
+  iaf_eligible: true
+  iaf_fee_per_mark: 6000000
+  iaf_accredited_categories: []
+  iaf_scope_note: Chờ cập nhật danh mục sản phẩm / mã ngành công nhận IAF từ văn bản
+    Quyết định công nhận chính thức.
+- code: ISO 45001:2018
+  short_label: ISO 45001 (45K)
+  name: Hệ thống Quản lý An toàn & Sức khỏe Nghề nghiệp (ISO 45001:2018)
+  training_retail_rate: 6000000
+  scales:
+    SMALL:
+      certification_fee: 15000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 7000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 20000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 8000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 26000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 11000000
+    LARGE:
+      certification_fee: 34000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 14000000
+  iaf_eligible: true
+  iaf_fee_per_mark: 6000000
+  iaf_accredited_categories: []
+  iaf_scope_note: Chờ cập nhật danh mục sản phẩm / mã ngành công nhận IAF từ văn bản
+    Quyết định công nhận chính thức.
+- code: ISO 22000:2018
+  short_label: ISO 22000 (22K)
+  name: Hệ thống Quản lý An toàn Thực phẩm (ISO 22000:2018)
+  training_retail_rate: 6000000
+  scales:
+    SMALL:
+      certification_fee: 20000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 7000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 21000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 9000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 28000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 12000000
+    LARGE:
+      certification_fee: 38000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 16000000
+  iaf_eligible: true
+  iaf_fee_per_mark: 6000000
+  iaf_accredited_categories: []
+  iaf_scope_note: Chờ cập nhật danh mục sản phẩm / mã ngành công nhận IAF từ văn bản
+    Quyết định công nhận chính thức.
+- code: HACCP (TCVN 5603:2023)
+  short_label: HACCP
+  name: Hệ thống Phân tích Mối nguy & Điểm kiểm soát tới hạn (HACCP)
+  training_retail_rate: 6000000
+  scales:
+    SMALL:
+      certification_fee: 18000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 7000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 22000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 8000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 30000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 10000000
+    LARGE:
+      certification_fee: 50000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 13000000
+  iaf_eligible: false
+  iaf_fee_per_mark: 0
+  iaf_accredited_categories: []
+  iaf_scope_note: Hiện chưa thuộc phạm vi công nhận dấu IAF (có thể bật lại trên Tab
+    4 khi có quyết định công nhận).
+- code: VietGAP (TCVN 11892-1:2026)
+  short_label: VietGAP
+  name: Thực hành Sản xuất Nông nghiệp Tốt (VietGAP)
+  training_retail_rate: 8000000
+  scales:
+    SMALL:
+      certification_fee: 20000000
+      iaf_fee: 0
+      annual_surveillance_fee: 7000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 20000000
+      iaf_fee: 0
+      annual_surveillance_fee: 9000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 26000000
+      iaf_fee: 0
+      annual_surveillance_fee: 11000000
+    LARGE:
+      certification_fee: 35000000
+      iaf_fee: 0
+      annual_surveillance_fee: 15000000
+  iaf_eligible: false
+  iaf_fee_per_mark: 0
+  iaf_accredited_categories: []
+  iaf_scope_note: Hiện chưa thuộc phạm vi công nhận dấu IAF (có thể bật lại trên Tab
+    4 khi có quyết định công nhận).
+- code: ISO 13485:2016
+  short_label: ISO 13485 (Y tế)
+  name: Hệ thống Quản lý Chất lượng Trang thiết bị Y tế (ISO 13485:2016)
+  training_retail_rate: 6000000
+  scales:
+    SMALL:
+      certification_fee: 20000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 7000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 26000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 12000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 34000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 15000000
+    LARGE:
+      certification_fee: 45000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 20000000
+  iaf_eligible: false
+  iaf_fee_per_mark: 0
+  iaf_accredited_categories: []
+  iaf_scope_note: Chờ cập nhật danh mục sản phẩm / mã ngành công nhận IAF từ văn bản
+    Quyết định công nhận chính thức.
+- code: ISO/IEC 27001:2022
+  short_label: ISO 27001 (CNTT)
+  name: Hệ thống Quản lý An toàn Thông tin (ISO/IEC 27001:2022)
+  training_retail_rate: 8000000
+  scales:
+    SMALL:
+      certification_fee: 24000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 10000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 32000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 15000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 42000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 18000000
+    LARGE:
+      certification_fee: 55000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 24000000
+  iaf_eligible: true
+  iaf_fee_per_mark: 6000000
+  iaf_accredited_categories: []
+  iaf_scope_note: Chờ cập nhật danh mục sản phẩm / mã ngành công nhận IAF từ văn bản
+    Quyết định công nhận chính thức.
+- code: GMP (Thực hành sản xuất tốt)
+  short_label: GMP
+  name: Thực hành Sản xuất Tốt (GMP)
+  training_retail_rate: 8000000
+  scales:
+    SMALL:
+      certification_fee: 16000000
+      iaf_fee: 0
+      annual_surveillance_fee: 8000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 22000000
+      iaf_fee: 0
+      annual_surveillance_fee: 10000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 28000000
+      iaf_fee: 0
+      annual_surveillance_fee: 12000000
+    LARGE:
+      certification_fee: 38000000
+      iaf_fee: 0
+      annual_surveillance_fee: 16000000
+  iaf_eligible: false
+  iaf_fee_per_mark: 0
+  iaf_accredited_categories: []
+  iaf_scope_note: Hiện chưa thuộc phạm vi công nhận dấu IAF (có thể bật lại trên Tab
+    4 khi có quyết định công nhận).
+- code: FSSC 22000 v6
+  short_label: FSSC 22000
+  name: Hệ thống An toàn Thực phẩm FSSC 22000 v6 (GFSI)
+  training_retail_rate: 8000000
+  scales:
+    SMALL:
+      certification_fee: 32000000
+      iaf_fee: 8000000
+      annual_surveillance_fee: 16000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 40000000
+      iaf_fee: 8000000
+      annual_surveillance_fee: 20000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 52000000
+      iaf_fee: 8000000
+      annual_surveillance_fee: 24000000
+    LARGE:
+      certification_fee: 68000000
+      iaf_fee: 8000000
+      annual_surveillance_fee: 30000000
+  iaf_eligible: false
+  iaf_fee_per_mark: 0
+  iaf_accredited_categories: []
+  iaf_scope_note: Chờ cập nhật danh mục sản phẩm / mã ngành công nhận IAF từ văn bản
+    Quyết định công nhận chính thức.
+- code: ISO 50001:2018
+  short_label: ISO 50001
+  name: Hệ thống Quản lý Năng lượng (ISO 50001:2018)
+  training_retail_rate: 8000000
+  scales:
+    SMALL:
+      certification_fee: 18000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 9000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 24000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 11000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 32000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 14000000
+    LARGE:
+      certification_fee: 42000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 18000000
+  iaf_eligible: false
+  iaf_fee_per_mark: 0
+  iaf_accredited_categories: []
+  iaf_scope_note: Chờ cập nhật danh mục sản phẩm / mã ngành công nhận IAF từ văn bản
+    Quyết định công nhận chính thức.
+- code: ISO 14064-1:2018
+  short_label: ISO 14064 (KNK)
+  name: Kiểm kê & Thẩm định Khí nhà kính Tổ chức (ISO 14064-1)
+  training_retail_rate: 10000000
+  scales:
+    SMALL:
+      certification_fee: 25000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 12000000
+    SMALL_TO_MEDIUM:
+      certification_fee: 35000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 16000000
+    MEDIUM_TO_LARGE:
+      certification_fee: 48000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 22000000
+    LARGE:
+      certification_fee: 65000000
+      iaf_fee: 6000000
+      annual_surveillance_fee: 30000000
+  iaf_eligible: false
+  iaf_fee_per_mark: 0
+  iaf_accredited_categories: []
+  iaf_scope_note: Hiện chưa thuộc phạm vi công nhận dấu IAF (có thể bật lại trên Tab
+    4 khi có quyết định công nhận).
+product_services:
+- code: TCCS — Xây dựng Tiêu chuẩn Cơ sở
+  service_category: TECHNICAL_STANDARD_TCCS
+  name: Xây dựng & Công bố Tiêu chuẩn Cơ sở (TCCS)
+  unit_price: 5000000
+  unit_label: VND / 01 sản phẩm hoặc 01 phạm vi sản phẩm
+  has_annual_surveillance: false
+  surveillance_fee_per_year: 0
+  notes: 'Đơn giá 5.000.000 VND tính cho 01 sản phẩm hoặc 01 phạm vi sản phẩm riêng
+    biệt (Ví dụ: cùng là Yến nhưng có Yến sào và Yến nước thì tính là 02 Tiêu chuẩn
+    Cơ sở = 10.000.000 VND; cùng là Chè nhưng tách Chè xanh và Chè sen thì tính 02
+    TCCS). Không thu phí dấu IAF và không có giám sát thường niên.'
+- code: Chứng nhận & Công bố Hợp quy (CR / QCVN)
+  service_category: PRODUCT_CONFORMITY
+  name: Chứng nhận Hợp quy (CR / QCVN) & Công bố Hợp quy Sản phẩm Nhóm 2
+  unit_price: 22000000
+  unit_label: VND / Nhóm sản phẩm QCVN (PT5 hoặc PT7)
+  has_annual_surveillance: true
+  surveillance_fee_per_year: 10000000
+  notes: Bao gồm đánh giá hợp quy & hồ sơ Công bố Phụ lục IV/V TT 14/2026; chưa gồm
+    phí thử nghiệm mẫu tại phòng lab chỉ định.
+- code: Chứng nhận Hợp quy VLXD (QCVN 16:2023/BXD) / Hợp chuẩn (TCVN)
+  service_category: PRODUCT_CONFORMITY
+  name: Chứng nhận Hợp quy VLXD (QCVN 16:2023/BXD) & Công bố Sở Xây dựng
+  unit_price: 24000000
+  unit_label: VND / Nhóm VLXD (chưa gồm thử nghiệm LAS-XD)
+  has_annual_surveillance: true
+  surveillance_fee_per_year: 10000000
+  notes: Miễn, giảm mẫu thử nghiệm giám sát khi kết hợp ISO 9001:2015 theo Khoản 6,
+    7 Điều 5 Thông tư 14/2026/TT-BKHCN.
+- code: Chứng nhận Hợp chuẩn (TCVN)
+  service_category: PRODUCT_CONFORMITY
+  name: Chứng nhận Sản phẩm Phù hợp Tiêu chuẩn Quốc gia (Hợp chuẩn TCVN)
+  unit_price: 18000000
+  unit_label: VND / Nhóm sản phẩm TCVN
+  has_annual_surveillance: true
+  surveillance_fee_per_year: 8000000
+  notes: Đánh giá chứng nhận hợp chuẩn phục vụ đấu thầu, nghiệm thu và lưu thông (chưa
+    gồm phí thử nghiệm mẫu).
+- code: OCOP (1 – 5 sao)
+  service_category: SPECIAL_PROGRAM
+  name: Tư vấn Hồ sơ Đánh giá Phân hạng Sản phẩm OCOP (1 – 5 sao)
+  unit_price: 18000000
+  unit_label: VND / Bộ hồ sơ sản phẩm OCOP (hiệu lực 36 tháng)
+  has_annual_surveillance: false
+  surveillance_fee_per_year: 0
+  notes: Chuẩn hóa câu chuyện sản phẩm, bao bì nhãn mác và hồ sơ minh chứng chấm điểm
+    OCOP; không có giám sát thường niên.
+- code: LAYOUT_CONSULTING — Tư vấn Bố trí Layout Xưởng & Kho theo Tiêu chuẩn
+  service_category: LAYOUT_CONSULTING
+  name: Tư vấn & Hướng dẫn bố trí Layout Xưởng sản xuất / Kho bãi theo yêu cầu Tiêu
+    chuẩn
+  unit_price: 5000000
+  unit_label: VND / 01 xưởng hoặc cơ sở
+  has_annual_surveillance: false
+  surveillance_fee_per_year: 0
+  notes: Giá niêm yết 5.000.000 VND / 01 xưởng hoặc cơ sở (thường bán kèm với các
+    hệ thống quản lý như ISO 22000, HACCP, GMP, FSSC 22000, ISO 13485, ISO 9001, ISO
+    14001/45001, VietGAP...). Bao gồm rà soát mặt bằng, tư vấn phân luồng 01 chiều,
+    tách khu sạch – bẩn, bố trí kho nguyên liệu – thành phẩm – khu biệt trữ – khu
+    hóa chất/rác thải và hướng dẫn hoàn thiện bản vẽ Layout đạt yêu cầu đánh giá.
+    Không thu dấu IAF và không phát sinh phí giám sát thường niên.
+combos:
+- code: COMBO_NONE
+  name: Giá khung tiêu chuẩn (Không áp dụng Combo)
+  description: Tính đúng theo ma trận giá khung từng ISO hiện hành.
+  applicable_options:
+  - OPTION_1_INTENSIVE
+  - OPTION_2_BASIC
+  - COMPARE_BOTH
+  discount_percent: 0
+  free_iaf_fee: false
+  min_standards: 1
+- code: COMBO_STARTER_BASIC
+  name: Combo Chuẩn hóa DN Nhỏ (PA2 — Hỗ trợ 5%)
+  description: Áp dụng cho doanh nghiệp <= 100 người chọn gói Chuẩn hóa hệ thống (PA2)
+    ký sớm trong 15 ngày.
+  applicable_options:
+  - OPTION_2_BASIC
+  - COMPARE_BOTH
+  discount_percent: 5
+  free_iaf_fee: false
+  min_standards: 1
+- code: COMBO_FULL_INTENSIVE
+  name: Combo Đào tạo Chuyên sâu Trọn gói (PA1 — Giảm 8% + Miễn phí dấu IAF)
+  description: Ưu đãi trọn gói Đào tạo chuyên sâu kèm miễn phí phí sử dụng dấu Công
+    nhận quốc tế IAF.
+  applicable_options:
+  - OPTION_1_INTENSIVE
+  - COMPARE_BOTH
+  discount_percent: 8
+  free_iaf_fee: true
+  min_standards: 1
+- code: COMBO_IMS_DUAL
+  name: Combo Tích hợp 02 Hệ thống (IMS — Giảm 12%)
+  description: Áp dụng khi triển khai tích hợp từ 02 hệ thống ISO trở lên.
+  applicable_options:
+  - OPTION_1_INTENSIVE
+  - OPTION_2_BASIC
+  - COMPARE_BOTH
+  discount_percent: 12
+  free_iaf_fee: false
+  min_standards: 2
+- code: COMBO_QHSE_TRIPLE
+  name: Combo Bộ 3 Đấu thầu QHSE / Tập đoàn (Giảm 15% + Miễn phí dấu IAF)
+  description: Áp dụng cho Bộ 3 ISO 9001 + ISO 14001 + ISO 45001 (hoặc >= 3 hệ thống
+    tích hợp).
+  applicable_options:
+  - OPTION_1_INTENSIVE
+  - COMPARE_BOTH
+  discount_percent: 15
+  free_iaf_fee: true
+  min_standards: 3
+discounts:
+- code: DISC_EARLY_SIGN
+  name: Chiết khấu ký Hợp đồng sớm trong 07 ngày
+  percent: 3
+  max_sales_authority: true
+- code: DISC_ASSOCIATION_MEMBER
+  name: Ưu đãi Đặc quyền Hội viên Hiệp hội (MOU)
+  percent: 10
+  max_sales_authority: true
+- code: DISC_LOYAL_CLIENT
+  name: Khách hàng cũ / Giới thiệu đối tác
+  percent: 5
+  max_sales_authority: true
+- code: DISC_MANAGEMENT_VIP
+  name: Chiết khấu Đặc biệt cấp Lãnh đạo (cần duyệt)
+  percent: 15
+  max_sales_authority: false
+training_certificate_config:
+  awareness_included_trainees: 10
+  awareness_fee_per_certificate: 300000
+  internal_audit_included_trainees: 5
+  internal_audit_fee_per_certificate: 500000
+  policy_note: Đào tạo xây dựng quy trình hệ thống và Đào tạo áp dụng thực tế tính
+    theo mandays (phụ thuộc quy mô phòng ban & nhân sự). Riêng Đào tạo nhận thức chung
+    và Đào tạo đánh giá nội bộ có cấp chứng chỉ nên ngoài mandays còn phụ thuộc số
+    lượng nhân sự đăng ký cấp chứng chỉ.
+multi_site_config:
+  additional_site_cert_fee_percent: 30
+  additional_site_cert_fixed_fee: 0
+  additional_site_surveillance_percent: 25
+  require_legal_proof: true

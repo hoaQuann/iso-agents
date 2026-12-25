@@ -55,6 +55,10 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "optimize_or_repair_python_tool",
         "render_chart_artifact",
         "export_chat_docx",
+        "query_legal_vertical_and_matrix",
+        "audit_enterprise_legal_gap",
+        "scan_product_hs_and_industry_codes",
+        "list_crm_companies",
         # Intake & Multimodal (SK-01)
         "parse_org_chart_pdf",
         "extract_production_flowchart",
@@ -84,13 +88,19 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "check_template_leakage",
         "audit_docx_xml_compliance",
         "visual_inspect_preview_images",
-        # Staging & Drive Converter (SK-12, SK-13)
+        # Staging & Drive Converter + External Tesseract OCR MCP (SK-12, SK-13)
         "extract_and_stage_from_chat",
         "build_weekly_digest",
         "review_candidates",
         "sync_drive_folder_to_rag",
         "convert_file_to_structured_markdown",
         "ocr_pdf_to_markdown_with_gemini",
+        "tesseract_ocr_health",
+        "tesseract_ocr_local_file",
+        "tesseract_ocr_drive_file",
+        "tesseract_ocr_ingest_to_rag",
+        "tesseract_ocr_start_job",
+        "tesseract_ocr_job_status",
         "classify_document_to_bucket",
         "ingest_markdown_to_rag_bucket",
         # Modality Router, Skill Reflector, Sandbox (SK-14, SK-15, SK-16)
@@ -124,6 +134,19 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "adv_check_config_doc_parity",
         "adv_check_dependency_budget",
         "adv_list_code_proposals",
+        # Sales Domain Skills (SK-21..SK-24)
+        "sales_intake_normalize",
+        "sales_ocr_dkkd",
+        "sales_classify_scale_industry",
+        "search_sales_hs_catalog",
+        "map_vsic_iaf_iso22003",
+        "calculate_iso_quotation",
+        "get_vietcombank_usd_rate",
+        "build_sales_deck_10_slides",
+        "export_sales_bundle",
+        "verify_sales_invariants",
+        "save_sales_memory_fact",
+        "run_pdca_qc_gate",
     }
 )
 
@@ -566,7 +589,7 @@ def run_system_coherence_review(
                 severity="low",
                 code="sparse_rag_buckets",
                 target=", ".join(sparse_buckets[:4]),
-                message_vi=f"Có {len(sparse_buckets)}/7 kho RAG còn mỏng (< 10 chunks): {', '.join(sparse_buckets)}.",
+                message_vi=f"Có {len(sparse_buckets)}/{len(valid_buckets)} kho RAG còn mỏng (< 10 chunks): {', '.join(sparse_buckets)}.",
                 recommendation_vi="Nạp thêm tài liệu chuẩn hóa qua `scripts/import_curated_kb.py` hoặc lệnh `/import` trên Telegram.",
             )
         )
