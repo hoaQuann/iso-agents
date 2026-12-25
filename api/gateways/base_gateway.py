@@ -12,6 +12,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 import hashlib
 import hmac
+import inspect
 import logging
 from pathlib import Path
 import re
@@ -31,6 +32,17 @@ from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_mem
 from src.knowledge.rag_pipeline import get_rag_pipeline
 from src.knowledge.staging_memory import KnowledgeStagingStore, get_staging_store
 from src.tools.markdown_converter import build_frontmatter_markdown, convert_file_to_structured_markdown
+
+
+def _call_with_supported_kwargs(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """Truyền an toàn các tham số mở rộng (như `permissions`, `tool_calls_used`) tương thích trước & sau merge."""
+    try:
+        sig = inspect.signature(fn)
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        filtered = kwargs if has_varkw else {k: v for k, v in kwargs.items() if k in sig.parameters}
+    except (TypeError, ValueError):
+        filtered = kwargs
+    return fn(*args, **filtered)
 
 
 def parse_allowed_user_ids(raw: str) -> set[str]:
@@ -249,7 +261,15 @@ class BaseMessagingGateway(ABC):
         if cmd in ("/start", "/help", "/menu"):
             from api.gateways.telegram_ui import render_home_menu
 
-            return render_home_menu(user_id, get_web_memory_store(), self.config.hmac_secret, is_admin=is_admin, owner_ids=owner_ids)
+            return _call_with_supported_kwargs(
+                render_home_menu,
+                user_id,
+                get_web_memory_store(),
+                self.config.hmac_secret,
+                is_admin=is_admin,
+                owner_ids=owner_ids,
+                permissions=permissions,
+            )
         if cmd in ("/build", "/taohoso", "/xaydung", "/projects", "/hoso", "/duan", "/forms", "/bieumau") and not can_delivery:
             return {
                 "allowed": True,
@@ -319,9 +339,12 @@ class BaseMessagingGateway(ABC):
             st = get_web_memory_store()
             return render_research_monitor(st, self.config.hmac_secret, selected_task_id=get_selected_task(user_id, st))
         if cmd == "/stats":
+            from api.gateways.telegram_actions import attach_sk17_health_card_to_stats
             from api.gateways.telegram_ui import render_stats_view
 
-            res_stats = render_stats_view(get_web_memory_store(), self.config.hmac_secret)
+            st = get_web_memory_store()
+            res_stats = render_stats_view(st, self.config.hmac_secret)
+            attach_sk17_health_card_to_stats(res_stats, st, self.config.hmac_secret)
             res_stats["session_id"] = session_id
             return res_stats
         if cmd == "/memory":
@@ -410,13 +433,17 @@ class BaseMessagingGateway(ABC):
             "parse_mode": "HTML",
             "tool_calls_used": res.get("tool_calls_used", []),
             "artifacts": artifacts,
-            "buttons": build_chat_next_step_buttons(
+            "buttons": _call_with_supported_kwargs(
+                build_chat_next_step_buttons,
                 user_id,
                 artifacts=artifacts,
+                tool_calls_used=res.get("tool_calls_used", []),
+                reply_text=res["assistant_message"]["content"],
                 store=st,
                 secret=self.config.hmac_secret,
                 is_admin=principal.is_admin,
                 owner_ids=owner_ids,
+                permissions=principal.permissions,
             ),
         }
         if res.get("hitl_1_proposal"):
@@ -512,17 +539,217 @@ class BaseMessagingGateway(ABC):
             "reply": f"Đã nạp thành công `{source_name}` vào kho `{bucket_id}` (+{added} chunks, đồng bộ FTS5 sẵn sàng tra cứu ngay!).",
         }
 
-    def handle_incoming_document(
+    _SUPPORTED_MEDIA_SUFFIXES = frozenset(
+        {".md", ".docx", ".txt", ".xlsx", ".pdf", ".jpg", ".jpeg", ".png", ".webp"}
+    )
+    _IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+    _MIME_TO_SUFFIX = {
+        "image/jpeg": ".jpg",
+        "image/jpg": ".jpg",
+        "image/png": ".png",
+        "image/webp": ".webp",
+        "application/pdf": ".pdf",
+        "text/markdown": ".md",
+        "text/plain": ".txt",
+    }
+    _SUFFIX_TO_MIME = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".pdf": "application/pdf",
+        ".md": "text/markdown",
+        ".txt": "text/plain",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    }
+
+    def _extract_image_text_with_vision(self, file_bytes: bytes, safe_leaf: str, *, caption: str = "") -> str:
+        """Fallback trích xuất nội dung từ ảnh bằng `inspect_images` khi Tesseract MCP không khả dụng."""
+        try:
+            router = self._get_router()
+            prompt = (
+                "Hãy đọc toàn bộ chữ, bảng biểu, sơ đồ hoặc thông tin doanh nghiệp trong hình ảnh này "
+                "bằng tiếng Việt chuẩn TCVN 6909:2001."
+            )
+            if caption:
+                prompt = f"{prompt}\nYêu cầu của người dùng: {caption}"
+            with tempfile.TemporaryDirectory(prefix="tg_img_vis_") as td:
+                img_path = Path(td) / safe_leaf
+                img_path.write_bytes(file_bytes)
+                return str(router.inspect_images(prompt, [img_path]) or "").strip()
+        except Exception as exc:
+            logger.debug("Bỏ qua inspect_images fallback cho %s: %s", safe_leaf, exc)
+            return ""
+
+    @staticmethod
+    def _is_sales_ocr_intent(caption: str, store: PersistentWebMemoryStore, user_id: str | int) -> bool:
+        cap_low = normalize_tcvn6909(caption or "").strip().lower()
+        if any(tok in cap_low for tok in ("/ocr", "/dkkd", "/sales", "/quote", "đkkd", "dkkd")):
+            return True
+        kv_flag = str(store.get_kv(f"tg_sales_await_ocr:{str(user_id).strip()}", "") or "").strip().lower()
+        return kv_flag not in ("", "0", "false", "no")
+
+    @classmethod
+    def _resolve_media_leaf_and_mime(cls, file_name: str, mime_type: str) -> tuple[str, str, str]:
+        safe_leaf = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(file_name or "document.md").name).strip(". ") or "document.md"
+        suffix = Path(safe_leaf).suffix.lower()
+        eff_mime = (mime_type or "").strip().lower()
+        if not suffix and eff_mime in cls._MIME_TO_SUFFIX:
+            suffix = cls._MIME_TO_SUFFIX[eff_mime]
+            safe_leaf = f"{safe_leaf}{suffix}"
+        if not eff_mime:
+            eff_mime = cls._SUFFIX_TO_MIME.get(suffix, "application/octet-stream")
+        return safe_leaf, suffix, eff_mime
+
+    def _handle_media_import(
+        self,
+        principal: Any,
+        file_bytes: bytes,
+        safe_leaf: str,
+        suffix: str,
+        cap: str,
+        save_copy: bool,
+    ) -> dict[str, Any]:
+        if not principal.is_admin:
+            return {
+                "allowed": True,
+                "imported": False,
+                "reply": "⛔ Chức năng nạp tài liệu vào 7 Kho RAG (`/import` / Tab 3) chỉ dành cho Quản trị viên.",
+            }
+        try:
+            raw_text, engine = self._extract_attachment_text(file_bytes, safe_leaf, suffix)
+        except Exception as exc:
+            logger.debug("Trích xuất tệp %s qua converter lỗi (%s), thử fallback:", safe_leaf, exc)
+            raw_text, engine = "", "fallback"
+        if not raw_text.strip() and suffix in self._IMAGE_SUFFIXES:
+            raw_text = self._extract_image_text_with_vision(file_bytes, safe_leaf, caption=cap)
+            engine = "vision_ocr"
+        if not raw_text.strip():
+            return {"allowed": True, "reply": f"Không trích xuất được nội dung chữ từ `{safe_leaf}`."}
+        return self._import_attachment_to_rag(raw_text, safe_leaf, cap, engine, save_copy)
+
+    def _handle_media_sales_ocr(
+        self,
+        principal: Any,
+        user_id: str | int,
+        session_id: str,
+        file_bytes: bytes,
+        safe_leaf: str,
+        eff_mime: str,
+        cap: str,
+        st: PersistentWebMemoryStore,
+    ) -> dict[str, Any]:
+        if not principal.is_admin and not principal.permissions.can_use_sales:
+            return {
+                "allowed": True,
+                "ok": False,
+                "session_id": session_id,
+                "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng phân hệ Tư vấn & Bán hàng (Sales).",
+            }
+        st.set_kv(f"tg_sales_await_ocr:{str(user_id).strip()}", "")
+        try:
+            from api.gateways.telegram_sales import handle_sales_media_intake
+
+            return handle_sales_media_intake(
+                principal,
+                session_id,
+                file_bytes,
+                safe_leaf,
+                mime_type=eff_mime,
+                caption=cap,
+                secret=self.config.hmac_secret,
+                db=getattr(st, "db", None),
+            )
+        except ImportError:
+            return {
+                "allowed": True,
+                "ok": False,
+                "session_id": session_id,
+                "reply": "⚠️ Module OCR Sales (`handle_sales_media_intake`) chưa sẵn sàng trong nhánh hiện tại.",
+            }
+
+    def _handle_media_chat_analysis(
+        self,
+        principal: Any,
+        user_id: str | int,
+        session_id: str,
+        file_bytes: bytes,
+        safe_leaf: str,
+        suffix: str,
+        cap: str,
+        st: PersistentWebMemoryStore,
+        owner_ids: set[str] | None,
+    ) -> dict[str, Any]:
+        if not principal.is_admin and not principal.permissions.can_use_chat:
+            return {
+                "allowed": True,
+                "ok": False,
+                "session_id": session_id,
+                "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI.",
+            }
+        try:
+            raw_text, _ = self._extract_attachment_text(file_bytes, safe_leaf, suffix)
+        except Exception as exc:
+            logger.debug("Trích xuất tệp %s qua converter lỗi (%s), thử fallback:", safe_leaf, exc)
+            raw_text = ""
+        if not raw_text.strip() and suffix in self._IMAGE_SUFFIXES:
+            raw_text = self._extract_image_text_with_vision(file_bytes, safe_leaf, caption=cap)
+        if not raw_text.strip():
+            return {"allowed": True, "reply": f"Không trích xuất được nội dung chữ từ `{safe_leaf}`."}
+
+        from api.gateways.telegram_ui import build_chat_next_step_buttons, get_selected_task, markdown_to_telegram_html
+
+        st.ensure_session(session_id, owner_id=principal.primary_owner_id)
+        question = cap or f"Hãy tóm tắt ngắn gọn các ý chính trong tệp `{safe_leaf}` giúp tôi."
+        combined_msg = f"{question}\n\n[Nội dung tệp đính kèm `{safe_leaf}`]:\n{normalize_tcvn6909(raw_text)[:6000]}"
+        res = run_chat_with_memory(
+            session_id=session_id,
+            user_message=combined_msg,
+            store=st,
+            staging=self._get_staging(),
+            router=self._router,
+            user_role=principal.role,
+            owner_id=principal.primary_owner_id,
+            owner_ids=owner_ids,
+            selected_task_id=get_selected_task(user_id, st),
+            can_use_sales=bool(principal.is_admin or principal.permissions.can_use_sales),
+            principal=principal,
+        )
+        artifacts = res.get("artifacts", [])
+        return {
+            "allowed": True,
+            "imported": False,
+            "session_id": session_id,
+            "reply": markdown_to_telegram_html(res["assistant_message"]["content"]),
+            "parse_mode": "HTML",
+            "tool_calls_used": res.get("tool_calls_used", []),
+            "artifacts": artifacts,
+            "buttons": _call_with_supported_kwargs(
+                build_chat_next_step_buttons,
+                user_id,
+                artifacts=artifacts,
+                tool_calls_used=res.get("tool_calls_used", []),
+                reply_text=res["assistant_message"]["content"],
+                store=st,
+                secret=self.config.hmac_secret,
+                is_admin=principal.is_admin,
+                owner_ids=owner_ids,
+                permissions=principal.permissions,
+            ),
+        }
+
+    def _handle_media_intake(
         self,
         user_id: str | int,
         file_bytes: bytes,
         file_name: str,
         *,
         caption: str = "",
+        mime_type: str = "",
         save_copy: bool = True,
         store: PersistentWebMemoryStore | None = None,
     ) -> dict[str, Any]:
-        """P1.5: Xử lý tệp đính kèm (.md/.docx/.txt/.xlsx/.pdf) gửi qua Telegram."""
         principal = self.get_user_principal(user_id)
         if principal is None:
             return {"allowed": False, "reply": ""}
@@ -531,48 +758,87 @@ class BaseMessagingGateway(ABC):
         if len(file_bytes) > 20 * 1024 * 1024:
             return {"allowed": True, "reply": "Tệp vượt quá giới hạn 20 MB của Telegram Gateway."}
 
-        safe_leaf = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(file_name or "document.md").name).strip(". ") or "document.md"
-        suffix = Path(safe_leaf).suffix.lower()
-        if suffix not in {".md", ".docx", ".txt", ".xlsx", ".pdf"}:
-            return {"allowed": True, "reply": f"Chưa hỗ trợ định dạng `{suffix}`. Hãy gửi `.md`, `.docx`, `.txt`, `.xlsx` hoặc `.pdf`."}
-
-        cap = (caption or "").strip()
-        wants_import = cap.lower().startswith("/import") or ("nạp kho" in cap.lower()) or ("nap kho" in cap.lower())
-        if wants_import and not principal.is_admin:
+        safe_leaf, suffix, eff_mime = self._resolve_media_leaf_and_mime(file_name, mime_type)
+        if suffix not in self._SUPPORTED_MEDIA_SUFFIXES:
             return {
                 "allowed": True,
-                "imported": False,
-                "reply": "⛔ Chức năng nạp tài liệu vào 7 Kho RAG (`/import` / Tab 3) chỉ dành cho Quản trị viên.",
+                "reply": (
+                    f"Chưa hỗ trợ định dạng `{suffix or 'unknown'}`. "
+                    "Hãy gửi `.md`, `.docx`, `.txt`, `.xlsx`, `.pdf`, `.jpg`, `.jpeg`, `.png` hoặc `.webp`."
+                ),
             }
 
-        raw_text, engine = self._extract_attachment_text(file_bytes, safe_leaf, suffix)
-        if not raw_text.strip():
-            return {"allowed": True, "reply": f"Không trích xuất được nội dung chữ từ `{safe_leaf}`."}
-
-        if wants_import:
-            return self._import_attachment_to_rag(raw_text, safe_leaf, cap, engine, save_copy)
-
-        question = cap or f"Hãy tóm tắt ngắn gọn các ý chính trong tệp `{safe_leaf}` giúp tôi."
-        combined_msg = f"{question}\n\n[Nội dung tệp đính kèm `{safe_leaf}`]:\n{normalize_tcvn6909(raw_text)[:6000]}"
+        owner_ids = None if principal.is_admin else set(principal.owner_keys)
         session_id = f"TG-{str(user_id).strip()}"
-        res = run_chat_with_memory(
-            session_id=session_id,
-            user_message=combined_msg,
+        st = store or get_web_memory_store()
+        cap = (caption or "").strip()
+        cap_low = cap.lower()
+
+        if cap_low.startswith("/import") or ("nạp kho" in cap_low) or ("nap kho" in cap_low):
+            return self._handle_media_import(principal, file_bytes, safe_leaf, suffix, cap, save_copy)
+        if self._is_sales_ocr_intent(cap, st, user_id):
+            return self._handle_media_sales_ocr(principal, user_id, session_id, file_bytes, safe_leaf, eff_mime, cap, st)
+
+        from api.gateways.telegram_wizard import has_active_wizard
+
+        if has_active_wizard(user_id, st):
+            if not principal.is_admin and not principal.permissions.can_use_delivery:
+                return {
+                    "allowed": True,
+                    "ok": False,
+                    "session_id": session_id,
+                    "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng chức năng Sản xuất hồ sơ ISO (Delivery / Tab 2).",
+                }
+            from api.gateways.telegram_actions import handle_delivery_media_intake
+
+            return handle_delivery_media_intake(
+                self, user_id, file_bytes, safe_leaf, mime_type=eff_mime, caption=cap, store=st, owner_ids=owner_ids
+            )
+
+        return self._handle_media_chat_analysis(principal, user_id, session_id, file_bytes, safe_leaf, suffix, cap, st, owner_ids)
+
+    def handle_incoming_photo(
+        self,
+        user_id: str | int,
+        photo_bytes: bytes,
+        *,
+        filename: str = "photo.jpg",
+        mime_type: str = "image/jpeg",
+        caption: str = "",
+        store: PersistentWebMemoryStore | None = None,
+    ) -> dict[str, Any]:
+        """Xử lý ảnh gửi qua Telegram (`msg['photo']`), định tuyến Sales OCR / Delivery Wizard / Chat Vision."""
+        return self._handle_media_intake(
+            user_id,
+            photo_bytes,
+            filename,
+            caption=caption,
+            mime_type=mime_type,
+            save_copy=False,
             store=store,
-            staging=self._get_staging(),
-            router=self._router,
-            user_role=principal.role,
-            owner_id=principal.primary_owner_id,
-            can_use_sales=bool(principal.is_admin or principal.permissions.can_use_sales),
-            principal=principal,
         )
-        return {
-            "allowed": True,
-            "imported": False,
-            "session_id": session_id,
-            "reply": res["assistant_message"]["content"],
-            "artifacts": res.get("artifacts", []),
-        }
+
+    def handle_incoming_document(
+        self,
+        user_id: str | int,
+        file_bytes: bytes,
+        file_name: str,
+        *,
+        caption: str = "",
+        mime_type: str = "",
+        save_copy: bool = True,
+        store: PersistentWebMemoryStore | None = None,
+    ) -> dict[str, Any]:
+        """Xử lý tệp đính kèm (.md/.docx/.txt/.xlsx/.pdf/.jpg/.jpeg/.png/.webp) gửi qua Telegram."""
+        return self._handle_media_intake(
+            user_id,
+            file_bytes,
+            file_name,
+            caption=caption,
+            mime_type=mime_type,
+            save_copy=save_copy,
+            store=store,
+        )
 
     def handle_signed_callback(
         self,
@@ -599,9 +865,11 @@ class BaseMessagingGateway(ABC):
         entity_id = payload["entity_id"]
         action = payload["action"]
 
-        if kind in {"m", "p", "d", "f", "r", "n", "w"}:
+        if kind in {"m", "p", "d", "f", "r", "n", "w", "s"}:
             if kind in {"p", "d", "f", "w"} and not principal.is_admin and not principal.permissions.can_use_delivery:
                 return {"ok": False, "error": "⛔ Tài khoản của bạn không có quyền truy cập chức năng Sản xuất hồ sơ ISO (Delivery)."}
+            if kind == "s" and not principal.is_admin:
+                return {"ok": False, "error": "⛔ Chỉ Quản trị viên mới được duyệt Hàng chờ Tự học (Staging / Tab 3)."}
             from api.gateways.telegram_actions import handle_interactive_callback
 
             return handle_interactive_callback(
@@ -613,9 +881,13 @@ class BaseMessagingGateway(ABC):
                 is_admin=principal.is_admin,
                 owner_ids=owner_ids,
                 owner_id=principal.primary_owner_id,
+                permissions=principal.permissions,
+                principal=principal,
             )
 
         if kind == "q":
+            if not principal.is_admin and not principal.permissions.can_use_sales:
+                return {"ok": False, "error": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng phân hệ Tư vấn & Bán hàng (Sales)."}
             from api.gateways.telegram_sales import handle_sales_callback
 
             return handle_sales_callback(
@@ -626,36 +898,19 @@ class BaseMessagingGateway(ABC):
                 self.config.hmac_secret,
             )
 
-        if kind == "s":
-            if not principal.is_admin:
-                return {"ok": False, "error": "⛔ Chỉ Quản trị viên mới được duyệt Hàng chờ Tự học (Staging / Tab 3)."}
-            decision = "approve" if action == "ok" else "reject"
-            rev = self._get_staging().review_candidates(
-                [{"candidate_id": entity_id, "decision": decision}],
-                router=self._get_router(),
-            )
-            verb = "ĐÃ DUYỆT LƯU" if decision == "approve" else "ĐÃ LOẠI BỎ"
-            return {
-                "ok": True,
-                "kind": "staging",
-                "entity_id": entity_id,
-                "decision": decision,
-                "result": rev,
-                "message": f"{verb} mục `{entity_id}` thành công (+{rev['total_chunks_added']} chunks, +{rev['skill_patches_applied']} bản vá Skill).",
-            }
-
         if kind == "h":
             if not principal.is_admin and not principal.permissions.can_use_delivery:
                 return {"ok": False, "error": "⛔ Tài khoản của bạn không có quyền thực thi kế hoạch HITL #1."}
-            if not get_web_memory_store().can_access_task(entity_id, owner_ids):
+            st_h = get_web_memory_store()
+            if not st_h.can_access_task(entity_id, owner_ids):
                 return {"ok": False, "error": "⛔ Bạn không có quyền thực thi kế hoạch HITL #1 của người dùng khác."}
             if action == "ok":
                 from api.gateways.telegram_ui import set_selected_task
                 from api.gateways.telegram_wizard import render_hitl2_result_card
 
                 res = self._get_orchestrator().approve_and_execute(entity_id)
-                set_selected_task(user_id, entity_id, get_web_memory_store())
-                card = render_hitl2_result_card(entity_id, res, self.config.hmac_secret)
+                set_selected_task(user_id, entity_id, st_h)
+                card = render_hitl2_result_card(entity_id, res, self.config.hmac_secret, store=st_h)
                 card["kind"] = "hitl_1"
                 card["entity_id"] = entity_id
                 card["decision"] = "approve"
