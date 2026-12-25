@@ -2259,12 +2259,12 @@
     const adminUploadHtml = isAdmin
       ? `<div class="card" style="margin-bottom:12px;">
           <div class="sub-box-header">
-            <h4 style="margin:0;">Nạp tài liệu Word (.docx/.doc) / Excel (.xlsx/.xls) / PDF / MD / HTML vào Kho Tri Thức Sales (Admin)</h4>
+            <h4 style="margin:0;">Nạp tài liệu Word / Excel / PDF scan / Ảnh scan / MD / HTML vào Kho Tri Thức Sales (Admin)</h4>
             <button type="button" id="btnScanSalesRagDocs" class="btn btn-secondary btn-sm">Quét kiểm tra tệp Sales KB</button>
           </div>
-          <p class="hint-text">Chỉ nạp vào 2 kho được phép: <code>kb_sales_playbook</code> (Quy trình/Kịch bản Sales) hoặc <code>kb_org_products</code> (Danh mục sản phẩm &amp; pháp lý tổ chức).</p>
+          <p class="hint-text">Chỉ nạp vào 2 kho được phép: <code>kb_sales_playbook</code> hoặc <code>kb_org_products</code>. Bản PDF scan &amp; ảnh scan được tự động quét đủ 100% trang qua công cụ ngoài <code>tesseract_ocr_mcp</code>.</p>
           <form id="salesRagUploadForm" class="grid-3" style="gap:10px;align-items:end;">
-            <div class="field"><label for="sRagFile">Chọn tệp (.docx, .doc, .xlsx, .xls, .pdf, .md, .html, .txt) *</label><input id="sRagFile" type="file" accept=".docx,.doc,.xlsx,.xls,.pdf,.md,.html,.htm,.txt" required /></div>
+            <div class="field"><label for="sRagFile">Chọn tệp (.docx, .doc, .xlsx, .xls, .pdf, .png, .jpg, .tif, .md, .html, .txt) *</label><input id="sRagFile" type="file" accept=".docx,.doc,.xlsx,.xls,.pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.md,.html,.htm,.txt" required /></div>
             <div class="field"><label for="sRagBucket">Kho RAG đích *</label>
               <select id="sRagBucket">
                 <option value="kb_sales_playbook">kb_sales_playbook (Kịch bản &amp; Playbook Sales)</option>

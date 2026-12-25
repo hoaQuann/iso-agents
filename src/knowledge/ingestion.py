@@ -554,7 +554,7 @@ def sync_drive_folder_to_rag(
             embedding_degraded = (not getattr(llm_router, "is_dry_run", False)) and used_emb_model.startswith("hash_fallback")
             ocr_warning = ""
             embedding_warning = ""
-            if conv_res.get("used_gemini_ocr") and not ocr_is_complete:
+            if (conv_res.get("used_gemini_ocr") or conv_res.get("converter_engine") == "tesseract_mcp_ocr") and not ocr_is_complete:
                 # KHÔNG chốt `drive_sync_registry` khi OCR thiếu trang để lần đồng bộ kế tiếp tự động thử lại!
                 ocr_warning = (
                     f"OCR thiếu trang ({', '.join(ocr_missing_pages)}) — chưa khóa `drive_sync_registry` "
@@ -690,7 +690,8 @@ def ingest_all_knowledge_buckets(
             for f in sorted(src_dir.rglob("*"))
             if f.is_file()
             and "_converted_markdown" not in f.parts
-            and f.suffix.lower() in (".md", ".txt", ".docx", ".doc", ".pdf", ".xlsx", ".xls")
+            and f.suffix.lower()
+            in (".md", ".txt", ".docx", ".doc", ".pdf", ".xlsx", ".xls", ".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff")
         ]
         for fpath in files:
             bucket_chunks += ingest_single_file_to_bucket(fpath, bucket_id, db=adapter, router=llm_router)

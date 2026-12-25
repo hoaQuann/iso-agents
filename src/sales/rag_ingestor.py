@@ -32,7 +32,24 @@ logger = logging.getLogger("iso_agent.sales_rag_ingestor")
 
 ALLOWED_SALES_UPLOAD_BUCKETS: frozenset[str] = frozenset({"kb_sales_playbook", "kb_org_products"})
 SUPPORTED_UPLOAD_EXTENSIONS: frozenset[str] = frozenset(
-    {".docx", ".doc", ".pdf", ".xlsx", ".xls", ".txt", ".md", ".html", ".htm"}
+    {
+        ".docx",
+        ".doc",
+        ".pdf",
+        ".xlsx",
+        ".xls",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".txt",
+        ".md",
+        ".html",
+        ".htm",
+    }
 )
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9\u00C0-\u1EF9._\- ]{1,160}$")
 

@@ -2526,12 +2526,125 @@ async function updateCodeProposalStatus(proposalId, status) {
   }
 }
 
+let _ocrJobPollTimer = null;
+let _activeOcrJobId = null;
+
+function _stopOcrJobPolling() {
+  if (_ocrJobPollTimer) {
+    clearInterval(_ocrJobPollTimer);
+    _ocrJobPollTimer = null;
+  }
+}
+
+async function pollOcrBackgroundJob(jobId, statusEl, doneCallback) {
+  _stopOcrJobPolling();
+  _activeOcrJobId = jobId;
+  const box = document.getElementById("ocrJobProgressBox");
+  const titleEl = document.getElementById("ocrJobProgressTitle");
+  const barEl = document.getElementById("ocrJobProgressBarFill");
+  const metaEl = document.getElementById("ocrJobProgressMeta");
+  const cancelBtn = document.getElementById("btnCancelOcrJob");
+
+  if (box) box.classList.remove("hidden");
+  if (cancelBtn) {
+    cancelBtn.disabled = false;
+    cancelBtn.style.display = "inline-flex";
+  }
+
+  const renderSnapshot = async (snap) => {
+    const pct = Math.max(0, Math.min(100, Number(snap.percent || 0)));
+    const st = String(snap.status || "queued");
+    const resumed = Number(snap.resumed_pages || 0);
+    const etaTxt = snap.eta_seconds != null && st === "running" ? ` • ETA ~${snap.eta_seconds}s` : "";
+    const resumedTxt = resumed > 0 ? ` • Khôi phục ${resumed} trang từ checkpoint` : "";
+    const workersTxt = snap.workers_used ? ` • ${snap.workers_used} luồng CPU` : "";
+
+    if (barEl) barEl.style.width = `${pct}%`;
+    if (titleEl) titleEl.textContent = `OCR nền: ${snap.file_name || jobId} (${st.toUpperCase()})`;
+    if (metaEl) {
+      metaEl.textContent =
+        `Tiến độ: ${snap.current_page || 0}/${snap.total_pages || "?"} trang (${pct.toFixed(1)}%)` +
+        `${workersTxt}${resumedTxt}${etaTxt} • Đã chạy ${snap.elapsed_seconds || 0}s`;
+    }
+
+    if (st === "completed") {
+      _stopOcrJobPolling();
+      _activeOcrJobId = null;
+      if (cancelBtn) cancelBtn.style.display = "none";
+      const msg =
+        `Hoàn tất OCR nền '${snap.file_name || jobId}': ${snap.current_page || 0}/${snap.total_pages || 0} trang ` +
+        `(${snap.char_count || 0} ký tự${resumedTxt}) → Đã nạp ${snap.chunks_added || 0} chunks vào ${snap.bucket_id || "RAG"}.`;
+      if (statusEl) statusEl.textContent = msg;
+      if (metaEl) metaEl.textContent = msg;
+      if (typeof doneCallback === "function") doneCallback();
+      await loadKnowledgeTab();
+    } else if (st === "cancelled") {
+      _stopOcrJobPolling();
+      _activeOcrJobId = null;
+      if (cancelBtn) cancelBtn.style.display = "none";
+      const msg = `Đã tạm dừng tác vụ OCR '${snap.file_name || jobId}' — checkpoint đã được lưu an toàn để chạy tiếp.`;
+      if (statusEl) statusEl.textContent = msg;
+      if (metaEl) metaEl.textContent = msg;
+      if (typeof doneCallback === "function") doneCallback();
+    } else if (st === "failed") {
+      _stopOcrJobPolling();
+      _activeOcrJobId = null;
+      if (cancelBtn) cancelBtn.style.display = "none";
+      const msg = `Lỗi OCR nền '${snap.file_name || jobId}': ${snap.error || "Không rõ nguyên nhân"}`;
+      if (statusEl) statusEl.textContent = msg;
+      if (metaEl) metaEl.textContent = msg;
+      if (typeof doneCallback === "function") doneCallback();
+    }
+  };
+
+  try {
+    const initial = await api(`/api/v1/ocr/jobs/${encodeURIComponent(jobId)}`);
+    await renderSnapshot(initial);
+    if (!["completed", "cancelled", "failed"].includes(String(initial.status || ""))) {
+      _ocrJobPollTimer = setInterval(async () => {
+        try {
+          const snap = await api(`/api/v1/ocr/jobs/${encodeURIComponent(jobId)}`);
+          await renderSnapshot(snap);
+        } catch (pollErr) {
+          _stopOcrJobPolling();
+          if (metaEl) metaEl.textContent = `Mất kết nối theo dõi tác vụ ${jobId}: ${pollErr?.message || pollErr}`;
+        }
+      }, 1500);
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Không đọc được trạng thái job ${jobId}: ${err?.message || err}`;
+    if (typeof doneCallback === "function") doneCallback();
+  }
+}
+
+async function refreshTesseractMcpStatus() {
+  const badge = document.getElementById("tesseractMcpBadge");
+  if (!badge) return;
+  try {
+    const st = await api("/api/v1/ocr/status");
+    if (st && st.available) {
+      const repoTag = st.using_cloned_repo_tessdata ? "clone/tesseract" : "system";
+      const wk = st.max_workers || 3;
+      const maxMb = st.max_ocr_upload_size_mb || 250;
+      badge.className = "pill pill-ok";
+      badge.textContent = `Tesseract MCP ON (${repoTag} • ${st.default_lang || "vie"} • ${st.default_dpi || 300} DPI • ${wk} luồng • ${maxMb} MB)`;
+      badge.title = `${st.version || ""} | Batch checkpoint: ${st.checkpoint_batch_pages || 25} trang | Binary: ${st.binary_path || ""}`;
+    } else {
+      badge.className = "pill pill-warn";
+      badge.textContent = "Tesseract MCP: Chưa sẵn sàng (dùng Cloud OCR fallback)";
+    }
+  } catch (_) {
+    badge.className = "pill pill-info";
+    badge.textContent = "Tesseract MCP: Chỉ dành cho Admin";
+  }
+}
+
 async function runSyncDriveToRag() {
   const btn = document.getElementById("btnSyncDriveToRag");
   const statusEl = document.getElementById("driveSyncStatus");
   const resBox = document.getElementById("driveSyncResultBox");
   btn.disabled = true;
-  statusEl.textContent = `Đang quét cây Google Drive → Agent 9 (SK-14) nhận diện tag & tự chuyển Gemini OCR cho PDF scan → nạp vào ${state.storageLabel}...`;
+  statusEl.textContent = `Đang quét cây Google Drive → Tesseract OCR MCP (clone/tesseract) quét 100% trang scan + Agent 8 (SK-13) nạp vào ${state.storageLabel}...`;
   resBox.classList.add("hidden");
 
   try {
@@ -2928,10 +3041,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     const bucket = document.getElementById("ragUploadBucket").value;
     const statusEl = document.getElementById("ragUploadStatus");
     const submitBtn = ragUploadForm.querySelector('button[type="submit"]');
+    const bgChk = document.getElementById("ragUploadBackgroundMode");
     if (!file) return;
+
+    const isPdf = file.name.toLowerCase().endsWith(".pdf");
+    const useBackgroundJob = Boolean((bgChk && bgChk.checked) || (isPdf && file.size > 10 * 1024 * 1024));
     if (submitBtn) submitBtn.disabled = true;
-    if (statusEl) statusEl.textContent = `Đang nạp '${file.name}' vào ${bucket}...`;
+
     try {
+      if (useBackgroundJob) {
+        if (statusEl) statusEl.textContent = `Đang tải streaming '${file.name}' (${(file.size / 1048576).toFixed(1)} MB) vào hàng đợi OCR nền...`;
+        const fd = new FormData();
+        fd.append("file", file);
+        fd.append("bucket_id", bucket);
+        fd.append("ingest_to_rag", "true");
+        const job = await api("/api/v1/ocr/jobs/upload", { method: "POST", body: fd });
+        if (statusEl) statusEl.textContent = `Đã tạo tác vụ OCR nền ${job.job_id} — đang theo dõi tiến độ trực tiếp...`;
+        await pollOcrBackgroundJob(job.job_id, statusEl, () => {
+          if (submitBtn) submitBtn.disabled = false;
+        });
+        return;
+      }
+
+      if (statusEl) statusEl.textContent = `Đang nạp '${file.name}' vào ${bucket}...`;
       const fd = new FormData();
       fd.append("bucket", bucket);
       fd.append("file", file);
@@ -2940,10 +3072,63 @@ document.addEventListener("DOMContentLoaded", async () => {
       await loadKnowledgeTab();
     } catch (err) {
       if (statusEl) statusEl.textContent = `Lỗi nạp tài liệu RAG: ${err?.message || err}`;
-    } finally {
       if (submitBtn) submitBtn.disabled = false;
+    } finally {
+      if (!useBackgroundJob && submitBtn) submitBtn.disabled = false;
     }
   };
+
+  const btnCancelOcrJob = document.getElementById("btnCancelOcrJob");
+  if (btnCancelOcrJob) {
+    btnCancelOcrJob.onclick = async () => {
+      if (!_activeOcrJobId) return;
+      btnCancelOcrJob.disabled = true;
+      try {
+        await api(`/api/v1/ocr/jobs/${encodeURIComponent(_activeOcrJobId)}/cancel`, { method: "POST" });
+      } catch (err) {
+        const metaEl = document.getElementById("ocrJobProgressMeta");
+        if (metaEl) metaEl.textContent = `Lỗi hủy tác vụ: ${err?.message || err}`;
+        btnCancelOcrJob.disabled = false;
+      }
+    };
+  }
+
+  const btnRunTesseractDriveOcr = document.getElementById("btnRunTesseractDriveOcr");
+  if (btnRunTesseractDriveOcr) {
+    btnRunTesseractDriveOcr.onclick = async () => {
+      const fidInput = document.getElementById("ocrDriveFileIdInput");
+      const forceChk = document.getElementById("ocrForceAllPages");
+      const bucketSel = document.getElementById("ragUploadBucket");
+      const stEl = document.getElementById("ocrDriveMcpStatus");
+      const fid = fidInput ? fidInput.value.trim() : "";
+      if (!fid) {
+        if (stEl) stEl.textContent = "Vui lòng nhập Google Drive File ID hoặc đường dẫn file trên Drive.";
+        return;
+      }
+      btnRunTesseractDriveOcr.disabled = true;
+      if (stEl) stEl.textContent = `Đang khởi tạo tác vụ nền OCR đa luồng cho Drive ID '${fid}'...`;
+      try {
+        const job = await api("/api/v1/ocr/jobs/drive", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            drive_file_id: fid,
+            bucket_id: bucketSel ? bucketSel.value : "",
+            force_ocr_all_pages: forceChk ? forceChk.checked : true,
+            ingest_to_rag: true,
+          }),
+        });
+        if (stEl) stEl.textContent = `Đã tạo tác vụ nền ${job.job_id} — đang quét đa luồng (không vướng timeout 100s)...`;
+        await pollOcrBackgroundJob(job.job_id, stEl, () => {
+          btnRunTesseractDriveOcr.disabled = false;
+        });
+      } catch (err) {
+        if (stEl) stEl.textContent = `Lỗi Tesseract MCP: ${err?.message || err}`;
+        btnRunTesseractDriveOcr.disabled = false;
+      }
+    };
+  }
+  refreshTesseractMcpStatus();
 
   const btnTestRag = document.getElementById("btnTestRag");
   btnTestRag.onclick = async () => {

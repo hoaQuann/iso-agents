@@ -696,8 +696,11 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
 
           <!-- CARD B: DÁN LINK GOOGLE DRIVE -> TỰ ĐỒNG BỘ VÀO 7 KHO RAG (3 TRỤ CỘT) -->
           <div class="card">
-            <h3 id="driveSyncHeading">Đồng bộ trực tiếp thư mục Google Drive (3 Trụ cột) → 7 Kho Tri Thức RAG</h3>
-            <p class="hint-text">Dán link thư mục Google Drive (gồm 3 trụ cột: <code>01_TAI_LIEU_MAU</code>, <code>02_TIEU_CHUAN_VA_PHUONG_PHAP</code>, <code>03_VAN_BAN_PHAP_LUAT_VIET_NAM</code>). <strong>Agent 9 (SK-14)</strong> tự gắn tag nhận diện: tệp DOCX/XLSX/MD/PDF có chữ chạy bằng <strong>Ollama Local (0đ)</strong>, còn <strong>PDF scan dạng ảnh</strong> sẽ tự động chuyển sang <strong>Gemini Native PDF OCR (chia lô trang)</strong> rồi <strong>Agent 8 (SK-13)</strong> chuyển sang Markdown nạp vào đúng 7 kho RAG.</p>
+            <div class="sub-box-header">
+              <h3 id="driveSyncHeading">Đồng bộ trực tiếp thư mục Google Drive (3 Trụ cột) → Kho Tri Thức RAG</h3>
+              <span id="tesseractMcpBadge" class="pill pill-info">Tesseract OCR MCP: Đang kiểm tra...</span>
+            </div>
+            <p class="hint-text">Dán link thư mục Google Drive (gồm 3 trụ cột: <code>01_TAI_LIEU_MAU</code>, <code>02_TIEU_CHUAN_VA_PHUONG_PHAP</code>, <code>03_VAN_BAN_PHAP_LUAT_VIET_NAM</code>). Công cụ ngoài <strong>Tesseract OCR MCP (<code>clone/tesseract</code> • <code>vie+eng</code> • 260 DPI)</strong> tự động quét <strong>100% số trang</strong> của PDF scan ảnh, PDF lai có phụ lục scan và tệp ảnh (<code>.png/.jpg/.tif</code>) 0đ API trước khi <strong>Agent 8 (SK-13)</strong> chuyển sang Markdown nạp vào đúng kho RAG.</p>
             <div class="grid-3">
               <div class="field">
                 <label for="driveSyncLinkInput">Link thư mục Google Drive hoặc Folder ID (trống = mặc định)</label>
@@ -737,18 +740,40 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             </div>
 
             <div class="card">
-              <h3>Nạp lẻ từng tệp vào 7 Kho Tri Thức RAG</h3>
-              <p id="ragUploadHint" class="hint-text">Tải tệp `.docx`, `.doc`, `.xlsx`, `.xls`, `.pdf` (cả chữ &amp; scan ảnh), `.md` hoặc `.txt` trực tiếp lên trình duyệt — dữ liệu được lưu bền vững vào Database hiện hành.</p>
+              <h3>Nạp lẻ từng tệp &amp; Quét Tesseract OCR MCP vào Kho Tri Thức RAG</h3>
+              <p id="ragUploadHint" class="hint-text">Tải tệp `.docx`, `.doc`, `.xlsx`, `.xls`, `.pdf` (cả chữ &amp; scan đa trang), ảnh scan (`.png`, `.jpg`, `.webp`, `.tif`), `.md` hoặc `.txt` — công cụ ngoài <code>tesseract_ocr_mcp</code> tự động quét trọn 100% trang scan sang Markdown chuẩn TCVN 6909:2001.</p>
               <form id="ragUploadForm" class="field">
                 <label for="ragUploadBucket">Chọn kho tri thức phân luồng đích</label>
                 <select id="ragUploadBucket"></select>
-                <label for="ragUploadFile" style="margin-top: 8px;">Chọn tệp khung tài liệu nguồn (.docx, .doc, .xlsx, .xls, .pdf, .md, .txt)</label>
-                <input id="ragUploadFile" type="file" accept=".md,.txt,.docx,.doc,.pdf,.xlsx,.xls,.html,.htm" required />
-                <div class="action-bar">
-                  <button type="submit" class="btn btn-primary">Nạp vào kho RAG</button>
+                <label for="ragUploadFile" style="margin-top: 8px;">Chọn tệp tài liệu hoặc bản scan (.docx, .doc, .xlsx, .xls, .pdf, .png, .jpg, .tif, .md, .txt — tối đa 250 MB)</label>
+                <input id="ragUploadFile" type="file" accept=".md,.txt,.docx,.doc,.pdf,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.html,.htm" required />
+                <div class="action-bar" style="margin-top: 6px; flex-wrap: wrap; gap: 8px;">
+                  <label class="check-label"><input id="ragUploadBackgroundMode" type="checkbox" /> Chạy nền + Checkpoint (PDF dài 500+ trang)</label>
+                  <button type="submit" class="btn btn-primary">Quét &amp; Nạp vào kho RAG</button>
                 </div>
                 <div id="ragUploadStatus" class="hint-text"></div>
               </form>
+              <div id="ocrJobProgressBox" class="hidden" style="margin-top: 10px; padding: 10px 12px; border: 1px solid rgba(56,189,248,0.35); border-radius: 10px; background: rgba(15,23,42,0.55);">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                  <strong id="ocrJobProgressTitle" style="font-size: 0.9rem;">Tác vụ OCR nền đang chạy...</strong>
+                  <button type="button" id="btnCancelOcrJob" class="btn btn-secondary btn-sm">Hủy (giữ checkpoint)</button>
+                </div>
+                <div style="width: 100%; height: 8px; margin: 8px 0; border-radius: 999px; background: rgba(148,163,184,0.22); overflow: hidden;">
+                  <div id="ocrJobProgressBarFill" style="width: 0%; height: 100%; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.35s ease;"></div>
+                </div>
+                <div id="ocrJobProgressMeta" class="hint-text">Đang khởi tạo...</div>
+              </div>
+              <details class="gov-details" style="margin-top: 10px;">
+                <summary>Quét trực tiếp 1 File ID trên Google Drive bằng <code>tesseract_ocr_mcp</code> (Ép OCR 100% trang)</summary>
+                <div class="field" style="margin-top: 8px;">
+                  <input id="ocrDriveFileIdInput" type="text" placeholder="Nhập Google Drive File ID hoặc đường dẫn mirror cần ép OCR 100% trang..." />
+                  <div class="action-bar" style="margin-top: 6px;">
+                    <label class="check-label"><input id="ocrForceAllPages" type="checkbox" checked /> Ép OCR lại mọi trang</label>
+                    <button type="button" id="btnRunTesseractDriveOcr" class="btn btn-secondary btn-sm">Quét Tesseract MCP → Nạp RAG</button>
+                  </div>
+                  <div id="ocrDriveMcpStatus" class="hint-text"></div>
+                </div>
+              </details>
 
               <hr class="divider" />
               <h3>Kiểm thử Hybrid Search (Vector + BM25)</h3>
@@ -827,8 +852,8 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
   </div>
 
   <script src="/config.js"></script>
-  <script src="/app.js?v=enterprise-dark-11"></script>
+  <script src="/app.js?v=enterprise-dark-13"></script>
   <script src="/live_topology.js?v=live-topo-4" defer></script>
-  <script src="/static/sales_console.js?v=sales-5"></script>
+  <script src="/static/sales_console.js?v=sales-6"></script>
 </body>
 </html>

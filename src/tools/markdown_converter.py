@@ -476,6 +476,87 @@ def _text_lines_to_structured_markdown(raw_text: str) -> str:
     return "\n\n".join(out_blocks).strip()
 
 
+def _try_tesseract_pdf_conversion(
+    file_path: Path,
+    *,
+    page_count: int,
+    joined_text_len: int,
+) -> MarkdownConversionResult | None:
+    """Chạy công cụ ngoài `tesseract_ocr_mcp` cho PDF scan hoặc PDF lai có trang phụ lục ảnh."""
+    from src.core.settings import get_settings
+    from src.protocols.mcp_client import TesseractMCPClient
+
+    tess_client = TesseractMCPClient()
+    if not (get_settings().ocr_prefer_tesseract and tess_client.is_ready()):
+        return None
+    try:
+        tess_md, tess_rep = tess_client.ocr_pdf_to_markdown(file_path)
+        tess_clean = normalize_tcvn6909(tess_md.strip())
+        if tess_clean and (int(tess_rep.get("ocr_pages") or 0) > 0 or len(tess_clean) > joined_text_len):
+            tess_missing = list(tess_rep.get("missing_page_ranges") or [])
+            tess_complete = bool(tess_rep.get("is_complete", len(tess_missing) == 0))
+            return MarkdownConversionResult(
+                markdown_body=tess_clean,
+                converter_engine="tesseract_mcp_ocr",
+                page_or_section_count=page_count,
+                used_gemini_ocr=False,
+                ocr_is_complete=tess_complete,
+                ocr_missing_pages=tess_missing,
+                ocr_report=tess_rep,
+            )
+    except Exception as exc:
+        logger.warning("Tesseract OCR MCP lỗi trên '%s', hạ cánh sang LLM Vision OCR: %s", file_path.name, exc)
+    return None
+
+
+def _try_llm_vision_pdf_conversion(
+    file_path: Path,
+    *,
+    page_count: int,
+    joined_text_len: int,
+    router: GeminiRouter | None,
+    system_instruction: str,
+    routing_decision: Any | None,
+) -> MarkdownConversionResult | None:
+    from src.agents.llm_modality_router_agent import (
+        detect_file_modality_and_route_llm,
+        get_router_for_decision,
+    )
+
+    decision = routing_decision or detect_file_modality_and_route_llm(file_path)
+    ocr_router = get_router_for_decision(decision, fallback_router=router)
+    if ocr_router.is_dry_run:
+        return None
+    ocr_text, ocr_engine = ocr_router.ocr_pdf_to_markdown(
+        file_path,
+        system_instruction=system_instruction,
+        batch_pages=int(getattr(decision, "recommended_batch_pages", 8) or 8),
+    )
+    ocr_rep = dict(getattr(ocr_router, "last_ocr_report", None) or {})
+    ocr_missing = list(ocr_rep.get("missing_page_ranges") or [])
+    ocr_complete = bool(ocr_rep.get("is_complete", len(ocr_missing) == 0))
+    if ocr_rep and not ocr_complete:
+        logger.warning(
+            "CẢNH BÁO OCR PDF '%s' chưa đầy đủ (%s/%s trang; thiếu: %s).",
+            file_path.name,
+            ocr_rep.get("covered_pages", "?"),
+            ocr_rep.get("total_pages", page_count),
+            ", ".join(ocr_missing),
+        )
+    ocr_md = normalize_tcvn6909(ocr_text.strip())
+    if ocr_md and len(ocr_md) > joined_text_len:
+        return MarkdownConversionResult(
+            markdown_body=ocr_md,
+            converter_engine=ocr_engine or "gemini_native_pdf_ocr_md",
+            page_or_section_count=page_count,
+            used_gemini_ocr=True,
+            ocr_is_complete=ocr_complete,
+            ocr_missing_pages=ocr_missing,
+            ocr_report=ocr_rep,
+        )
+    return None
+
+
 def _convert_pdf_to_markdown(
     file_path: Path,
     *,
@@ -483,23 +564,17 @@ def _convert_pdf_to_markdown(
     system_instruction: str = "",
     routing_decision: Any | None = None,
 ) -> MarkdownConversionResult:
-    """Chuyển PDF sang Markdown: nếu có lớp chữ dùng cục bộ (0đ), nếu là PDF scan ảnh thì Agent 9 (SK-14) tự chuyển sang Gemini Native PDF OCR chia lô trang."""
-    # 1. Nếu Docker bật Docling (bản nặng) -> xuất thẳng Markdown giữ nguyên bảng biểu phức tạp
+    """Chuyển PDF sang Markdown: ưu tiên `tesseract_ocr_mcp` cho trang scan ảnh/PDF lai, dự phòng Gemini Native PDF OCR."""
     try:
         from docling.document_converter import DocumentConverter  # type: ignore
 
         conv = DocumentConverter().convert(str(file_path))
         md_text = normalize_tcvn6909(conv.document.export_to_markdown() or "")
         if len(md_text.strip()) >= 80:
-            return MarkdownConversionResult(
-                markdown_body=md_text.strip(),
-                converter_engine="docling_markdown",
-                page_or_section_count=1,
-            )
+            return MarkdownConversionResult(markdown_body=md_text.strip(), converter_engine="docling_markdown", page_or_section_count=1)
     except Exception as exc:
         logger.debug("Docling chuyển đổi không khả dụng/lỗi, fallback parser nhẹ hơn: %s", exc)
 
-    # 2. Trích text bằng PyMuPDF hoặc pypdf
     page_texts: list[str] = []
     engine_used = "pypdf_structured_md"
     try:
@@ -517,50 +592,51 @@ def _convert_pdf_to_markdown(
     page_count = max(1, len(page_texts))
     joined_text = "\n\n".join(t.strip() for t in page_texts if t.strip())
     avg_chars_per_page = len(joined_text) / page_count
+    sparse_pages = sum(1 for t in page_texts if len(re.findall(r"[0-9A-Za-zÀ-ỹ]", t)) < 80)
 
-    # 3. Nếu là PDF scan ảnh/dấu đỏ (mật độ chữ < 120 ký tự/trang) -> chạy đúng Router mà Agent 9 (SK-14) chỉ định (tự chuyển Ollama -> Gemini Native PDF OCR!)
+    if avg_chars_per_page < 120 or sparse_pages > 0:
+        tess_res = _try_tesseract_pdf_conversion(file_path, page_count=page_count, joined_text_len=len(joined_text))
+        if tess_res is not None:
+            return tess_res
+
     if avg_chars_per_page < 120:
-        from src.agents.llm_modality_router_agent import (
-            detect_file_modality_and_route_llm,
-            get_router_for_decision,
+        llm_res = _try_llm_vision_pdf_conversion(
+            file_path,
+            page_count=page_count,
+            joined_text_len=len(joined_text),
+            router=router,
+            system_instruction=system_instruction,
+            routing_decision=routing_decision,
         )
-
-        decision = routing_decision or detect_file_modality_and_route_llm(file_path)
-        ocr_router = get_router_for_decision(decision, fallback_router=router)
-        if not ocr_router.is_dry_run:
-            ocr_text, ocr_engine = ocr_router.ocr_pdf_to_markdown(
-                file_path,
-                system_instruction=system_instruction,
-                batch_pages=int(getattr(decision, "recommended_batch_pages", 8) or 8),
-            )
-            ocr_rep = dict(getattr(ocr_router, "last_ocr_report", None) or {})
-            ocr_missing = list(ocr_rep.get("missing_page_ranges") or [])
-            ocr_complete = bool(ocr_rep.get("is_complete", len(ocr_missing) == 0))
-            if ocr_rep and not ocr_complete:
-                logger.warning(
-                    "CẢNH BÁO OCR PDF '%s' chưa đầy đủ (%s/%s trang; thiếu: %s).",
-                    file_path.name,
-                    ocr_rep.get("covered_pages", "?"),
-                    ocr_rep.get("total_pages", page_count),
-                    ", ".join(ocr_missing),
-                )
-            ocr_md = normalize_tcvn6909(ocr_text.strip())
-            if ocr_md and len(ocr_md) > len(joined_text):
-                return MarkdownConversionResult(
-                    markdown_body=ocr_md,
-                    converter_engine=ocr_engine or "gemini_native_pdf_ocr_md",
-                    page_or_section_count=page_count,
-                    used_gemini_ocr=True,
-                    ocr_is_complete=ocr_complete,
-                    ocr_missing_pages=ocr_missing,
-                    ocr_report=ocr_rep,
-                )
+        if llm_res is not None:
+            return llm_res
 
     return MarkdownConversionResult(
         markdown_body=_text_lines_to_structured_markdown(joined_text),
         converter_engine=engine_used,
         page_or_section_count=page_count,
     )
+
+
+def _convert_image_to_markdown(file_path: Path) -> MarkdownConversionResult:
+    """Chuyển tệp ảnh scan (.png, .jpg, .jpeg, .webp, .bmp, .tif, .tiff) sang Markdown qua `tesseract_ocr_mcp`."""
+    from src.protocols.mcp_client import TesseractMCPClient
+
+    tess_client = TesseractMCPClient()
+    if tess_client.is_ready():
+        md_text, rep = tess_client.ocr_image_to_markdown(file_path)
+        clean_md = normalize_tcvn6909(md_text.strip())
+        missing = list(rep.get("missing_page_ranges") or [])
+        return MarkdownConversionResult(
+            markdown_body=clean_md,
+            converter_engine="tesseract_mcp_ocr",
+            page_or_section_count=max(1, int(rep.get("total_pages") or 1)),
+            used_gemini_ocr=False,
+            ocr_is_complete=bool(rep.get("is_complete", len(missing) == 0 and bool(clean_md))),
+            ocr_missing_pages=missing,
+            ocr_report=rep,
+        )
+    return MarkdownConversionResult(markdown_body="", converter_engine="ocr_unavailable", page_or_section_count=0)
 
 
 def convert_file_to_structured_markdown(
@@ -612,6 +688,8 @@ def convert_file_to_structured_markdown(
             system_instruction=system_instruction,
             routing_decision=decision,
         )
+    elif suffix in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"):
+        res = _convert_image_to_markdown(path)
     else:
         res = MarkdownConversionResult(markdown_body="", converter_engine="unsupported", page_or_section_count=0)
 

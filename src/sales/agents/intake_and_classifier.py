@@ -503,24 +503,54 @@ def _run_optional_ocr(
     except Exception as exc:
         logger.warning("OCR ĐKKD Vision fallback (%s): %s", dkkd_mime, exc)
 
-    # PDF text extraction fallback when multimodal PDF fails on a text-only backend
+    # PDF text extraction + Tesseract OCR MCP fallback when multimodal Vision fails on a text-only backend (e.g. Ollama Local)
+    extracted_txt = ""
     if (dkkd_mime or "").lower() == "application/pdf":
         try:
             from pypdf import PdfReader  # type: ignore[import-untyped]
 
             reader = PdfReader(io.BytesIO(dkkd_image_bytes))
             extracted_txt = "\n".join(page.extract_text() or "" for page in reader.pages[:4]).strip()
-            if extracted_txt:
-                res_txt = eff_bridge.generate_structured(
-                    f"{user_prompt}\n\nNội dung text trích xuất từ PDF:\n{extracted_txt[:6000]}",
-                    response_schema=OCRBusinessLicenseResult,
-                    system_instruction=sys_prompt,
-                    tier="sales_fast_extraction",
-                )
-                if isinstance(res_txt, OCRBusinessLicenseResult):
-                    return res_txt
         except Exception as pdf_exc:
             logger.debug("PDF OCR text fallback skipped: %s", pdf_exc)
+
+    if len(extracted_txt) < 80:
+        try:
+            import tempfile
+            from src.protocols.mcp_client import TesseractMCPClient
+
+            tess = TesseractMCPClient()
+            if tess.is_ready():
+                ext_guess = Path(filename or "dkkd.jpg").suffix.lower() or (
+                    ".pdf" if (dkkd_mime or "").lower() == "application/pdf" else ".jpg"
+                )
+                with tempfile.NamedTemporaryFile(suffix=ext_guess, delete=False) as tmp_f:
+                    tmp_p = Path(tmp_f.name)
+                    tmp_p.write_bytes(dkkd_image_bytes)
+                try:
+                    if ext_guess == ".pdf":
+                        tess_txt, _ = tess.ocr_pdf_to_markdown(tmp_p)
+                    else:
+                        tess_txt, _ = tess.ocr_image_to_markdown(tmp_p)
+                    if len(tess_txt.strip()) > len(extracted_txt):
+                        extracted_txt = tess_txt.strip()
+                finally:
+                    tmp_p.unlink(missing_ok=True)
+        except Exception as tess_exc:
+            logger.debug("Tesseract OCR MCP ĐKKD fallback skipped: %s", tess_exc)
+
+    if extracted_txt:
+        try:
+            res_txt = eff_bridge.generate_structured(
+                f"{user_prompt}\n\nNội dung text trích xuất từ tài liệu:\n{extracted_txt[:6000]}",
+                response_schema=OCRBusinessLicenseResult,
+                system_instruction=sys_prompt,
+                tier="sales_fast_extraction",
+            )
+            if isinstance(res_txt, OCRBusinessLicenseResult):
+                return res_txt
+        except Exception as struct_exc:
+            logger.debug("Structured parse after OCR text fallback skipped: %s", struct_exc)
 
     return OCRBusinessLicenseResult()
 

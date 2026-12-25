@@ -158,6 +158,21 @@ class PlatformSettings(BaseSettings):
     )
     gdrive_local_mirror_dir: str = Field(default="sample_drive_templates", alias="GDRIVE_LOCAL_MIRROR_DIR")
 
+    # External Tesseract OCR MCP (kết nối repo tesseract-ocr ngoài + binary Tesseract cục bộ 0đ API)
+    tesseract_repo_dir: str = Field(
+        default=r"C:\Users\hoang\.gemini\antigravity\scratch\clone\tesseract",
+        alias="TESSERACT_REPO_DIR",
+    )
+    tesseract_cmd: str = Field(default="", alias="TESSERACT_CMD")
+    tesseract_tessdata_dir: str = Field(default="", alias="TESSERACT_TESSDATA_DIR")
+    tesseract_lang: str = Field(default="vie", alias="TESSERACT_LANG")
+    tesseract_dpi: int = Field(default=300, alias="TESSERACT_DPI")
+    ocr_prefer_tesseract: bool = Field(default=True, alias="OCR_PREFER_TESSERACT")
+    tesseract_max_workers: int = Field(default=3, alias="TESSERACT_MAX_WORKERS")
+    tesseract_checkpoint_batch_pages: int = Field(default=25, alias="TESSERACT_CHECKPOINT_BATCH_PAGES")
+    tesseract_enable_checkpoint: bool = Field(default=True, alias="TESSERACT_ENABLE_CHECKPOINT")
+    max_ocr_upload_size_mb: int = Field(default=250, alias="MAX_OCR_UPLOAD_SIZE_MB")
+
     # Storage, Cloud PostgreSQL (Neon / Supabase / Vercel Postgres) & RAG
     rag_backend: str = Field(default="local_sqlite", alias="RAG_BACKEND")
     sqlite_db_path: str = Field(default="data/iso_agent.db", alias="SQLITE_DB_PATH")

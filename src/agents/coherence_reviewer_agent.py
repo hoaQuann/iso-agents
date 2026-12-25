@@ -88,13 +88,19 @@ KNOWN_WORKFLOW_TOOLS: frozenset[str] = frozenset(
         "check_template_leakage",
         "audit_docx_xml_compliance",
         "visual_inspect_preview_images",
-        # Staging & Drive Converter (SK-12, SK-13)
+        # Staging & Drive Converter + External Tesseract OCR MCP (SK-12, SK-13)
         "extract_and_stage_from_chat",
         "build_weekly_digest",
         "review_candidates",
         "sync_drive_folder_to_rag",
         "convert_file_to_structured_markdown",
         "ocr_pdf_to_markdown_with_gemini",
+        "tesseract_ocr_health",
+        "tesseract_ocr_local_file",
+        "tesseract_ocr_drive_file",
+        "tesseract_ocr_ingest_to_rag",
+        "tesseract_ocr_start_job",
+        "tesseract_ocr_job_status",
         "classify_document_to_bucket",
         "ingest_markdown_to_rag_bucket",
         # Modality Router, Skill Reflector, Sandbox (SK-14, SK-15, SK-16)

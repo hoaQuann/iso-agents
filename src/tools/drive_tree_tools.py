@@ -16,7 +16,21 @@ from src.core.settings import PROJECT_ROOT, get_settings
 from src.tools.office_tools import inspect_template_file
 
 
-SUPPORTED_EXTS = {".docx", ".doc", ".xlsx", ".xls", ".pdf", ".md", ".txt"}
+SUPPORTED_EXTS = {
+    ".docx",
+    ".doc",
+    ".xlsx",
+    ".xls",
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".tif",
+    ".tiff",
+    ".md",
+    ".txt",
+}
 DRIVE_API_BASE = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
 

@@ -26,6 +26,7 @@ from sse_starlette.sse import EventSourceResponse
 
 from api.auth_routes import auth_router
 from api.forms_bulk_routes import forms_bulk_router
+from api.ocr_routes import ocr_router
 from api.sales_routes import sales_router
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
@@ -154,6 +155,7 @@ app.add_middleware(
 )
 app.include_router(auth_router)
 app.include_router(forms_bulk_router)
+app.include_router(ocr_router)
 app.include_router(sales_router)
 
 
@@ -1007,11 +1009,34 @@ async def upload_knowledge_doc(
     """Cho phép tải thêm khung hồ sơ tài liệu (.docx, .doc, .xlsx, .xls, .pdf, .md, .txt, .html) trực tiếp từ Web UI vào kho RAG bền vững."""
     upload_dir = get_settings().resolved_output_dir / "_rag_uploads"
     target = _safe_upload_target(upload_dir, file.filename, default_name=f"{uuid4().hex[:8]}.md")
-    allowed_rag_exts = (".md", ".txt", ".docx", ".doc", ".pdf", ".xlsx", ".xls", ".html", ".htm", ".yaml", ".yml", ".json")
+    allowed_rag_exts = (
+        ".md",
+        ".txt",
+        ".docx",
+        ".doc",
+        ".pdf",
+        ".xlsx",
+        ".xls",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".html",
+        ".htm",
+        ".yaml",
+        ".yml",
+        ".json",
+    )
     if target.suffix.lower() not in allowed_rag_exts:
         raise HTTPException(
             status_code=400,
-            detail=f"Định dạng '{target.suffix}' chưa hỗ trợ nạp RAG. Hỗ trợ: .docx, .doc, .xlsx, .xls, .pdf, .md, .txt, .html.",
+            detail=(
+                f"Định dạng '{target.suffix}' chưa hỗ trợ nạp RAG. "
+                "Hỗ trợ: .docx, .doc, .xlsx, .xls, .pdf, .png, .jpg, .webp, .tif, .md, .txt, .html."
+            ),
         )
     raw_bytes = await _read_upload_bytes_limited(file)
 
