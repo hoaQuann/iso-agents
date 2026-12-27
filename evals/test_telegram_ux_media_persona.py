@@ -76,6 +76,7 @@ from api.gateways.telegram_wizard import (
     save_wizard_state,
 )
 from src.agents import chat_memory_agent as cma_mod
+from src.agents.form_builder_agent import document_ast_sha256
 from src.core import user_auth as ua_mod
 from src.core.settings import get_settings
 from src.core.state import (
@@ -389,6 +390,7 @@ def test_media_client_photo_group_document_and_helpers(monkeypatch: pytest.Monke
         assert r1.ok is True
         r2 = await send_media_group(
             "123456:SECRET_TOKEN_XYZ",
+            "90001",
             [MediaGroupItem(filename="a.png", photo_bytes=_TINY_PNG_BYTES)],
         )
         assert r2.ok is True and helper_calls[-1]["endpoint"] == "sendPhoto"
@@ -435,15 +437,17 @@ def test_truncate_caption_split_html_frame_box_and_mobile_card() -> None:
     assert "<script>" not in boxed and "&lt;script&gt;" in boxed
     assert "&lt;bad&gt;" in boxed
 
-    # render_mobile_card escapes dynamic HTML safely
+    # render_mobile_card auto-escapes dynamic title/subtitle/footer & callers escape dynamic section fragments via escape_tg_html
     card = render_mobile_card(
         "Thẻ di động <img src=x onerror=alert(1)>",
-        ["• Mục A &amp; <unsafe>", "• Mã: <code>ISO-01</code>"],
+        [f"• Mục A &amp; {escape_tg_html('<unsafe>')}", "• Mã: <code>ISO-01</code>"],
         subtitle="Công ty A & B <test>",
         footer="Footer <script>",
     )
     assert "<img" not in card and "<script>" not in card and "<unsafe>" not in card
     assert "&lt;img" in card and "&lt;unsafe&gt;" in card and "&lt;script&gt;" in card
+    assert "&lt;test&gt;" in card
+    assert "<b>Thẻ di động" in card and "<i>Footer" in card
 
 
 # ---------------------------------------------------------------------------
@@ -570,7 +574,14 @@ def test_visual_cards_pillow_missing_fallback_and_pillow_async(monkeypatch: pyte
         if mod_name == "PIL" or mod_name.startswith("PIL."):
             monkeypatch.setitem(sys.modules, mod_name, None)
     monkeypatch.setattr(builtins, "__import__", _no_pil_import)
-    for attr_name, val in (("Image", None), ("ImageDraw", None), ("ImageFont", None), ("_HAS_PIL", False), ("HAS_PIL", False)):
+    for attr_name, val in (
+        ("Image", None),
+        ("ImageDraw", None),
+        ("ImageFont", None),
+        ("_HAS_PIL", False),
+        ("HAS_PIL", False),
+        ("_HAS_PILLOW", False),
+    ):
         if hasattr(tm_mod, attr_name):
             monkeypatch.setattr(tm_mod, attr_name, val)
 
@@ -624,6 +635,13 @@ def test_hmac_callbacks_64_bytes_and_thumb_friendly_keyboards(isolated_tg_env: S
 
     # Seed HITL #3 form + bundle for pagination & p:<tid>:fall
     tid = "ISO-UX-01"
+    qt01_ast = DocumentAST(
+        doc_code="QT-01",
+        doc_title="Quy trình UX",
+        doc_type="procedure_common",
+        banner=BannerMetadata(company_name="Công ty UX", document_title="Quy trình UX", doc_code="QT-01"),
+        blocks=[],
+    )
     env.store.create_session(session_id="TG-90002", title="Công ty UX", owner_id="usr:member_ux")
     env.store.save_workflow_state(
         "TG-90002",
@@ -632,15 +650,7 @@ def test_hmac_callbacks_64_bytes_and_thumb_friendly_keyboards(isolated_tg_env: S
             "session_id": "TG-90002",
             "status": "completed",
             "owner_id": "usr:member_ux",
-            "drafted_asts": {
-                "QT-01": DocumentAST(
-                    doc_code="QT-01",
-                    doc_title="Quy trình UX",
-                    doc_type="procedure_common",
-                    banner=BannerMetadata(company_name="Công ty UX", document_title="Quy trình UX", doc_code="QT-01"),
-                    blocks=[],
-                )
-            },
+            "drafted_asts": {"QT-01": qt01_ast},
             "qa_reports": {"QT-01": QAReport(doc_code="QT-01", docx_path="", passed=True)},
         },
     )
@@ -652,7 +662,7 @@ def test_hmac_callbacks_64_bytes_and_thumb_friendly_keyboards(isolated_tg_env: S
             source_doc_code="QT-01",
             source_doc_title="Quy trình UX",
             source_doc_type="procedure_common",
-            source_ast_sha256="sha-ux",
+            source_ast_sha256=document_ast_sha256(qt01_ast),
             source_excerpt="BM.01",
             form_code="BM.01",
             form_title="Phiếu kiểm tra UX",
@@ -927,6 +937,7 @@ def test_granular_rbac_member_sales_handoff_export_and_revocation(isolated_tg_en
     )
     assert ocr_denied["ok"] is False
 
+    orch = SalesAdvisorOrchestrator(db=env.db, allow_network_fx=False, output_root=env.tmp_path / "lim_out")
     decls_no_sales, handlers_no_sales = cma_mod._build_chat_tools(
         rag_engine=env.rag_engine,
         mem=env.store,
@@ -948,7 +959,6 @@ def test_granular_rbac_member_sales_handoff_export_and_revocation(isolated_tg_en
     assert hs_tier1["ok"] is True
 
     # C) can_handoff_to_delivery=False blocked on q:<sid>:hand; can_export_sales_files=False blocked on q:<sid>:exp
-    orch = SalesAdvisorOrchestrator(db=env.db, allow_network_fx=False, output_root=env.tmp_path / "lim_out")
     lim_sess = orch.create_and_analyze_session(
         p_lim,
         CustomerIntakeInput(
@@ -1098,12 +1108,26 @@ def test_incoming_photo_routing_and_clean_unprefixed_user_message(
     assert res_wiz.get("ok") is True
     clear_wizard_state("90002", env.store)
 
-    # 4) Otherwise -> routes to chat analysis (Admin receives /import suggestion)
+    # 4) Otherwise -> routes to chat analysis (HTML + next-step buttons), and /import is Admin-only
     res_admin_chat = asyncio.run(gw.process_update(_photo_update(90001, caption="Phân tích ảnh quy trình này", tag="4")))
     assert downloaded_file_ids[-1] == "largest_4"
     assert len(chat_spy_calls) == 1
     admin_reply_text = str(res_admin_chat.get("reply") or res_admin_chat.get("message") or "")
-    assert "/import" in admin_reply_text
+    assert res_admin_chat.get("allowed") is True and res_admin_chat.get("parse_mode") == "HTML"
+    assert len(admin_reply_text.strip()) > 10
+    _assert_valid_thumb_keyboard(res_admin_chat.get("buttons"))
+
+    # /import caption on photo is blocked for member & allowed for Admin
+    res_mem_imp = asyncio.run(gw.process_update(_photo_update(90002, caption="/import kb_iso_standards", tag="5")))
+    assert res_mem_imp.get("imported") is False
+    orig_ingest = bg_mod.ingest_text_to_bucket
+    monkeypatch.setattr(
+        bg_mod,
+        "ingest_text_to_bucket",
+        lambda **kw: orig_ingest(**{**kw, "db": env.db}),
+    )
+    imp_res = gw.handle_incoming_photo(90001, _TINY_PNG_BYTES, filename="sop.png", mime_type="image/png", caption="/import kb_iso_standards")
+    assert imp_res.get("allowed") is True and imp_res.get("imported") is True and imp_res.get("bucket") == "kb_iso_standards"
 
     # 5) Clean unprefixed user_message in Telegram chat (even when a task is selected)
     tid = "ISO-CLEAN-01"
