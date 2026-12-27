@@ -601,6 +601,10 @@ class LiveProgressMessage:
         self._last_edit_ts: float = 0.0
         self._finished: bool = False
 
+    @property
+    def message_id(self) -> int | None:
+        return self._message_id
+
     async def start(
         self,
         initial_text: str,
@@ -702,7 +706,7 @@ def _fmt_usd(val: float) -> str:
 
 def _load_vietnamese_font(size: int = 16, bold: bool = False) -> Any:
     """Tìm font TrueType hỗ trợ tiếng Việt Unicode dựng sẵn trên Windows/Linux."""
-    if not _HAS_PILLOW:
+    if not _HAS_PILLOW or ImageFont is None:
         return None
     candidates: list[str] = (
         [
@@ -796,7 +800,7 @@ def render_hitl2_kpi_card(
     )
     filename = f"hitl2_{_safe_slug(clean_tid)}.png"
 
-    if not _HAS_PILLOW:
+    if not _HAS_PILLOW or Image is None or ImageDraw is None:
         return VisualCardResult(
             png_bytes=None,
             filename=filename,
@@ -898,7 +902,7 @@ def render_sales_quotation_comparison_card(
     )
     filename = f"sales_pa_{_safe_slug(clean_sid)}.png"
 
-    if not _HAS_PILLOW:
+    if not _HAS_PILLOW or Image is None or ImageDraw is None:
         return VisualCardResult(
             png_bytes=None,
             filename=filename,
@@ -993,7 +997,7 @@ def render_sk17_health_card(
     )
     filename = "sk17_health_card.png"
 
-    if not _HAS_PILLOW:
+    if not _HAS_PILLOW or Image is None or ImageDraw is None:
         return VisualCardResult(
             png_bytes=None,
             filename=filename,
