@@ -519,8 +519,8 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             try:
                 await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
                 return
-            except TypeError:
-                pass
+            except TypeError as exc:
+                logger.debug("send_text fallback without parse_mode: %s", exc)
         await self.send_text(chat_id, text, buttons=buttons)
 
     async def _send_photo_bytes(
