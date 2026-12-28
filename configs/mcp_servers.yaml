@@ -15,6 +15,10 @@ servers:
         - drive_search_tree_nodes
         - drive_fetch_and_inspect_template
         - drive_upload_deliverables
+        - drive_ensure_folder_path
+        - drive_list_folder_files
+        - drive_upload_file_to_folder
+        - drive_get_file_web_link
       resources:
         - gdrive://tree/index
     security:

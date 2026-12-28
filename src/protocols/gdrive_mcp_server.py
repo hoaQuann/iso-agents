@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
-from typing import Any
 
-from mcp.server.fastmcp import FastMCP
+try:
+    from mcp.server.fastmcp import FastMCP  # type: ignore[no-redef]
+except ImportError:  # mcp >= 2.0 renamed FastMCP -> MCPServer
+    from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore[no-redef]
 
-from src.tools.drive_tree_tools import GoogleDriveTreeService
+from src.protocols.mcp_client import DriveMCPClient, WORKSPACE_DRIVE_ROOT_LABEL
 
 mcp = FastMCP(
     name="google-drive-iso-mcp",
@@ -17,7 +21,17 @@ mcp = FastMCP(
     ),
 )
 
-_service = GoogleDriveTreeService()
+_client = DriveMCPClient()
+_service = _client._service
+
+
+def _decode_upload_payload(*, content_base64: str = "", content_text: str = "") -> bytes:
+    b64 = (content_base64 or "").strip()
+    if b64:
+        return base64.b64decode(b64, validate=True)
+    if content_text:
+        return content_text.encode("utf-8")
+    return b""
 
 
 @mcp.tool()
@@ -47,6 +61,58 @@ def drive_upload_deliverables(local_files: list[str], project_folder_name: str) 
     """Đẩy bộ hồ sơ đầu ra đã duyệt lên thư mục dự án trên Google Drive."""
     links = _service.upload_deliverables(local_files=local_files, project_folder_name=project_folder_name)
     return json.dumps({"uploaded": links}, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def drive_ensure_folder_path(
+    path_segments: list[str],
+    parent_label: str = WORKSPACE_DRIVE_ROOT_LABEL,
+) -> str:
+    """Tạo hoặc lấy lại đường dẫn thư mục workspace khách hàng (idempotent, cô lập tuyệt đối khỏi Trụ cột 01)."""
+    _client._service = _service
+    result = await asyncio.to_thread(
+        _client.ensure_folder_path,
+        path_segments,
+        parent_label=parent_label,
+    )
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def drive_list_folder_files(folder_id: str) -> str:
+    """Liệt kê các tệp trong thư mục workspace khách hàng theo folder_id."""
+    _client._service = _service
+    files = await asyncio.to_thread(_client.list_folder_files, folder_id)
+    return json.dumps({"folder_id": folder_id, "files": files}, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def drive_upload_file_to_folder(
+    folder_id: str,
+    file_name: str,
+    content_base64: str = "",
+    mime_type: str = "application/octet-stream",
+    content_text: str = "",
+) -> str:
+    """Tải lên hoặc cập nhật idempotent một tệp vào thư mục workspace khách hàng."""
+    _client._service = _service
+    raw_bytes = _decode_upload_payload(content_base64=content_base64, content_text=content_text)
+    result = await asyncio.to_thread(
+        _client.upload_file_to_folder,
+        folder_id,
+        file_name,
+        raw_bytes,
+        mime_type,
+    )
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def drive_get_file_web_link(file_id: str) -> str:
+    """Lấy liên kết web (webViewLink hoặc file:// URI cục bộ) của một tệp trong workspace."""
+    _client._service = _service
+    web_link = await asyncio.to_thread(_client.get_file_web_link, file_id)
+    return json.dumps({"file_id": file_id, "web_link": web_link}, ensure_ascii=False, indent=2)
 
 
 @mcp.resource("gdrive://tree/index")
