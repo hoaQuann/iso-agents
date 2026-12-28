@@ -43,6 +43,7 @@ CAPABILITY_FTS_TABLE_MAPPING: dict[str, str] = {
 VALID_ORG_TYPES: frozenset[str] = frozenset(
     {
         "CERT_BODY",
+        "CERT_ONLY",
         "TESTING_LAB",
         "INSPECTION_BODY",
         "CALIBRATION_BODY",

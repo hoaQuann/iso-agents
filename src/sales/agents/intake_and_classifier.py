@@ -921,6 +921,12 @@ def run_intake_agent(
         ocop_product_count=max(0, int(intake.ocop_product_count or 0)),
         tccs_product_count=max(0, int(intake.tccs_product_count or 0)),
         conformity_product_groups=max(0, int(intake.conformity_product_groups or 0)),
+        provider_org_code=str(intake.provider_org_code or "ISOCERT").strip().upper() or "ISOCERT",
+        provider_org_name=_nfc(intake.provider_org_name or ""),
+        is_joint_venture=bool(intake.is_joint_venture and str(intake.partner_org_code or "").strip()),
+        partner_org_code=str(intake.partner_org_code or "").strip().upper(),
+        partner_org_name=_nfc(intake.partner_org_name or ""),
+        selected_package_codes=[str(c).strip().upper() for c in (intake.selected_package_codes or []) if str(c).strip()],
     )
 
 

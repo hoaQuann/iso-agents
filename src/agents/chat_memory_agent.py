@@ -851,19 +851,34 @@ def _build_assigned_org_context_block(db: DualDatabaseAdapter, principal: Any | 
         "không tự ý trộn tên tổ chức khác trừ khi người dùng chủ động yêu cầu so sánh đa tổ chức.",
     ]
     try:
-        prof = db.fetchone(
-            "SELECT package_naming_json FROM org_pricing_catalog_profiles WHERE UPPER(org_code) = ? LIMIT 1",
-            (org_code,),
-        )
-        if prof and str(prof[0] or "").strip():
-            naming = json.loads(str(prof[0]))
-            if isinstance(naming, dict):
-                pa1 = str(naming.get("option_1_label_vi") or "").strip()
-                pa2 = str(naming.get("option_2_label_vi") or "").strip()
-                if pa1 or pa2:
-                    lines.append(f"- Tên gói chuẩn của {org_code}: PA1=`{pa1}` | PA2=`{pa2}`.")
+        from src.crm.org_pricing_catalog_service import ACTIVITY_LABELS_VI, get_org_pricing_catalog
+
+        prof = get_org_pricing_catalog(db, org_code)
+        enabled_acts = list(prof.get("enabled_activities") or [])
+        if enabled_acts:
+            acts_vi = ", ".join(f"{ACTIVITY_LABELS_VI.get(a, a)} ({a})" for a in enabled_acts)
+            lines.append(f"- Phạm vi dịch vụ tổ chức cung cấp: {acts_vi}.")
+            if "CERTIFICATION" not in enabled_acts:
+                lines.append(
+                    f"- LƯU Ý BẮT BUỘC: {org_name} KHÔNG thực hiện đánh giá Chứng nhận / cấp Giấy chứng nhận / dấu IAF. "
+                    "Khi tư vấn hoặc lập báo giá, không tự cộng phí chứng nhận; nếu khách cần chứng nhận hãy đề xuất phương án liên danh với tổ chức chứng nhận độc lập."
+                )
+            if "TRAINING" not in enabled_acts and "CONSULTING" not in enabled_acts:
+                lines.append(
+                    f"- LƯU Ý BẮT BUỘC: {org_name} chỉ thực hiện Đánh giá/Thử nghiệm độc lập — KHÔNG cung cấp Đào tạo/Tư vấn."
+                )
+        pkgs = [pk for pk in (prof.get("packages") or []) if pk.get("is_active", True)]
+        if pkgs:
+            pkg_str = " | ".join(f"{pk.get('package_code')}: {pk.get('label_vi')}" for pk in pkgs[:6])
+            lines.append(f"- Các gói dịch vụ chuẩn của {org_code}: {pkg_str}.")
+        elif prof.get("package_naming"):
+            naming = prof["package_naming"]
+            pa1 = str(naming.get("option_1_label_vi") or "").strip()
+            pa2 = str(naming.get("option_2_label_vi") or "").strip()
+            if pa1 or pa2:
+                lines.append(f"- Tên gói chuẩn của {org_code}: PA1=`{pa1}` | PA2=`{pa2}`.")
     except Exception as exc:
-        logger.debug("Bỏ qua đọc package_naming_json cho %s: %s", org_code, exc)
+        logger.debug("Bỏ qua đọc org profile cho %s: %s", org_code, exc)
     try:
         cnt_row = db.fetchone(
             """

@@ -197,15 +197,33 @@ def _build_milestones(
     has_tccs: bool = False,
     has_conformity: bool = False,
     has_ocop: bool = False,
+    enabled_activities: list[str] | None = None,
+    is_joint_venture: bool = False,
+    primary_org_name: str = "",
+    partner_org_name: str = "",
 ) -> list[dict[str, str]]:
+    acts = set(str(a).upper() for a in (enabled_activities or ["TRAINING", "CONSULTING", "CERTIFICATION"]))
+    has_cert = "CERTIFICATION" in acts
+    has_tc = bool(acts & {"TRAINING", "CONSULTING"})
+    p_tag = f" [{primary_org_name}]" if (is_joint_venture and primary_org_name) else ""
+    j_tag = f" [{partner_org_name}]" if (is_joint_venture and partner_org_name) else ""
+    if has_cert and not has_tc:
+        cert_raw: list[tuple[str, str, str, str]] = [
+            ("C1", f"Tiếp nhận đăng ký, rà soát phạm vi & lập kế hoạch đánh giá{j_tag}", "Giai đoạn I", "Tuần 1"),
+            ("C2", f"Đánh giá Giai đoạn 1 (Xem xét tài liệu & mức độ sẵn sàng){j_tag}", "Giai đoạn I", "Tuần 2"),
+            ("C3", f"Đánh giá Giai đoạn 2 (Đánh giá tại hiện trường & phỏng vấn){j_tag}", "Giai đoạn II", "Tuần 3–4"),
+            ("C4", f"Khắc phục điểm không phù hợp (NC/CAR) & thẩm xét hồ sơ{j_tag}", "Giai đoạn II", "Tuần 4–5"),
+            ("C5", f"Quyết định chứng nhận & cấp Giấy chứng nhận (hiệu lực 03 năm){j_tag}", "Giai đoạn III", "Tuần 6"),
+            ("C6", f"Đánh giá Giám sát định kỳ Năm 2 & Năm 3 (<= 12 tháng/lần) & Tái chứng nhận{j_tag}", "Giai đoạn IV", "Tháng 12–36"),
+        ]
+        return [{"code": c, "title": _nfc(t), "label": _nfc(t), "phase": _nfc(ph), "due_week": _nfc(d), "status": "PENDING"} for c, t, ph, d in cert_raw]
+
     is_pa2 = option == DeploymentOption.OPTION_2_BASIC
     raw: list[tuple[str, str, str, str]] = [
-        ("M1", "Tiếp nhận & chốt phạm vi, khảo sát hiện trạng Gap Analysis", "Giai đoạn I", "Tuần 1–2"),
+        ("M1", f"Tiếp nhận & chốt phạm vi, khảo sát hiện trạng Gap Analysis{p_tag}", "Giai đoạn I", "Tuần 1–2"),
         (
             "M2",
-            "Thành lập Ban ISO quy mô nhỏ (2–3 nhân sự đầu mối)"
-            if is_pa2
-            else "Ký hợp đồng, Kick-off & Thành lập Ban ISO chính thức",
+            ("Thành lập Ban ISO quy mô nhỏ (2–3 nhân sự đầu mối)" if is_pa2 else "Ký hợp đồng, Kick-off & Thành lập Ban ISO chính thức") + p_tag,
             "Giai đoạn I",
             "Tuần 2–3",
         ),
@@ -261,12 +279,19 @@ def _build_milestones(
                 "Giai đoạn II",
                 "Tuần 7–10",
             ),
-            ("M7", "Đánh giá nội bộ, khắc phục NC & Xem xét của Lãnh đạo", "Giai đoạn II", "Tuần 8–10"),
-            ("M8", "Đánh giá Chứng nhận Giai đoạn 1 & Giai đoạn 2 (Độc lập)", "Giai đoạn III", "Tuần 9–12"),
-            ("M9", "Thẩm xét hồ sơ, Duyệt Demo & Cấp Giấy chứng nhận (hiệu lực 03 năm)", "Giai đoạn III", "Tuần 12"),
-            ("M10", "Đánh giá Giám sát định kỳ Năm 2 & Năm 3 (<= 12 tháng/lần) & Tái chứng nhận", "Giai đoạn IV", "Tháng 12–36"),
+            ("M7", f"Đánh giá nội bộ, khắc phục NC & Xem xét của Lãnh đạo{p_tag}", "Giai đoạn II", "Tuần 8–10"),
         ]
     )
+    if has_cert:
+        raw.extend(
+            [
+                ("M8", f"Đánh giá Chứng nhận Giai đoạn 1 & Giai đoạn 2 (Độc lập){j_tag}", "Giai đoạn III", "Tuần 9–12"),
+                ("M9", f"Thẩm xét hồ sơ, Duyệt Demo & Cấp Giấy chứng nhận (hiệu lực 03 năm){j_tag}", "Giai đoạn III", "Tuần 12"),
+                ("M10", f"Đánh giá Giám sát định kỳ Năm 2 & Năm 3 (<= 12 tháng/lần) & Tái chứng nhận{j_tag}", "Giai đoạn IV", "Tháng 12–36"),
+            ]
+        )
+    else:
+        raw[-1] = ("M7", f"Đánh giá nội bộ, Nghiệm thu bàn giao hệ thống & Sẵn sàng đánh giá chứng nhận bên thứ 3{p_tag}", "Giai đoạn II (Kết thúc)", "Tuần 8–10")
     return [
         {
             "code": code,
@@ -292,6 +317,7 @@ def run_roadmap_agent(
     llm_bridge: SalesLLMBridge | None = None,
     router: Any = None,
     catalog: SalesKnowledgeCatalog | None = None,
+    db: DualDatabaseAdapter | None = None,
 ) -> MethodologyRoadmap:
     """Build a personalized 5-stage PDCA methodology roadmap + dynamic milestones (Layout/TCCS/QCVN/OCOP) & Copilot overrides."""
     kb = catalog or get_sales_knowledge_catalog()
@@ -390,6 +416,27 @@ def run_roadmap_agent(
             deliverables=["Báo cáo đóng hành động khắc phục (CAR)", "Giấy chứng nhận chính thức (hiệu lực 03 năm)"],
         ),
     ]
+    p_code = _nfc((pricing_cfg.provider_org_code if pricing_cfg is not None else "") or getattr(profile, "provider_org_code", "ISOCERT")).upper() or "ISOCERT"
+    p_name = _nfc((pricing_cfg.provider_org_name if pricing_cfg is not None else "") or getattr(profile, "provider_org_name", "") or p_code)
+    is_jv = bool((pricing_cfg.is_joint_venture if pricing_cfg is not None else False) or getattr(profile, "is_joint_venture", False))
+    j_code = _nfc((pricing_cfg.partner_org_code if pricing_cfg is not None else "") or getattr(profile, "partner_org_code", "")).upper() if is_jv else ""
+    j_name = _nfc((pricing_cfg.partner_org_name if pricing_cfg is not None else "") or getattr(profile, "partner_org_name", "") or j_code) if is_jv else ""
+    enabled_acts = ["TRAINING", "CONSULTING", "CERTIFICATION"]
+    if db is not None:
+        from src.crm.org_pricing_catalog_service import get_org_pricing_catalog
+        prim_prof = get_org_pricing_catalog(db, p_code)
+        p_name = _nfc(prim_prof.get("org_name") or p_name)
+        acts_set = set(prim_prof.get("enabled_activities") or enabled_acts)
+        if is_jv and j_code and j_code != p_code:
+            part_prof = get_org_pricing_catalog(db, j_code)
+            j_name = _nfc(part_prof.get("org_name") or j_name)
+            acts_set |= set(part_prof.get("enabled_activities") or [])
+        else:
+            is_jv = False
+            j_code = ""
+            j_name = ""
+        enabled_acts = [a for a in ("CONSULTING", "TRAINING", "CERTIFICATION", "TESTING") if a in acts_set] or enabled_acts
+
     milestones = _build_milestones(
         selected_option,
         analysis.requires_product_testing,
@@ -397,6 +444,10 @@ def run_roadmap_agent(
         has_tccs=(tccs_n > 0),
         has_conformity=(conf_n > 0),
         has_ocop=(ocop_n > 0),
+        enabled_activities=enabled_acts,
+        is_joint_venture=is_jv,
+        primary_org_name=p_name,
+        partner_org_name=j_name,
     )
 
     exec_summary = (
@@ -583,6 +634,12 @@ def run_roadmap_agent(
         legal_and_testing_notes=[sanitize_client_facing_text(n) for n in legal_notes if sanitize_client_facing_text(n)],
         custom_sections=custom_sections,
         addon_modules_applied=addon_modules_applied,
+        provider_org_code=p_code,
+        provider_org_name=p_name,
+        enabled_activities=enabled_acts,
+        is_joint_venture=is_jv,
+        partner_org_code=j_code,
+        partner_org_name=j_name,
     )
 
 
@@ -632,6 +689,8 @@ def run_quotation_agent(
         principal=principal,
         exchange_rate=exchange_rate,
         pricing_data=eff_pricing,
+        db=db,
+        session_id=session_id,
     )
     today = datetime.now().strftime("%d/%m/%Y")
     year = datetime.now().strftime("%Y")

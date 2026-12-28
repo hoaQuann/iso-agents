@@ -93,6 +93,12 @@ class CustomerIntakeInput(BaseModel):
     tccs_product_count: int = 0
     conformity_product_groups: int = 0
     ocr_source_file: str = ""
+    provider_org_code: str = "ISOCERT"
+    provider_org_name: str = ""
+    is_joint_venture: bool = False
+    partner_org_code: str = ""
+    partner_org_name: str = ""
+    selected_package_codes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -157,6 +163,12 @@ class NormalizedCustomerProfile(BaseModel):
     ocop_product_count: int = 0
     tccs_product_count: int = 0
     conformity_product_groups: int = 0
+    provider_org_code: str = "ISOCERT"
+    provider_org_name: str = ""
+    is_joint_venture: bool = False
+    partner_org_code: str = ""
+    partner_org_name: str = ""
+    selected_package_codes: list[str] = Field(default_factory=list)
 
 
 class RecommendedStandard(BaseModel):
@@ -494,6 +506,12 @@ class SessionPricingConfig(BaseModel):
     custom_methodology_sections: list[CustomMethodologySection] = Field(default_factory=list)
     custom_payment_terms: list[str] = Field(default_factory=list)
     custom_user_instructions: list[str] = Field(default_factory=list)
+    provider_org_code: str = "ISOCERT"
+    provider_org_name: str = ""
+    is_joint_venture: bool = False
+    partner_org_code: str = ""
+    partner_org_name: str = ""
+    selected_package_codes: list[str] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -554,6 +572,14 @@ class QuotationProposal(BaseModel):
     payment_terms: list[str] = Field(default_factory=list)
     special_notes: list[str] = Field(default_factory=list)
     uses_placeholder_pricing: bool = False
+    provider_org_code: str = "ISOCERT"
+    provider_org_name: str = ""
+    enabled_activities: list[str] = Field(default_factory=lambda: ["TRAINING", "CONSULTING", "CERTIFICATION"])
+    is_joint_venture: bool = False
+    partner_org_code: str = ""
+    partner_org_name: str = ""
+    dynamic_options: list[dict[str, Any]] = Field(default_factory=list)
+    joint_venture_split: dict[str, Any] = Field(default_factory=dict)
 
     @property
     def display_currency(self) -> Literal["VND", "USD", "BOTH"]:
@@ -595,6 +621,12 @@ class MethodologyRoadmap(BaseModel):
     legal_and_testing_notes: list[str] = Field(default_factory=list)
     custom_sections: list[CustomMethodologySection] = Field(default_factory=list)
     addon_modules_applied: list[str] = Field(default_factory=list)
+    provider_org_code: str = "ISOCERT"
+    provider_org_name: str = ""
+    enabled_activities: list[str] = Field(default_factory=lambda: ["TRAINING", "CONSULTING", "CERTIFICATION"])
+    is_joint_venture: bool = False
+    partner_org_code: str = ""
+    partner_org_name: str = ""
 
 
 RoadmapNarrative = MethodologyRoadmap

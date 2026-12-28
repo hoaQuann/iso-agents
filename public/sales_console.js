@@ -19,7 +19,14 @@
     pricingOrgType: "CERT_BODY",
     pricingOrgs: [],
     pricingPackageNaming: {},
+    pricingEnabledActivities: ["CONSULTING", "TRAINING", "CERTIFICATION"],
+    pricingPackages: [],
+    pricingBranding: {},
     pricingAddOrgOpen: false,
+    intakeOrgCode: "",
+    intakeIsJv: false,
+    intakePartnerOrgCode: "",
+    intakePackageCode: "ALL",
     discountApprovals: [],
     pricingDisplayMode: "BOTH",
     vcbRate: {
@@ -322,8 +329,70 @@
     `;
   }
 
+  const _ACT_LABELS_VI = {
+    CONSULTING: "Tư vấn",
+    TRAINING: "Đào tạo",
+    CERTIFICATION: "Chứng nhận",
+    TESTING: "Thử nghiệm",
+  };
+  const _DEFAULT_ACTS_BY_TYPE = {
+    TRAINING_CONSULTING: ["CONSULTING", "TRAINING"],
+    CERT_ONLY: ["CERTIFICATION"],
+    CERT_BODY: ["CERTIFICATION", "TRAINING", "CONSULTING"],
+    TESTING_LAB: ["TESTING"],
+    INSPECTION_BODY: ["TESTING", "CERTIFICATION"],
+    CALIBRATION_BODY: ["TESTING"],
+    PARTNER: ["CONSULTING", "TRAINING", "CERTIFICATION"],
+  };
+  function _actBadgesHtml(acts) {
+    const list = Array.isArray(acts) && acts.length ? acts : ["CONSULTING", "TRAINING", "CERTIFICATION"];
+    return list.map((a) => `<span class="pill pill-info" style="font-size:11px;padding:1px 7px;">${_esc(_ACT_LABELS_VI[a] || a)}</span>`).join(" ");
+  }
+  function _getOrgEntry(code) {
+    const c = String(code || "ISOCERT").trim().toUpperCase();
+    const list = Array.isArray(_state.pricingOrgs) ? _state.pricingOrgs : [];
+    return list.find((o) => String(o.org_code || "").toUpperCase() === c) || {
+      org_code: c, org_name: c, org_type: "CERT_BODY",
+      enabled_activities: ["CONSULTING", "TRAINING", "CERTIFICATION"], packages: [],
+    };
+  }
+  function _effectiveIntakeActivities() {
+    const prim = _getOrgEntry(_state.intakeOrgCode || _state.principal?.organization_code || "ISOCERT");
+    const set = new Set(Array.isArray(prim.enabled_activities) && prim.enabled_activities.length ? prim.enabled_activities : ["CONSULTING", "TRAINING", "CERTIFICATION"]);
+    if (_state.intakeIsJv && _state.intakePartnerOrgCode) {
+      const part = _getOrgEntry(_state.intakePartnerOrgCode);
+      (part.enabled_activities || []).forEach((a) => set.add(a));
+    }
+    return Array.from(set);
+  }
+
   function _renderIntake(body) {
     const maxDisc = _maxDiscountPct();
+    if (!_state.intakeOrgCode) {
+      _state.intakeOrgCode = String(_state.principal?.organization_code || "ISOCERT").trim().toUpperCase() || "ISOCERT";
+    }
+    const orgList = Array.isArray(_state.pricingOrgs) && _state.pricingOrgs.length
+      ? _state.pricingOrgs
+      : [{ org_code: "ISOCERT", org_name: "ISOCERT", org_type: "CERT_BODY", enabled_activities: ["CONSULTING", "TRAINING", "CERTIFICATION"], packages: [] }];
+    const primOrg = _getOrgEntry(_state.intakeOrgCode);
+    const primOrgOpts = orgList.map((o) => {
+      const oc = String(o.org_code || "").toUpperCase();
+      return `<option value="${_esc(oc)}" ${oc === primOrg.org_code ? "selected" : ""}>${_esc(oc)} — ${_esc(o.org_name || oc)}</option>`;
+    }).join("");
+    const partOrgOpts = [`<option value="">-- Chọn tổ chức liên danh --</option>`].concat(
+      orgList.filter((o) => String(o.org_code || "").toUpperCase() !== primOrg.org_code).map((o) => {
+        const oc = String(o.org_code || "").toUpperCase();
+        const tag = Array.isArray(o.enabled_activities) ? ` [${o.enabled_activities.map((a) => _ACT_LABELS_VI[a] || a).join(" / ")}]` : "";
+        return `<option value="${_esc(oc)}" ${oc === String(_state.intakePartnerOrgCode || "").toUpperCase() ? "selected" : ""}>${_esc(oc)} — ${_esc(o.org_name || oc)}${_esc(tag)}</option>`;
+      })
+    ).join("");
+    const primPkgs = (Array.isArray(primOrg.packages) ? primOrg.packages : []).filter((pk) => pk && pk.is_active !== false);
+    const pkgOpts = [`<option value="ALL" ${_state.intakePackageCode === "ALL" ? "selected" : ""}>So sánh tất cả gói (${primPkgs.length || 2} gói)</option>`]
+      .concat(primPkgs.map((pk) => `<option value="${_esc(pk.package_code)}" ${_state.intakePackageCode === pk.package_code ? "selected" : ""}>${_esc(pk.label_vi || pk.package_code)}</option>`))
+      .join("");
+    const effActs = _effectiveIntakeActivities();
+    const hasCert = effActs.includes("CERTIFICATION");
+    const hasTrain = effActs.includes("TRAINING");
     body.innerHTML = `
       <div class="grid-2" style="align-items:start;">
         <div class="card">
@@ -337,6 +406,28 @@
           </div>
 
           <form id="salesIntakeForm">
+            <div class="sub-box" style="margin-bottom:10px;border-color:rgba(56,189,248,0.4);">
+              <div class="sub-box-title">Đơn vị thực hiện &amp; Mô hình báo giá</div>
+              <div class="grid-2" style="gap:10px;">
+                <div class="field">
+                  <label for="sProviderOrg">Tổ chức thực hiện chính</label>
+                  <select id="sProviderOrg">${primOrgOpts}</select>
+                  <div id="sPrimaryOrgActs" style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap;">${_actBadgesHtml(primOrg.enabled_activities)}</div>
+                </div>
+                <div class="field">
+                  <label for="sPackageSelect">Gói dịch vụ áp dụng</label>
+                  <select id="sPackageSelect">${pkgOpts}</select>
+                </div>
+              </div>
+              <div class="inline-checks" style="margin-top:8px;gap:12px;flex-wrap:wrap;align-items:center;">
+                <label class="check-label"><input id="sIsJointVenture" type="checkbox" ${_state.intakeIsJv ? "checked" : ""} /> <strong>Báo giá liên danh</strong> (ghép thêm tổ chức phối hợp)</label>
+                <div id="sPartnerOrgWrap" class="${_state.intakeIsJv ? "" : "hidden"}" style="min-width:260px;flex:1;">
+                  <select id="sPartnerOrg" style="width:100%;">${partOrgOpts}</select>
+                </div>
+              </div>
+              <div id="sIntakeModelHint" class="hint-text" style="margin-top:4px;">${hasCert ? "Bao gồm đánh giá Chứng nhận & dấu IAF." : "Chế độ chỉ Tư vấn / Đào tạo — tự động ẩn các mục Chứng nhận, dấu IAF & giám sát bên thứ 3."}</div>
+            </div>
+
             <div class="grid-2" style="gap:10px;">
               <div class="field"><label for="sCompanyName">Tên Doanh nghiệp / HTX / Nông hộ *</label><input id="sCompanyName" type="text" required placeholder="VD: Công ty TNHH Thực phẩm Yến Sào ABC" /></div>
               <div class="field"><label for="sTaxCode">Mã số thuế / Số ĐKKD</label><input id="sTaxCode" type="text" placeholder="0109123456" /></div>
@@ -431,17 +522,17 @@
             </div>
 
             <div class="grid-3" style="gap:10px;margin-top:8px;">
-              <div class="field"><label for="sAwarenessTrainees">HV cấp CC Nhận thức (&gt;10 tính thêm)</label><input id="sAwarenessTrainees" type="number" min="0" value="0" /></div>
-              <div class="field"><label for="sInternalAuditTrainees">HV cấp CC ĐGNB (&gt;5 tính thêm)</label><input id="sInternalAuditTrainees" type="number" min="0" value="0" /></div>
+              <div class="field" data-req-act="TRAINING" style="${hasTrain ? "" : "display:none;"}"><label for="sAwarenessTrainees">HV cấp CC Nhận thức (&gt;10 tính thêm)</label><input id="sAwarenessTrainees" type="number" min="0" value="0" /></div>
+              <div class="field" data-req-act="TRAINING" style="${hasTrain ? "" : "display:none;"}"><label for="sInternalAuditTrainees">HV cấp CC ĐGNB (&gt;5 tính thêm)</label><input id="sInternalAuditTrainees" type="number" min="0" value="0" /></div>
               <div class="field"><label for="sTccsCount">Số bộ sản phẩm TCCS (5M/SP)</label><input id="sTccsCount" type="number" min="0" value="0" /></div>
-              <div class="field"><label for="sConfGroups">Số nhóm SP Hợp quy QCVN / TCVN</label><input id="sConfGroups" type="number" min="0" value="0" /></div>
+              <div class="field" data-req-act="CERTIFICATION" style="${hasCert ? "" : "display:none;"}"><label for="sConfGroups">Số nhóm SP Hợp quy QCVN / TCVN</label><input id="sConfGroups" type="number" min="0" value="0" /></div>
               <div class="field"><label for="sOcopCount">Số bộ hồ sơ OCOP (18M/bộ)</label><input id="sOcopCount" type="number" min="0" value="0" /></div>
               <div class="field"><label for="sLayoutCount">Số cơ sở Tư vấn Layout (5M/cơ sở)</label><input id="sLayoutCount" type="number" min="1" value="1" /></div>
             </div>
 
             <div class="sub-box" style="margin-top:10px;">
               <div class="inline-checks" style="gap:16px;">
-                <label class="check-label"><input id="sIafMark" type="checkbox" /> Kèm dấu công nhận IAF (6.000.000 VND/dấu)</label>
+                <label class="check-label" data-req-act="CERTIFICATION" style="${hasCert ? "" : "display:none;"}"><input id="sIafMark" type="checkbox" /> Kèm dấu công nhận IAF (6.000.000 VND/dấu)</label>
                 <label class="check-label"><input id="sNeedLayout" type="checkbox" /> Kèm Tư vấn Layout xưởng/kho (5.000.000 VND/cơ sở)</label>
               </div>
             </div>
@@ -487,6 +578,31 @@
     const basisEl = document.getElementById("sScaleBasis");
     const haCountEl = document.getElementById("sHaCount");
     const discEl = document.getElementById("sDiscount");
+
+    function _syncOrgIntakeEvents() {
+      const pSel = document.getElementById("sProviderOrg");
+      const jChk = document.getElementById("sIsJointVenture");
+      const jSel = document.getElementById("sPartnerOrg");
+      const pkgSel = document.getElementById("sPackageSelect");
+      pSel?.addEventListener("change", () => {
+        _state.intakeOrgCode = String(pSel.value || "ISOCERT").trim().toUpperCase();
+        _state.intakePackageCode = "ALL";
+        if (_state.intakePartnerOrgCode === _state.intakeOrgCode) _state.intakePartnerOrgCode = "";
+        _renderIntake(body);
+      });
+      jChk?.addEventListener("change", () => {
+        _state.intakeIsJv = Boolean(jChk.checked);
+        _renderIntake(body);
+      });
+      jSel?.addEventListener("change", () => {
+        _state.intakePartnerOrgCode = String(jSel.value || "").trim().toUpperCase();
+        _renderIntake(body);
+      });
+      pkgSel?.addEventListener("change", () => {
+        _state.intakePackageCode = String(pkgSel.value || "ALL");
+      });
+    }
+    _syncOrgIntakeEvents();
 
     function syncScaleBasisUi() {
       const isHa = basisEl.value === "FARMING_AREA_HA";
@@ -813,8 +929,21 @@
         const estEmp = Math.max(1, offEmp + conEmp);
 
         let res;
+        const pOrgCode = String(document.getElementById("sProviderOrg")?.value || _state.intakeOrgCode || "ISOCERT").trim().toUpperCase();
+        const pOrgName = _getOrgEntry(pOrgCode).org_name || pOrgCode;
+        const isJv = Boolean(document.getElementById("sIsJointVenture")?.checked);
+        const jOrgCode = isJv ? String(document.getElementById("sPartnerOrg")?.value || "").trim().toUpperCase() : "";
+        const jOrgName = jOrgCode ? (_getOrgEntry(jOrgCode).org_name || jOrgCode) : "";
+        const pkgSelVal = String(document.getElementById("sPackageSelect")?.value || "ALL");
+        const selPkgs = pkgSelVal && pkgSelVal !== "ALL" ? [pkgSelVal] : [];
         if (ocrFile) {
           const fd = new FormData();
+          fd.append("provider_org_code", pOrgCode);
+          fd.append("provider_org_name", pOrgName);
+          fd.append("is_joint_venture", isJv && jOrgCode ? "true" : "false");
+          fd.append("partner_org_code", jOrgCode);
+          fd.append("partner_org_name", jOrgName);
+          fd.append("selected_package_codes", JSON.stringify(selPkgs));
           fd.append("company_name", document.getElementById("sCompanyName").value.trim());
           fd.append("tax_code", document.getElementById("sTaxCode").value.trim());
           fd.append("headquarters_address", document.getElementById("sHqAddr").value.trim());
@@ -879,6 +1008,12 @@
             include_layout_consulting: document.getElementById("sNeedLayout").checked,
             layout_facility_count: Math.max(1, Number(document.getElementById("sLayoutCount").value || 1)),
             ocr_source_file: _state.ocrSourceFile || "",
+            provider_org_code: pOrgCode,
+            provider_org_name: pOrgName,
+            is_joint_venture: Boolean(isJv && jOrgCode),
+            partner_org_code: jOrgCode,
+            partner_org_name: jOrgName,
+            selected_package_codes: selPkgs,
           };
           res = await window.api("/api/v1/sales/intake", {
             method: "POST",
@@ -1090,21 +1225,32 @@
         <div class="grid-2" style="gap:10px;margin-top:10px;">
           <div class="summary-banner">
             <strong>${_esc(prof.company_name || "")}</strong> ${prof.tax_code ? `• MST: <code>${_esc(prof.tax_code)}</code>` : ""}<br/>
+            <strong>Đơn vị:</strong> <code>${_esc(q.provider_org_code || pCfg.provider_org_code || "ISOCERT")}</code>${q.is_joint_venture && q.partner_org_code ? ` <span class="pill pill-ok">Liên danh: ${_esc(q.partner_org_code)}</span>` : ""} ${_actBadgesHtml(q.enabled_activities)}<br/>
             <strong>Quy mô:</strong> ${_esc(scale.scale_label_vi || scale.scale_tier || "")} (${_esc(scale.scale_basis || "")}) • <strong>Ngành:</strong> <code>${_esc(ana.primary_group_key || "")}</code><br/>
             <strong>Tiêu chuẩn:</strong> ${_esc((ana.recommended_standards || []).join(", "))}<br/>
-            <strong>Địa điểm đánh giá (${Number(prof.audit_sites_count || 1)}):</strong> ${_esc((prof.audit_sites_summary || []).join(" | ") || prof.headquarters_address || "—")}
+            <strong>Địa điểm (${Number(prof.audit_sites_count || 1)}):</strong> ${_esc((prof.audit_sites_summary || []).join(" | ") || prof.headquarters_address || "—")}
           </div>
           <div class="grid-2" style="gap:8px;">
-            <div class="summary-banner">
-              <strong>PA1 — Chuyên sâu (${Number(t1.total_mandays || 0)} MD):</strong><br/>
-              <strong>${_esc(_fmtMoneyByMode(t1.grand_total_vnd, moneyMode, fxRate))}</strong><br/>
-              <span class="hint-text">CK: ${Number(t1.discount_pct || 0)}% • IAF: ${_esc(_fmtVnd(t1.iaf_mark_vnd || 0))} • GS/năm: ${_esc(_fmtVnd(t1.annual_surveillance_vnd || 0))}</span>
-            </div>
-            <div class="summary-banner">
-              <strong>PA2 — Tiêu chuẩn:</strong><br/>
-              <strong>${_esc(_fmtMoneyByMode(t2.grand_total_vnd, moneyMode, fxRate))}</strong><br/>
-              <span class="hint-text">CK: ${Number(t2.discount_pct || 0)}% • Chuẩn hóa HT: ${_esc(_fmtVnd(t2.system_standardization_vnd || 0))} • GS/năm: ${_esc(_fmtVnd(t2.annual_surveillance_vnd || 0))}</span>
-            </div>
+            ${(Array.isArray(q.dynamic_options) && q.dynamic_options.length
+              ? q.dynamic_options.map((opt) => {
+                  const tot = opt.totals || {};
+                  const hasCertAct = Array.isArray(q.enabled_activities) ? q.enabled_activities.includes("CERTIFICATION") : true;
+                  return `<div class="summary-banner">
+                    <strong>${_esc(tot.option_name || opt.label_vi || opt.package_code)}${Number(tot.total_mandays || 0) > 0 ? ` (${Number(tot.total_mandays)} MD)` : ""}:</strong><br/>
+                    <strong>${_esc(_fmtMoneyByMode(tot.grand_total_vnd, moneyMode, fxRate))}</strong><br/>
+                    <span class="hint-text">CK: ${Number(tot.discount_pct || 0)}%${hasCertAct ? ` • IAF: ${_esc(_fmtVnd(tot.iaf_mark_vnd || 0))} • GS/năm: ${_esc(_fmtVnd(tot.annual_surveillance_vnd || 0))}` : " • Không gồm Chứng nhận/IAF"}</span>
+                  </div>`;
+                }).join("")
+              : `<div class="summary-banner">
+                  <strong>${_esc(t1.option_name || "PA1 — Chuyên sâu")} (${Number(t1.total_mandays || 0)} MD):</strong><br/>
+                  <strong>${_esc(_fmtMoneyByMode(t1.grand_total_vnd, moneyMode, fxRate))}</strong><br/>
+                  <span class="hint-text">CK: ${Number(t1.discount_pct || 0)}% • IAF: ${_esc(_fmtVnd(t1.iaf_mark_vnd || 0))} • GS/năm: ${_esc(_fmtVnd(t1.annual_surveillance_vnd || 0))}</span>
+                </div>
+                <div class="summary-banner">
+                  <strong>${_esc(t2.option_name || "PA2 — Tiêu chuẩn")}:</strong><br/>
+                  <strong>${_esc(_fmtMoneyByMode(t2.grand_total_vnd, moneyMode, fxRate))}</strong><br/>
+                  <span class="hint-text">CK: ${Number(t2.discount_pct || 0)}% • Chuẩn hóa HT: ${_esc(_fmtVnd(t2.system_standardization_vnd || 0))} • GS/năm: ${_esc(_fmtVnd(t2.annual_surveillance_vnd || 0))}</span>
+                </div>`)}
           </div>
         </div>
 
@@ -1703,6 +1849,11 @@
     _state.pricingCatalog = r.catalog || {};
     _state.pricingAudit = r.audit_log || r.audit_logs || [];
     if (Array.isArray(r.organizations)) _state.pricingOrgs = r.organizations;
+    _state.pricingEnabledActivities = Array.isArray(r.enabled_activities) && r.enabled_activities.length
+      ? r.enabled_activities.slice()
+      : (_DEFAULT_ACTS_BY_TYPE[_state.pricingOrgType] || ["CONSULTING", "TRAINING", "CERTIFICATION"]).slice();
+    _state.pricingPackages = Array.isArray(r.packages) ? JSON.parse(JSON.stringify(r.packages)) : [];
+    _state.pricingBranding = r.branding && typeof r.branding === "object" ? Object.assign({}, r.branding) : {};
     _state.pricingPackageNaming = Object.assign(_defaultPkgNaming(), r.package_naming || (_state.pricingCatalog && _state.pricingCatalog.package_naming) || {});
     return r;
   }
@@ -1905,7 +2056,40 @@
           </div>
           <div class="inline-checks" style="gap:8px;flex-wrap:wrap;">
             <select id="salesPricingOrgSelect" class="studio-select" aria-label="Chọn tổ chức bảng giá">${orgOptsHtml}</select>
+            <button type="button" id="btnJumpCrmPricing" class="btn btn-secondary btn-sm">Mở Studio So sánh Đa Tổ chức (CRM)</button>
             ${editable ? `<button type="button" id="btnToggleAddPricingOrg" class="btn btn-primary btn-sm">+ Thêm tổ chức mới</button>` : ""}
+          </div>
+        </div>
+        <div class="sub-box" style="margin-top:10px;">
+          <div class="sub-box-title">Hồ sơ Năng lực Hoạt động &amp; Thương hiệu (${_esc(activeOrgCode)})</div>
+          <div class="grid-3" style="gap:10px;align-items:end;">
+            <div class="field">
+              <label for="curPrcOrgType">Loại hình tổ chức</label>
+              <select id="curPrcOrgType" ${disAttr}>
+                <option value="TRAINING_CONSULTING" ${_state.pricingOrgType === "TRAINING_CONSULTING" ? "selected" : ""}>Chuyên Đào tạo / Tư vấn (Không CN)</option>
+                <option value="CERT_ONLY" ${_state.pricingOrgType === "CERT_ONLY" ? "selected" : ""}>Chuyên Chứng nhận (Không ĐT/TV)</option>
+                <option value="CERT_BODY" ${_state.pricingOrgType === "CERT_BODY" ? "selected" : ""}>Chứng nhận + Đào tạo / Tư vấn</option>
+                <option value="TESTING_LAB" ${_state.pricingOrgType === "TESTING_LAB" ? "selected" : ""}>Phòng thử nghiệm (Lab)</option>
+                <option value="INSPECTION_BODY" ${_state.pricingOrgType === "INSPECTION_BODY" ? "selected" : ""}>Tổ chức giám định / kiểm định</option>
+                <option value="PARTNER" ${_state.pricingOrgType === "PARTNER" ? "selected" : ""}>Đối tác khác</option>
+              </select>
+            </div>
+            <div class="field" style="grid-column:span 2;">
+              <label>Hoạt động cung cấp (tự động ẩn/hiện đúng bảng giá &amp; form báo giá)</label>
+              <div class="inline-checks" style="gap:14px;flex-wrap:wrap;padding:6px 0;">
+                ${["CONSULTING", "TRAINING", "CERTIFICATION", "TESTING"].map((act) => {
+                  const chk = (_state.pricingEnabledActivities || []).includes(act) ? "checked" : "";
+                  return `<label class="check-label"><input type="checkbox" class="cur-org-act-chk" value="${act}" ${chk} ${disAttr} /> ${_esc(_ACT_LABELS_VI[act])} (<code>${act}</code>)</label>`;
+                }).join("")}
+              </div>
+            </div>
+          </div>
+          <div class="grid-3" style="gap:8px;margin-top:8px;">
+            <div class="field"><label for="brDisplayName">Tên hiển thị trên DOCX/Báo giá</label><input id="brDisplayName" class="org-brand-inp" data-brk="display_name" type="text" value="${_esc((_state.pricingBranding || {}).display_name || _state.pricingOrgName || activeOrgCode)}" ${disAttr} /></div>
+            <div class="field"><label for="brSlogan">Slogan / Khẩu hiệu</label><input id="brSlogan" class="org-brand-inp" data-brk="slogan" type="text" value="${_esc((_state.pricingBranding || {}).slogan || "")}" ${disAttr} /></div>
+            <div class="field"><label for="brHotline">Hotline</label><input id="brHotline" class="org-brand-inp" data-brk="hotline" type="text" value="${_esc((_state.pricingBranding || {}).hotline || "")}" ${disAttr} /></div>
+            <div class="field"><label for="brEmail">Email</label><input id="brEmail" class="org-brand-inp" data-brk="email" type="text" value="${_esc((_state.pricingBranding || {}).email || "")}" ${disAttr} /></div>
+            <div class="field" style="grid-column:span 2;"><label for="brAddress">Địa chỉ hiển thị</label><input id="brAddress" class="org-brand-inp" data-brk="address" type="text" value="${_esc((_state.pricingBranding || {}).address || "")}" ${disAttr} /></div>
           </div>
         </div>
         ${
@@ -1917,13 +2101,21 @@
                   <div class="field"><label for="newPrcOrgName">Tên đầy đủ tổ chức *</label><input id="newPrcOrgName" type="text" placeholder="VD: Trung tâm Kiểm nghiệm & CN TQC" /></div>
                   <div class="field"><label for="newPrcOrgType">Loại hình</label>
                     <select id="newPrcOrgType">
-                      <option value="CERT_BODY">Tổ chức chứng nhận</option>
+                      <option value="TRAINING_CONSULTING">Chuyên Đào tạo / Tư vấn (Không CN)</option>
+                      <option value="CERT_ONLY">Chuyên Chứng nhận (Không ĐT/TV)</option>
+                      <option value="CERT_BODY" selected>Tổ chức chứng nhận + Đào tạo</option>
                       <option value="TESTING_LAB">Phòng thử nghiệm (Lab)</option>
                       <option value="INSPECTION_BODY">Tổ chức giám định/kiểm định</option>
-                      <option value="TRAINING_CONSULTING">Đào tạo / Tư vấn</option>
                       <option value="PARTNER">Đối tác khác</option>
                     </select>
                   </div>
+                </div>
+                <div class="inline-checks" style="gap:12px;margin-top:8px;flex-wrap:wrap;">
+                  <span class="hint-text">Hoạt động bật:</span>
+                  ${["CONSULTING", "TRAINING", "CERTIFICATION", "TESTING"].map((act) => {
+                    const defOn = act !== "TESTING" ? "checked" : "";
+                    return `<label class="check-label"><input type="checkbox" class="new-org-act-chk" value="${act}" ${defOn} /> ${_esc(_ACT_LABELS_VI[act])}</label>`;
+                  }).join("")}
                 </div>
                 <div class="inline-checks" style="gap:8px;margin-top:8px;flex-wrap:wrap;">
                   <label class="hint-text">Nhân bản cấu trúc giá từ: <select id="newPrcCloneFrom" class="studio-select">${cloneOptsHtml}</select></label>
@@ -1934,6 +2126,38 @@
               </div>`
             : ""
         }
+      </div>
+
+      <div class="card" style="margin-bottom:12px;">
+        <div class="sub-box-header" style="flex-wrap:wrap;">
+          <h4 style="margin:0;">0B. Danh sách Gói dịch vụ linh hoạt (${(_state.pricingPackages || []).length} gói — hỗ trợ 1 đến N gói)</h4>
+          ${editable ? `<button type="button" id="btnAddOrgPackage" class="btn btn-secondary btn-sm">+ Thêm gói mới</button>` : ""}
+        </div>
+        <div class="table-scroll data-table-scroll">
+          <table class="data-table">
+            <thead><tr><th>Mã gói</th><th>Tên hiển thị gói</th><th>Chế độ tính giá</th><th>Hoạt động trong gói</th><th>Số bước</th>${editable ? "<th></th>" : ""}</tr></thead>
+            <tbody>
+              ${(_state.pricingPackages || []).map((pk, idx) => `
+                <tr>
+                  <td><input class="org-pkg-code" data-pidx="${idx}" type="text" value="${_esc(pk.package_code || "")}" style="width:130px;" ${disAttr} /></td>
+                  <td><input class="org-pkg-label" data-pidx="${idx}" type="text" value="${_esc(pk.label_vi || "")}" style="min-width:220px;width:100%;" ${disAttr} /></td>
+                  <td>
+                    <select class="org-pkg-mode" data-pidx="${idx}" ${disAttr}>
+                      ${["MANDAYS_TRAINING", "STANDARDIZATION_FLAT", "CERTIFICATION_ONLY", "TESTING_PER_SAMPLE", "CUSTOM_BUNDLE"].map((m) => `<option value="${m}" ${pk.pricing_mode === m ? "selected" : ""}>${m}</option>`).join("")}
+                    </select>
+                  </td>
+                  <td>
+                    <div class="inline-checks" style="gap:6px;flex-wrap:wrap;">
+                      ${["CONSULTING", "TRAINING", "CERTIFICATION", "TESTING"].filter((a) => (_state.pricingEnabledActivities || []).includes(a)).map((a) => `<label class="check-label" style="font-size:11.5px;"><input type="checkbox" class="org-pkg-act" data-pidx="${idx}" value="${a}" ${(pk.included_activities || []).includes(a) ? "checked" : ""} ${disAttr} /> ${_esc(_ACT_LABELS_VI[a])}</label>`).join("")}
+                    </div>
+                  </td>
+                  <td><input class="org-pkg-steps" data-pidx="${idx}" type="number" min="1" max="20" value="${Number(pk.steps_count || 6)}" style="width:58px;" ${disAttr} /></td>
+                  ${editable ? `<td><button type="button" class="btn btn-secondary btn-sm btn-del-org-pkg" data-pidx="${idx}">×</button></td>` : ""}
+                </tr>
+              `).join("") || `<tr><td colspan="6" class="hint-text">Chưa có gói riêng — hệ thống sẽ dùng gói mặc định theo hoạt động.</td></tr>`}
+            </tbody>
+          </table>
+        </div>
       </div>
 
       <div class="card" style="margin-bottom:12px;">
@@ -1977,7 +2201,7 @@
         </div>
       </div>
 
-      <div class="card" style="margin-bottom:12px;">
+      <div class="card" style="margin-bottom:12px;${((_state.pricingEnabledActivities || []).includes("TRAINING") || (_state.pricingEnabledActivities || []).includes("CONSULTING")) ? "" : "display:none;"}">
         <div class="sub-box-header">
           <h4 style="margin:0;">1. Khung Phân bổ Mandays 4×7 &amp; Chuẩn hóa PA2 (${editable ? "Admin chỉnh sửa" : "Chỉ đọc"})</h4>
         </div>
@@ -1993,7 +2217,7 @@
         </div>
       </div>
 
-      <div class="card" style="margin-bottom:12px;">
+      <div class="card" style="margin-bottom:12px;${(_state.pricingEnabledActivities || []).includes("CERTIFICATION") ? "" : "display:none;"}">
         <div class="sub-box-header">
           <h4 style="margin:0;">2. Ma trận Giá Chứng nhận, Dấu IAF &amp; Giám sát theo từng ISO (${isos.length} chuẩn × 4 quy mô)</h4>
           ${editable ? `<button type="button" id="btnAddIsoCol" class="btn btn-secondary btn-sm">+ Thêm cột ISO</button>` : ""}
@@ -2238,6 +2462,78 @@
         };
       });
 
+      document.getElementById("btnJumpCrmPricing")?.addEventListener("click", () => {
+        if (window.ISOCrmUI && typeof window.ISOCrmUI.openCrmView === "function") {
+          window.ISOCrmUI.openCrmView("pricing");
+        }
+      });
+
+      document.getElementById("curPrcOrgType")?.addEventListener("change", (e) => {
+        _state.pricingOrgType = String(e.target.value || "CERT_BODY");
+        const defs = _DEFAULT_ACTS_BY_TYPE[_state.pricingOrgType];
+        if (defs) _state.pricingEnabledActivities = defs.slice();
+        _renderPricing(body);
+      });
+      body.querySelectorAll(".cur-org-act-chk").forEach((chk) => {
+        chk.onchange = () => {
+          const picked = Array.from(body.querySelectorAll(".cur-org-act-chk:checked")).map((c) => c.value);
+          if (!picked.length) {
+            chk.checked = true;
+            return;
+          }
+          _state.pricingEnabledActivities = picked;
+          _renderPricing(body);
+        };
+      });
+      body.querySelectorAll(".org-brand-inp").forEach((inp) => {
+        inp.onchange = () => {
+          _state.pricingBranding = Object.assign({}, _state.pricingBranding || {});
+          _state.pricingBranding[inp.dataset.brk] = inp.value.trim();
+        };
+      });
+      document.getElementById("btnAddOrgPackage")?.addEventListener("click", () => {
+        _state.pricingPackages = Array.isArray(_state.pricingPackages) ? _state.pricingPackages : [];
+        const n = _state.pricingPackages.length + 1;
+        const acts = (_state.pricingEnabledActivities || ["CONSULTING"]).slice();
+        _state.pricingPackages.push({
+          package_code: `PKG_${n}`,
+          label_vi: `Gói dịch vụ ${n}`,
+          description_vi: "",
+          included_activities: acts,
+          pricing_mode: acts.includes("TRAINING") ? "MANDAYS_TRAINING" : (acts.includes("CERTIFICATION") && !acts.includes("CONSULTING") ? "CERTIFICATION_ONLY" : "STANDARDIZATION_FLAT"),
+          steps_count: 6,
+          is_default: n === 1,
+          is_active: true,
+        });
+        _renderPricing(body);
+      });
+      body.querySelectorAll(".btn-del-org-pkg").forEach((btn) => {
+        btn.onclick = () => {
+          const idx = Number(btn.dataset.pidx);
+          if ((_state.pricingPackages || []).length <= 1) return;
+          _state.pricingPackages.splice(idx, 1);
+          _renderPricing(body);
+        };
+      });
+      body.querySelectorAll(".org-pkg-code").forEach((el) => { el.onchange = () => { _state.pricingPackages[Number(el.dataset.pidx)].package_code = el.value.trim().toUpperCase(); }; });
+      body.querySelectorAll(".org-pkg-label").forEach((el) => { el.onchange = () => { _state.pricingPackages[Number(el.dataset.pidx)].label_vi = el.value.trim(); }; });
+      body.querySelectorAll(".org-pkg-mode").forEach((el) => { el.onchange = () => { _state.pricingPackages[Number(el.dataset.pidx)].pricing_mode = el.value; }; });
+      body.querySelectorAll(".org-pkg-steps").forEach((el) => { el.onchange = () => { _state.pricingPackages[Number(el.dataset.pidx)].steps_count = Math.max(1, Number(el.value || 6)); }; });
+      body.querySelectorAll(".org-pkg-act").forEach((el) => {
+        el.onchange = () => {
+          const idx = Number(el.dataset.pidx);
+          const pk = _state.pricingPackages[idx];
+          const picked = Array.from(body.querySelectorAll(`.org-pkg-act[data-pidx="${idx}"]:checked`)).map((c) => c.value);
+          if (!picked.length) { el.checked = true; return; }
+          pk.included_activities = picked;
+        };
+      });
+
+      document.getElementById("newPrcOrgType")?.addEventListener("change", (e) => {
+        const defs = _DEFAULT_ACTS_BY_TYPE[String(e.target.value || "CERT_BODY")] || ["CONSULTING", "TRAINING", "CERTIFICATION"];
+        body.querySelectorAll(".new-org-act-chk").forEach((c) => { c.checked = defs.includes(c.value); });
+      });
+
       document.getElementById("salesPricingOrgSelect")?.addEventListener("change", async (e) => {
         const nextOrg = String(e.target.value || "ISOCERT").trim().toUpperCase();
         try {
@@ -2262,6 +2558,7 @@
         const orgName = String(document.getElementById("newPrcOrgName")?.value || "").trim();
         const orgType = String(document.getElementById("newPrcOrgType")?.value || "CERT_BODY");
         const cloneFrom = String(document.getElementById("newPrcCloneFrom")?.value || "ISOCERT");
+        const newActs = Array.from(body.querySelectorAll(".new-org-act-chk:checked")).map((c) => c.value);
         if (!orgCode || !orgName) {
           if (stAdd) stAdd.textContent = "Vui lòng nhập đầy đủ Mã tổ chức và Tên tổ chức.";
           return;
@@ -2271,7 +2568,7 @@
           const res = await window.api("/api/v1/sales/pricing-catalog/orgs", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ org_code: orgCode, org_name: orgName, org_type: orgType, clone_from_org: cloneFrom }),
+            body: JSON.stringify({ org_code: orgCode, org_name: orgName, org_type: orgType, clone_from_org: cloneFrom, enabled_activities: newActs.length ? newActs : undefined }),
           });
           _state.pricingAddOrgOpen = false;
           await _loadOrgPricingCatalog(res.org_code || orgCode);
@@ -2301,6 +2598,9 @@
               org_code: curOrg,
               org_name: _state.pricingOrgName || curOrg,
               org_type: _state.pricingOrgType || "CERT_BODY",
+              enabled_activities: _state.pricingEnabledActivities,
+              packages: _state.pricingPackages,
+              branding: _state.pricingBranding,
               package_naming: curNaming,
               catalog: cat,
               reason,
@@ -2778,6 +3078,12 @@
     await Promise.allSettled(tasks);
     if (_state.subTab !== "demo" && _state.subTab !== "intake") {
       _renderShell();
+    } else if (_state.subTab === "intake") {
+      const compInp = document.getElementById("sCompanyName");
+      const scopeInp = document.getElementById("sScope");
+      if ((!compInp || !compInp.value.trim()) && (!scopeInp || !scopeInp.value.trim())) {
+        _renderShell();
+      }
     }
   }
 

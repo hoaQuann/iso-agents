@@ -763,11 +763,28 @@ def calculate_option_pricing(
     pricing_config: SessionPricingConfig | None = None,
     business_scope: str = "",
     audit_sites_count: int = 1,
+    *,
+    enabled_activities: set[str] | None = None,
+    package_def: dict[str, Any] | None = None,
+    org_attribution: dict[str, str] | None = None,
 ) -> tuple[list[QuotationLineItem], QuotationOptionTotals]:
-    """Calculate full line items & totals for PA1 (Intensive) or PA2 (Basic) from `pricing_catalog.yaml`."""
+    """Calculate full line items & totals driven by org `enabled_activities` & flexible `package_def`."""
     cfg = pricing_config or SessionPricingConfig()
     disp_mode = cfg.currency_mode or "VND"
     usd_rate = float(cfg.exchange_rate_vnd_per_usd or DEFAULT_FALLBACK_SELL)
+
+    eff_acts = set(enabled_activities) if enabled_activities is not None else {"TRAINING", "CONSULTING", "CERTIFICATION"}
+    pkg_acts = set(str(a).upper() for a in (package_def.get("included_activities") or [])) if isinstance(package_def, dict) else set()
+    active_acts = (eff_acts & pkg_acts) if pkg_acts else eff_acts
+    allow_training = "TRAINING" in active_acts
+    allow_consulting = "CONSULTING" in active_acts
+    allow_certification = "CERTIFICATION" in active_acts
+    pkg_mode = str((package_def or {}).get("pricing_mode") or "").upper()
+    attr_map = org_attribution or {}
+    train_owner = attr_map.get("TRAINING") or attr_map.get("CONSULTING") or ""
+    cert_owner = attr_map.get("CERTIFICATION") or ""
+    train_tag = f" [Đơn vị thực hiện: {train_owner}]" if (train_owner and cert_owner and train_owner != cert_owner) else ""
+    cert_tag = f" [Đơn vị thực hiện: {cert_owner}]" if (train_owner and cert_owner and train_owner != cert_owner) else ""
 
     def _fmt(amt: int | float | None) -> str:
         return format_currency_display(amt, currency_mode=disp_mode, vnd_per_usd=usd_rate)
@@ -801,12 +818,27 @@ def calculate_option_pricing(
                 seen_prod_codes.add(code_key)
                 prod_entries.append(entry)
 
-    is_pa1 = option_mode != DeploymentOption.OPTION_2_BASIC
-    opt_label = (
-        "Phương án 1 — Chuyên sâu (Trọn gói 08 bước)"
-        if is_pa1
-        else "Phương án 2 — Cơ bản (Tinh gọn 05 bước)"
+    is_pa1 = (
+        pkg_mode == "MANDAYS_TRAINING"
+        if pkg_mode in ("MANDAYS_TRAINING", "STANDARDIZATION_FLAT")
+        else (option_mode != DeploymentOption.OPTION_2_BASIC)
     )
+    if isinstance(package_def, dict) and str(package_def.get("label_vi") or "").strip():
+        opt_label = _nfc(package_def["label_vi"])
+    elif not allow_certification:
+        opt_label = (
+            "Gói 1: Tư vấn & Đào tạo Triển khai Toàn diện"
+            if is_pa1
+            else "Gói 2: Chuẩn hóa Hồ sơ & Hệ thống Tinh gọn"
+        )
+    elif not (allow_training or allow_consulting):
+        opt_label = "Gói Đánh giá Chứng nhận Độc lập (GĐ1 + GĐ2)"
+    else:
+        opt_label = (
+            "Phương án 1 — Chuyên sâu (Trọn gói 08 bước)"
+            if is_pa1
+            else "Phương án 2 — Cơ bản (Tinh gọn 05 bước)"
+        )
 
     line_items: list[QuotationLineItem] = []
     subtotal_year1 = 0
@@ -845,7 +877,7 @@ def calculate_option_pricing(
         retail_rate = int(cfg.custom_unit_price_overrides.get("training_retail_rate", primary_retail))
         ims_md_multiplier = 1.0 + max(0, len(sorted_isos) - 1) * ims_factor
 
-        if is_pa1:
+        if (allow_training or allow_consulting) and is_pa1 and allow_training:
             tc_cfg = pricing_data.get("training_certificate_config") or {}
             aw_incl = int(tc_cfg.get("awareness_included_trainees", 10) or 0)
             aw_fee = int(tc_cfg.get("awareness_fee_per_certificate", DEFAULT_AWARENESS_CERT_FEE_VND) or 0)
@@ -941,11 +973,11 @@ def calculate_option_pricing(
                         quantity=md,
                         line_total=amt,
                         amount_display=_fmt(amt),
-                        notes=_nfc(note_str),
+                        notes=_nfc(note_str + train_tag),
                     )
                 )
                 stt += 1
-        else:
+        elif allow_training or allow_consulting:
             std_fee_raw = sched_row.get("system_standardization_fee")
             ov_std = cfg.custom_unit_price_overrides.get("system_standardization_fee")
             if ov_std is not None and int(ov_std) >= 0:
@@ -988,7 +1020,7 @@ def calculate_option_pricing(
                         quantity=1.0,
                         line_total=std_fee,
                         amount_display=_fmt(std_fee),
-                        notes="Gói tinh gọn chuẩn hóa hệ thống (không gồm Đào tạo nhận thức & ĐGNB tách rời).",
+                        notes=_nfc("Gói tinh gọn chuẩn hóa hệ thống (không gồm Đào tạo nhận thức & ĐGNB tách rời)." + train_tag),
                     )
                 )
                 stt += 1
@@ -1011,20 +1043,20 @@ def calculate_option_pricing(
                 )
                 stt += 1
 
-        # 1b. Initial certification, Multi-site & IAF mark
+        # 1b. Initial certification, Multi-site & IAF mark (ONLY when CERTIFICATION enabled)
         iaf_cfg = pricing_data.get("iaf_config") or {}
         default_iaf_fee = int(cfg.custom_unit_price_overrides.get("iaf_mark", iaf_cfg.get("default_fee_per_mark", DEFAULT_IAF_MARK_VND)))
         ov_cert_fee = cfg.custom_unit_price_overrides.get("initial_certification_fee")
         ov_surv_fee = cfg.custom_unit_price_overrides.get("annual_surveillance_fee")
         ms_cfg = pricing_data.get("multi_site_config") or {}
         effective_sites = max(1, int(cfg.audit_sites_count_override or audit_sites_count or 1))
-        extra_sites = max(0, effective_sites - 1)
+        extra_sites = max(0, effective_sites - 1) if allow_certification else 0
 
         total_cert_base_year1 = 0
         total_iso_surv_base = 0
         total_iaf_fee = 0
 
-        for idx, iso in enumerate(sorted_isos):
+        for idx, iso in enumerate(sorted_isos if allow_certification else []):
             cell = (iso.get("scales") or {}).get(scale_tier.value, {})
             cert_base = int(cell.get("certification_fee", 12_000_000))
             if ov_cert_fee is not None and int(ov_cert_fee) >= 0 and idx == 0:
@@ -1048,7 +1080,7 @@ def calculate_option_pricing(
                     quantity=1.0,
                     line_total=cert_amt,
                     amount_display=_fmt(cert_amt),
-                    notes="Đánh giá Giai đoạn 1 & Giai đoạn 2 tại địa điểm chính, Thẩm xét hồ sơ và Cấp GCN hiệu lực 03 năm.",
+                    notes=_nfc("Đánh giá Giai đoạn 1 & Giai đoạn 2 tại địa điểm chính, Thẩm xét hồ sơ và Cấp GCN hiệu lực 03 năm." + cert_tag),
                 )
             )
             stt += 1
@@ -1122,8 +1154,8 @@ def calculate_option_pricing(
             )
             stt += 1
 
-        # Preserved canonical service_key="iaf_mark"
-        if cfg.include_iaf_mark:
+        # Preserved canonical service_key="iaf_mark" (ONLY when CERTIFICATION enabled)
+        if allow_certification and cfg.include_iaf_mark:
             if total_iaf_fee > 0:
                 if combo.get("free_iaf_fee"):
                     iaf_amt = 0
@@ -1177,7 +1209,7 @@ def calculate_option_pricing(
                     )
                 )
                 stt += 1
-        elif iaf_eligible_labels:
+        elif allow_certification and iaf_eligible_labels:
             opt_disp = f"Không chọn ({_fmt(0)})" if disp_mode != "USD" else f"Not selected ({_fmt(0)})"
             line_items.append(
                 QuotationLineItem(
@@ -1244,7 +1276,7 @@ def calculate_option_pricing(
             conformity_total_vnd += line_total
             skey = "product_conformity"
             unit_str = f"{qty} nhóm SP × {_fmt(unit_p)}"
-            if p.get("has_annual_surveillance", True):
+            if allow_certification and p.get("has_annual_surveillance", True):
                 surv_unit = int(p.get("surveillance_fee_per_year", 10_000_000))
                 surveillance_per_year += _round_100k(surv_unit * qty * (0.75 if has_iso9001 else 1.0))
         else:
@@ -1490,6 +1522,327 @@ def calculate_option_pricing(
     return line_items, totals
 
 
+def _merge_org_catalogs(
+    primary_cat: dict[str, Any],
+    partner_cat: dict[str, Any] | None,
+    primary_acts: list[str],
+    partner_acts: list[str],
+    base_fallback: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Merge primary (+ optional JV partner) org catalogs and record activity attribution."""
+    merged = copy.deepcopy(primary_cat or base_fallback)
+    attribution: dict[str, str] = {}
+    p_set = set(primary_acts)
+    j_set = set(partner_acts)
+
+    for act in ("CONSULTING", "TRAINING", "CERTIFICATION", "TESTING"):
+        if act in p_set:
+            attribution[act] = "PRIMARY"
+        elif act in j_set:
+            attribution[act] = "PARTNER"
+
+    if partner_cat:
+        if "CERTIFICATION" not in p_set and "CERTIFICATION" in j_set:
+            merged["iso_pricing_matrix"] = copy.deepcopy(
+                partner_cat.get("iso_pricing_matrix") or base_fallback.get("iso_pricing_matrix") or []
+            )
+            if partner_cat.get("iaf_config"):
+                merged["iaf_config"] = copy.deepcopy(partner_cat["iaf_config"])
+            if partner_cat.get("multi_site_config"):
+                merged["multi_site_config"] = copy.deepcopy(partner_cat["multi_site_config"])
+        if not (p_set & {"TRAINING", "CONSULTING"}) and (j_set & {"TRAINING", "CONSULTING"}):
+            merged["base_training_schedule"] = copy.deepcopy(
+                partner_cat.get("base_training_schedule") or base_fallback.get("base_training_schedule") or {}
+            )
+            if partner_cat.get("training_components"):
+                merged["training_components"] = copy.deepcopy(partner_cat["training_components"])
+            if partner_cat.get("training_certificate_config"):
+                merged["training_certificate_config"] = copy.deepcopy(partner_cat["training_certificate_config"])
+
+    # Ensure iso_pricing_matrix has lookup entries for service resolution if CERTIFICATION is enabled
+    if ("CERTIFICATION" in p_set or "CERTIFICATION" in j_set) and not (merged.get("iso_pricing_matrix") or []):
+        merged["iso_pricing_matrix"] = copy.deepcopy(base_fallback.get("iso_pricing_matrix") or [])
+    if not (merged.get("base_training_schedule") or {}) and base_fallback.get("base_training_schedule"):
+        merged["base_training_schedule"] = copy.deepcopy(base_fallback["base_training_schedule"])
+    return merged, attribution
+
+
+def _build_jv_packages(
+    primary_pkgs: list[dict[str, Any]],
+    partner_acts: list[str],
+    combined_acts: list[str],
+    partner_name: str,
+) -> list[dict[str, Any]]:
+    """Expand primary org packages to include complementary partner activities in JV mode."""
+    p_acts_set = set(partner_acts)
+    extra_acts = [a for a in ("CERTIFICATION", "TRAINING", "CONSULTING") if a in p_acts_set and a not in set(primary_pkgs[0].get("included_activities") or [])] if primary_pkgs else []
+    if not extra_acts:
+        return primary_pkgs
+    out: list[dict[str, Any]] = []
+    for pkg in primary_pkgs:
+        inc = list(dict.fromkeys([*(pkg.get("included_activities") or []), *extra_acts]))
+        inc = [a for a in ("CONSULTING", "TRAINING", "CERTIFICATION", "TESTING") if a in set(inc) and a in set(combined_acts)]
+        out.append({
+            **pkg,
+            "label_vi": _nfc(f"{pkg['label_vi']} + Liên danh {partner_name}" if partner_name and partner_name not in pkg["label_vi"] else pkg["label_vi"]),
+            "included_activities": inc,
+        })
+    return out
+
+
+def _default_offline_org_context(
+    p_code: str,
+    j_code: str,
+    jv_on: bool,
+    pricing_cfg: SessionPricingConfig,
+    base_fallback: dict[str, Any],
+) -> dict[str, Any]:
+    default_acts = ["TRAINING", "CONSULTING", "CERTIFICATION"]
+    return {
+        "provider_org_code": p_code,
+        "provider_org_name": pricing_cfg.provider_org_name or p_code,
+        "partner_org_code": j_code,
+        "partner_org_name": pricing_cfg.partner_org_name or j_code,
+        "is_joint_venture": jv_on,
+        "enabled_activities": default_acts,
+        "catalog": base_fallback,
+        "packages": [
+            {"package_code": "PA1_INTENSIVE", "label_vi": "Phương án 1 — Chuyên sâu (Trọn gói 08 bước)", "included_activities": default_acts, "pricing_mode": "MANDAYS_TRAINING", "is_active": True},
+            {"package_code": "PA2_BASIC", "label_vi": "Phương án 2 — Cơ bản (Tinh gọn 05 bước)", "included_activities": ["CONSULTING", "CERTIFICATION"], "pricing_mode": "STANDARDIZATION_FLAT", "is_active": True},
+        ],
+        "org_attribution": {},
+    }
+
+
+def _filter_selected_packages(
+    packages: list[dict[str, Any]],
+    selected_package_codes: list[str] | None,
+) -> list[dict[str, Any]]:
+    codes = {str(c).strip().upper() for c in (selected_package_codes or []) if str(c).strip()}
+    if not codes:
+        return packages
+    filtered = [pk for pk in packages if str(pk.get("package_code") or "").upper() in codes]
+    return filtered or packages
+
+
+def _load_jv_partner_profile(
+    db: DualDatabaseAdapter,
+    p_code: str,
+    j_code: str,
+    pricing_cfg: SessionPricingConfig,
+    base_fallback: dict[str, Any],
+) -> tuple[dict[str, Any] | None, str, list[str]]:
+    if not (j_code and j_code != p_code):
+        return None, "", []
+    from src.crm.org_pricing_catalog_service import get_org_pricing_catalog
+
+    part = get_org_pricing_catalog(db, j_code, fallback_isocert_catalog=base_fallback)
+    j_name = _nfc(pricing_cfg.partner_org_name or part.get("org_name") or j_code)
+    j_acts = list(part.get("enabled_activities") or [])
+    return part, j_name, j_acts
+
+
+def _resolve_combined_activities(p_acts: list[str], j_acts: list[str]) -> list[str]:
+    act_union = set(p_acts) | set(j_acts)
+    combined = [a for a in ("CONSULTING", "TRAINING", "CERTIFICATION", "TESTING") if a in act_union]
+    return combined or ["TRAINING", "CONSULTING", "CERTIFICATION"]
+
+
+def _build_org_name_map(role_map: dict[str, str], p_name: str, j_name: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for act, role in role_map.items():
+        name = p_name if role == "PRIMARY" else j_name
+        if name:
+            out[act] = name
+    return out
+
+
+def _extract_primary_meta(prim: dict[str, Any], pricing_cfg: SessionPricingConfig, p_code: str) -> tuple[str, list[str], list[dict[str, Any]]]:
+    p_name = _nfc(pricing_cfg.provider_org_name or prim.get("org_name") or p_code)
+    p_acts = list(prim.get("enabled_activities") or ["TRAINING", "CONSULTING", "CERTIFICATION"])
+    p_pkgs = [pk for pk in (prim.get("packages") or []) if pk.get("is_active", True)]
+    return p_name, p_acts, p_pkgs
+
+
+def _resolve_org_pricing_context(
+    db: DualDatabaseAdapter | None,
+    pricing_cfg: SessionPricingConfig,
+    base_fallback: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve primary org (+ optional JV partner), effective activities, merged catalog & packages."""
+    p_code = _nfc(pricing_cfg.provider_org_code or "ISOCERT").upper() or "ISOCERT"
+    jv_on = bool(pricing_cfg.is_joint_venture and _nfc(pricing_cfg.partner_org_code))
+    j_code = _nfc(pricing_cfg.partner_org_code).upper() if jv_on else ""
+    if db is None:
+        return _default_offline_org_context(p_code, j_code, jv_on, pricing_cfg, base_fallback)
+
+    from src.crm.org_pricing_catalog_service import get_org_pricing_catalog
+
+    prim = get_org_pricing_catalog(db, p_code, fallback_isocert_catalog=base_fallback)
+    p_name, p_acts, p_pkgs = _extract_primary_meta(prim, pricing_cfg, p_code)
+    part, j_name, j_acts = _load_jv_partner_profile(db, p_code, j_code, pricing_cfg, base_fallback) if jv_on else (None, "", [])
+    combined_acts = _resolve_combined_activities(p_acts, j_acts)
+    merged_cat, role_map = _merge_org_catalogs(
+        prim.get("catalog") or {}, (part.get("catalog") or {}) if part else None, p_acts, j_acts, base_fallback,
+    )
+    has_jv = bool(jv_on and part)
+    eff_pkgs = _filter_selected_packages(
+        _build_jv_packages(p_pkgs, j_acts, combined_acts, j_name) if has_jv else p_pkgs,
+        pricing_cfg.selected_package_codes,
+    )
+    return {
+        "provider_org_code": p_code, "provider_org_name": p_name,
+        "partner_org_code": j_code if has_jv else "", "partner_org_name": j_name if has_jv else "",
+        "is_joint_venture": has_jv, "enabled_activities": combined_acts, "catalog": merged_cat,
+        "packages": eff_pkgs or p_pkgs, "org_attribution": _build_org_name_map(role_map, p_name, j_name),
+    }
+
+
+def _compute_joint_venture_split(
+    items: list[QuotationLineItem],
+    totals: QuotationOptionTotals,
+    vat_rate_pct: float,
+    include_vat: bool,
+    primary_code: str,
+    primary_name: str,
+    partner_code: str,
+    partner_name: str,
+) -> dict[str, Any]:
+    """Compute transparent per-organization cost split for Joint-Venture quotes."""
+    prim_sub = 0
+    part_sub = 0
+    non_bill = {"DISCOUNT", "SUMMARY", "TAX", "TOTAL"}
+    for it in items:
+        cat = str(it.category or "").upper()
+        if cat in non_bill:
+            continue
+        if cat in ("CERTIFICATION", "MULTISITE", "IAF", "PRODUCT_CONFORMITY"):
+            part_sub += int(it.line_total or 0)
+        else:
+            prim_sub += int(it.line_total or 0)
+    tot_sub = max(1, prim_sub + part_sub)
+    prim_share = prim_sub / tot_sub
+    disc_tot = int(totals.discount_amount_vnd or 0)
+    prim_disc = _round_100k(disc_tot * prim_share) if disc_tot > 0 else 0
+    part_disc = max(0, disc_tot - prim_disc)
+    prim_before_vat = max(0, prim_sub - prim_disc)
+    part_before_vat = max(0, part_sub - part_disc)
+    vat_mult = (vat_rate_pct / 100.0) if (include_vat and vat_rate_pct > 0) else 0.0
+    prim_vat = int(round(prim_before_vat * vat_mult))
+    part_vat = int(round(part_before_vat * vat_mult))
+    return {
+        "primary": {
+            "org_code": primary_code,
+            "org_name": primary_name,
+            "subtotal_vnd": prim_sub,
+            "discount_vnd": prim_disc,
+            "before_vat_vnd": prim_before_vat,
+            "vat_vnd": prim_vat,
+            "grand_total_vnd": prim_before_vat + prim_vat,
+        },
+        "partner": {
+            "org_code": partner_code,
+            "org_name": partner_name,
+            "subtotal_vnd": part_sub,
+            "discount_vnd": part_disc,
+            "before_vat_vnd": part_before_vat,
+            "vat_vnd": part_vat,
+            "grand_total_vnd": part_before_vat + part_vat,
+        },
+        "independence_note": _nfc(
+            f"Báo giá liên danh tách bạch hoàn toàn chi phí giữa {primary_name} (Đào tạo / Tư vấn) "
+            f"và {partner_name} (Đánh giá Chứng nhận độc lập bên thứ 3) theo ISO/IEC 17021-1."
+        ),
+    }
+
+
+def _tailored_payment_terms(
+    catalog: dict[str, Any],
+    effective_acts: set[str],
+    is_jv: bool,
+    primary_name: str,
+    partner_name: str,
+) -> list[str]:
+    has_cert = "CERTIFICATION" in effective_acts
+    if not has_cert:
+        return [
+            _nfc("Đợt 1 (50% giá trị hợp đồng): Thanh toán ngay sau khi hai bên ký kết Hợp đồng Tư vấn – Đào tạo."),
+            _nfc("Đợt 2 (50% giá trị còn lại): Thanh toán sau khi hoàn thành bàn giao bộ tài liệu & nghiệm thu kết quả triển khai (sẵn sàng đánh giá chứng nhận bên thứ 3)."),
+        ]
+    if is_jv:
+        return [
+            _nfc(f"Phần {primary_name} (Tư vấn – Đào tạo): Đợt 1 tạm ứng 50% khi ký hợp đồng; Đợt 2 thanh toán 50% khi nghiệm thu bàn giao hệ thống."),
+            _nfc(f"Phần {partner_name} (Đánh giá Chứng nhận): Đợt 1 thanh toán 50% trước Đánh giá GĐ1; Đợt 2 thanh toán 50% trước khi cấp Giấy chứng nhận bản gốc."),
+        ]
+    p_terms = catalog.get("payment_terms") or {}
+    return [
+        _nfc(
+            f"Đợt 1 ({p_terms.get('installment_1_percent', 50)}% giá trị hợp đồng): "
+            f"{p_terms.get('installment_1_milestone', 'Thanh toán ngay khi ký hợp đồng.')}"
+        ),
+        _nfc(
+            f"Đợt 2 ({p_terms.get('installment_2_percent', 50)}% giá trị hợp đồng còn lại): "
+            f"{p_terms.get('installment_2_milestone', 'Thanh toán trước khi nhận Giấy chứng nhận bản gốc.')}"
+        ),
+    ]
+
+
+def _build_tailored_special_notes(
+    *,
+    catalog: dict[str, Any],
+    eff_cfg: SessionPricingConfig,
+    effective_acts: set[str],
+    effective_sites: int,
+    analysis: IndustryAnalysis,
+    is_jv: bool,
+    primary_name: str,
+    partner_name: str,
+) -> list[str]:
+    notes: list[str] = []
+    if is_jv:
+        notes.append(
+            _nfc(
+                f"Mô hình Báo giá Liên danh độc lập: {primary_name} phụ trách Đào tạo/Tư vấn hệ thống; "
+                f"{partner_name} phụ trách Đánh giá Chứng nhận bên thứ 3 độc lập (tuân thủ ISO/IEC 17021-1)."
+            )
+        )
+    if "TRAINING" in effective_acts:
+        tc_cfg = catalog.get("training_certificate_config") or {}
+        aw_incl = int(tc_cfg.get("awareness_included_trainees", 10) or 0)
+        aw_fee = int(tc_cfg.get("awareness_fee_per_certificate", DEFAULT_AWARENESS_CERT_FEE_VND) or 0)
+        ia_incl = int(tc_cfg.get("internal_audit_included_trainees", 5) or 0)
+        ia_fee = int(tc_cfg.get("internal_audit_fee_per_certificate", DEFAULT_INTERNAL_AUDIT_CERT_FEE_VND) or 0)
+        notes.append(
+            _nfc(
+                "Quy tắc chi phí Đào tạo: Đào tạo xây dựng quy trình hệ thống & Đào tạo áp dụng thực tế tính theo mandays. "
+                f"Riêng Đào tạo nhận thức chung (gồm sẵn {aw_incl} CC, vượt định mức {format_vnd(aw_fee)}/CC) và "
+                f"Đào tạo đánh giá nội bộ (gồm sẵn {ia_incl} CC, vượt định mức {format_vnd(ia_fee)}/CC) phụ thuộc thêm số lượng nhân sự đăng ký cấp chứng chỉ."
+            )
+        )
+    if "CERTIFICATION" in effective_acts:
+        iaf_cfg = catalog.get("iaf_config") or {}
+        iaf_default_fee = int(iaf_cfg.get("default_fee_per_mark", DEFAULT_IAF_MARK_VND))
+        notes.append(_nfc(f"Phạm vi địa điểm đánh giá chứng nhận: Báo giá tính cho {effective_sites:02d} địa điểm đánh giá."))
+        notes.append(
+            _nfc(
+                f"Chính sách dấu Công nhận quốc tế (IAF): Đơn giá mặc định {format_vnd(iaf_default_fee)} / 01 dấu "
+                f"({'ĐÃ CHỌN đăng ký dấu IAF' if eff_cfg.include_iaf_mark else 'CHƯA CHỌN dấu IAF — 0 VND'})."
+            )
+        )
+    else:
+        notes.append(
+            _nfc("Phạm vi dịch vụ: Báo giá CHỈ bao gồm hoạt động Tư vấn / Đào tạo — KHÔNG bao gồm lệ phí đánh giá chứng nhận & dấu IAF bên thứ 3.")
+        )
+    if eff_cfg.custom_note:
+        notes.insert(0, _nfc(f"Ghi chú ưu đãi từ Sales: {eff_cfg.custom_note}"))
+    if analysis.requires_product_testing:
+        notes.insert(
+            0,
+            "LƯU Ý BẮT BUỘC (THỰC PHẨM / HÀNG NÔNG SẢN): Chi phí và tiến độ trong Báo giá này CHƯA BAO GỒM chi phí, thời gian gửi mẫu thử nghiệm tại phòng lab độc lập ISO/IEC 17025.",
+        )
+    return notes
+
+
 def calculate_quotation(
     profile: NormalizedCustomerProfile,
     analysis: IndustryAnalysis,
@@ -1501,15 +1854,34 @@ def calculate_quotation(
     db: DualDatabaseAdapter | None = None,
     session_id: str = "DEMO",
 ) -> QuotationProposal:
-    """Calculate Option 1 (Intensive) & Option 2 (Basic) quotation with full YAML matrix & RBAC discount cap."""
-    catalog = pricing_data if pricing_data is not None else load_effective_pricing_catalog(db=db)
+    """Calculate flexible 1-N org-aware packages (Solo / Cert-only / Mixed / Joint-Venture) + RBAC cap."""
+    base_catalog = pricing_data if pricing_data is not None else load_effective_pricing_catalog(db=db)
     fx = resolve_quotation_fx(pricing_cfg, exchange_rate, allow_network=False)
 
-    # Merge profile defaults with SessionPricingConfig overrides without mutating caller's config
     eff_cfg = pricing_cfg.model_copy(deep=True)
     eff_cfg.exchange_rate_vnd_per_usd = fx.sell
+    if not _nfc(eff_cfg.provider_org_code) or (eff_cfg.provider_org_code == "ISOCERT" and _nfc(getattr(profile, "provider_org_code", "")) not in ("", "ISOCERT")):
+        eff_cfg.provider_org_code = _nfc(getattr(profile, "provider_org_code", "ISOCERT")).upper() or "ISOCERT"
+        eff_cfg.provider_org_name = _nfc(getattr(profile, "provider_org_name", ""))
+    if not eff_cfg.is_joint_venture and getattr(profile, "is_joint_venture", False):
+        eff_cfg.is_joint_venture = True
+        eff_cfg.partner_org_code = _nfc(getattr(profile, "partner_org_code", "")).upper()
+        eff_cfg.partner_org_name = _nfc(getattr(profile, "partner_org_name", ""))
+    if not eff_cfg.selected_package_codes and getattr(profile, "selected_package_codes", None):
+        eff_cfg.selected_package_codes = list(profile.selected_package_codes)
+
+    org_ctx = _resolve_org_pricing_context(db, eff_cfg, base_catalog)
+    catalog = org_ctx["catalog"]
+    effective_acts: list[str] = org_ctx["enabled_activities"]
+    effective_acts_set = set(effective_acts)
+    packages: list[dict[str, Any]] = org_ctx["packages"]
+    org_attr: dict[str, str] = org_ctx["org_attribution"]
+    is_jv: bool = org_ctx["is_joint_venture"]
+
     if eff_cfg.include_iaf_mark is None:
-        eff_cfg.include_iaf_mark = bool(profile.include_iaf_mark)
+        eff_cfg.include_iaf_mark = bool(profile.include_iaf_mark) if ("CERTIFICATION" in effective_acts_set) else False
+    elif "CERTIFICATION" not in effective_acts_set:
+        eff_cfg.include_iaf_mark = False
     if eff_cfg.include_layout_consulting is None:
         eff_cfg.include_layout_consulting = bool(profile.include_layout_consulting)
     if eff_cfg.layout_facility_count is None:
@@ -1530,55 +1902,59 @@ def calculate_quotation(
     std_count = max(1, len(stds))
     effective_sites = max(1, int(eff_cfg.audit_sites_count_override or profile.audit_sites_count or 1))
 
-    opt1_items, opt1_totals = calculate_option_pricing(
-        pricing_data=catalog,
-        scale_tier=tier,
-        option_mode=DeploymentOption.OPTION_1_INTENSIVE,
-        selected_standards=stds,
-        standards_count=std_count,
-        pricing_config=eff_cfg,
-        business_scope=profile.business_scope,
-        audit_sites_count=effective_sites,
-    )
-    opt2_items, opt2_totals = calculate_option_pricing(
-        pricing_data=catalog,
-        scale_tier=tier,
-        option_mode=DeploymentOption.OPTION_2_BASIC,
-        selected_standards=stds,
-        standards_count=std_count,
-        pricing_config=eff_cfg,
-        business_scope=profile.business_scope,
-        audit_sites_count=effective_sites,
-    )
+    dynamic_options: list[dict[str, Any]] = []
+    priced_pairs: list[tuple[list[QuotationLineItem], QuotationOptionTotals]] = []
+    for idx, pkg in enumerate(packages):
+        mode = DeploymentOption.OPTION_1_INTENSIVE if idx == 0 else DeploymentOption.OPTION_2_BASIC
+        p_items, p_totals = calculate_option_pricing(
+            pricing_data=catalog,
+            scale_tier=tier,
+            option_mode=mode,
+            selected_standards=stds,
+            standards_count=std_count,
+            pricing_config=eff_cfg,
+            business_scope=profile.business_scope,
+            audit_sites_count=effective_sites,
+            enabled_activities=effective_acts_set,
+            package_def=pkg,
+            org_attribution=org_attr,
+        )
+        priced_pairs.append((p_items, p_totals))
+        dynamic_options.append({
+            "package_code": pkg.get("package_code", f"PKG_{idx + 1}"),
+            "label_vi": p_totals.option_name,
+            "description_vi": pkg.get("description_vi", ""),
+            "included_activities": list(pkg.get("included_activities") or effective_acts),
+            "pricing_mode": pkg.get("pricing_mode", ""),
+            "steps_count": int(pkg.get("steps_count") or 6),
+            "items": [it.model_dump() for it in p_items],
+            "totals": p_totals.model_dump(),
+        })
+
+    opt1_items, opt1_totals = priced_pairs[0] if priced_pairs else ([], QuotationOptionTotals())
+    opt2_items, opt2_totals = priced_pairs[1] if len(priced_pairs) >= 2 else ([], QuotationOptionTotals())
 
     policy = evaluate_discount_policy(principal, eff_cfg.discount_pct)
     vat_rate_pct = _resolve_effective_vat_percent(catalog, eff_cfg)
     validity_days = int(catalog.get("quotation_validity_days", 30))
-
     disp_mode = eff_cfg.currency_mode or "VND"
-    surv_amt = opt1_totals.surveillance_year2_vnd or opt2_totals.surveillance_year2_vnd
-    if surv_amt > 0:
-        surv_disp = format_currency_display(surv_amt, currency_mode=disp_mode, vnd_per_usd=fx.sell)
+
+    if "CERTIFICATION" in effective_acts_set:
+        surv_amt = opt1_totals.surveillance_year2_vnd or opt2_totals.surveillance_year2_vnd
+        surv_disp = format_currency_display(surv_amt, currency_mode=disp_mode, vnd_per_usd=fx.sell) if surv_amt > 0 else "Không áp dụng (0 VND)"
     else:
-        surv_disp = "Không áp dụng (0 VND)" if disp_mode != "USD" else "Not applicable (0.00 USD)"
+        surv_disp = "Không áp dụng (Tổ chức chỉ Tư vấn / Đào tạo)"
 
-    p_terms = catalog.get("payment_terms") or {}
-    payment_terms = [
-        _nfc(
-            f"Đợt 1 ({p_terms.get('installment_1_percent', 50)}% giá trị hợp đồng): "
-            f"{p_terms.get('installment_1_milestone', 'Thanh toán ngay khi ký hợp đồng.')}"
-        ),
-        _nfc(
-            f"Đợt 2 ({p_terms.get('installment_2_percent', 50)}% giá trị hợp đồng còn lại): "
-            f"{p_terms.get('installment_2_milestone', 'Thanh toán trước khi nhận Giấy chứng nhận bản gốc.')}"
-        ),
-    ]
-
-    md_txt = f"{opt1_totals.total_mandays:g}" if disp_mode == "USD" else format_vi_mandays(opt1_totals.total_mandays)
-    mandays_note = _nfc(
-        f"PA1 Chuyên sâu: {md_txt} mandays đào tạo | PA2 Cơ bản: Gói Chuẩn hóa hệ thống "
-        f"(Áp dụng cho {std_count} tiêu chuẩn/dịch vụ — {analysis.scale.scale_label_vi})"
+    payment_terms = _tailored_payment_terms(
+        catalog, effective_acts_set, is_jv, org_ctx["provider_org_name"], org_ctx["partner_org_name"]
     )
+    md_txt = f"{opt1_totals.total_mandays:g}" if disp_mode == "USD" else format_vi_mandays(opt1_totals.total_mandays)
+    if "TRAINING" in effective_acts_set and "CERTIFICATION" in effective_acts_set:
+        mandays_note = _nfc(f"{opt1_totals.option_name}: {md_txt} mandays đào tạo | {std_count} tiêu chuẩn ({analysis.scale.scale_label_vi})")
+    elif "CERTIFICATION" in effective_acts_set:
+        mandays_note = _nfc(f"Chứng nhận độc lập: {std_count} tiêu chuẩn — {analysis.scale.scale_label_vi}")
+    else:
+        mandays_note = _nfc(f"Tư vấn & Đào tạo ({org_ctx['provider_org_name']}): {md_txt} mandays — {analysis.scale.scale_label_vi}")
 
     assumptions = [
         _nfc(f"Phân hạng áp dụng: {analysis.scale.scale_label_vi} ({analysis.scale.scale_basis})."),
@@ -1587,35 +1963,20 @@ def calculate_quotation(
     if analysis.requires_product_testing and analysis.testing_alert_vi:
         assumptions.append(analysis.testing_alert_vi)
 
-    iaf_cfg = catalog.get("iaf_config") or {}
-    iaf_default_fee = int(iaf_cfg.get("default_fee_per_mark", DEFAULT_IAF_MARK_VND))
-    tc_cfg = catalog.get("training_certificate_config") or {}
-    aw_incl = int(tc_cfg.get("awareness_included_trainees", 10) or 0)
-    aw_fee = int(tc_cfg.get("awareness_fee_per_certificate", DEFAULT_AWARENESS_CERT_FEE_VND) or 0)
-    ia_incl = int(tc_cfg.get("internal_audit_included_trainees", 5) or 0)
-    ia_fee = int(tc_cfg.get("internal_audit_fee_per_certificate", DEFAULT_INTERNAL_AUDIT_CERT_FEE_VND) or 0)
-
-    special_notes = [
-        _nfc(
-            "Quy tắc chi phí Đào tạo: Đào tạo xây dựng quy trình hệ thống & Đào tạo áp dụng thực tế tính theo mandays. "
-            f"Riêng Đào tạo nhận thức chung (gồm sẵn {aw_incl} CC, vượt định mức {format_vnd(aw_fee)}/CC) và "
-            f"Đào tạo đánh giá nội bộ (gồm sẵn {ia_incl} CC, vượt định mức {format_vnd(ia_fee)}/CC) phụ thuộc thêm số lượng nhân sự đăng ký cấp chứng chỉ."
-        ),
-        _nfc(
-            f"Phạm vi địa điểm đánh giá chứng nhận: Báo giá tính cho {effective_sites:02d} địa điểm đánh giá."
-        ),
-        _nfc(
-            f"Chính sách dấu Công nhận quốc tế (IAF): Đơn giá mặc định {format_vnd(iaf_default_fee)} / 01 dấu "
-            f"({'ĐÃ CHỌN đăng ký dấu IAF' if eff_cfg.include_iaf_mark else 'CHƯA CHỌN dấu IAF — 0 VND'})."
-        ),
-    ]
-    if eff_cfg.custom_note:
-        special_notes.insert(0, _nfc(f"Ghi chú ưu đãi từ Sales: {eff_cfg.custom_note}"))
-    if analysis.requires_product_testing:
-        special_notes.insert(
-            0,
-            "LƯU Ý BẮT BUỘC (THỰC PHẨM / HÀNG NÔNG SẢN): Chi phí và tiến độ trong Báo giá này CHƯA BAO GỒM chi phí, thời gian gửi mẫu thử nghiệm tại phòng lab độc lập ISO/IEC 17025.",
+    special_notes = _build_tailored_special_notes(
+        catalog=catalog, eff_cfg=eff_cfg, effective_acts=effective_acts_set,
+        effective_sites=effective_sites, analysis=analysis,
+        is_jv=is_jv, primary_name=org_ctx["provider_org_name"], partner_name=org_ctx["partner_org_name"],
+    )
+    jv_split = (
+        _compute_joint_venture_split(
+            opt1_items, opt1_totals, vat_rate_pct, eff_cfg.include_vat,
+            org_ctx["provider_org_code"], org_ctx["provider_org_name"],
+            org_ctx["partner_org_code"], org_ctx["partner_org_name"],
         )
+        if (is_jv and opt1_items)
+        else {}
+    )
 
     now = datetime.now()
     return QuotationProposal(
@@ -1628,7 +1989,7 @@ def calculate_quotation(
         option_2_totals=opt2_totals,
         discount_policy=policy,
         assumptions_vi=assumptions,
-        quotation_code=f"BG-{now.strftime('%Y')}-{str(session_id or 'DEMO')[:8].upper()}",
+        quotation_code=f"BG-{org_ctx['provider_org_code'][:6]}-{now.strftime('%Y')}-{str(session_id or 'DEMO')[:6].upper()}",
         issue_date=now.strftime("%d/%m/%Y"),
         validity_days=validity_days,
         vat_rate_percent=int(round(vat_rate_pct)),
@@ -1638,4 +1999,12 @@ def calculate_quotation(
         payment_terms=payment_terms,
         special_notes=special_notes,
         uses_placeholder_pricing=bool(catalog.get("use_placeholder_numbers", False)),
+        provider_org_code=org_ctx["provider_org_code"],
+        provider_org_name=org_ctx["provider_org_name"],
+        enabled_activities=effective_acts,
+        is_joint_venture=is_jv,
+        partner_org_code=org_ctx["partner_org_code"],
+        partner_org_name=org_ctx["partner_org_name"],
+        dynamic_options=dynamic_options,
+        joint_venture_split=jv_split,
     )

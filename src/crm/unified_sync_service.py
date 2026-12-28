@@ -326,9 +326,18 @@ def _upsert_engagement_ssot(
     lifecycle_status: str = "QUOTED",
     assigned_expert_id: str = "",
     local_folder_path: str = "",
+    provider_org_code: str = "",
+    partner_org_code: str = "",
+    is_joint_venture: bool = False,
 ) -> str:
+    db.ensure_column("crm_engagements", "provider_org_code", "TEXT NOT NULL DEFAULT ''")
+    db.ensure_column("crm_engagements", "partner_org_code", "TEXT NOT NULL DEFAULT ''")
+    db.ensure_column("crm_engagements", "is_joint_venture", "INTEGER NOT NULL DEFAULT 0")
     clean_sales, clean_deliv, clean_exp = normalize_nfc(sales_session_id), normalize_nfc(delivery_task_id), normalize_nfc(assigned_expert_id)
-    cols_sql = "engagement_id, standards_json, sales_session_id, delivery_task_id, hitl_stage, lifecycle_status, assigned_expert_id, local_folder_path"
+    clean_p_org = normalize_nfc(provider_org_code).upper()
+    clean_j_org = normalize_nfc(partner_org_code).upper()
+    jv_int = 1 if (is_joint_venture and clean_j_org) else 0
+    cols_sql = "engagement_id, standards_json, sales_session_id, delivery_task_id, hitl_stage, lifecycle_status, assigned_expert_id, local_folder_path, COALESCE(provider_org_code, ''), COALESCE(partner_org_code, ''), COALESCE(is_joint_venture, 0)"
     existing = db.fetchone(f"SELECT {cols_sql} FROM crm_engagements WHERE delivery_task_id = ? LIMIT 1", (clean_deliv,)) if clean_deliv else None
     if existing is None and clean_sales:
         existing = db.fetchone(f"SELECT {cols_sql} FROM crm_engagements WHERE sales_session_id = ? LIMIT 1", (clean_sales,))
@@ -340,13 +349,16 @@ def _upsert_engagement_ssot(
         merged_stds = _parse_list([*_parse_list(existing[1]), *clean_stds])
         db.execute(
             "UPDATE crm_engagements SET customer_id = ?, standards_json = ?, sales_session_id = ?, delivery_task_id = ?, "
-            "hitl_stage = ?, lifecycle_status = ?, owner_id = ?, assigned_expert_id = ?, local_folder_path = ?, updated_at = ? WHERE engagement_id = ?",
+            "hitl_stage = ?, lifecycle_status = ?, owner_id = ?, assigned_expert_id = ?, local_folder_path = ?, "
+            "provider_org_code = ?, partner_org_code = ?, is_joint_venture = ?, updated_at = ? WHERE engagement_id = ?",
             (
                 account.account_id, json.dumps(merged_stds, ensure_ascii=False),
                 clean_sales or str(existing[2] or ""), clean_deliv or str(existing[3] or ""),
                 hitl_stage if hitl_stage != "NONE" else str(existing[4] or "NONE"),
                 lifecycle_status or str(existing[5] or "QUOTED"),
-                account.owner_id, clean_exp or str(existing[6] or ""), local_folder_path or str(existing[7] or ""), now, eng_id,
+                account.owner_id, clean_exp or str(existing[6] or ""), local_folder_path or str(existing[7] or ""),
+                clean_p_org or str(existing[8] or ""), clean_j_org or str(existing[9] or ""),
+                jv_int if clean_j_org else int(existing[10] or 0), now, eng_id,
             ),
         )
         return eng_id
@@ -356,11 +368,13 @@ def _upsert_engagement_ssot(
     db.execute(
         "INSERT INTO crm_engagements (engagement_id, customer_id, engagement_code, service_type, activity_group, "
         "standards_json, sales_session_id, delivery_task_id, hitl_stage, lifecycle_status, owner_id, assigned_expert_id, "
-        "local_folder_path, sync_status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)",
+        "local_folder_path, provider_org_code, partner_org_code, is_joint_venture, sync_status, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)",
         (
             eng_id, account.account_id, eng_code, business_line, business_line,
             json.dumps(clean_stds, ensure_ascii=False), clean_sales, clean_deliv,
-            hitl_stage, lifecycle_status, account.owner_id, clean_exp, local_folder_path, now, now,
+            hitl_stage, lifecycle_status, account.owner_id, clean_exp, local_folder_path,
+            clean_p_org, clean_j_org, jv_int, now, now,
         ),
     )
     return eng_id
@@ -425,6 +439,8 @@ def _provision_and_link_local(
 
 def _extract_sales_fields(session_data: Mapping[str, Any]) -> dict[str, Any]:
     payload = _parse_dict(session_data.get("payload_json") or session_data.get("payload"))
+    if not payload and (session_data.get("quotation") or session_data.get("pricing_config") or session_data.get("customer_profile")):
+        payload = dict(session_data)
     profile = _parse_dict(payload.get("customer_profile") or payload.get("profile") or session_data.get("profile"))
     analysis = _parse_dict(payload.get("analysis"))
     quotation = _parse_dict(payload.get("quotation"))
@@ -461,6 +477,17 @@ def _extract_sales_fields(session_data: Mapping[str, Any]) -> dict[str, Any]:
         "owner_id": _first_str(session_data.get("owner_id"), payload.get("owner_id"), "admin"),
         "business_line": _first_str(session_data.get("business_line"), "CONSULTING").upper(),
         "exported_files": payload.get("exported_files") or session_data.get("exported_files"),
+        "provider_org_code": _first_str(
+            quotation.get("provider_org_code"), pricing_cfg.get("provider_org_code"),
+            profile.get("provider_org_code"), session_data.get("provider_org_code"),
+        ).upper(),
+        "partner_org_code": _first_str(
+            quotation.get("partner_org_code"), pricing_cfg.get("partner_org_code"),
+            profile.get("partner_org_code"), session_data.get("partner_org_code"),
+        ).upper(),
+        "is_joint_venture": bool(
+            quotation.get("is_joint_venture") or pricing_cfg.get("is_joint_venture") or profile.get("is_joint_venture")
+        ),
     }
 
 
@@ -494,6 +521,9 @@ def sync_sales_session_to_crm(
         db, account=account, business_line=f["business_line"], standards=f["standards"],
         sales_session_id=f["session_id"], delivery_task_id=f["linked_task"],
         hitl_stage="HITL_1_PLAN" if f["linked_task"] else "NONE", lifecycle_status=f["crm_lifecycle"],
+        provider_org_code=f.get("provider_org_code", ""),
+        partner_org_code=f.get("partner_org_code", ""),
+        is_joint_venture=bool(f.get("is_joint_venture", False)),
     )
 
     warnings: list[str] = []
@@ -558,6 +588,9 @@ def sync_delivery_project_to_crm(
         sales_session_id=_first_str(project_data.get("sales_session_id")),
         delivery_task_id=task_id, hitl_stage=hitl_stage, lifecycle_status=lifecycle_status,
         assigned_expert_id=assigned_expert, local_folder_path=output_dir,
+        provider_org_code=_first_str(project_data.get("provider_org_code"), profile.get("provider_org_code"), "ISOCERT").upper(),
+        partner_org_code=_first_str(project_data.get("partner_org_code"), profile.get("partner_org_code")).upper(),
+        is_joint_venture=bool(project_data.get("is_joint_venture") or profile.get("is_joint_venture")),
     )
 
     warnings: list[str] = []

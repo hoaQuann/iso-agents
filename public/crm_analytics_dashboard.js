@@ -575,6 +575,40 @@
     `;
   }
 
+  function _renderByOrganizationSection(rows) {
+    const items = Array.isArray(rows) ? rows : [];
+    const bodyHtml = items.length
+      ? items.map((r) => `
+          <tr>
+            <td><strong>${_esc(r.org_code || "ISOCERT")}</strong></td>
+            <td>${Number(r.engagements_count || 0)}</td>
+            <td>${Number(r.sessions_count || 0)}</td>
+            <td>${Number(r.contracted_count || 0)}</td>
+            <td>${Number(r.joint_venture_count || 0)}</td>
+            <td>${_esc(_fmtVnd(r.quoted_vnd || 0))}</td>
+            <td><strong>${_esc(_fmtVnd(r.contracted_vnd || 0))}</strong></td>
+          </tr>`).join("")
+      : `<tr><td colspan="7" class="crm-muted">Chưa có dữ liệu phân bổ theo tổ chức.</td></tr>`;
+    return `
+      <div class="crm-card" style="margin-top:12px;">
+        <div class="crm-card-header">
+          <h4>Phân bổ Doanh thu &amp; Nghiệp vụ theo Tổ chức</h4>
+          <span class="crm-muted">${items.length} tổ chức</span>
+        </div>
+        <div class="crm-table-wrap">
+          <table class="crm-table">
+            <thead>
+              <tr>
+                <th>Tổ chức</th><th>Nghiệp vụ</th><th>Phiên Sales</th><th>Đã chốt</th><th>Liên danh</th><th>Tổng báo giá</th><th>Doanh thu đã ký</th>
+              </tr>
+            </thead>
+            <tbody>${bodyHtml}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+
   function _mountCharts(overview) {
     _destroyCharts();
     if (typeof window.Chart !== "function" || !overview) return;
@@ -774,6 +808,7 @@
         _renderMonthlySection(ov.monthly_trend || []),
         _renderStandardsAndIndustrySection(ov.standards_strength || [], ov.industry_strength || []),
         _renderExpertsAndFunnelSection(ov.expert_performance || [], ov.lifecycle_funnel || []),
+        _renderByOrganizationSection(ov.by_organization || []),
         _renderExportsSection(),
         _renderSqlViewsSection(),
       ].join("");

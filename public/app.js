@@ -560,17 +560,22 @@ function applyPrincipalUi(user) {
     }
   }
   const orgBanner = document.getElementById("chatAssignedOrgBanner");
-  if (orgBanner) {
-    const oc = String(user?.organization_code || "").trim().toUpperCase();
-    const on = String(user?.organization_name || oc).trim();
-    if (oc) {
-      orgBanner.textContent = `Chuyên gia / Nhân sự đại diện tổ chức: ${on} (${oc}) — AI tự động đồng nhất bối cảnh tư vấn & tài liệu theo tổ chức này.`;
-      orgBanner.classList.remove("hidden");
+  const builderOrgBanner = document.getElementById("builderAssignedOrgBanner");
+  const oc = String(user?.organization_code || "").trim().toUpperCase();
+  const on = String(user?.organization_name || oc).trim();
+  const orgMsg = oc
+    ? `Chuyên gia / Nhân sự đại diện tổ chức: ${on} (${oc}) — Tự động đồng nhất bối cảnh tư vấn, hồ sơ & CRM theo tổ chức này.`
+    : "";
+  [orgBanner, builderOrgBanner].forEach((el) => {
+    if (!el) return;
+    if (orgMsg) {
+      el.textContent = orgMsg;
+      el.classList.remove("hidden");
     } else {
-      orgBanner.classList.add("hidden");
-      orgBanner.textContent = "";
+      el.classList.add("hidden");
+      el.textContent = "";
     }
-  }
+  });
 
   window.ISOCrmUI?._onPrincipalChange(user);
 

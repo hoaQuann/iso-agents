@@ -105,6 +105,13 @@ html[data-theme="dark"] {
   }
 }
 
+/* Hide duplicate #crmSubNav on desktop where sidebar rail already displays all 5 CRM 360 links */
+@media (min-width: 981px) {
+  #crmSubNav {
+    display: none !important;
+  }
+}
+
 /* ============================================================================
  * 2. SIDEBAR: GLOBAL CRM SEARCH, WORKSPACE RAIL & COLLAPSIBLE SESSION LIST
  * ============================================================================ */

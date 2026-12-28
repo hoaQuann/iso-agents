@@ -54,13 +54,10 @@
     }).join("");
 
     root.innerHTML = `
-      <div class="card" style="padding:14px 18px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-          <div>
-            <h3 style="margin:0;font-size:1rem;">CRM 360 Quick-Access</h3>
-            <p class="hint-text" style="margin:3px 0 0;">Tra cứu nhanh hồ sơ khách hàng, năng lực đa tổ chức, bảng giá 4 hoạt động và kho tri thức ngay trong không gian CRM 360.</p>
-          </div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <div class="card" style="padding:8px 14px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+          <span class="hint-text" style="margin:0;font-weight:700;">Liên kết nhanh CRM 360:</span>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             ${buttonsHtml}
           </div>
         </div>

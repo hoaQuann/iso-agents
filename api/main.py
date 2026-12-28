@@ -1179,6 +1179,28 @@ def create_plan(req: PlanRequest, request: Request) -> dict[str, Any]:
         hitl_1_feedback=req.hitl_1_feedback,
         owner_id=p.primary_owner_id,
     )
+    if res.get("task_id"):
+        try:
+            from src.crm.unified_sync_service import sync_delivery_project_to_crm
+
+            org_code = str(getattr(p, "organization_code", "") or "").strip().upper() or "ISOCERT"
+            prof_dict = req.profile.model_dump() if hasattr(req.profile, "model_dump") else dict(req.profile or {})
+            sync_delivery_project_to_crm(
+                DualDatabaseAdapter(),
+                {
+                    "task_id": res["task_id"],
+                    "company_name": prof_dict.get("company_full_name") or prof_dict.get("company_name") or "",
+                    "tax_code": prof_dict.get("tax_code") or "",
+                    "owner_id": p.primary_owner_id,
+                    "assigned_expert_id": p.canonical_owner_id,
+                    "provider_org_code": org_code,
+                    "profile": prof_dict,
+                    "status": res.get("status") or "hitl_1_pending",
+                },
+                provision_local_folders=False,
+            )
+        except Exception as sync_exc:
+            logger.debug("Non-fatal CRM org sync on /api/v1/plan: %s", sync_exc)
     return {
         "task_id": res["task_id"],
         "session_id": res.get("session_id"),

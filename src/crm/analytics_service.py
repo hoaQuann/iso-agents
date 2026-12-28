@@ -102,7 +102,9 @@ def _build_sales_pipeline_view_sql(has_sales: bool, has_companies: bool) -> str:
             "0.0 AS discount_pct, 0.0 AS total_vnd, COALESCE(e.delivery_task_id, '') AS linked_delivery_task_id, "
             "a.account_id, e.engagement_id, COALESCE(e.assigned_expert_id, '') AS assigned_expert_id, "
             "COALESCE(e.standards_json, '[]') AS standards_json, "
-            "substr(COALESCE(NULLIF(e.created_at, ''), e.updated_at, ''), 1, 7) AS year_month, e.created_at, e.updated_at "
+            "substr(COALESCE(NULLIF(e.created_at, ''), e.updated_at, ''), 1, 7) AS year_month, e.created_at, e.updated_at, "
+            "COALESCE(NULLIF(e.provider_org_code, ''), 'ISOCERT') AS provider_org_code, "
+            "COALESCE(e.partner_org_code, '') AS partner_org_code, COALESCE(e.is_joint_venture, 0) AS is_joint_venture "
             "FROM crm_engagements e JOIN crm_accounts a ON a.account_id = e.customer_id WHERE e.sales_session_id != ''"
         )
     company_join = "LEFT JOIN sales_companies sc ON UPPER(sc.company_key) = UPPER(s.company_key)" if has_companies else ""
@@ -117,7 +119,9 @@ def _build_sales_pipeline_view_sql(has_sales: bool, has_companies: bool) -> str:
         "COALESCE(NULLIF(s.linked_delivery_task_id, ''), e.delivery_task_id, '') AS linked_delivery_task_id, "
         "COALESCE(a.account_id, '') AS account_id, COALESCE(e.engagement_id, '') AS engagement_id, "
         "COALESCE(e.assigned_expert_id, '') AS assigned_expert_id, COALESCE(e.standards_json, '[]') AS standards_json, "
-        "substr(COALESCE(NULLIF(s.created_at, ''), s.updated_at, ''), 1, 7) AS year_month, s.created_at, s.updated_at "
+        "substr(COALESCE(NULLIF(s.created_at, ''), s.updated_at, ''), 1, 7) AS year_month, s.created_at, s.updated_at, "
+        "COALESCE(NULLIF(e.provider_org_code, ''), 'ISOCERT') AS provider_org_code, "
+        "COALESCE(e.partner_org_code, '') AS partner_org_code, COALESCE(e.is_joint_venture, 0) AS is_joint_venture "
         "FROM sales_sessions s LEFT JOIN crm_engagements e ON e.sales_session_id = s.session_id "
         f"LEFT JOIN crm_accounts a ON a.account_id = e.customer_id {company_join}"
     )
@@ -192,6 +196,9 @@ def _build_standards_view_sql(is_postgres: bool) -> str:
 def ensure_crm_analytics_views(db: DualDatabaseAdapter) -> list[str]:
     """Create or refresh the 5 CRM SSOT BI views safely across SQLite and PostgreSQL."""
     ensure_crm_360_schema(db)
+    db.ensure_column("crm_engagements", "provider_org_code", "TEXT NOT NULL DEFAULT ''")
+    db.ensure_column("crm_engagements", "partner_org_code", "TEXT NOT NULL DEFAULT ''")
+    db.ensure_column("crm_engagements", "is_joint_venture", "INTEGER NOT NULL DEFAULT 0")
     has_sales = _table_exists(db, "sales_sessions")
     has_delivery = _table_exists(db, "client_projects")
     has_companies = _table_exists(db, "sales_companies")
@@ -325,6 +332,9 @@ def _row_to_sale_dict(r: tuple[Any, ...]) -> dict[str, Any]:
         "linked_delivery_task_id": _s(r[11]), "account_id": _s(r[12]), "engagement_id": _s(r[13]),
         "assigned_expert_id": _s(r[14]), "standards": _parse_json_list(r[15]), "year_month": _s(r[16]),
         "created_at": _s(r[17]), "updated_at": _s(r[18]),
+        "provider_org_code": _s(r[19] if len(r) > 19 else "", "ISOCERT").upper() or "ISOCERT",
+        "partner_org_code": _s(r[20] if len(r) > 20 else "").upper(),
+        "is_joint_venture": bool(_i(r[21] if len(r) > 21 else 0)),
     }
 
 
@@ -434,6 +444,41 @@ def _aggregate_expert_performance(engagements: list[dict[str, Any]], delivery_ro
     return out
 
 
+def _aggregate_by_organization(engagements: list[dict[str, Any]], sales_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    buckets: dict[str, dict[str, Any]] = {}
+
+    def _slot(org_code: str) -> dict[str, Any]:
+        code = _s(org_code, "ISOCERT").upper() or "ISOCERT"
+        return buckets.setdefault(code, {
+            "org_code": code, "engagements_count": 0, "sessions_count": 0,
+            "contracted_count": 0, "joint_venture_count": 0, "quoted_vnd": 0.0, "contracted_vnd": 0.0,
+        })
+
+    for eng in engagements:
+        slot = _slot(str(eng.get("provider_org_code") or "ISOCERT"))
+        slot["engagements_count"] += 1
+        if eng.get("is_joint_venture"):
+            slot["joint_venture_count"] += 1
+            if eng.get("partner_org_code"):
+                p_slot = _slot(str(eng["partner_org_code"]))
+                p_slot["engagements_count"] += 1
+                p_slot["joint_venture_count"] += 1
+    for s in sales_rows:
+        slot = _slot(str(s.get("provider_org_code") or "ISOCERT"))
+        slot["sessions_count"] += 1
+        vnd = float(s.get("total_vnd") or 0.0)
+        slot["quoted_vnd"] += vnd
+        if _is_contracted_sales(str(s.get("lifecycle_status") or ""), str(s.get("crm_lifecycle_status") or "")):
+            slot["contracted_count"] += 1
+            slot["contracted_vnd"] += vnd
+    out = [
+        {**b, "quoted_vnd": round(b["quoted_vnd"], 2), "contracted_vnd": round(b["contracted_vnd"], 2)}
+        for b in buckets.values()
+    ]
+    out.sort(key=lambda r: (-r["contracted_vnd"], -r["quoted_vnd"], -r["engagements_count"], r["org_code"]))
+    return out
+
+
 def _aggregate_lifecycle_funnel(engagements: list[dict[str, Any]], sales_by_eng: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     counts = {stage: 0 for stage in _FUNNEL_STAGES}
     totals = {stage: 0.0 for stage in _FUNNEL_STAGES}
@@ -487,7 +532,9 @@ class CrmAnalyticsService:
     def _load_scoped_engagements(self, principal: AuthPrincipal, scope_keys: set[str], authorized_ids: set[str], *, year: str = "", owner_filter: str = "") -> list[dict[str, Any]]:
         rows = self.db.fetchall(
             "SELECT engagement_id, customer_id, standards_json, sales_session_id, delivery_task_id, "
-            "hitl_stage, lifecycle_status, owner_id, assigned_expert_id, created_at FROM crm_engagements ORDER BY updated_at DESC"
+            "hitl_stage, lifecycle_status, owner_id, assigned_expert_id, created_at, "
+            "COALESCE(provider_org_code, 'ISOCERT'), COALESCE(partner_org_code, ''), COALESCE(is_joint_venture, 0) "
+            "FROM crm_engagements ORDER BY updated_at DESC"
         )
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -500,6 +547,9 @@ class CrmAnalyticsService:
                     "sales_session_id": _s(r[3]), "delivery_task_id": _s(r[4]),
                     "hitl_stage": _s(r[5], "NONE").upper(), "lifecycle_status": _s(r[6], "LEAD").upper(),
                     "owner_id": oid, "assigned_expert_id": exp,
+                    "provider_org_code": _s(r[10], "ISOCERT").upper() or "ISOCERT",
+                    "partner_org_code": _s(r[11]).upper(),
+                    "is_joint_venture": bool(_i(r[12])),
                 })
         return out
 
@@ -548,6 +598,7 @@ class CrmAnalyticsService:
             "standards_strength": standards_strength,
             "industry_strength": _aggregate_industry_strength(accounts, sales_rows),
             "expert_performance": _aggregate_expert_performance(engagements, delivery_rows),
+            "by_organization": _aggregate_by_organization(engagements, sales_rows),
             "lifecycle_funnel": _aggregate_lifecycle_funnel(engagements, sales_by_eng),
         }
 

@@ -383,6 +383,12 @@ class SalesAdvisorOrchestrator:
                 internal_audit_cert_trainees=max(0, int(intake.internal_audit_cert_trainees or 0)),
                 include_layout_consulting=bool(intake.include_layout_consulting),
                 layout_facility_count=max(1, int(intake.layout_facility_count or 1)),
+                provider_org_code=str(intake.provider_org_code or "ISOCERT").strip().upper() or "ISOCERT",
+                provider_org_name=_nfc(intake.provider_org_name or ""),
+                is_joint_venture=bool(intake.is_joint_venture and str(intake.partner_org_code or "").strip()),
+                partner_org_code=str(intake.partner_org_code or "").strip().upper(),
+                partner_org_name=_nfc(intake.partner_org_name or ""),
+                selected_package_codes=[str(c).strip().upper() for c in (intake.selected_package_codes or []) if str(c).strip()],
             )
 
         emit_sales_topology(chs, "sales_guardrails", "done", meta={"session_id": sid, "execution_mode": hw_mode})
@@ -516,6 +522,7 @@ class SalesAdvisorOrchestrator:
                 pricing_cfg=p_cfg,
                 llm_bridge=bridge,
                 catalog=self.catalog,
+                db=self.db,
             )
             emit_sales_topology(
                 chs,
@@ -847,6 +854,7 @@ class SalesAdvisorOrchestrator:
             pricing_cfg=result.pricing_config,
             llm_bridge=bridge,
             catalog=self.catalog,
+            db=self.db,
         )
         if result.pricing_config.custom_objective_note:
             note_obj = _nfc(result.pricing_config.custom_objective_note)
@@ -1513,8 +1521,10 @@ class SalesAdvisorOrchestrator:
                 selected_option=result.selected_option,
                 selected_standards=result.analysis.recommended_standards,
                 session_id=session_id,
+                pricing_cfg=result.pricing_config,
                 llm_bridge=bridge,
                 catalog=self.catalog,
+                db=self.db,
             )
             result.quotation = run_quotation_agent(
                 result.customer_profile,

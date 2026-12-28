@@ -329,7 +329,10 @@
     const orgPills = orgList
       .map((o) => {
         const active = state.catalogFilters.org_codes.includes(o.org_code);
-        return `<button type="button" class="crm-pr-pill-toggle ${active ? "active" : ""}" data-pr-filter-org="${esc(o.org_code)}">${esc(o.org_code)}</button>`;
+        const acts = Array.isArray(o.enabled_activities) && o.enabled_activities.length
+          ? o.enabled_activities.map((a) => ({ CONSULTING: "TV", TRAINING: "ĐT", CERTIFICATION: "CN", TESTING: "TN" }[a] || a)).join("·")
+          : "";
+        return `<button type="button" class="crm-pr-pill-toggle ${active ? "active" : ""}" data-pr-filter-org="${esc(o.org_code)}" title="${esc((o.org_name || o.org_code) + (acts ? ` (${acts})` : ""))}">${esc(o.org_code)}${acts ? ` <small style="opacity:0.78;">[${esc(acts)}]</small>` : ""}</button>`;
       })
       .join("");
 

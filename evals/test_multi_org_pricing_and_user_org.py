@@ -251,7 +251,10 @@ def test_chat_assigned_org_context_and_zero_rbac_tool_schema_leak(
 
     # Chat tool schemas keep 22 tools & zero org/RBAC fields
     mem = PersistentWebMemoryStore(adapter=db)
-    rag = PartitionedAgenticRAG(db=db)
+    from types import SimpleNamespace
+    from src.core.settings import load_yaml_config
+    kb_cfg = load_yaml_config("knowledge_buckets.yaml")
+    rag = SimpleNamespace(db=db, kb_cfg=kb_cfg, list_buckets=lambda: kb_cfg.get("buckets", {}))
     decls, _ = _build_chat_tools(
         rag_engine=rag,
         mem=mem,

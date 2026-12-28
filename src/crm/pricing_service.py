@@ -787,8 +787,22 @@ class MultiOrgPricingService:
     ) -> tuple[AuthPrincipal, ExchangeRateInfo, list[dict[str, Any]]]:
         _assert_commercial_access(self.db, principal)
         assert principal is not None
+        from src.crm.org_pricing_catalog_service import ACTIVITY_LABELS_VI, org_supports_activity
+
         fx = get_vietcombank_usd_rate(allow_network=allow_network_fx)
         items = self._load_org_activity_items(org_code, activity_type, fx.sell)
+        supported, enabled_acts = org_supports_activity(self.db, org_code, activity_type)
+        has_explicit_profile = self.db.fetchone(
+            "SELECT 1 FROM org_pricing_catalog_profiles WHERE UPPER(org_code) = ? LIMIT 1",
+            (normalize_nfc(org_code).upper(),),
+        ) is not None
+        if not supported and enabled_acts and (has_explicit_profile or not items):
+            act_vi = ACTIVITY_LABELS_VI.get(activity_type, activity_type)
+            sup_vi = ", ".join(ACTIVITY_LABELS_VI.get(a, a) for a in enabled_acts)
+            raise ValueError(
+                f"Tổ chức {org_code} không cung cấp dịch vụ {act_vi} ({activity_type}). "
+                f"Hoạt động hỗ trợ: {sup_vi}."
+            )
         if not items:
             raise ValueError(f"Tổ chức {org_code} chưa có biểu giá {activity_type} đang hiệu lực.")
         return principal, fx, self._filter_by_service_code(items, service_code, org_code, activity_type)

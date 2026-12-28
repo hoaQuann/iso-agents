@@ -30,6 +30,7 @@ from src.core.user_auth import (
 )
 from src.crm.org_pricing_catalog_service import (
     create_pricing_org_profile,
+    deactivate_pricing_org_profile,
     get_org_pricing_catalog,
     list_pricing_catalog_orgs,
     save_org_pricing_catalog,
@@ -247,6 +248,12 @@ def _build_intake_and_pricing(data: dict[str, Any]) -> tuple[CustomerIntakeInput
         tccs_product_count=tccs_cnt,
         conformity_product_groups=conf_cnt,
         ocr_source_file=_nfc(data.get("ocr_source_file")),
+        provider_org_code=_nfc(data.get("provider_org_code") or "ISOCERT").upper() or "ISOCERT",
+        provider_org_name=_nfc(data.get("provider_org_name")),
+        is_joint_venture=_parse_bool(data.get("is_joint_venture"), False),
+        partner_org_code=_nfc(data.get("partner_org_code")).upper(),
+        partner_org_name=_nfc(data.get("partner_org_name")),
+        selected_package_codes=_parse_list_field(data.get("selected_package_codes")),
     )
     disc_raw = data.get("discount_pct") if data.get("discount_pct") is not None else data.get("extra_discount_percent")
     pricing_cfg = SessionPricingConfig(
@@ -264,6 +271,12 @@ def _build_intake_and_pricing(data: dict[str, Any]) -> tuple[CustomerIntakeInput
         internal_audit_cert_trainees=ia_trainees,
         include_layout_consulting=include_layout,
         layout_facility_count=layout_cnt,
+        provider_org_code=_nfc(data.get("provider_org_code") or "ISOCERT").upper() or "ISOCERT",
+        provider_org_name=_nfc(data.get("provider_org_name")),
+        is_joint_venture=_parse_bool(data.get("is_joint_venture"), False),
+        partner_org_code=_nfc(data.get("partner_org_code")).upper(),
+        partner_org_name=_nfc(data.get("partner_org_name")),
+        selected_package_codes=_parse_list_field(data.get("selected_package_codes")),
     )
     return intake, pricing_cfg
 
@@ -331,6 +344,9 @@ class PricingCatalogUpdateRequest(BaseModel):
     org_name: str = Field(default="", max_length=120)
     org_type: str = Field(default="CERT_BODY", max_length=40)
     package_naming: dict[str, str] | None = None
+    enabled_activities: list[str] | None = None
+    packages: list[dict[str, Any]] | None = None
+    branding: dict[str, Any] | None = None
 
 
 class CreatePricingOrgRequest(BaseModel):
@@ -338,6 +354,10 @@ class CreatePricingOrgRequest(BaseModel):
     org_name: str = Field(..., min_length=2, max_length=160)
     org_type: str = Field(default="CERT_BODY", max_length=40)
     clone_from_org: str = Field(default="ISOCERT", max_length=40)
+    enabled_activities: list[str] | None = None
+    packages: list[dict[str, Any]] | None = None
+    branding: dict[str, Any] | None = None
+    package_naming: dict[str, str] | None = None
     package_naming: dict[str, str] | None = None
 
 
@@ -500,6 +520,12 @@ async def sales_intake(request: Request) -> dict[str, Any]:
         intake, pricing_cfg = _build_intake_and_pricing(data)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    explicit_org = str(data.get("provider_org_code") or "").strip().upper()
+    if not explicit_org and getattr(principal, "organization_code", ""):
+        u_org = str(principal.organization_code).strip().upper()
+        u_name = _nfc(getattr(principal, "organization_name", "") or u_org)
+        intake = intake.model_copy(update={"provider_org_code": u_org, "provider_org_name": u_name})
+        pricing_cfg = pricing_cfg.model_copy(update={"provider_org_code": u_org, "provider_org_name": u_name})
     eff_principal = _effective_intake_principal(principal, str(data.get("owner_id") or ""))
     orch = _get_orchestrator()
     try:
@@ -846,6 +872,9 @@ async def sales_create_pricing_org(req: CreatePricingOrgRequest, request: Reques
             org_name=req.org_name,
             org_type=req.org_type,
             clone_from_org=req.clone_from_org,
+            enabled_activities=req.enabled_activities,
+            packages=req.packages,
+            branding=req.branding,
             package_naming=req.package_naming,
             base_catalog=base_res["catalog"],
         )
@@ -854,6 +883,18 @@ async def sales_create_pricing_org(req: CreatePricingOrgRequest, request: Reques
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return created
+
+
+@sales_router.delete("/sales/pricing-catalog/orgs/{org_code}")
+async def sales_delete_pricing_org(org_code: str, request: Request) -> dict[str, Any]:
+    principal = _require_admin(request)
+    orch = _get_orchestrator()
+    try:
+        return await asyncio.to_thread(deactivate_pricing_org_profile, orch.db, principal, org_code)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @sales_router.get("/sales/pricing-catalog")
@@ -878,11 +919,17 @@ async def sales_get_pricing_catalog(
     if clean_org == "ISOCERT" and not prof["has_custom_catalog"]:
         base_cat = dict(res["catalog"])
         base_cat["package_naming"] = prof["package_naming"]
+        base_cat["enabled_activities"] = prof["enabled_activities"]
+        base_cat["packages"] = prof["packages"]
+        base_cat["branding"] = prof["branding"]
         return {
             "ok": True,
             "org_code": "ISOCERT",
             "org_name": prof["org_name"],
             "org_type": prof["org_type"],
+            "enabled_activities": prof["enabled_activities"],
+            "packages": prof["packages"],
+            "branding": prof["branding"],
             "package_naming": prof["package_naming"],
             "organizations": orgs,
             "catalog": base_cat,
@@ -893,6 +940,9 @@ async def sales_get_pricing_catalog(
         "org_code": prof["org_code"],
         "org_name": prof["org_name"],
         "org_type": prof["org_type"],
+        "enabled_activities": prof["enabled_activities"],
+        "packages": prof["packages"],
+        "branding": prof["branding"],
         "package_naming": prof["package_naming"],
         "organizations": orgs,
         "catalog": prof["catalog"],
@@ -919,12 +969,19 @@ async def sales_update_pricing_catalog(req: PricingCatalogUpdateRequest, request
                 org_type=req.org_type or "CERT_BODY",
                 catalog=base_saved.get("catalog") or req.catalog,
                 package_naming=req.package_naming,
+                enabled_activities=req.enabled_activities,
+                packages=req.packages,
+                branding=req.branding,
                 reason=req.reason,
             )
             return {
                 **base_saved,
                 "org_code": "ISOCERT",
+                "enabled_activities": mirror["enabled_activities"],
+                "packages": mirror["packages"],
+                "branding": mirror["branding"],
                 "synced_items": mirror["synced_items"],
+                "removed_stale_items": mirror.get("removed_stale_items", 0),
                 "package_naming": mirror["package_naming"],
                 "catalog": mirror["catalog"],
             }
@@ -937,6 +994,9 @@ async def sales_update_pricing_catalog(req: PricingCatalogUpdateRequest, request
             org_type=req.org_type,
             catalog=req.catalog,
             package_naming=req.package_naming,
+            enabled_activities=req.enabled_activities,
+            packages=req.packages,
+            branding=req.branding,
             reason=req.reason,
         )
     except PermissionError as exc:

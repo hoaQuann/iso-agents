@@ -66,24 +66,60 @@ class _OrgIdentity:
     org_logo_path: str
 
 
-def _get_org_identity(settings: Any | None = None) -> _OrgIdentity:
+def _pick_brand_field(
+    brand: dict[str, Any],
+    brand_key: str,
+    cfg: Any,
+    cfg_attr: str,
+    default: str,
+) -> str:
+    val = brand.get(brand_key)
+    if val:
+        return normalize_nfc(str(val))
+    cfg_val = getattr(cfg, cfg_attr, "")
+    return normalize_nfc(str(cfg_val or default))
+
+
+def _apply_jv_suffix(name: str, is_joint_venture: bool, partner_org_name: str) -> str:
+    if is_joint_venture and partner_org_name:
+        return f"{name} (LIÊN DANH {normalize_nfc(partner_org_name)})"
+    return name
+
+
+def _get_org_identity(
+    settings: Any | None = None,
+    *,
+    org_code: str = "",
+    org_name: str = "",
+    partner_org_name: str = "",
+    is_joint_venture: bool = False,
+    branding: dict[str, Any] | None = None,
+) -> _OrgIdentity:
     cfg = settings or get_settings()
+    clean_code = normalize_nfc(org_code).upper()
+    brand = branding if isinstance(branding, dict) else {}
+    is_custom = bool(clean_code and clean_code != "ISOCERT")
+    default_name = (
+        normalize_nfc(org_name or clean_code)
+        if is_custom
+        else "CÔNG TY CỔ PHẦN CHỨNG NHẬN VÀ GIÁM ĐỊNH QUỐC TẾ ISOCERT — CHI NHÁNH HỒ CHÍ MINH"
+    )
+    disp_name = _apply_jv_suffix(
+        _pick_brand_field(brand, "display_name", cfg, "" if is_custom else "org_name", default_name),
+        is_joint_venture,
+        partner_org_name,
+    )
+    default_short = clean_code if is_custom else "ISOCERT HCM"
+    default_slogan = f"{default_name} — ĐỒNG HÀNH PHÁT TRIỂN BỀN VỮNG" if is_custom else "ISOCERT — HÀI HÒA CÙNG THỊNH VƯỢNG"
     return _OrgIdentity(
-        org_name=normalize_nfc(
-            str(
-                getattr(cfg, "org_name", "")
-                or "CÔNG TY CỔ PHẦN CHỨNG NHẬN VÀ GIÁM ĐỊNH QUỐC TẾ ISOCERT — CHI NHÁNH HỒ CHÍ MINH"
-            )
-        ),
-        org_short_name=normalize_nfc(str(getattr(cfg, "org_short_name", "") or "ISOCERT HCM")),
-        org_slogan=normalize_nfc(str(getattr(cfg, "org_slogan", "") or "ISOCERT — HÀI HÒA CÙNG THỊNH VƯỢNG")),
-        org_address=normalize_nfc(
-            str(getattr(cfg, "org_address", "") or "16 Đường số 1, Khu Dân cư Cityland, Phường Gò Vấp, TP. HCM")
-        ),
-        org_hotline=normalize_nfc(str(getattr(cfg, "org_hotline", "") or "0976 389 199")),
-        org_email=normalize_nfc(str(getattr(cfg, "org_email", "") or "contacts@isocert.org.vn")),
-        org_website=normalize_nfc(str(getattr(cfg, "org_website", "") or "isocert.org.vn")),
-        org_logo_path=str(getattr(cfg, "org_logo_path", "") or ""),
+        org_name=disp_name,
+        org_short_name=_pick_brand_field(brand, "short_name", cfg, "" if is_custom else "org_short_name", default_short),
+        org_slogan=_pick_brand_field(brand, "slogan", cfg, "" if is_custom else "org_slogan", default_slogan),
+        org_address=_pick_brand_field(brand, "address", cfg, "org_address", "" if is_custom else "16 Đường số 1, Khu Dân cư Cityland, Phường Gò Vấp, TP. HCM"),
+        org_hotline=_pick_brand_field(brand, "hotline", cfg, "org_hotline", "" if is_custom else "0976 389 199"),
+        org_email=_pick_brand_field(brand, "email", cfg, "org_email", "" if is_custom else "contacts@isocert.org.vn"),
+        org_website=_pick_brand_field(brand, "website", cfg, "org_website", "" if is_custom else "isocert.org.vn"),
+        org_logo_path=str(brand.get("logo_path") or ("" if is_custom else getattr(cfg, "org_logo_path", "")) or ""),
     )
 
 
@@ -183,7 +219,13 @@ def render_methodology_markdown(
     settings: Any | None = None,
 ) -> str:
     """Render full TCVN 6909:2001 methodology proposal Markdown with Landscape Gantt markers."""
-    org = _get_org_identity(settings)
+    org = _get_org_identity(
+        settings,
+        org_code=getattr(roadmap, "provider_org_code", ""),
+        org_name=getattr(roadmap, "provider_org_name", ""),
+        partner_org_name=getattr(roadmap, "partner_org_name", ""),
+        is_joint_venture=bool(getattr(roadmap, "is_joint_venture", False)),
+    )
     ctx = _resolve_roadmap_context(profile, analysis, roadmap)
     standards_str = ctx["standards_str"]
     scale_name = analysis.scale.scale_label_vi or analysis.scale.scale_tier.value
@@ -641,7 +683,15 @@ def render_quotation_markdown(
     settings: Any | None = None,
 ) -> str:
     """Render TCVN 6909:2001 Quotation Markdown with PA1 vs PA2, dual-currency FX, and legal/IAF notes."""
-    org = _get_org_identity(settings)
+    org = _get_org_identity(
+        settings,
+        org_code=getattr(quotation, "provider_org_code", "") or getattr(roadmap, "provider_org_code", ""),
+        org_name=getattr(quotation, "provider_org_name", "") or getattr(roadmap, "provider_org_name", ""),
+        partner_org_name=getattr(quotation, "partner_org_name", "") or getattr(roadmap, "partner_org_name", ""),
+        is_joint_venture=bool(getattr(quotation, "is_joint_venture", False) or getattr(roadmap, "is_joint_venture", False)),
+    )
+    q_acts = set(str(a).upper() for a in (getattr(quotation, "enabled_activities", None) or ["TRAINING", "CONSULTING", "CERTIFICATION"]))
+    has_cert_q = "CERTIFICATION" in q_acts
     ctx = _resolve_roadmap_context(profile, analysis, roadmap)
     standards_str = ctx["standards_str"]
     currency = quotation.currency_mode
@@ -678,7 +728,7 @@ def render_quotation_markdown(
             out_rows.append(
                 "| - | Đào tạo xây dựng quy trình hệ thống & hướng dẫn biểu mẫu (tích hợp trong gói đào tạo) | Theo quy mô | Đã bao gồm | Bám sát thực tế vận hành |"
             )
-        if not any("iaf" in str(getattr(it, "service_name", "")).lower() for it in items):
+        if has_cert_q and not any("iaf" in str(getattr(it, "service_name", "")).lower() for it in items):
             iaf_disp = _fmt_amt(totals.iaf_mark_vnd)
             out_rows.append(
                 f"| - | Phí sử dụng dấu Công nhận quốc tế (IAF) | Tùy chọn | {iaf_disp} | {'Đăng ký theo nhu cầu' if profile.include_iaf_mark else 'Không đăng ký (0 VND)'} |"
@@ -698,9 +748,12 @@ def render_quotation_markdown(
             )
         return "\n".join(out_rows)
 
+    dyn_opts = list(getattr(quotation, "dynamic_options", None) or [])
+    opt1_label = quotation.option_1_totals.option_name or "Phương án 1: Triển khai Chuyên sâu"
+    opt2_label = quotation.option_2_totals.option_name or "Phương án 2: Triển khai Cơ bản"
     opt1_md = ""
     if quotation.option_1_items:
-        opt1_md = f"""### I. PHƯƠNG ÁN 1: TRIỂN KHAI CHUYÊN SÂU (TRỌN GÓI 08 BƯỚC)
+        opt1_md = f"""### I. {opt1_label.upper()}
 
 | STT | Hạng mục công việc | Đơn vị tính | Thành tiền ({currency}) | Ghi chú |
 | :---: | :--- | :---: | :---: | :--- |
@@ -710,7 +763,7 @@ def render_quotation_markdown(
     opt2_heading = "II" if quotation.option_1_items else "I"
     opt2_md = ""
     if quotation.option_2_items:
-        opt2_md = f"""### {opt2_heading}. PHƯƠNG ÁN 2: TRIỂN KHAI CƠ BẢN (TINH GỌN 05 BƯỚC — DN NHỎ)
+        opt2_md = f"""### {opt2_heading}. {opt2_label.upper()}
 
 | STT | Hạng mục công việc | Đơn vị tính | Thành tiền ({currency}) | Ghi chú |
 | :---: | :--- | :---: | :---: | :--- |
@@ -718,9 +771,24 @@ def render_quotation_markdown(
 """
 
     compare_heading = "III" if (quotation.option_1_items and quotation.option_2_items) else "II"
-    compare_table = f"""### {compare_heading}. SO SÁNH TỔNG HỢP PHƯƠNG ÁN 1 VS PHƯƠNG ÁN 2
+    compare_table = ""
+    if len(dyn_opts) > 2:
+        hdrs = " | ".join(str(o.get("label_vi") or o.get("package_code")) for o in dyn_opts)
+        sep = " | ".join("---:" for _ in dyn_opts)
+        sub_row = " | ".join(_fmt_amt(int((o.get("totals") or {}).get("subtotal_vnd", 0))) for o in dyn_opts)
+        vat_row = " | ".join(_fmt_amt(int((o.get("totals") or {}).get("vat_amount_vnd", 0))) for o in dyn_opts)
+        tot_row = " | ".join(f"**{_fmt_amt(int((o.get('totals') or {}).get('grand_total_vnd', 0)))}**" for o in dyn_opts)
+        compare_table = (
+            f"### {compare_heading}. SO SÁNH TỔNG HỢP {len(dyn_opts)} GÓI DỊCH VỤ\n\n"
+            f"| Chỉ tiêu tài chính | {hdrs} |\n| :--- | {sep} |\n"
+            f"| **Tạm tính trước chiết khấu** | {sub_row} |\n"
+            f"| **Thuế GTGT (VAT {quotation.vat_rate_percent}%)** | {vat_row} |\n"
+            f"| **Tổng cộng Năm 1** | {tot_row} |\n"
+        )
+    elif quotation.option_1_items and quotation.option_2_items:
+        compare_table = f"""### {compare_heading}. SO SÁNH TỔNG HỢP {opt1_label.upper()} VS {opt2_label.upper()}
 
-| Chỉ tiêu tài chính | Phương án 1 (Chuyên sâu — 08 bước) | Phương án 2 (Cơ bản — 05 bước) |
+| Chỉ tiêu tài chính | {opt1_label} | {opt2_label} |
 | :--- | ---: | ---: |
 | **Tạm tính trước chiết khấu** | {_fmt_amt(quotation.option_1_totals.subtotal_vnd)} | {_fmt_amt(quotation.option_2_totals.subtotal_vnd)} |
 | **Chiết khấu áp dụng** | {_fmt_amt(quotation.option_1_totals.discount_amount_vnd)} ({quotation.option_1_totals.discount_pct:g}%) | {_fmt_amt(quotation.option_2_totals.discount_amount_vnd)} ({quotation.option_2_totals.discount_pct:g}%) |
@@ -728,6 +796,19 @@ def render_quotation_markdown(
 | **Tổng cộng thanh toán Năm thứ nhất** | **{_fmt_amt(quotation.option_1_totals.grand_total_vnd)}** | **{_fmt_amt(quotation.option_2_totals.grand_total_vnd)}** |
 | **Quy đổi USD tham chiếu** | {format_usd(quotation.option_1_totals.grand_total_usd)} | {format_usd(quotation.option_2_totals.grand_total_usd)} |
 """
+
+    jv_split = getattr(quotation, "joint_venture_split", None) or {}
+    if jv_split.get("primary") and jv_split.get("partner"):
+        pr = jv_split["primary"]
+        pt = jv_split["partner"]
+        compare_table += (
+            "\n### TÁCH BẠCH CHI PHÍ BÁO GIÁ LIÊN DANH (ISO/IEC 17021-1)\n\n"
+            "| Đơn vị thực hiện | Tạm tính (VND) | Chiết khấu (VND) | VAT (VND) | Tổng thanh toán (VND) |\n"
+            "| :--- | ---: | ---: | ---: | ---: |\n"
+            f"| **{pr['org_name']}** (`{pr['org_code']}`) | {format_vnd(pr['subtotal_vnd'])} | {format_vnd(pr['discount_vnd'])} | {format_vnd(pr['vat_vnd'])} | **{format_vnd(pr['grand_total_vnd'])}** |\n"
+            f"| **{pt['org_name']}** (`{pt['org_code']}`) | {format_vnd(pt['subtotal_vnd'])} | {format_vnd(pt['discount_vnd'])} | {format_vnd(pt['vat_vnd'])} | **{format_vnd(pt['grand_total_vnd'])}** |\n\n"
+            f"> *{jv_split.get('independence_note', '')}*\n"
+        )
 
     y2_vnd = quotation.option_1_totals.surveillance_year2_vnd or quotation.option_1_totals.annual_surveillance_vnd
     y3_vnd = quotation.option_1_totals.surveillance_year3_vnd or quotation.option_1_totals.annual_surveillance_vnd
@@ -757,7 +838,7 @@ def render_quotation_markdown(
         special_notes.append(
             "Lưu ý Thực phẩm / Nông sản: Báo giá trên chưa bao gồm chi phí, thời gian và công việc gửi mẫu thử nghiệm chỉ tiêu an toàn/đất/nước tại phòng thử nghiệm độc lập đạt chuẩn ISO/IEC 17025."
         )
-    if not any("iaf" in n.lower() for n in special_notes):
+    if has_cert_q and not any("iaf" in n.lower() for n in special_notes):
         special_notes.append(
             "Phí sử dụng dấu Công nhận quốc tế (IAF) là tùy chọn theo nhu cầu khách hàng (hiện đang tính = "
             + ("đã bao gồm trong bảng giá" if profile.include_iaf_mark else "0 VND / không đăng ký")
@@ -806,9 +887,9 @@ paragraph_style:
 
 ---
 
-# BÁO GIÁ DỊCH VỤ ĐÀO TẠO XÂY DỰNG HỆ THỐNG VÀ ĐÁNH GIÁ CHỨNG NHẬN `{standards_str}`
+# {"BÁO GIÁ DỊCH VỤ ĐÀO TẠO XÂY DỰNG HỆ THỐNG VÀ ĐÁNH GIÁ CHỨNG NHẬN" if has_cert_q else "BÁO GIÁ DỊCH VỤ TƯ VẤN & ĐÀO TẠO HỆ THỐNG"} `{standards_str}`
 
-## A. THÔNG TIN ĐĂNG KÝ CHỨNG NHẬN
+## A. THÔNG TIN ĐĂNG KÝ {"CHỨNG NHẬN" if has_cert_q else "DỊCH VỤ"}
 
 | Hạng mục | Thông tin Khách hàng |
 | :--- | :--- |
@@ -839,9 +920,9 @@ paragraph_style:
 {opt2_md}
 {compare_table}
 
-**Chi phí duy trì hiệu lực chứng nhận (Chu kỳ 03 năm):**
+{f"""**Chi phí duy trì hiệu lực chứng nhận (Chu kỳ 03 năm):**
 - **Đánh giá giám sát định kỳ Năm thứ 2:** `{surv_y2_disp}`
-- **Đánh giá giám sát định kỳ Năm thứ 3:** `{surv_y3_disp}`
+- **Đánh giá giám sát định kỳ Năm thứ 3:** `{surv_y3_disp}`""" if has_cert_q else "**Phạm vi dịch vụ:** *Báo giá không bao gồm lệ phí đánh giá chứng nhận & giám sát thường niên bên thứ 3.*"}
 
 ## D. ĐIỀU KIỆN THANH TOÁN VÀ GHI CHÚ
 
@@ -998,9 +1079,10 @@ def render_document_html(
     *,
     settings: Any | None = None,
     chart_svgs: dict[str, str] | None = None,
+    org_identity: _OrgIdentity | None = None,
 ) -> str:
     """Convert TCVN 6909:2001 Markdown to printable A4 HTML (Portrait + Landscape + inline SVGs)."""
-    org = _get_org_identity(settings)
+    org = org_identity or _get_org_identity(settings)
     body_md = _strip_yaml_frontmatter(normalize_nfc(md_text))
     tokens = re.split(
         r"(<!--\s*SECTION_BREAK:\s*LANDSCAPE_START\s*-->|<!--\s*SECTION_BREAK:\s*PORTRAIT_RESUME\s*-->|<!--\s*PAGE_BREAK\s*-->)",
@@ -2056,9 +2138,10 @@ def export_markdown_to_docx(
     *,
     settings: Any | None = None,
     chart_pngs: dict[str, tuple[bytes, str]] | None = None,
+    org_identity: _OrgIdentity | None = None,
 ) -> Path:
     """Compile TCVN 6909:2001 Markdown into a formatted A4 Word (.docx) document."""
-    org = _get_org_identity(settings)
+    org = org_identity or _get_org_identity(settings)
     doc = Document()
 
     normal_style = doc.styles["Normal"]
@@ -2858,6 +2941,12 @@ def export_sales_bundle(
             warnings.append("Không tạo được ảnh PNG 300-DPI (thiếu Pillow) — vẫn giữ đủ biểu đồ SVG.")
 
     # Always build methodology_md so PDCA QC Gate has a full baseline document
+    eff_org = _get_org_identity(
+        org_code=getattr(quotation, "provider_org_code", "") or getattr(roadmap, "provider_org_code", ""),
+        org_name=getattr(quotation, "provider_org_name", "") or getattr(roadmap, "provider_org_name", ""),
+        partner_org_name=getattr(quotation, "partner_org_name", "") or getattr(roadmap, "partner_org_name", ""),
+        is_joint_venture=bool(getattr(quotation, "is_joint_venture", False) or getattr(roadmap, "is_joint_venture", False)),
+    )
     m_md_text = render_methodology_markdown(profile, analysis, codes, roadmap)
     q_md_text = render_quotation_markdown(profile, analysis, codes, roadmap, quotation)
 
@@ -2877,8 +2966,9 @@ def export_sales_bundle(
         m_html_text = render_document_html(
             m_md_text,
             f"PHƯƠNG PHÁP LUẬN — {profile.company_name}",
-            roadmap.project_code or "ISOCERT-PPL",
+            roadmap.project_code or f"{(getattr(roadmap, 'provider_org_code', '') or 'ISOCERT')}-PPL",
             chart_svgs=svgs,
+            org_identity=eff_org,
         )
         m_html_path = _safe_out_path(out_dir, "phuong_phap_luan.html")
         m_html_path.write_text(m_html_text, encoding="utf-8")
@@ -2889,7 +2979,8 @@ def export_sales_bundle(
         q_html_text = render_document_html(
             q_md_text,
             f"BÁO GIÁ — {profile.company_name}",
-            quotation.quotation_code or "ISOCERT-BG",
+            quotation.quotation_code or f"{(getattr(quotation, 'provider_org_code', '') or 'ISOCERT')}-BG",
+            org_identity=eff_org,
         )
         q_html_path = _safe_out_path(out_dir, "bao_gia.html")
         q_html_path.write_text(q_html_text, encoding="utf-8")
@@ -2907,9 +2998,10 @@ def export_sales_bundle(
         export_markdown_to_docx(
             m_md_text,
             m_docx_path,
-            doc_code=roadmap.project_code or "ISOCERT-PPL",
+            doc_code=roadmap.project_code or f"{(getattr(roadmap, 'provider_org_code', '') or 'ISOCERT')}-PPL",
             header_subtitle=f"PHƯƠNG PHÁP LUẬN — {profile.company_name}",
             chart_pngs=png_bytes_map,
+            org_identity=eff_org,
         )
         exported["methodology_docx"] = str(m_docx_path)
         exported["docx"] = str(m_docx_path)
@@ -2919,8 +3011,9 @@ def export_sales_bundle(
         export_markdown_to_docx(
             q_md_text,
             q_docx_path,
-            doc_code=quotation.quotation_code or "ISOCERT-BG",
+            doc_code=quotation.quotation_code or f"{(getattr(quotation, 'provider_org_code', '') or 'ISOCERT')}-BG",
             header_subtitle=f"BÁO GIÁ DỊCH VỤ — {profile.company_name}",
+            org_identity=eff_org,
         )
         exported["quotation_docx"] = str(q_docx_path)
 

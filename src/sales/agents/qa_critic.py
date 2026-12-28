@@ -109,10 +109,17 @@ def _repair_pricing_invariants(
     repairs: list[str],
     issues: list[str],
 ) -> None:
+    acts = set(str(a).upper() for a in (getattr(quotation, "enabled_activities", None) or ["TRAINING", "CONSULTING", "CERTIFICATION"]))
+    has_cert = "CERTIFICATION" in acts
+    has_training = "TRAINING" in acts
     iaf_on = (
-        pricing_cfg.include_iaf_mark
-        if (pricing_cfg is not None and pricing_cfg.include_iaf_mark is not None)
-        else profile.include_iaf_mark
+        (
+            pricing_cfg.include_iaf_mark
+            if (pricing_cfg is not None and pricing_cfg.include_iaf_mark is not None)
+            else profile.include_iaf_mark
+        )
+        if has_cert
+        else False
     )
     layout_on = (
         pricing_cfg.include_layout_consulting
@@ -195,9 +202,9 @@ def _repair_pricing_invariants(
         )
         or 0
     )
-    if aw_cnt <= 10 and quotation.option_1_totals.awareness_cert_trainee_fee_vnd > 0:
+    if has_training and aw_cnt <= 10 and quotation.option_1_totals.awareness_cert_trainee_fee_vnd > 0:
         issues.append("INV-5: Số học viên Nhận thức <= 10 (miễn phí định mức) nhưng phụ phí chứng chỉ > 0.")
-    if ia_cnt <= 5 and quotation.option_1_totals.internal_audit_cert_trainee_fee_vnd > 0:
+    if has_training and ia_cnt <= 5 and quotation.option_1_totals.internal_audit_cert_trainee_fee_vnd > 0:
         issues.append("INV-5: Số học viên ĐGNB <= 5 (miễn phí định mức) nhưng phụ phí chứng chỉ > 0.")
 
     over_cap = (not principal.is_admin) and quotation.option_1_totals.discount_pct > principal.permissions.max_discount_pct + 1e-6
@@ -299,8 +306,10 @@ def _repair_nfc_and_completeness(
 
         if len(roadmap.stages) < 5:
             issues.append(f"INV-7: Lộ trình PDCA thiếu giai đoạn ({len(roadmap.stages)} < 5).")
-        if len(roadmap.milestones) < 10:
-            issues.append(f"INV-7: Lộ trình thiếu mốc kiểm soát M1–M10 ({len(roadmap.milestones)} < 10).")
+        rm_acts = set(str(a).upper() for a in (getattr(roadmap, "enabled_activities", None) or ["TRAINING", "CONSULTING", "CERTIFICATION"]))
+        min_ms = 6 if ("CERTIFICATION" not in rm_acts or not (rm_acts & {"TRAINING", "CONSULTING"})) else 10
+        if len(roadmap.milestones) < min_ms:
+            issues.append(f"INV-7: Lộ trình thiếu mốc kiểm soát ({len(roadmap.milestones)} < {min_ms}).")
 
     # Lọc sạch slide deck gửi khách hàng
     deck_leaks = 0
