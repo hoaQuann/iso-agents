@@ -14,9 +14,12 @@ import httpx
 from api.gateways.base_gateway import (
     BaseMessagingGateway,
     GatewayRuntimeConfig,
+    _call_with_supported_kwargs,
+    _normalize_thread_id,
     ensure_gateway_allowed_users,
     parse_allowed_user_ids,
     resolve_admin_user_ids,
+    scope_key,
     sign_callback_payload,
     verify_callback_payload,
 )
@@ -202,11 +205,12 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         except Exception as exc:
             logger.debug("Không lưu được Telegram offset=%s vào KV store: %s", offset, exc)
 
-    def _get_chat_lock(self, chat_id: str) -> asyncio.Lock:
-        lock = self._chat_locks.get(chat_id)
+    def _get_chat_lock(self, chat_id: str, message_thread_id: int | None = None) -> asyncio.Lock:
+        lock_key = scope_key(chat_id, message_thread_id)
+        lock = self._chat_locks.get(lock_key)
         if lock is None:
             lock = asyncio.Lock()
-            self._chat_locks[chat_id] = lock
+            self._chat_locks[lock_key] = lock
         return lock
 
     @property
@@ -286,6 +290,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         *,
         buttons: list[list[dict[str, Any]]] | None = None,
         parse_mode: str | None = None,
+        message_thread_id: int | None = None,
     ) -> bool:
         if not self.config.bot_token:
             return False
@@ -295,6 +300,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             parts = _split_telegram_text(text or "", max_len=3850)
         if not parts:
             return True
+        tid = _normalize_thread_id(message_thread_id)
         markup = self._build_reply_markup(chat_id, buttons)
         all_ok = True
         try:
@@ -304,16 +310,20 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                         "chat_id": str(chat_id),
                         "text": part,
                     }
+                    if tid is not None:
+                        payload["message_thread_id"] = tid
                     if parse_mode:
                         payload["parse_mode"] = parse_mode
                     if markup and idx == len(parts) - 1:
                         payload["reply_markup"] = markup
                     resp = await _post_json_with_429_retry(client, f"{self._api_base}/sendMessage", payload)
                     if resp.status_code == 400 and parse_mode:
-                        plain_payload = {
+                        plain_payload: dict[str, Any] = {
                             "chat_id": str(chat_id),
                             "text": _plain_fallback_text(part)[:4096],
                         }
+                        if tid is not None:
+                            plain_payload["message_thread_id"] = tid
                         if "reply_markup" in payload:
                             plain_payload["reply_markup"] = payload["reply_markup"]
                         resp = await _post_json_with_429_retry(client, f"{self._api_base}/sendMessage", plain_payload)
@@ -329,6 +339,62 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             logger.warning("Telegram sendMessage failed: %s", redact_telegram_token(exc))
             return False
 
+    async def _call_send_text(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        buttons: list[list[dict[str, Any]]] | None = None,
+        parse_mode: str | None = None,
+        message_thread_id: int | None = None,
+    ) -> bool:
+        tid = _normalize_thread_id(message_thread_id)
+        kwargs: dict[str, Any] = {}
+        if buttons is not None:
+            kwargs["buttons"] = buttons
+        if parse_mode is not None:
+            kwargs["parse_mode"] = parse_mode
+        if tid is not None:
+            kwargs["message_thread_id"] = tid
+        return await _call_with_supported_kwargs(self.send_text, chat_id, text, **kwargs)
+
+    async def _call_send_photo(
+        self,
+        chat_id: str,
+        fname: str,
+        raw_bytes: bytes,
+        caption: str = "",
+        *,
+        message_thread_id: int | None = None,
+    ) -> bool:
+        tid = _normalize_thread_id(message_thread_id)
+        kwargs: dict[str, Any] = {"caption": caption}
+        if tid is not None:
+            kwargs["message_thread_id"] = tid
+        return await _call_with_supported_kwargs(self.send_photo, chat_id, fname, raw_bytes, **kwargs)
+
+    async def _call_send_document(
+        self,
+        chat_id: str,
+        fname: str,
+        raw_bytes: bytes,
+        caption: str = "",
+        *,
+        message_thread_id: int | None = None,
+    ) -> bool:
+        tid = _normalize_thread_id(message_thread_id)
+        kwargs: dict[str, Any] = {"caption": caption}
+        if tid is not None:
+            kwargs["message_thread_id"] = tid
+        return await _call_with_supported_kwargs(self.send_document, chat_id, fname, raw_bytes, **kwargs)
+
+    @staticmethod
+    async def _call_media(fn: Any, *args: Any, message_thread_id: int | None = None, **kwargs: Any) -> Any:
+        tid = _normalize_thread_id(message_thread_id)
+        if tid is not None:
+            return await _call_with_supported_kwargs(fn, *args, **kwargs, message_thread_id=tid)
+        return await fn(*args, **kwargs)
+
     async def edit_message_text(
         self,
         chat_id: str,
@@ -337,9 +403,12 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         *,
         buttons: list[list[dict[str, Any]]] | None = None,
         parse_mode: str | None = None,
+        message_thread_id: int | None = None,
     ) -> bool:
         if not self.config.bot_token or not message_id or len(text or "") > 3850:
-            return await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+            return await self._call_send_text(
+                chat_id, text, buttons=buttons, parse_mode=parse_mode, message_thread_id=message_thread_id
+            )
         markup = self._build_reply_markup(chat_id, buttons)
         payload: dict[str, Any] = {
             "chat_id": str(chat_id),
@@ -370,13 +439,17 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                         return True
         except Exception as exc:
             logger.debug("Telegram editMessageText fallback sang send_text: %s", redact_telegram_token(exc))
-        return await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+        return await self._call_send_text(
+            chat_id, text, buttons=buttons, parse_mode=parse_mode, message_thread_id=message_thread_id
+        )
 
     async def _register_bot_commands(self) -> None:
         if not self.config.bot_token:
             return
         commands = [
             {"command": "menu", "description": "Bảng điều khiển tương tác & Kho hồ sơ"},
+            {"command": "new", "description": "Tạo phiên trò chuyện mới sạch ngữ cảnh"},
+            {"command": "sessions", "description": "Quản lý & chuyển đổi phiên chat (Web ↔ Telegram)"},
             {"command": "build", "description": "Xây dựng bộ hồ sơ ISO & Biểu mẫu (HITL #1→#3)"},
             {"command": "projects", "description": "Chọn bộ hồ sơ (Công ty · Thời gian · Hệ thống)"},
             {"command": "forms", "description": "Duyệt & xuất biểu mẫu vận hành HITL #3"},
@@ -418,13 +491,18 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         filename: str,
         file_bytes: bytes,
         caption: str = "",
+        *,
+        message_thread_id: int | None = None,
     ) -> bool:
         """Gửi tệp .docx hoặc tài liệu đính kèm qua Telegram Bot API `/sendDocument`."""
         if not self.config.bot_token or not file_bytes:
             return False
+        tid = _normalize_thread_id(message_thread_id)
         try:
             async with httpx.AsyncClient(timeout=35.0) as client:
                 data: dict[str, str] = {"chat_id": str(chat_id)}
+                if tid is not None:
+                    data["message_thread_id"] = str(tid)
                 if caption:
                     data["caption"] = caption[:950]
                 resp = await client.post(
@@ -449,13 +527,18 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         filename: str,
         photo_bytes: bytes,
         caption: str = "",
+        *,
+        message_thread_id: int | None = None,
     ) -> bool:
         """Gửi ảnh biểu đồ PNG qua Telegram Bot API `/sendPhoto`."""
         if not self.config.bot_token or not photo_bytes:
             return False
+        tid = _normalize_thread_id(message_thread_id)
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 data: dict[str, str] = {"chat_id": str(chat_id)}
+                if tid is not None:
+                    data["message_thread_id"] = str(tid)
                 if caption:
                     data["caption"] = caption[:950]
                 resp = await client.post(
@@ -474,7 +557,13 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             logger.warning("Telegram sendPhoto failed: %s", redact_telegram_token(exc))
             return False
 
-    async def _dispatch_chat_artifacts(self, chat_id: str, artifacts: list[dict[str, Any]] | None) -> None:
+    async def _dispatch_chat_artifacts(
+        self,
+        chat_id: str,
+        artifacts: list[dict[str, Any]] | None,
+        *,
+        message_thread_id: int | None = None,
+    ) -> None:
         if not artifacts:
             return
         store = get_web_memory_store()
@@ -494,27 +583,57 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             is_photo = rec.get("kind") == "chart_png"
             action = "upload_photo" if is_photo else "upload_document"
             if media is not None:
-                await media.send_chat_action(chat_id, action)
+                await self._call_media(media.send_chat_action, chat_id, action, message_thread_id=message_thread_id)
                 if is_photo:
-                    await media.send_photo(chat_id, raw, filename=fname, caption=f"Biểu đồ: {title}", parse_mode="HTML")
+                    await self._call_media(
+                        media.send_photo,
+                        chat_id,
+                        raw,
+                        filename=fname,
+                        caption=f"Biểu đồ: {title}",
+                        parse_mode="HTML",
+                        message_thread_id=message_thread_id,
+                    )
                 else:
-                    await media.send_document(chat_id, raw, filename=fname, caption=f"Tài liệu Word: {title}", parse_mode=None)
+                    await self._call_media(
+                        media.send_document,
+                        chat_id,
+                        raw,
+                        filename=fname,
+                        caption=f"Tài liệu Word: {title}",
+                        parse_mode=None,
+                        message_thread_id=message_thread_id,
+                    )
             else:
-                await self._send_chat_action(chat_id, action)
+                await self._send_chat_action(chat_id, action, message_thread_id=message_thread_id)
                 if is_photo:
-                    await self.send_photo(chat_id, fname, raw, caption=f"Biểu đồ: {title}")
+                    await self._call_send_photo(
+                        chat_id, fname, raw, caption=f"Biểu đồ: {title}", message_thread_id=message_thread_id
+                    )
                 else:
-                    await self.send_document(chat_id, fname, raw, caption=f"Tài liệu Word: {title}")
+                    await self._call_send_document(
+                        chat_id, fname, raw, caption=f"Tài liệu Word: {title}", message_thread_id=message_thread_id
+                    )
 
-    async def _send_chat_action(self, chat_id: str, action: str = "typing") -> None:
+    async def _send_chat_action(
+        self,
+        chat_id: str,
+        action: str = "typing",
+        *,
+        message_thread_id: int | None = None,
+    ) -> None:
         """Gửi trạng thái 'typing...' tức thì để người dùng biết bot đã nhận tin và đang suy luận."""
         if not self.config.bot_token:
             return
+        tid = _normalize_thread_id(message_thread_id)
+        payload: dict[str, Any] = {"chat_id": str(chat_id), "action": action}
+        if tid is not None:
+            payload["message_thread_id"] = tid
         try:
             async with httpx.AsyncClient(timeout=8.0) as client:
                 await client.post(
                     f"{self._api_base}/sendChatAction",
-                    json={"chat_id": str(chat_id), "action": action},
+                    json=payload,
                 )
         except Exception as exc:
             logger.debug("Bỏ qua lỗi gửi Telegram sendChatAction(%s): %s", action, redact_telegram_token(exc))
@@ -524,10 +643,12 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         chat_id: str,
         stop_event: asyncio.Event,
         action: str = "typing",
+        *,
+        message_thread_id: int | None = None,
     ) -> None:
         """Duy trì trạng thái 'typing...' mỗi 4.5 giây trong suốt thời gian LLM đang xử lý."""
         while not stop_event.is_set():
-            await self._send_chat_action(chat_id, action=action)
+            await self._send_chat_action(chat_id, action=action, message_thread_id=message_thread_id)
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=4.5)
             except asyncio.TimeoutError:
@@ -600,8 +721,15 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                         rows.append(cleaned)
         return rows or None
 
-    async def _send_digest_cards(self, chat_id: str, digest: dict[str, Any], summary_text: str) -> None:
-        await self.send_text(chat_id, summary_text)
+    async def _send_digest_cards(
+        self,
+        chat_id: str,
+        digest: dict[str, Any],
+        summary_text: str,
+        *,
+        message_thread_id: int | None = None,
+    ) -> None:
+        await self._call_send_text(chat_id, summary_text, message_thread_id=message_thread_id)
         for it in (digest.get("items") or [])[:6]:
             cid = str(it["candidate_id"])
             is_skill = it.get("entry_type") == "skill_patch"
@@ -613,10 +741,11 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 )
                 if isinstance(btn, dict)
             ]
-            await self.send_text(
+            await self._call_send_text(
                 chat_id,
                 f"`{cid}` — {it['title']}\n{str(it.get('synthesized_content', ''))[:350]}",
                 buttons=[row] if row else None,
+                message_thread_id=message_thread_id,
             )
 
     async def _send_html_safe(
@@ -627,18 +756,32 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         buttons: list[list[dict[str, Any]]] | None = None,
         parse_mode: str | None = "HTML",
         media: Any = None,
+        message_thread_id: int | None = None,
     ) -> None:
         safe_buttons = self._sanitize_inline_keyboard_for_chat(chat_id, buttons)
         if media is not None:
-            await media.send_message(chat_id, text, parse_mode=parse_mode, buttons=safe_buttons)
+            await self._call_media(
+                media.send_message,
+                chat_id,
+                text,
+                parse_mode=parse_mode,
+                buttons=safe_buttons,
+                message_thread_id=message_thread_id,
+            )
             return
         if parse_mode:
             try:
-                await self.send_text(chat_id, text, buttons=safe_buttons, parse_mode=parse_mode)
+                await self._call_send_text(
+                    chat_id,
+                    text,
+                    buttons=safe_buttons,
+                    parse_mode=parse_mode,
+                    message_thread_id=message_thread_id,
+                )
                 return
             except TypeError as exc:
                 logger.debug("send_text fallback without parse_mode: %s", exc)
-        await self.send_text(chat_id, text, buttons=safe_buttons)
+        await self._call_send_text(chat_id, text, buttons=safe_buttons, message_thread_id=message_thread_id)
 
     async def _send_photo_bytes(
         self,
@@ -648,13 +791,28 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         caption: str,
         *,
         media: Any = None,
+        message_thread_id: int | None = None,
     ) -> None:
         if not raw_bytes:
             return
         if media is not None:
-            await media.send_photo(chat_id, raw_bytes, filename=fname, caption=caption, parse_mode="HTML")
+            await self._call_media(
+                media.send_photo,
+                chat_id,
+                raw_bytes,
+                filename=fname,
+                caption=caption,
+                parse_mode="HTML",
+                message_thread_id=message_thread_id,
+            )
         else:
-            await self.send_photo(chat_id, fname, raw_bytes, caption=_plain_fallback_text(caption)[:950])
+            await self._call_send_photo(
+                chat_id,
+                fname,
+                raw_bytes,
+                caption=_plain_fallback_text(caption)[:950],
+                message_thread_id=message_thread_id,
+            )
 
     async def _deliver_single_photo_item(
         self,
@@ -663,6 +821,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         *,
         body: str,
         media: Any,
+        message_thread_id: int | None = None,
     ) -> None:
         if hasattr(p_item, "png_bytes") and hasattr(p_item, "fallback_html"):
             raw_bytes = bytes(getattr(p_item, "png_bytes", None) or b"")
@@ -683,9 +842,13 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             return
 
         if raw_bytes:
-            await self._send_photo_bytes(chat_id, fname, raw_bytes, cap, media=media)
+            await self._send_photo_bytes(
+                chat_id, fname, raw_bytes, cap, media=media, message_thread_id=message_thread_id
+            )
         elif fb and fb.strip() != body.strip():
-            await self._send_html_safe(chat_id, fb, parse_mode="HTML", media=media)
+            await self._send_html_safe(
+                chat_id, fb, parse_mode="HTML", media=media, message_thread_id=message_thread_id
+            )
 
     def _schedule_deferred_send(
         self,
@@ -695,6 +858,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         delay_sec: float,
         buttons: list[list[dict[str, str]]] | None = None,
         parse_mode: str | None = None,
+        message_thread_id: int | None = None,
     ) -> None:
         wait_s = min(_MAX_DEFERRED_429_SEC, max(0.5, float(delay_sec)))
 
@@ -705,7 +869,13 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             except asyncio.TimeoutError:
                 logger.debug("Hết thời gian chờ retry_after (%.2fs) cho chat %s — gửi deferred 429.", wait_s, chat_id)
             try:
-                await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+                await self._call_send_text(
+                    chat_id,
+                    text,
+                    buttons=buttons,
+                    parse_mode=parse_mode,
+                    message_thread_id=message_thread_id,
+                )
             except Exception as exc:
                 logger.warning("Deferred 429 delivery lỗi cho chat %s: %s", chat_id, redact_telegram_token(exc))
 
@@ -721,15 +891,25 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         *,
         buttons: list[list[dict[str, str]]] | None = None,
         parse_mode: str | None = None,
+        message_thread_id: int | None = None,
     ) -> None:
         fin_res = await progress_msg.finish(text, buttons=buttons)
         if getattr(fin_res, "ok", True):
             return
         if int(getattr(fin_res, "status_code", 0) or 0) == 429:
             ra = float(getattr(fin_res, "retry_after", None) or 1.0)
-            self._schedule_deferred_send(chat_id, text, delay_sec=ra, buttons=buttons, parse_mode=parse_mode)
+            self._schedule_deferred_send(
+                chat_id,
+                text,
+                delay_sec=ra,
+                buttons=buttons,
+                parse_mode=parse_mode,
+                message_thread_id=message_thread_id,
+            )
             return
-        await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+        await self._call_send_text(
+            chat_id, text, buttons=buttons, parse_mode=parse_mode, message_thread_id=message_thread_id
+        )
 
     async def _deliver_text_body(
         self,
@@ -738,6 +918,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         *,
         edit_message_id: int | None,
         progress_msg: Any,
+        message_thread_id: int | None = None,
     ) -> str:
         body = redact_telegram_token(str(res.get("message") or res.get("reply") or ""))
         buttons = self._sanitize_inline_keyboard_for_chat(chat_id, self._combine_reply_buttons(res))
@@ -750,6 +931,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     progress_msg,
                     "✅ Hoàn tất! Đang gửi nội dung bên dưới:",
                     parse_mode="HTML",
+                    message_thread_id=message_thread_id,
                 )
             return ""
         if has_prog and len(body) <= 3850 and parse_mode in (None, "HTML"):
@@ -759,6 +941,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 body,
                 buttons=buttons,
                 parse_mode=parse_mode,
+                message_thread_id=message_thread_id,
             )
             return body
         if has_prog:
@@ -767,25 +950,55 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 progress_msg,
                 "✅ Hoàn tất! Đang gửi kết quả chi tiết bên dưới:",
                 parse_mode="HTML",
+                message_thread_id=message_thread_id,
             )
         if res.get("edit_message") and edit_message_id:
-            await self.edit_message_text(chat_id, edit_message_id, body, buttons=buttons, parse_mode=parse_mode)
+            tid = _normalize_thread_id(message_thread_id)
+            edit_kw: dict[str, Any] = {"buttons": buttons, "parse_mode": parse_mode}
+            if tid is not None:
+                edit_kw["message_thread_id"] = tid
+            await _call_with_supported_kwargs(self.edit_message_text, chat_id, edit_message_id, body, **edit_kw)
             return body
-        await self._send_html_safe(chat_id, body, buttons=buttons, parse_mode=parse_mode)
+        await self._send_html_safe(
+            chat_id, body, buttons=buttons, parse_mode=parse_mode, message_thread_id=message_thread_id
+        )
         return body
 
-    async def _deliver_photos(self, chat_id: str, photos: list[Any], *, body: str, media: Any) -> None:
+    async def _deliver_photos(
+        self,
+        chat_id: str,
+        photos: list[Any],
+        *,
+        body: str,
+        media: Any,
+        message_thread_id: int | None = None,
+    ) -> None:
         if not photos:
             return
-        await (media.send_chat_action(chat_id, "upload_photo") if media is not None else self._send_chat_action(chat_id, "upload_photo"))
+        if media is not None:
+            await self._call_media(media.send_chat_action, chat_id, "upload_photo", message_thread_id=message_thread_id)
+        else:
+            await self._send_chat_action(chat_id, "upload_photo", message_thread_id=message_thread_id)
         for p_item in photos:
-            await self._deliver_single_photo_item(chat_id, p_item, body=body, media=media)
+            await self._deliver_single_photo_item(
+                chat_id, p_item, body=body, media=media, message_thread_id=message_thread_id
+            )
 
-    async def _deliver_media_group(self, chat_id: str, items: list[Any], *, media: Any) -> None:
+    async def _deliver_media_group(
+        self,
+        chat_id: str,
+        items: list[Any],
+        *,
+        media: Any,
+        message_thread_id: int | None = None,
+    ) -> None:
         capped = list(items)[:5]
         if not capped:
             return
-        await (media.send_chat_action(chat_id, "upload_photo") if media is not None else self._send_chat_action(chat_id, "upload_photo"))
+        if media is not None:
+            await self._call_media(media.send_chat_action, chat_id, "upload_photo", message_thread_id=message_thread_id)
+        else:
+            await self._send_chat_action(chat_id, "upload_photo", message_thread_id=message_thread_id)
         if media is not None and MediaGroupItem is not None:
             norm: list[Any] = []
             for mg in capped:
@@ -797,26 +1010,55 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 elif isinstance(mg, dict) and mg.get("photo_bytes"):
                     norm.append(MediaGroupItem(filename=str(mg.get("filename") or "photo.png"), photo_bytes=bytes(mg["photo_bytes"]), caption=redact_telegram_token(str(mg.get("caption") or ""))))
             if norm:
-                await media.send_media_group(chat_id, norm[:5], max_items=5)
+                await self._call_media(
+                    media.send_media_group, chat_id, norm[:5], max_items=5, message_thread_id=message_thread_id
+                )
             return
         for mg in capped:
             raw = bytes(getattr(mg, "photo_bytes", b"") or (mg[1] if isinstance(mg, (tuple, list)) and len(mg) >= 2 else b""))
             fname = str(getattr(mg, "filename", "") or (mg[0] if isinstance(mg, (tuple, list)) and mg else "photo.png"))
             cap = redact_telegram_token(str(getattr(mg, "caption", "") or (mg[2] if isinstance(mg, (tuple, list)) and len(mg) > 2 else "")))
-            await self._send_photo_bytes(chat_id, fname, raw, cap, media=None)
+            await self._send_photo_bytes(chat_id, fname, raw, cap, media=None, message_thread_id=message_thread_id)
 
-    async def _deliver_documents(self, chat_id: str, docs: list[Any], *, media: Any) -> None:
+    async def _deliver_documents(
+        self,
+        chat_id: str,
+        docs: list[Any],
+        *,
+        media: Any,
+        message_thread_id: int | None = None,
+    ) -> None:
         if not docs:
             return
-        await (media.send_chat_action(chat_id, "upload_document") if media is not None else self._send_chat_action(chat_id, "upload_document"))
+        if media is not None:
+            await self._call_media(media.send_chat_action, chat_id, "upload_document", message_thread_id=message_thread_id)
+        else:
+            await self._send_chat_action(chat_id, "upload_document", message_thread_id=message_thread_id)
         for fname, raw_bytes, cap in docs:
             safe_cap = redact_telegram_token(str(cap or ""))
             if media is not None:
-                await media.send_document(chat_id, bytes(raw_bytes), filename=str(fname), caption=safe_cap, parse_mode=None)
+                await self._call_media(
+                    media.send_document,
+                    chat_id,
+                    bytes(raw_bytes),
+                    filename=str(fname),
+                    caption=safe_cap,
+                    parse_mode=None,
+                    message_thread_id=message_thread_id,
+                )
             else:
-                await self.send_document(chat_id, str(fname), bytes(raw_bytes), caption=safe_cap)
+                await self._call_send_document(
+                    chat_id, str(fname), bytes(raw_bytes), caption=safe_cap, message_thread_id=message_thread_id
+                )
 
-    async def _deliver_follow_ups(self, chat_id: str, follow_ups: list[Any], *, media: Any) -> None:
+    async def _deliver_follow_ups(
+        self,
+        chat_id: str,
+        follow_ups: list[Any],
+        *,
+        media: Any,
+        message_thread_id: int | None = None,
+    ) -> None:
         for fu in follow_ups:
             if not isinstance(fu, dict):
                 continue
@@ -828,6 +1070,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     buttons=fu.get("buttons"),
                     parse_mode=fu.get("parse_mode", "HTML"),
                     media=media,
+                    message_thread_id=message_thread_id,
                 )
 
     async def _deliver_response_payload(
@@ -837,17 +1080,37 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         *,
         edit_message_id: int | None = None,
         progress_msg: Any = None,
+        message_thread_id: int | None = None,
     ) -> None:
         if res.get("digest") and (res["digest"].get("items") or []):
-            await self._send_digest_cards(chat_id, res["digest"], str(res.get("reply") or res.get("message") or ""))
+            await self._send_digest_cards(
+                chat_id,
+                res["digest"],
+                str(res.get("reply") or res.get("message") or ""),
+                message_thread_id=message_thread_id,
+            )
             return
         media = self._make_media_client()
-        body = await self._deliver_text_body(chat_id, res, edit_message_id=edit_message_id, progress_msg=progress_msg)
-        await self._deliver_photos(chat_id, list(res.get("photos_to_send") or []), body=body, media=media)
-        await self._deliver_media_group(chat_id, list(res.get("media_group_to_send") or []), media=media)
-        await self._deliver_documents(chat_id, list(res.get("documents_to_send") or []), media=media)
-        await self._dispatch_chat_artifacts(chat_id, res.get("artifacts"))
-        await self._deliver_follow_ups(chat_id, list(res.get("follow_up_messages") or []), media=media)
+        body = await self._deliver_text_body(
+            chat_id,
+            res,
+            edit_message_id=edit_message_id,
+            progress_msg=progress_msg,
+            message_thread_id=message_thread_id,
+        )
+        await self._deliver_photos(
+            chat_id, list(res.get("photos_to_send") or []), body=body, media=media, message_thread_id=message_thread_id
+        )
+        await self._deliver_media_group(
+            chat_id, list(res.get("media_group_to_send") or []), media=media, message_thread_id=message_thread_id
+        )
+        await self._deliver_documents(
+            chat_id, list(res.get("documents_to_send") or []), media=media, message_thread_id=message_thread_id
+        )
+        await self._dispatch_chat_artifacts(chat_id, res.get("artifacts"), message_thread_id=message_thread_id)
+        await self._deliver_follow_ups(
+            chat_id, list(res.get("follow_up_messages") or []), media=media, message_thread_id=message_thread_id
+        )
 
     async def _run_with_typing(
         self,
@@ -856,9 +1119,13 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         label: str,
         err_reply: str,
         async_fn: Any,
+        *,
+        message_thread_id: int | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
         stop_typing = asyncio.Event()
-        typing_task = asyncio.create_task(self._typing_keepalive(chat_id, stop_typing))
+        typing_task = asyncio.create_task(
+            self._typing_keepalive(chat_id, stop_typing, message_thread_id=message_thread_id)
+        )
         try:
             res = await async_fn()
             return res, ""
@@ -874,7 +1141,13 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             except asyncio.CancelledError:
                 logger.debug("Typing keepalive stopped for %s chat %s.", label, chat_id)
 
-    async def _maybe_start_callback_progress(self, chat_id: str, data: str) -> Any:
+    async def _maybe_start_callback_progress(
+        self,
+        chat_id: str,
+        data: str,
+        *,
+        message_thread_id: int | None = None,
+    ) -> Any:
         if LiveProgressMessage is None or not self.config.bot_token:
             return None
         ok_p, payload_p, _ = verify_callback_payload(data, secret=self.config.hmac_secret)
@@ -887,20 +1160,34 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         media_cli = self._make_media_client() if is_long else None
         if media_cli is None:
             return None
-        prog = LiveProgressMessage(media_cli, chat_id)
+        tid = _normalize_thread_id(message_thread_id)
+        if tid is not None:
+            prog = _call_with_supported_kwargs(LiveProgressMessage, media_cli, chat_id, message_thread_id=tid)
+        else:
+            prog = LiveProgressMessage(media_cli, chat_id)
         await prog.start("⏳ <i>Đang xử lý tác vụ, vui lòng chờ trong giây lát...</i>", action="typing")
         return prog
 
-    async def _deliver_callback_failure(self, chat_id: str, text: str, progress_msg: Any) -> None:
+    async def _deliver_callback_failure(
+        self,
+        chat_id: str,
+        text: str,
+        progress_msg: Any,
+        *,
+        message_thread_id: int | None = None,
+    ) -> None:
         if progress_msg is not None and getattr(progress_msg, "message_id", None) is not None:
-            await self._finish_progress_or_deliver(chat_id, progress_msg, text, parse_mode=None)
+            await self._finish_progress_or_deliver(
+                chat_id, progress_msg, text, parse_mode=None, message_thread_id=message_thread_id
+            )
         else:
-            await self.send_text(chat_id, text)
+            await self._call_send_text(chat_id, text, message_thread_id=message_thread_id)
 
     async def _handle_callback_update(self, cb: dict[str, Any]) -> dict[str, Any]:
         uid = str((cb.get("from") or {}).get("id", ""))
         cb_msg = cb.get("message") or {}
         chat_id = str((cb_msg.get("chat") or {}).get("id", uid))
+        thread_id = _normalize_thread_id(cb_msg.get("message_thread_id"))
         msg_id = cb_msg.get("message_id")
         cb_id = str(cb.get("id", ""))
         data = str(cb.get("data", ""))
@@ -910,32 +1197,55 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             return {"ok": False, "error": "Người dùng không thuộc danh sách trắng (GATEWAY_ALLOWED_USER_IDS)."}
 
         await self._answer_callback_query(cb_id, "Đang xử lý yêu cầu...")
-        async with self._get_chat_lock(chat_id):
-            progress_msg = await self._maybe_start_callback_progress(chat_id, data)
+        async with self._get_chat_lock(chat_id, message_thread_id=thread_id):
+            progress_msg = await self._maybe_start_callback_progress(
+                chat_id, data, message_thread_id=thread_id
+            )
             res, err = await self._run_with_typing(
                 chat_id,
                 uid,
                 "callback handling",
                 "Xin lỗi, bot gặp lỗi khi xử lý thao tác duyệt. Vui lòng thử lại sau.",
-                lambda: asyncio.to_thread(self.handle_signed_callback, uid, data),
+                lambda: asyncio.to_thread(
+                    _call_with_supported_kwargs,
+                    self.handle_signed_callback,
+                    uid,
+                    data,
+                    chat_id=chat_id,
+                    message_thread_id=thread_id,
+                ),
+                message_thread_id=thread_id,
             )
             if err:
-                await self._deliver_callback_failure(chat_id, str(res["reply"]), progress_msg)
+                await self._deliver_callback_failure(
+                    chat_id, str(res["reply"]), progress_msg, message_thread_id=thread_id
+                )
                 return {"ok": False, "error": err}
             assert res is not None
             if not res.get("ok"):
                 err_msg = redact_telegram_token(str(res.get("error", "Từ chối.")))
-                await self._deliver_callback_failure(chat_id, f"Không thể thực hiện: {err_msg}", progress_msg)
+                await self._deliver_callback_failure(
+                    chat_id, f"Không thể thực hiện: {err_msg}", progress_msg, message_thread_id=thread_id
+                )
                 return res
             await self._deliver_response_payload(
                 chat_id,
                 res,
                 edit_message_id=int(msg_id) if isinstance(msg_id, int) else None,
                 progress_msg=progress_msg,
+                message_thread_id=thread_id,
             )
             return res
 
-    async def _handle_document_update(self, uid: str, chat_id: str, msg: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_document_update(
+        self,
+        uid: str,
+        chat_id: str,
+        msg: dict[str, Any],
+        doc: dict[str, Any],
+        *,
+        message_thread_id: int | None = None,
+    ) -> dict[str, Any]:
         declared_size = int(doc.get("file_size") or 0)
         if declared_size > _MAX_DOWNLOAD_FILE_BYTES:
             res_big = {
@@ -943,7 +1253,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 "ok": False,
                 "reply": "⛔ Tệp vượt quá giới hạn an toàn 20 MB của Telegram Gateway (đã từ chối trước khi tải).",
             }
-            await self._deliver_response_payload(chat_id, res_big)
+            await self._deliver_response_payload(chat_id, res_big, message_thread_id=message_thread_id)
             return res_big
 
         async def _exec() -> dict[str, Any]:
@@ -955,12 +1265,15 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             caption = str(msg.get("caption") or "").strip()
             mime_type = str(doc.get("mime_type") or "").strip()
             return await asyncio.to_thread(
+                _call_with_supported_kwargs,
                 self.handle_incoming_document,
                 uid,
                 file_bytes,
                 fname,
                 caption=caption,
                 mime_type=mime_type,
+                chat_id=chat_id,
+                message_thread_id=message_thread_id,
             )
 
         res, _ = await self._run_with_typing(
@@ -969,9 +1282,10 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             "document handling",
             "Xin lỗi, bot gặp lỗi khi xử lý tệp đính kèm. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
             _exec,
+            message_thread_id=message_thread_id,
         )
         assert res is not None
-        await self._deliver_response_payload(chat_id, res)
+        await self._deliver_response_payload(chat_id, res, message_thread_id=message_thread_id)
         return res
 
     async def _handle_photo_update(
@@ -980,6 +1294,8 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         chat_id: str,
         msg: dict[str, Any],
         photos: list[Any],
+        *,
+        message_thread_id: int | None = None,
     ) -> dict[str, Any]:
         valid_photos = [p for p in photos if isinstance(p, dict) and p.get("file_id")]
         if not valid_photos:
@@ -992,7 +1308,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 "ok": False,
                 "reply": "⛔ Ảnh vượt quá giới hạn an toàn 20 MB của Telegram Gateway (đã từ chối trước khi tải).",
             }
-            await self._deliver_response_payload(chat_id, res_big)
+            await self._deliver_response_payload(chat_id, res_big, message_thread_id=message_thread_id)
             return res_big
 
         async def _exec() -> dict[str, Any]:
@@ -1002,12 +1318,15 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 return {"allowed": True, "ok": False, "reply": f"⛔ {exc}"}
             caption = str(msg.get("caption") or "").strip()
             return await asyncio.to_thread(
+                _call_with_supported_kwargs,
                 self.handle_incoming_photo,
                 uid,
                 photo_bytes,
                 filename="photo.jpg",
                 mime_type="image/jpeg",
                 caption=caption,
+                chat_id=chat_id,
+                message_thread_id=message_thread_id,
             )
 
         res, _ = await self._run_with_typing(
@@ -1016,12 +1335,20 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             "photo handling",
             "Xin lỗi, bot gặp lỗi khi xử lý hình ảnh. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
             _exec,
+            message_thread_id=message_thread_id,
         )
         assert res is not None
-        await self._deliver_response_payload(chat_id, res)
+        await self._deliver_response_payload(chat_id, res, message_thread_id=message_thread_id)
         return res
 
-    async def _handle_voice_update(self, uid: str, chat_id: str, voice: dict[str, Any]) -> dict[str, Any]:
+    async def _handle_voice_update(
+        self,
+        uid: str,
+        chat_id: str,
+        voice: dict[str, Any],
+        *,
+        message_thread_id: int | None = None,
+    ) -> dict[str, Any]:
         v_obj = (
             voice.get("voice")
             if isinstance(voice.get("voice"), dict)
@@ -1039,14 +1366,14 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 "reply": big_msg,
                 "message": big_msg,
             }
-            await self._deliver_response_payload(chat_id, res_big)
+            await self._deliver_response_payload(chat_id, res_big, message_thread_id=message_thread_id)
             return res_big
 
         file_id = str(v_obj.get("file_id") or "").strip()
         if not file_id:
             bad_msg = "⛔ Không tìm thấy mã tệp ghi âm hợp lệ."
             res_bad = {"allowed": True, "ok": False, "reply": bad_msg, "message": bad_msg}
-            await self._deliver_response_payload(chat_id, res_bad)
+            await self._deliver_response_payload(chat_id, res_bad, message_thread_id=message_thread_id)
             return res_bad
 
         mime = str(v_obj.get("mime_type") or voice.get("mime_type") or "audio/ogg").strip() or "audio/ogg"
@@ -1057,7 +1384,15 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             except ValueError as exc:
                 err_txt = f"⛔ {exc}"
                 return {"allowed": True, "ok": False, "reply": err_txt, "message": err_txt}
-            return await asyncio.to_thread(self.handle_incoming_voice, uid, audio_bytes, mime_type=mime)
+            return await asyncio.to_thread(
+                _call_with_supported_kwargs,
+                self.handle_incoming_voice,
+                uid,
+                audio_bytes,
+                mime_type=mime,
+                chat_id=chat_id,
+                message_thread_id=message_thread_id,
+            )
 
         res, _ = await self._run_with_typing(
             chat_id,
@@ -1065,9 +1400,10 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             "voice handling",
             "Xin lỗi, bot gặp lỗi khi xử lý tin nhắn thoại. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
             _exec,
+            message_thread_id=message_thread_id,
         )
         assert res is not None
-        await self._deliver_response_payload(chat_id, res)
+        await self._deliver_response_payload(chat_id, res, message_thread_id=message_thread_id)
         return res
 
     async def process_update(self, update: dict[str, Any]) -> dict[str, Any]:
@@ -1082,21 +1418,22 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
 
         uid = str((msg.get("from") or {}).get("id", ""))
         chat_id = str((msg.get("chat") or {}).get("id", uid))
+        thread_id = _normalize_thread_id(msg.get("message_thread_id"))
         if not self.is_user_allowed(uid):
             return {"allowed": False, "user_id": uid}
 
-        async with self._get_chat_lock(chat_id):
+        async with self._get_chat_lock(chat_id, message_thread_id=thread_id):
             photos = msg.get("photo")
             if isinstance(photos, list) and photos:
-                return await self._handle_photo_update(uid, chat_id, msg, photos)
+                return await self._handle_photo_update(uid, chat_id, msg, photos, message_thread_id=thread_id)
 
             doc = msg.get("document")
             if isinstance(doc, dict) and doc.get("file_id"):
-                return await self._handle_document_update(uid, chat_id, msg, doc)
+                return await self._handle_document_update(uid, chat_id, msg, doc, message_thread_id=thread_id)
 
             voice = msg.get("voice") or msg.get("audio")
             if isinstance(voice, dict) and voice.get("file_id"):
-                return await self._handle_voice_update(uid, chat_id, voice)
+                return await self._handle_voice_update(uid, chat_id, voice, message_thread_id=thread_id)
 
             text = str(msg.get("text") or "").strip()
             if not text:
@@ -1107,10 +1444,18 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 uid,
                 "text handling",
                 "Xin lỗi, bot gặp lỗi khi xử lý yêu cầu. Vui lòng thử lại hoặc kiểm tra log hệ thống.",
-                lambda: asyncio.to_thread(self.handle_incoming_text, uid, text),
+                lambda: asyncio.to_thread(
+                    _call_with_supported_kwargs,
+                    self.handle_incoming_text,
+                    uid,
+                    text,
+                    chat_id=chat_id,
+                    message_thread_id=thread_id,
+                ),
+                message_thread_id=thread_id,
             )
             assert res is not None
-            await self._deliver_response_payload(chat_id, res)
+            await self._deliver_response_payload(chat_id, res, message_thread_id=thread_id)
             return res
 
     async def _sleep_or_stop(self, seconds: float) -> None:
