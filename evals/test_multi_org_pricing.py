@@ -6,6 +6,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
+from fastapi.testclient import TestClient
 from openpyxl import Workbook
 from pydantic import ValidationError
 import pytest
