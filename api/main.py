@@ -30,6 +30,7 @@ from api.ocr_routes import ocr_router
 from api.sales_routes import sales_router
 from api.telegram_webapp_routes import tg_webapp_router
 from api.enterprise_routes import enterprise_router
+from api.capability_routes import router as capability_router
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
@@ -161,6 +162,7 @@ app.include_router(ocr_router)
 app.include_router(sales_router)
 app.include_router(tg_webapp_router)
 app.include_router(enterprise_router)
+app.include_router(capability_router)
 
 
 def _safe_upload_target(
@@ -306,7 +308,17 @@ async def optional_access_password_guard(request: Request, call_next: Any) -> An
                 status_code=401,
                 content={"detail": "Cần đăng nhập (Tên đăng nhập + Mật khẩu hoặc mã ACCESS_PASSWORD) để sử dụng hệ thống ISO AI."},
             )
-        if not principal.is_admin and not is_member_route_allowed(request.method, path, principal=principal):
+        norm_path = path.rstrip("/") or "/"
+        authz_path = path
+        if norm_path == "/api/v1/capabilities" or norm_path.startswith("/api/v1/capabilities/"):
+            if (
+                norm_path == "/api/v1/capabilities/organizations"
+                or norm_path.startswith("/api/v1/capabilities/organizations/")
+            ) and request.method != "GET":
+                authz_path = "/api/v1/enterprise/capabilities/organizations"
+            else:
+                authz_path = "/api/v1/enterprise" + norm_path[len("/api/v1"):]
+        if not principal.is_admin and not is_member_route_allowed(request.method, authz_path, principal=principal):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "Chỉ Quản trị viên (Admin) mới được phép truy cập Tab 3 / chức năng quản trị."},
