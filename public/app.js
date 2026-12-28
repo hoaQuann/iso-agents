@@ -107,6 +107,397 @@ function applyAuthHeaders(headers) {
 
 let _loginWaiters = [];
 let _currentPrincipal = null;
+let _activateTabHandler = null;
+let _crmInitialAutoLandDone = false;
+let _userManuallySelectedTab = false;
+
+const _CRM_VIEW_IDS = Object.freeze({
+  accounts: "crmViewAccounts",
+  capabilities: "crmViewCapabilities",
+  pricing: "crmViewPricing",
+  knowledge: "crmViewKnowledge",
+});
+
+const _crmUiState = {
+  activeView: "accounts",
+  views: new Map(),
+  loadingViews: new Set(),
+};
+
+function _getPrincipalAccess(user = _currentPrincipal) {
+  const isAdmin = !user || user.role === "admin" || user.is_admin === true;
+  const perms = (user && user.permissions) || {};
+  const canSales = isAdmin || perms.can_use_sales !== false;
+  const canDelivery = isAdmin || perms.can_use_delivery !== false;
+  const canCrm = isAdmin || canSales || canDelivery;
+  const canPricing = isAdmin || (canSales && perms.can_view_pricing_catalog !== false);
+  return { isAdmin, perms, canSales, canDelivery, canCrm, canPricing };
+}
+
+function _safeUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s.startsWith("//")) return "";
+  try {
+    const u = new URL(s, window.location.origin);
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return s.startsWith("/") ? s : u.href;
+    }
+  } catch (_) {}
+  return "";
+}
+
+function _fmtVnd(n) {
+  if (n === null || n === undefined || n === "" || Number.isNaN(Number(n))) return "0 đ";
+  const num = Math.round(Number(n));
+  const neg = num < 0;
+  const formatted = Math.abs(num).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  return `${neg ? "-" : ""}${formatted} đ`;
+}
+
+function _fmtUsd(n) {
+  if (n === null || n === undefined || n === "" || Number.isNaN(Number(n))) return "$0.00";
+  const num = Number(n);
+  const neg = num < 0;
+  const formatted = Math.abs(num).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return `${neg ? "-" : ""}$${formatted}`;
+}
+
+function _fmtDate(iso) {
+  if (iso === null || iso === undefined || iso === "") return "—";
+  const raw = String(iso).trim();
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const yyyy = d.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function _fmtBytes(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const idx = Math.min(Math.floor(Math.log(num) / Math.log(1024)), units.length - 1);
+  const val = num / Math.pow(1024, idx);
+  return `${idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
+}
+
+function _showCrmToast(message, type = "info") {
+  const container = document.getElementById("crmToastContainer");
+  if (!container) return;
+  const safeType = ["info", "success", "warn", "error"].includes(type) ? type : "info";
+  while (container.children.length >= 5) {
+    container.firstElementChild?.remove();
+  }
+  const el = document.createElement("div");
+  el.className = `crm-toast crm-toast-${safeType}`;
+  el.setAttribute("role", "status");
+  el.innerHTML = `
+    <span>${escapeHtml(String(message ?? ""))}</span>
+    <button type="button" class="crm-toast-close" aria-label="Đóng thông báo">×</button>
+  `;
+  const remove = () => {
+    if (el.parentNode) el.remove();
+  };
+  el.querySelector(".crm-toast-close")?.addEventListener("click", remove);
+  container.appendChild(el);
+  setTimeout(remove, 4200);
+}
+
+function _setCrmKpi(key, value, subtext) {
+  const card = document.querySelector(`#crmKpiStrip [data-kpi="${key}"]`);
+  if (card) {
+    const valEl = card.querySelector(".crm-kpi-value");
+    const subEl = card.querySelector(".crm-kpi-sub");
+    if (valEl) valEl.textContent = value !== undefined && value !== null && value !== "" ? String(value) : "—";
+    if (subEl && subtext !== undefined) subEl.textContent = String(subtext);
+  }
+  const badgeMap = {
+    accounts: "crmNavBadgeAccounts",
+    expiring: "crmNavBadgeExpiring",
+    knowledge: "crmNavBadgeKnowledge",
+  };
+  const badgeId = badgeMap[key];
+  if (badgeId && value !== undefined && value !== null && value !== "") {
+    const badgeEl = document.getElementById(badgeId);
+    if (badgeEl) {
+      badgeEl.textContent = String(value);
+      if (key === "expiring") {
+        const num = Number(String(value).replace(/[^\d.-]/g, ""));
+        badgeEl.classList.toggle("is-warn", Number.isFinite(num) && num > 0);
+      }
+    }
+  }
+}
+
+function _syncCrmNavChrome(viewName) {
+  document.querySelectorAll("#crmSubNav [data-crm-view]").forEach((btn) => {
+    const active = btn.dataset.crmView === viewName;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  document.querySelectorAll(".sidebar-crm-nav [data-crm-nav]").forEach((btn) => {
+    const active = btn.dataset.crmNav === viewName;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-current", active ? "page" : "false");
+  });
+  Object.entries(_CRM_VIEW_IDS).forEach(([k, id]) => {
+    const panel = document.getElementById(id);
+    if (!panel) return;
+    const active = k === viewName;
+    panel.classList.toggle("active", active);
+    panel.classList.toggle("hidden", !active);
+  });
+}
+
+function _renderLockedPricingPanel() {
+  const panel = document.getElementById(_CRM_VIEW_IDS.pricing);
+  if (!panel) return;
+  panel.innerHTML = `
+    <div class="crm-locked-card">
+      <h4>Bảng giá 4 Hoạt động bị khóa theo phân quyền</h4>
+      <p>Tài khoản hiện tại chưa được cấp quyền <code>can_view_pricing_catalog</code>. Vui lòng liên hệ Quản trị viên (Admin) nếu cần mở quyền xem danh mục giá đa tổ chức.</p>
+    </div>
+  `;
+}
+
+function _openTopTab(tabName, opts = {}) {
+  const btn = document.querySelector(`.tab-btn[data-tab="${tabName}"]`);
+  if (!btn || btn.classList.contains("hidden")) return false;
+  if (typeof _activateTabHandler === "function") {
+    _activateTabHandler(btn, Boolean(opts.moveFocus), {
+      autoLand: Boolean(opts.autoLand),
+      skipCrmAutoLoad: Boolean(opts.skipCrmAutoLoad),
+    });
+  } else {
+    btn.click();
+  }
+  return true;
+}
+
+async function _runCrmViewLifecycle(viewName, opts = {}) {
+  const panelId = _CRM_VIEW_IDS[viewName];
+  const panelEl = panelId ? document.getElementById(panelId) : null;
+  if (!panelEl) return;
+  const { canPricing } = _getPrincipalAccess();
+  if (viewName === "pricing" && !canPricing) {
+    _renderLockedPricingPanel();
+    return;
+  }
+  const entry = _crmUiState.views.get(viewName);
+  if (!entry) {
+    if (!panelEl.children.length) {
+      panelEl.innerHTML = `
+        <div class="crm-empty-state">
+          <h4>Đang khởi tạo phân hệ CRM...</h4>
+          <p>Dữ liệu phân hệ <strong>${escapeHtml(viewName)}</strong> sẽ hiển thị ngay sau khi mô-đun hoàn tất nạp.</p>
+        </div>
+      `;
+    }
+    return;
+  }
+  if (_crmUiState.loadingViews.has(viewName) && !opts.force) return;
+  _crmUiState.loadingViews.add(viewName);
+  try {
+    if (!entry._initialized && typeof entry.init === "function") {
+      entry._initialized = true;
+      await entry.init(panelEl, opts);
+    }
+    if (!opts.skipLoad && typeof entry.load === "function") {
+      await entry.load(opts);
+    }
+  } catch (err) {
+    _showCrmToast(`Lỗi tải phân hệ ${viewName}: ${err?.message || err}`, "error");
+  } finally {
+    _crmUiState.loadingViews.delete(viewName);
+  }
+}
+
+async function _openCrmView(viewName, opts = {}) {
+  const targetView = _CRM_VIEW_IDS[viewName] ? viewName : "accounts";
+  const { canCrm, canPricing } = _getPrincipalAccess();
+  if (!canCrm) return false;
+
+  if (targetView === "pricing" && !canPricing) {
+    _showCrmToast("Tài khoản chưa có quyền xem Bảng giá 4 Hoạt động.", "warn");
+    if (!opts.allowLockedPreview) {
+      if (_crmUiState.activeView === "pricing") {
+        _crmUiState.activeView = "accounts";
+      }
+      _syncCrmNavChrome(_crmUiState.activeView);
+      return false;
+    }
+  }
+
+  _crmUiState.activeView = targetView;
+  _syncCrmNavChrome(targetView);
+
+  if (!opts.stayOnTab) {
+    const activeTopTab = document.querySelector(".tab-btn.active")?.dataset?.tab;
+    if (activeTopTab !== "crm") {
+      _openTopTab("crm", { skipCrmAutoLoad: true, autoLand: Boolean(opts.autoLand) });
+    }
+  }
+
+  await _runCrmViewLifecycle(targetView, opts);
+  return true;
+}
+
+function _registerCrmView(viewName, handlers = {}) {
+  if (!_CRM_VIEW_IDS[viewName]) {
+    console.warn(`[ISOCrmUI] Unknown CRM view: ${viewName}`);
+    return;
+  }
+  const entry = {
+    init: typeof handlers.init === "function" ? handlers.init : null,
+    load: typeof handlers.load === "function" ? handlers.load : null,
+    onSearch: typeof handlers.onSearch === "function" ? handlers.onSearch : null,
+    onPrincipalChange: typeof handlers.onPrincipalChange === "function" ? handlers.onPrincipalChange : null,
+    _initialized: false,
+  };
+  _crmUiState.views.set(viewName, entry);
+
+  const isCrmTabActive = document.getElementById("tab-crm")?.classList.contains("active");
+  if (isCrmTabActive && _crmUiState.activeView === viewName) {
+    Promise.resolve().then(() => _runCrmViewLifecycle(viewName));
+  }
+}
+
+function _openAccountInBuilder(account = {}) {
+  const name = account.company_name || account.company_full_name || account.short_name || "";
+  const tax = account.tax_code || "";
+  const hq = account.hq_address || account.address || "";
+  const factories = Array.isArray(account.factory_addresses)
+    ? account.factory_addresses.join("; ")
+    : (account.factory_address || "");
+  const scope = account.assessment_scope || account.scope || account.scope_vi || account.business_scope || "";
+  const certScope = account.certification_scope || "";
+
+  if (name) {
+    const el = document.getElementById("fCompanyName");
+    if (el) el.value = name;
+  }
+  if (tax) {
+    const el = document.getElementById("fTaxCode");
+    if (el) el.value = tax;
+  }
+  if (hq) {
+    const el = document.getElementById("fHqAddr");
+    if (el) el.value = hq;
+  }
+  if (factories) {
+    const el = document.getElementById("fFactoryAddr");
+    if (el) el.value = factories;
+  }
+  if (scope) {
+    const el = document.getElementById("fScopeAssess");
+    if (el) el.value = scope;
+  }
+  if (certScope) {
+    const el = document.getElementById("fScopeCert");
+    if (el) el.value = certScope;
+  }
+
+  if (!_openTopTab("builder")) {
+    _showCrmToast("Tài khoản không có quyền mở Tab Tư vấn, đào tạo.", "warn");
+    return false;
+  }
+  _showCrmToast(`Đã chuyển hồ sơ${name ? ` "${name}"` : ""} sang Tab 2 (Tư vấn, đào tạo).`, "success");
+  return true;
+}
+
+function _openAccountInSales(account = {}) {
+  if (!_openTopTab("sales")) {
+    _showCrmToast("Tài khoản không có quyền mở Tab Sales.", "warn");
+    return false;
+  }
+  const name = account.company_name || account.company_full_name || "";
+  const tax = account.tax_code || "";
+  const fillSalesInputs = () => {
+    const nameEl = document.getElementById("sCompanyName");
+    const taxEl = document.getElementById("sTaxCode");
+    if (nameEl && name) nameEl.value = name;
+    if (taxEl && tax) taxEl.value = tax;
+  };
+  fillSalesInputs();
+  setTimeout(fillSalesInputs, 120);
+  window.dispatchEvent(new CustomEvent("iso-crm-open-sales", { detail: account }));
+  _showCrmToast(`Đã chuyển${name ? ` "${name}"` : " doanh nghiệp"} sang Tab 5 (Sales).`, "success");
+  return true;
+}
+
+function _openAccountInChat(account = {}) {
+  if (!_openTopTab("chat")) return false;
+  const name = account.company_name || account.company_full_name || "";
+  const tax = account.tax_code || "";
+  const chatInput = document.getElementById("chatInput");
+  if (chatInput) {
+    if (!chatInput.value.trim() && name) {
+      chatInput.value = `Tư vấn tiêu chuẩn ISO & năng lực triển khai cho ${name}${tax ? ` (MST: ${tax})` : ""}: `;
+    }
+    chatInput.focus();
+  }
+  _showCrmToast(`Đã mở Chatbot AI${name ? ` cho "${name}"` : ""}.`, "info");
+  return true;
+}
+
+window.ISOCrmUI = {
+  api: (...args) => api(...args),
+  apiUrl: (...args) => apiUrl(...args),
+  applyAuthHeaders: (...args) => applyAuthHeaders(...args),
+  downloadFile: (...args) => downloadProtectedFile(...args),
+  esc: (...args) => escapeHtml(...args),
+  safeUrl: _safeUrl,
+  fmtVnd: _fmtVnd,
+  fmtUsd: _fmtUsd,
+  fmtDate: _fmtDate,
+  fmtBytes: _fmtBytes,
+  getPrincipal: () => _currentPrincipal,
+  toast: _showCrmToast,
+  setKpi: _setCrmKpi,
+  openTab: _openTopTab,
+  openCrmView: _openCrmView,
+  registerView: _registerCrmView,
+  openAccountInBuilder: _openAccountInBuilder,
+  openAccountInSales: _openAccountInSales,
+  openAccountInChat: _openAccountInChat,
+  _onPrincipalChange(user) {
+    const { canCrm, canPricing } = _getPrincipalAccess(user);
+    const pricingSubBtn = document.querySelector('#crmSubNav [data-crm-view="pricing"]');
+    const pricingSideBtn = document.querySelector('.sidebar-crm-nav [data-crm-nav="pricing"]');
+    [pricingSubBtn, pricingSideBtn].forEach((btn) => {
+      if (!btn) return;
+      btn.classList.toggle("hidden", !canPricing);
+      btn.classList.toggle("locked", !canPricing);
+      btn.disabled = !canPricing;
+    });
+    if (!canPricing) {
+      _renderLockedPricingPanel();
+      if (_crmUiState.activeView === "pricing" && canCrm) {
+        _crmUiState.activeView = "accounts";
+        _syncCrmNavChrome("accounts");
+      }
+    }
+    _crmUiState.views.forEach((entry) => {
+      if (typeof entry.onPrincipalChange === "function") {
+        try {
+          entry.onPrincipalChange(user);
+        } catch (err) {
+          console.warn("[ISOCrmUI] onPrincipalChange error:", err);
+        }
+      }
+    });
+  },
+  _onTabActivated(tabName) {
+    if (tabName === "crm") {
+      _syncCrmNavChrome(_crmUiState.activeView);
+      _runCrmViewLifecycle(_crmUiState.activeView);
+    }
+  },
+};
 
 function openLoginModal(message = "") {
   const modal = document.getElementById("loginModal");
@@ -126,10 +517,11 @@ function resolveLoginWaiters(ok) {
 
 function applyPrincipalUi(user) {
   _currentPrincipal = user || null;
-  const isAdmin = !user || user.role === "admin" || user.is_admin === true;
-  const perms = (user && user.permissions) || {};
-  const canSales = isAdmin || perms.can_use_sales !== false;
-  const canDelivery = isAdmin || perms.can_use_delivery !== false;
+  const { isAdmin, canSales, canDelivery, canCrm } = _getPrincipalAccess(user);
+  document.getElementById("tabBtnCrm")?.classList.toggle("hidden", !canCrm);
+  document.getElementById("tab-crm")?.classList.toggle("hidden", !canCrm);
+  document.querySelector(".sidebar-crm-nav")?.classList.toggle("hidden", !canCrm);
+  document.querySelector(".sidebar-crm-search")?.classList.toggle("hidden", !canCrm);
   document.getElementById("tabBtnKnowledge")?.classList.toggle("hidden", !isAdmin);
   document.getElementById("tab-knowledge")?.classList.toggle("hidden", !isAdmin);
   document.getElementById("tabBtnSkills")?.classList.toggle("hidden", !isAdmin);
@@ -145,6 +537,12 @@ function applyPrincipalUi(user) {
 
   const userBox = document.getElementById("currentUserBox");
   const userLbl = document.getElementById("currentUserLabel");
+  const crmPill = document.getElementById("crmPrincipalPill");
+  if (crmPill) {
+    crmPill.textContent = user
+      ? `${user.display_name || user.username || "User"} • ${isAdmin ? "Admin" : "Member"}`
+      : "CRM Workspace";
+  }
   if (userBox && userLbl) {
     if (user && (getAuthToken() || getAccessPassword())) {
       const roleTag = isAdmin ? "Admin" : "Member";
@@ -157,10 +555,28 @@ function applyPrincipalUi(user) {
       document.getElementById("btnOpenChangePassword")?.classList.add("hidden");
     }
   }
+
+  window.ISOCrmUI?._onPrincipalChange(user);
+
   const activeTab = document.querySelector(".tab-btn.active")?.dataset?.tab || "";
-  if ((!isAdmin && ["knowledge", "skills"].includes(activeTab)) || (!canSales && activeTab === "sales") || (!canDelivery && activeTab === "builder")) {
-    document.getElementById("tabBtnChat")?.click();
+  if (
+    (!isAdmin && ["knowledge", "skills"].includes(activeTab)) ||
+    (!canSales && activeTab === "sales") ||
+    (!canDelivery && activeTab === "builder") ||
+    (!canCrm && activeTab === "crm")
+  ) {
+    _openTopTab("chat", { autoLand: true });
+  } else {
+    const hasSessionQueryParam = Boolean(new URLSearchParams(window.location.search).get("session"));
+    if (!_crmInitialAutoLandDone && !_userManuallySelectedTab && canCrm && !hasSessionQueryParam) {
+      const crmBtn = document.getElementById("tabBtnCrm");
+      if (crmBtn && !crmBtn.classList.contains("hidden")) {
+        _crmInitialAutoLandDone = true;
+        _openTopTab("crm", { autoLand: true });
+      }
+    }
   }
+
   if (typeof window.initSalesConsole === "function") {
     window.initSalesConsole(user);
   }
@@ -2819,7 +3235,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Tab switching
   const tabs = Array.from(document.querySelectorAll(".tab-btn[role='tab']"));
-  const activateTab = (btn, moveFocus = false) => {
+  const activateTab = (btn, moveFocus = false, opts = {}) => {
+    if (!opts.autoLand) {
+      _userManuallySelectedTab = true;
+    }
     tabs.forEach((tab) => {
       const selected = tab === btn;
       tab.classList.toggle("active", selected);
@@ -2827,8 +3246,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       tab.tabIndex = selected ? 0 : -1;
     });
     document.querySelectorAll(".tab-panel").forEach((panel) => panel.classList.remove("active"));
-    document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
-    if (btn.dataset.tab === "knowledge") {
+    document.getElementById(`tab-${btn.dataset.tab}`)?.classList.add("active");
+    if (btn.dataset.tab === "crm" && !opts.skipCrmAutoLoad) {
+      window.ISOCrmUI?._onTabActivated("crm");
+    } else if (btn.dataset.tab === "knowledge") {
       loadKnowledgeTab();
       window.ISOLiveTopology?.setChannel("evolution", "evolution");
       if (window.ISOLiveTopology?.isOpen) window.ISOLiveTopology.switchView("evolution", { reconnect: true });
@@ -2849,6 +3270,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     if (moveFocus) btn.focus();
   };
+  _activateTabHandler = activateTab;
+
   tabs.forEach((btn, index) => {
     btn.onclick = () => activateTab(btn);
     btn.onkeydown = (event) => {
@@ -2862,6 +3285,74 @@ document.addEventListener("DOMContentLoaded", async () => {
       activateTab(tabs[nextIndex], true);
     };
   });
+
+  // CRM 360 Workspace Rail, SubNav, KPI Strip & Global Search (Ctrl+K + Enter)
+  document.querySelectorAll(".sidebar-crm-nav [data-crm-nav]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      _userManuallySelectedTab = true;
+      window.ISOCrmUI?.openCrmView(btn.dataset.crmNav);
+    });
+  });
+  document.querySelectorAll("#crmSubNav [data-crm-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      _userManuallySelectedTab = true;
+      window.ISOCrmUI?.openCrmView(btn.dataset.crmView);
+    });
+  });
+  const kpiToViewMap = {
+    accounts: "accounts",
+    engagements: "accounts",
+    expiring: "capabilities",
+    vcb: "pricing",
+    knowledge: "knowledge",
+  };
+  document.querySelectorAll("#crmKpiStrip [data-kpi]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const targetView = kpiToViewMap[card.dataset.kpi];
+      if (targetView) {
+        _userManuallySelectedTab = true;
+        window.ISOCrmUI?.openCrmView(targetView);
+      }
+    });
+  });
+  const crmSearchInput = document.getElementById("crmGlobalSearchInput");
+  if (crmSearchInput) {
+    document.addEventListener("keydown", (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "k") {
+        if (!crmSearchInput.closest(".hidden")) {
+          ev.preventDefault();
+          crmSearchInput.focus();
+          crmSearchInput.select();
+        }
+      }
+    });
+    crmSearchInput.addEventListener("keydown", async (ev) => {
+      if (ev.key === "Escape") {
+        if (crmSearchInput.value) {
+          crmSearchInput.value = "";
+        } else {
+          crmSearchInput.blur();
+        }
+        return;
+      }
+      if (ev.key !== "Enter") return;
+      ev.preventDefault();
+      const q = crmSearchInput.value.trim();
+      _userManuallySelectedTab = true;
+      const activeView = _crmUiState.activeView || "accounts";
+      const activeEntry = _crmUiState.views.get(activeView);
+      if (activeEntry && typeof activeEntry.onSearch === "function") {
+        await window.ISOCrmUI.openCrmView(activeView, { query: q, skipLoad: true });
+        await activeEntry.onSearch(q);
+      } else {
+        await window.ISOCrmUI.openCrmView("accounts", { query: q });
+        const accEntry = _crmUiState.views.get("accounts");
+        if (accEntry && typeof accEntry.onSearch === "function") {
+          await accEntry.onSearch(q);
+        }
+      }
+    });
+  }
 
   // Conditional branch toggles
   document.getElementById("fModeConsulting").onchange = (e) =>
