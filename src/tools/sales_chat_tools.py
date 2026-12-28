@@ -12,7 +12,15 @@ import logging
 import unicodedata
 from typing import Any
 
+from src.core.enterprise_rbac import can_access_capability_doc
 from src.core.user_auth import ADMIN_PRINCIPAL, AuthPrincipal, normalize_permissions_for_role
+from src.crm.capability_service import CapabilityRegistryService, CapabilitySearchQuery, ensure_registry_ready
+from src.crm.pricing_service import (
+    MultiOrgComparisonRequest,
+    MultiOrgPricingService,
+    PricingLookupFilter,
+    VALID_DISPLAY_CURRENCIES,
+)
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.sales.agents.intake_and_classifier import run_classifier_agent, run_intake_agent, run_product_code_agent
 from src.sales.exchange_rate import format_vnd, get_vietcombank_usd_rate
@@ -266,3 +274,406 @@ def execute_list_crm_companies(
         want = stage.strip().upper()
         rows = [r for r in rows if str(r.get("latest_stage") or "").upper() == want]
     return {"ok": True, "count": len(rows), "companies": rows}
+
+
+MULTI_ORG_PRICING_CAPABILITY_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "lookup_multi_org_pricing",
+        "compare_multi_org_quotation",
+        "search_org_capabilities",
+    }
+)
+
+MULTI_ORG_PRICING_CAPABILITY_TOOL_DECLARATIONS: list[dict[str, Any]] = [
+    {
+        "name": "lookup_multi_org_pricing",
+        "description": (
+            "Tra cứu bảng giá dịch vụ đa tổ chức (4 nhóm hoạt động: TESTING, CERTIFICATION, "
+            "TRAINING, CONSULTING) kèm tỷ giá Vietcombank và kiểm tra năng lực thử nghiệm."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "activity_type": {
+                    "type": "string",
+                    "enum": ["TESTING", "CERTIFICATION", "TRAINING", "CONSULTING"],
+                    "description": "Nhóm hoạt động dịch vụ (tùy chọn).",
+                },
+                "org_codes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Danh sách mã tổ chức cần lọc (VD: ['ISOCERT', 'ISSQ']).",
+                },
+                "service_code": {
+                    "type": "string",
+                    "description": "Mã dịch vụ cụ thể cần tra cứu (tùy chọn).",
+                },
+                "scale_tier": {
+                    "type": "string",
+                    "description": "Hạng quy mô (VD: SMALL, SMALL_TO_MEDIUM, MEDIUM_TO_LARGE, LARGE, ALL).",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Từ khóa tìm kiếm tên dịch vụ, mã dịch vụ hoặc ghi chú.",
+                },
+                "test_parameter": {
+                    "type": "string",
+                    "description": "Chỉ tiêu thử nghiệm cần lọc (đối với hoạt động TESTING).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Số kết quả tối đa (1..500, mặc định 30).",
+                },
+            },
+        },
+    },
+    {
+        "name": "compare_multi_org_quotation",
+        "description": (
+            "So sánh báo giá song song giữa 1..4 tổ chức cho nhiều hạng mục (TESTING, CERTIFICATION, "
+            "TRAINING, CONSULTING), tự động đối chiếu năng lực thử nghiệm, quy đổi USD Vietcombank "
+            "và khóa PENDING_DISCOUNT_APPROVAL nếu chiết khấu vượt trần RBAC."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "org_codes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Danh sách 1 đến 4 mã tổ chức cần so sánh (VD: ['ISOCERT', 'ISSQ']).",
+                },
+                "lines": {
+                    "type": "array",
+                    "description": "Danh sách hạng mục dịch vụ cần báo giá và so sánh.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "activity_type": {
+                                "type": "string",
+                                "enum": ["TESTING", "CERTIFICATION", "TRAINING", "CONSULTING"],
+                                "description": "Nhóm hoạt động của hạng mục.",
+                            },
+                            "service_code": {"type": "string", "description": "Mã dịch vụ (tùy chọn)."},
+                            "test_parameter": {"type": "string", "description": "Chỉ tiêu thử nghiệm (TESTING)."},
+                            "test_method": {"type": "string", "description": "Phương pháp thử (TESTING)."},
+                            "sample_matrix": {"type": "string", "description": "Nền mẫu thử nghiệm (TESTING)."},
+                            "standard_code": {"type": "string", "description": "Mã tiêu chuẩn/QCVN."},
+                            "sample_count": {"type": "integer", "description": "Số lượng mẫu (mặc định 1)."},
+                            "is_express": {"type": "boolean", "description": "Thử nghiệm nhanh (TESTING)."},
+                            "scale_basis": {"type": "string", "description": "EMPLOYEES_AND_DEPTS hoặc FARMING_AREA_HA."},
+                            "employee_count": {"type": "integer", "description": "Số nhân sự (mặc định 30)."},
+                            "department_count": {"type": "integer", "description": "Số phòng ban (mặc định 4)."},
+                            "farming_area_ha": {"type": "number", "description": "Diện tích vùng trồng (Ha)."},
+                            "scale_tier": {"type": "string", "description": "Hạng quy mô chỉ định (tùy chọn)."},
+                            "accreditation_mark": {"type": "string", "description": "Dấu công nhận: IAF, BOA, MINISTRY, NONE."},
+                            "include_surveillance_2_years": {"type": "boolean", "description": "Gồm giám sát 2 năm."},
+                            "include_recertification": {"type": "boolean", "description": "Gồm tái chứng nhận."},
+                            "delivery_mode": {"type": "string", "description": "IN_HOUSE, PUBLIC hoặc ONLINE (TRAINING)."},
+                            "billing_unit": {"type": "string", "description": "DAY hoặc TRAINEE (TRAINING)."},
+                            "training_days": {"type": "integer", "description": "Số ngày đào tạo."},
+                            "trainee_count": {"type": "integer", "description": "Số học viên."},
+                            "consulting_package": {"type": "string", "description": "SINGLE_MS, IMS, PRODUCTIVITY, TCCS, LAB_17025."},
+                            "discount_pct": {"type": "number", "description": "Chiết khấu riêng cho dòng này (%)."},
+                        },
+                        "required": ["activity_type"],
+                    },
+                },
+                "display_currency": {
+                    "type": "string",
+                    "enum": ["VND", "USD", "BOTH"],
+                    "description": "Tiền tệ hiển thị (VND, USD hoặc BOTH).",
+                },
+                "requested_discount_pct": {
+                    "type": "number",
+                    "description": "Tỷ lệ chiết khấu đề xuất chung (%).",
+                },
+                "persist_quote": {
+                    "type": "boolean",
+                    "description": "Có lưu bản ghi so sánh vào multi_org_quotes không (mặc định false).",
+                },
+                "title_vi": {
+                    "type": "string",
+                    "description": "Tiêu đề bảng so sánh báo giá (tùy chọn).",
+                },
+            },
+            "required": ["org_codes", "lines"],
+        },
+    },
+    {
+        "name": "search_org_capabilities",
+        "description": (
+            "Tra cứu năng lực chứng nhận, thử nghiệm, giám định, kiểm định, đào tạo, tư vấn của các tổ chức "
+            "(FTS5 + lọc đa chiều), trả về phạm vi năng lực, số quyết định/GCN, trạng thái hiệu lực và link PDF Google Drive."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Từ khóa năng lực, tên sản phẩm hoặc phép thử."},
+                "org_code": {"type": "string", "description": "Mã tổ chức (VD: ISSQ, ISOCERT)."},
+                "group_code": {"type": "string", "description": "Mã nhóm năng lực (CN, CNPH, TN, GĐ, KĐ, ĐT, TV, HG)."},
+                "standard_code": {"type": "string", "description": "Mã tiêu chuẩn / quy chuẩn (TCVN, QCVN, ISO)."},
+                "test_parameter": {"type": "string", "description": "Chỉ tiêu / phép thử cụ thể."},
+                "iaf_code": {"type": "string", "description": "Mã IAF/EA Code."},
+                "hs_code": {"type": "string", "description": "Mã HS Code gợi ý."},
+                "only_active": {"type": "boolean", "description": "Chỉ lấy năng lực đang còn hiệu lực (mặc định true)."},
+                "limit": {"type": "integer", "description": "Số kết quả tối đa (1..200, mặc định 30)."},
+            },
+        },
+    },
+]
+
+ALL_SALES_MCP_TOOL_NAMES: frozenset[str] = (
+    SALES_CHAT_TOOL_NAMES | MULTI_ORG_PRICING_CAPABILITY_TOOL_NAMES
+)
+
+ALL_SALES_MCP_TOOL_DECLARATIONS: list[dict[str, Any]] = [
+    *SALES_CHAT_TOOL_DECLARATIONS,
+    *MULTI_ORG_PRICING_CAPABILITY_TOOL_DECLARATIONS,
+]
+
+MULTI_ORG_MCP_RESOURCE_URIS: tuple[str, ...] = (
+    "pricing://multi-org/catalog",
+    "capabilities://multi-org/registry",
+)
+
+
+def _require_auth_principal(principal: AuthPrincipal | None, action_label: str) -> AuthPrincipal:
+    """Enforce fail-closed authentication for multi-org pricing and capability tools."""
+    if not isinstance(principal, AuthPrincipal):
+        raise PermissionError(f"Từ chối {action_label}: thiếu thông tin xác thực.")
+    return principal
+
+
+def _normalize_org_code_list(raw: Any) -> list[str]:
+    """Normalize an optional list or CSV string of organization codes."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [_nfc(x).upper() for x in raw.split(",") if _nfc(x)]
+    return [_nfc(x).upper() for x in raw if _nfc(x)]
+
+
+def _normalize_compare_lines(lines: Any) -> list[dict[str, Any]]:
+    """Normalize comparison line dicts for MultiOrgComparisonRequest validation."""
+    if not isinstance(lines, list):
+        raise ValueError("lines phải là danh sách hạng mục dịch vụ.")
+    normalized: list[dict[str, Any]] = []
+    for raw_line in lines:
+        if hasattr(raw_line, "model_dump"):
+            item = dict(raw_line.model_dump())
+        elif isinstance(raw_line, dict):
+            item = dict(raw_line)
+        else:
+            raise ValueError("Mỗi phần tử trong lines phải là object hợp lệ.")
+        if "activity_type" in item and item["activity_type"] is not None:
+            item["activity_type"] = _nfc(item["activity_type"]).upper()
+        normalized.append(item)
+    return normalized
+
+
+def _assert_capability_read_access(
+    db: DualDatabaseAdapter,
+    principal: AuthPrincipal,
+    registry: CapabilityRegistryService,
+) -> None:
+    """Ensure principal has sales/delivery capability access or an explicit CAPABILITY_DOC grant."""
+    if principal.is_admin:
+        return
+    if principal.permissions.can_use_sales or principal.permissions.can_use_delivery:
+        return
+    if can_access_capability_doc(principal, {"cert_id": "*", "publish_status": "PUBLISHED"}, db):
+        return
+    if registry.list_certificates(principal, only_active=False):
+        return
+    raise PermissionError("Tài khoản không có quyền tra cứu năng lực tổ chức.")
+
+
+def execute_lookup_multi_org_pricing(
+    db: DualDatabaseAdapter,
+    *,
+    principal: AuthPrincipal | None,
+    activity_type: str = "",
+    org_codes: list[str] | None = None,
+    service_code: str = "",
+    scale_tier: str = "",
+    query: str = "",
+    test_parameter: str = "",
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Lookup multi-org service pricing catalog with fail-closed RBAC and FX conversion."""
+    eff_p = _require_auth_principal(principal, "truy cập bảng giá đa tổ chức")
+    filt = PricingLookupFilter(
+        activity_type=_nfc(activity_type).upper(),
+        org_codes=_normalize_org_code_list(org_codes),
+        service_code=_nfc(service_code).upper(),
+        scale_tier=_nfc(scale_tier).upper(),
+        query=_nfc(query),
+        test_parameter=_nfc(test_parameter),
+        limit=max(1, min(500, int(limit or 30))),
+    )
+    res = MultiOrgPricingService(db).list_pricing_catalog(eff_p, filt, allow_network_fx=False)
+    return {"ok": True, **res}
+
+
+def execute_compare_multi_org_quotation(
+    db: DualDatabaseAdapter,
+    *,
+    principal: AuthPrincipal | None,
+    org_codes: list[str],
+    lines: list[dict[str, Any]],
+    display_currency: str = "BOTH",
+    requested_discount_pct: float = 0.0,
+    persist_quote: bool = False,
+    title_vi: str = "",
+) -> dict[str, Any]:
+    """Compare multi-org quotations across 1..4 organizations with RBAC and cap locking."""
+    eff_p = _require_auth_principal(principal, "so sánh báo giá đa tổ chức")
+    curr = _nfc(display_currency or "BOTH").upper() or "BOTH"
+    if curr not in VALID_DISPLAY_CURRENCIES:
+        raise ValueError(f"display_currency không hợp lệ: {display_currency!r}")
+    req = MultiOrgComparisonRequest.model_validate(
+        {
+            "title_vi": _nfc(title_vi),
+            "org_codes": _normalize_org_code_list(org_codes),
+            "lines": _normalize_compare_lines(lines),
+            "display_currency": curr,
+            "requested_discount_pct": float(0.0 if requested_discount_pct is None else requested_discount_pct),
+            "persist_quote": bool(persist_quote),
+            "allow_network_fx": False,
+        }
+    )
+    res = MultiOrgPricingService(db).compare_multi_org_quotes(eff_p, req)
+    return {
+        "ok": True,
+        **res.model_dump(),
+        "comparison_markdown": MultiOrgPricingService.export_comparison_markdown(res),
+    }
+
+
+def execute_search_org_capabilities(
+    db: DualDatabaseAdapter,
+    *,
+    principal: AuthPrincipal | None,
+    query: str = "",
+    org_code: str = "",
+    group_code: str = "",
+    standard_code: str = "",
+    test_parameter: str = "",
+    iaf_code: str = "",
+    hs_code: str = "",
+    only_active: bool = True,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Search multi-org accredited capabilities, cert numbers, validity, and Drive PDF links."""
+    eff_p = _require_auth_principal(principal, "tra cứu năng lực tổ chức")
+    ensure_registry_ready(db)
+    registry = CapabilityRegistryService(db)
+    _assert_capability_read_access(db, eff_p, registry)
+    q_obj = CapabilitySearchQuery(
+        query=_nfc(query),
+        org_code=_nfc(org_code).upper(),
+        group_code=_nfc(group_code).upper(),
+        standard_code=_nfc(standard_code),
+        test_parameter=_nfc(test_parameter),
+        iaf_code=_nfc(iaf_code),
+        hs_code=_nfc(hs_code),
+        only_active=bool(only_active),
+        limit=max(1, min(200, int(limit or 30))),
+    )
+    res = registry.search_capabilities(eff_p, q_obj)
+    return {"ok": True, "count": len(res.items), **res.model_dump()}
+
+
+def _arg_str(args: dict[str, Any], key: str, default: str = "") -> str:
+    val = args.get(key)
+    return str(val) if val is not None else default
+
+
+def _arg_int(args: dict[str, Any], key: str, default: int) -> int:
+    val = args.get(key)
+    return int(val) if val is not None else default
+
+
+def _arg_float(args: dict[str, Any], key: str, default: float) -> float:
+    val = args.get(key)
+    return float(val) if val is not None else default
+
+
+def _arg_bool(args: dict[str, Any], key: str, default: bool) -> bool:
+    val = args.get(key)
+    return bool(val) if val is not None else default
+
+
+def dispatch_sales_mcp_tool(
+    db: DualDatabaseAdapter,
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    principal: AuthPrincipal,
+) -> dict[str, Any]:
+    """Dispatch multi-org pricing and capability MCP tool calls with fail-closed RBAC."""
+    eff_p = _require_auth_principal(principal, f"thực thi MCP tool {name}")
+    args = dict(arguments or {})
+    if name == "lookup_multi_org_pricing":
+        return execute_lookup_multi_org_pricing(
+            db,
+            principal=eff_p,
+            activity_type=_arg_str(args, "activity_type"),
+            org_codes=args.get("org_codes"),
+            service_code=_arg_str(args, "service_code"),
+            scale_tier=_arg_str(args, "scale_tier"),
+            query=_arg_str(args, "query"),
+            test_parameter=_arg_str(args, "test_parameter"),
+            limit=_arg_int(args, "limit", 30),
+        )
+    if name == "compare_multi_org_quotation":
+        return execute_compare_multi_org_quotation(
+            db,
+            principal=eff_p,
+            org_codes=args.get("org_codes") or [],
+            lines=args.get("lines") or [],
+            display_currency=_arg_str(args, "display_currency", "BOTH"),
+            requested_discount_pct=_arg_float(args, "requested_discount_pct", 0.0),
+            persist_quote=_arg_bool(args, "persist_quote", False),
+            title_vi=_arg_str(args, "title_vi"),
+        )
+    if name == "search_org_capabilities":
+        return execute_search_org_capabilities(
+            db,
+            principal=eff_p,
+            query=_arg_str(args, "query"),
+            org_code=_arg_str(args, "org_code"),
+            group_code=_arg_str(args, "group_code"),
+            standard_code=_arg_str(args, "standard_code"),
+            test_parameter=_arg_str(args, "test_parameter"),
+            iaf_code=_arg_str(args, "iaf_code"),
+            hs_code=_arg_str(args, "hs_code"),
+            only_active=_arg_bool(args, "only_active", True),
+            limit=_arg_int(args, "limit", 30),
+        )
+    raise KeyError(f"Không tìm thấy multi-org MCP tool: {name}")
+
+
+def read_sales_mcp_resource(
+    db: DualDatabaseAdapter,
+    uri: str,
+    *,
+    principal: AuthPrincipal,
+) -> dict[str, Any]:
+    """Read multi-org pricing or capability registry MCP resource with fail-closed RBAC."""
+    eff_p = _require_auth_principal(principal, f"đọc MCP resource {uri}")
+    if uri == "pricing://multi-org/catalog":
+        svc = MultiOrgPricingService(db)
+        catalog = svc.list_pricing_catalog(eff_p, PricingLookupFilter(limit=200), allow_network_fx=False)
+        orgs = [o.model_dump() for o in svc.capability_registry.list_organizations(active_only=True)]
+        return {"uri": uri, "organizations": orgs, **catalog}
+    if uri == "capabilities://multi-org/registry":
+        ensure_registry_ready(db)
+        registry = CapabilityRegistryService(db)
+        _assert_capability_read_access(db, eff_p, registry)
+        orgs = [o.model_dump() for o in registry.list_organizations(active_only=True)]
+        groups = [g.model_dump() for g in registry.list_capability_groups()]
+        certs = [c.model_dump() for c in registry.list_certificates(eff_p, only_active=False)]
+        caps = registry.search_capabilities(eff_p, CapabilitySearchQuery(only_active=False, limit=200)).model_dump()
+        return {"uri": uri, "organizations": orgs, "groups": groups, "certificates": certs, "capabilities": caps}
+    raise KeyError(f"Không tìm thấy multi-org MCP resource: {uri}")

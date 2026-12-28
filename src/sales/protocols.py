@@ -24,6 +24,13 @@ from src.sales.exchange_rate import format_vnd, get_vietcombank_usd_rate
 from src.sales.hs_catalog_fts import search_hs_catalog
 from src.sales.pricing_calculator import calculate_quotation
 from src.sales.schemas import AuditSiteRecord, CustomerIntakeInput, SessionPricingConfig
+from src.tools.sales_chat_tools import (
+    MULTI_ORG_MCP_RESOURCE_URIS,
+    MULTI_ORG_PRICING_CAPABILITY_TOOL_DECLARATIONS,
+    MULTI_ORG_PRICING_CAPABILITY_TOOL_NAMES,
+    dispatch_sales_mcp_tool,
+    read_sales_mcp_resource,
+)
 
 logger = logging.getLogger("iso_agent.sales_protocols")
 
@@ -191,6 +198,14 @@ class SalesMCPServer:
                     },
                 },
             },
+            *[
+                {
+                    "name": decl["name"],
+                    "description": decl["description"],
+                    "inputSchema": decl["parameters"],
+                }
+                for decl in MULTI_ORG_PRICING_CAPABILITY_TOOL_DECLARATIONS
+            ],
         ]
 
     def list_resources(self) -> list[dict[str, Any]]:
@@ -213,6 +228,24 @@ class SalesMCPServer:
                 "description": "Tỷ giá quy đổi USD/VND từ Vietcombank.",
                 "mimeType": "application/json",
             },
+            {
+                "uri": "pricing://multi-org/catalog",
+                "name": "Multi-Org Pricing Catalog",
+                "description": (
+                    "Bảng giá đa tổ chức (4 nhóm hoạt động: TESTING, CERTIFICATION, TRAINING, CONSULTING) "
+                    "kèm tỷ giá Vietcombank và kiểm tra năng lực (ẩn giá vốn với non-Admin)."
+                ),
+                "mimeType": "application/json",
+            },
+            {
+                "uri": "capabilities://multi-org/registry",
+                "name": "Multi-Org Capability Registry",
+                "description": (
+                    "Danh mục tổ chức, nhóm năng lực, văn bản công nhận/chỉ định, trạng thái hiệu lực "
+                    "và phạm vi năng lực đa tổ chức (RBAC fail-closed)."
+                ),
+                "mimeType": "application/json",
+            },
         ]
 
     def list_prompts(self) -> list[dict[str, Any]]:
@@ -227,6 +260,85 @@ class SalesMCPServer:
             }
         ]
 
+    def _sanitize_mcp_value(self, key: str, value: Any) -> Any:
+        """Recursively sanitize string, list, and dict MCP tool arguments via guardrails."""
+        if isinstance(value, str) and value.strip():
+            g = check_user_input_guardrails(value)
+            if not g.allowed:
+                raise ValueError(f"Guardrails chặn tham số '{key}': {g.blocked_reason}")
+            return g.sanitized_text
+        if isinstance(value, list):
+            return [self._sanitize_mcp_value(key, item) for item in value]
+        if isinstance(value, dict):
+            return {dk: self._sanitize_mcp_value(f"{key}.{dk}", dv) for dk, dv in value.items()}
+        return value
+
+    def _calculate_legacy_iso_quotation(
+        self,
+        args: dict[str, Any],
+        eff_p: AuthPrincipal,
+    ) -> dict[str, Any]:
+        """Execute legacy calculate_iso_quotation MCP tool."""
+        scope = _nfc(args.get("business_scope", "")) or "Sản xuất kinh doanh"
+        extra_sites = max(0, int(args.get("audit_sites_count", 1) or 1) - 1)
+        extras = [AuditSiteRecord(name=f"Site phụ {i + 2}", address="Việt Nam") for i in range(extra_sites)]
+        raw_curr = str(args.get("display_currency", "VND")).upper()
+        curr_mode = raw_curr if raw_curr in ("VND", "USD", "BOTH") else "VND"
+        intake = CustomerIntakeInput(
+            company_name=_nfc(args.get("company_name")) or "Doanh nghiệp Khách hàng",
+            business_scope=scope,
+            estimated_total_employees=max(1, int(args.get("employees", 25) or 25)),
+            department_count=max(1, int(args.get("departments", 4) or 4)),
+            farming_area_ha=(float(args["farming_area_ha"]) if args.get("farming_area_ha") else None),
+            additional_audit_sites=extras,
+            requested_standards=[_nfc(s) for s in (args.get("standards") or []) if _nfc(s)],
+            include_iaf_mark=bool(args.get("include_iaf_mark", False)),
+            include_layout_consulting=bool(args.get("include_layout_consulting", False)),
+            layout_facility_count=max(1, int(args.get("layout_facility_count", 1) or 1)),
+            awareness_cert_trainees=max(0, int(args.get("awareness_cert_trainees", 0) or 0)),
+            internal_audit_cert_trainees=max(0, int(args.get("internal_audit_cert_trainees", 0) or 0)),
+            display_currency=curr_mode,  # type: ignore[arg-type]
+        )
+        profile = run_intake_agent(intake)
+        analysis = run_classifier_agent(profile)
+        fx = get_vietcombank_usd_rate(allow_network=False)
+        disc = max(0.0, min(50.0, float(args.get("discount_pct", 0.0) or 0.0)))
+        cfg = SessionPricingConfig(
+            discount_pct=disc,
+            currency_mode=curr_mode,  # type: ignore[arg-type]
+            include_iaf_mark=bool(args.get("include_iaf_mark", False)),
+            include_layout_consulting=bool(args.get("include_layout_consulting", False)),
+            layout_facility_count=max(1, int(args.get("layout_facility_count", 1) or 1)),
+            audit_sites_count_override=max(1, int(args.get("audit_sites_count", 1) or 1)),
+            awareness_cert_trainees=max(0, int(args.get("awareness_cert_trainees", 0) or 0)),
+            internal_audit_cert_trainees=max(0, int(args.get("internal_audit_cert_trainees", 0) or 0)),
+        )
+        quot = calculate_quotation(
+            profile,
+            analysis,
+            cfg,
+            principal=eff_p,
+            exchange_rate=fx,
+            db=self.orchestrator.db,
+            session_id="MCP-QUOTE",
+        )
+        return {
+            "company_name": profile.company_name,
+            "scale_tier": analysis.scale.scale_tier.value,
+            "scale_label_vi": analysis.scale.scale_label_vi,
+            "scale_basis": analysis.scale.scale_basis,
+            "primary_group_key": analysis.primary_group_key,
+            "standards": analysis.recommended_standards,
+            "option_1_totals": quot.option_1_totals.model_dump(),
+            "option_2_totals": quot.option_2_totals.model_dump(),
+            "option_1_grand_total_year1": quot.option_1_totals.grand_total_vnd,
+            "option_1_grand_total_display": format_vnd(quot.option_1_totals.grand_total_vnd),
+            "surveillance_year2": quot.surveillance_year2_display,
+            "discount_policy": quot.discount_policy,
+            "line_items": [it.model_dump() for it in quot.option_1_items],
+            "special_notes": quot.special_notes,
+        }
+
     def call_tool(
         self,
         name: str,
@@ -236,95 +348,18 @@ class SalesMCPServer:
     ) -> dict[str, Any]:
         eff_p = _require_sales_principal(principal)
         t0 = time.perf_counter()
-        args = dict(arguments or {})
-
-        for k, v in list(args.items()):
-            if isinstance(v, str) and v.strip():
-                g = check_user_input_guardrails(v)
-                if not g.allowed:
-                    raise ValueError(f"Guardrails chặn tham số '{k}': {g.blocked_reason}")
-                args[k] = g.sanitized_text
-            elif isinstance(v, list):
-                sanitized_list: list[Any] = []
-                for item in v:
-                    if isinstance(item, str) and item.strip():
-                        g = check_user_input_guardrails(item)
-                        if not g.allowed:
-                            raise ValueError(f"Guardrails chặn phần tử trong '{k}': {g.blocked_reason}")
-                        sanitized_list.append(g.sanitized_text)
-                    else:
-                        sanitized_list.append(item)
-                args[k] = sanitized_list
+        args = {k: self._sanitize_mcp_value(k, v) for k, v in dict(arguments or {}).items()}
 
         if name == "scan_product_hs_and_industry_codes":
             scope = _nfc(args.get("business_scope", ""))
             if not scope:
                 raise ValueError("Thiếu tham số bắt buộc: business_scope")
-            res = self.orchestrator.analyze_product_codes(
+            payload = self.orchestrator.analyze_product_codes(
                 scope,
                 standards=args.get("standards") or None,
-            )
-            payload = res.model_dump()
+            ).model_dump()
         elif name == "calculate_iso_quotation":
-            scope = _nfc(args.get("business_scope", "")) or "Sản xuất kinh doanh"
-            extra_sites = max(0, int(args.get("audit_sites_count", 1) or 1) - 1)
-            extras = [AuditSiteRecord(name=f"Site phụ {i + 2}", address="Việt Nam") for i in range(extra_sites)]
-            raw_curr = str(args.get("display_currency", "VND")).upper()
-            curr_mode = raw_curr if raw_curr in ("VND", "USD", "BOTH") else "VND"
-            intake = CustomerIntakeInput(
-                company_name=_nfc(args.get("company_name")) or "Doanh nghiệp Khách hàng",
-                business_scope=scope,
-                estimated_total_employees=max(1, int(args.get("employees", 25) or 25)),
-                department_count=max(1, int(args.get("departments", 4) or 4)),
-                farming_area_ha=(float(args["farming_area_ha"]) if args.get("farming_area_ha") else None),
-                additional_audit_sites=extras,
-                requested_standards=[_nfc(s) for s in (args.get("standards") or []) if _nfc(s)],
-                include_iaf_mark=bool(args.get("include_iaf_mark", False)),
-                include_layout_consulting=bool(args.get("include_layout_consulting", False)),
-                layout_facility_count=max(1, int(args.get("layout_facility_count", 1) or 1)),
-                awareness_cert_trainees=max(0, int(args.get("awareness_cert_trainees", 0) or 0)),
-                internal_audit_cert_trainees=max(0, int(args.get("internal_audit_cert_trainees", 0) or 0)),
-                display_currency=curr_mode,  # type: ignore[arg-type]
-            )
-            profile = run_intake_agent(intake)
-            analysis = run_classifier_agent(profile)
-            fx = get_vietcombank_usd_rate(allow_network=False)
-            disc = max(0.0, min(50.0, float(args.get("discount_pct", 0.0) or 0.0)))
-            cfg = SessionPricingConfig(
-                discount_pct=disc,
-                currency_mode=curr_mode,  # type: ignore[arg-type]
-                include_iaf_mark=bool(args.get("include_iaf_mark", False)),
-                include_layout_consulting=bool(args.get("include_layout_consulting", False)),
-                layout_facility_count=max(1, int(args.get("layout_facility_count", 1) or 1)),
-                audit_sites_count_override=max(1, int(args.get("audit_sites_count", 1) or 1)),
-                awareness_cert_trainees=max(0, int(args.get("awareness_cert_trainees", 0) or 0)),
-                internal_audit_cert_trainees=max(0, int(args.get("internal_audit_cert_trainees", 0) or 0)),
-            )
-            quot = calculate_quotation(
-                profile,
-                analysis,
-                cfg,
-                principal=eff_p,
-                exchange_rate=fx,
-                db=self.orchestrator.db,
-                session_id="MCP-QUOTE",
-            )
-            payload = {
-                "company_name": profile.company_name,
-                "scale_tier": analysis.scale.scale_tier.value,
-                "scale_label_vi": analysis.scale.scale_label_vi,
-                "scale_basis": analysis.scale.scale_basis,
-                "primary_group_key": analysis.primary_group_key,
-                "standards": analysis.recommended_standards,
-                "option_1_totals": quot.option_1_totals.model_dump(),
-                "option_2_totals": quot.option_2_totals.model_dump(),
-                "option_1_grand_total_year1": quot.option_1_totals.grand_total_vnd,
-                "option_1_grand_total_display": format_vnd(quot.option_1_totals.grand_total_vnd),
-                "surveillance_year2": quot.surveillance_year2_display,
-                "discount_policy": quot.discount_policy,
-                "line_items": [it.model_dump() for it in quot.option_1_items],
-                "special_notes": quot.special_notes,
-            }
+            payload = self._calculate_legacy_iso_quotation(args, eff_p)
         elif name == "search_isocert_rag":
             q = _nfc(args.get("query", ""))
             if not q:
@@ -340,20 +375,18 @@ class SalesMCPServer:
             q = _nfc(args.get("query", ""))
             if not q:
                 raise ValueError("Thiếu tham số bắt buộc: query")
-            top_k = max(1, min(15, int(args.get("top_k", 5) or 5)))
-            hits = search_hs_catalog(self.orchestrator.db, q, top_k=top_k)
+            hits = search_hs_catalog(self.orchestrator.db, q, top_k=max(1, min(15, int(args.get("top_k", 5) or 5))))
             payload = {"ok": True, "count": len(hits), "matches": hits}
         elif name == "get_vietcombank_usd_rate":
             allow_net = bool(args.get("force_refresh", False)) and bool(self.orchestrator.allow_network_fx)
             info = get_vietcombank_usd_rate(force_refresh=bool(args.get("force_refresh", False)), allow_network=allow_net)
-            payload = {
-                **info.model_dump(mode="json"),
-                "sell_formatted_vnd": format_vnd(info.sell),
-            }
+            payload = {**info.model_dump(mode="json"), "sell_formatted_vnd": format_vnd(info.sell)}
         elif name == "list_crm_companies":
             limit = max(1, min(100, int(args.get("limit", 20) or 20)))
             rows = self.orchestrator.repo.list_companies(eff_p, limit=limit)
             payload = {"count": len(rows), "companies": rows}
+        elif name in MULTI_ORG_PRICING_CAPABILITY_TOOL_NAMES:
+            payload = dispatch_sales_mcp_tool(self.orchestrator.db, name, args, principal=eff_p)
         else:
             raise KeyError(f"Không tìm thấy MCP tool: {name}")
 
@@ -385,6 +418,8 @@ class SalesMCPServer:
             data = self.orchestrator.catalog.scales_data
         elif uri == "isocert://exchange-rate/vcb-usd":
             data = self.orchestrator.get_fx_rate().model_dump(mode="json")
+        elif uri in MULTI_ORG_MCP_RESOURCE_URIS:
+            data = read_sales_mcp_resource(self.orchestrator.db, uri, principal=eff_p)
         else:
             raise KeyError(f"Không tìm thấy MCP resource: {uri}")
         return {
