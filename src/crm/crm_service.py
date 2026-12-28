@@ -627,6 +627,7 @@ class CrmService:
         if created is None:
             raise RuntimeError("Khong the doc lai ban ghi crm_accounts vua tao.")
         _mirror_account_to_crm_customer(self.db, created)
+        self._sync_account_downstream_safe(created)
         return created
 
     def get_account(self, principal: AuthPrincipal | None, account_id: str) -> CrmAccountRecord | None:
@@ -706,7 +707,16 @@ class CrmService:
         updated = self._fetch_account_raw(existing.account_id)
         assert updated is not None
         _mirror_account_to_crm_customer(self.db, updated)
+        self._sync_account_downstream_safe(updated)
         return updated
+
+    def _sync_account_downstream_safe(self, record: CrmAccountRecord) -> None:
+        try:
+            from src.crm.unified_sync_service import sync_crm_account_to_downstream
+
+            sync_crm_account_to_downstream(self.db, record.model_dump())
+        except Exception as exc:
+            logger.debug("Skip CRM downstream sync (%s): %s", record.account_id, exc)
 
     def delete_account(self, principal: AuthPrincipal | None, account_id: str) -> bool:
         auth = _assert_crm_capability(principal)
