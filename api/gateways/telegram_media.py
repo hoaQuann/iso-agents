@@ -585,6 +585,31 @@ def _guess_image_mime(filename: str) -> str:
     return "image/png"
 
 
+def _normalize_thread_id(message_thread_id: int | None) -> int | None:
+    """Chuẩn hóa `message_thread_id` cho Telegram Forum Topics: trả `int > 0` hoặc `None`."""
+    if message_thread_id is None or isinstance(message_thread_id, bool):
+        return None
+    try:
+        tid = int(message_thread_id)
+    except (TypeError, ValueError):
+        return None
+    return tid if tid > 0 else None
+
+
+def _attach_thread_id_json(payload: dict[str, Any], message_thread_id: int | None) -> dict[str, Any]:
+    tid = _normalize_thread_id(message_thread_id)
+    if tid is not None:
+        payload["message_thread_id"] = tid
+    return payload
+
+
+def _attach_thread_id_form(data: dict[str, Any], message_thread_id: int | None) -> dict[str, Any]:
+    tid = _normalize_thread_id(message_thread_id)
+    if tid is not None:
+        data["message_thread_id"] = str(tid)
+    return data
+
+
 class TelegramMediaClient:
     """Client async `httpx` gửi tin nhắn, media, album & thao tác chỉnh sửa tin nhắn trực tiếp trên Telegram Bot API."""
 
@@ -637,14 +662,17 @@ class TelegramMediaClient:
         self,
         chat_id: str | int,
         action: Literal["typing", "upload_photo", "upload_document"] = "typing",
+        *,
+        message_thread_id: int | None = None,
     ) -> bool:
         if not self.bot_token:
             return False
+        payload = _attach_thread_id_json({"chat_id": str(chat_id), "action": action}, message_thread_id)
         try:
             async with self._make_client(min(self.timeout, 10.0)) as client:
                 resp = await client.post(
                     self._api_url("sendChatAction"),
-                    json={"chat_id": str(chat_id), "action": action},
+                    json=payload,
                 )
                 return resp.status_code == 200
         except Exception as exc:
@@ -658,6 +686,7 @@ class TelegramMediaClient:
         *,
         parse_mode: str | None = "HTML",
         buttons: list[list[dict[str, str]]] | None = None,
+        message_thread_id: int | None = None,
     ) -> MediaSendResult:
         if not self.bot_token:
             return MediaSendResult(ok=False, error="Missing bot_token")
@@ -673,7 +702,7 @@ class TelegramMediaClient:
         try:
             async with self._make_client() as client:
                 for idx, part in enumerate(parts):
-                    payload: dict[str, Any] = {"chat_id": str(chat_id), "text": part}
+                    payload = _attach_thread_id_json({"chat_id": str(chat_id), "text": part}, message_thread_id)
                     if parse_mode:
                         payload["parse_mode"] = parse_mode
                     if buttons and idx == len(parts) - 1:
@@ -681,10 +710,13 @@ class TelegramMediaClient:
 
                     resp = await self._post_with_429_retry(client, "sendMessage", json_payload=payload)
                     if resp.status_code == 400 and parse_mode:
-                        plain_payload: dict[str, Any] = {
-                            "chat_id": str(chat_id),
-                            "text": _strip_html(part)[:TG_MAX_TEXT_LEN],
-                        }
+                        plain_payload = _attach_thread_id_json(
+                            {
+                                "chat_id": str(chat_id),
+                                "text": _strip_html(part)[:TG_MAX_TEXT_LEN],
+                            },
+                            message_thread_id,
+                        )
                         if "reply_markup" in payload:
                             plain_payload["reply_markup"] = payload["reply_markup"]
                         resp = await self._post_with_429_retry(client, "sendMessage", json_payload=plain_payload)
@@ -739,11 +771,18 @@ class TelegramMediaClient:
         parse_mode: str | None = "HTML",
         buttons: list[list[dict[str, str]]] | None = None,
         retry_on_429: bool = True,
+        message_thread_id: int | None = None,
     ) -> MediaSendResult:
         if not self.bot_token:
             return MediaSendResult(ok=False, error="Missing bot_token")
         if not message_id or _tg_utf16_len(str(text or "")) > TG_MAX_TEXT_LEN:
-            return await self.send_message(chat_id, text, parse_mode=parse_mode, buttons=buttons)
+            return await self.send_message(
+                chat_id,
+                text,
+                parse_mode=parse_mode,
+                buttons=buttons,
+                message_thread_id=message_thread_id,
+            )
 
         payload: dict[str, Any] = {
             "chat_id": str(chat_id),
@@ -805,12 +844,13 @@ class TelegramMediaClient:
         caption: str = "",
         parse_mode: str | None = "HTML",
         buttons: list[list[dict[str, str]]] | None = None,
+        message_thread_id: int | None = None,
     ) -> MediaSendResult:
         if not self.bot_token or not photo_bytes:
             return MediaSendResult(ok=False, error="Missing bot_token or photo_bytes")
 
         safe_caption = truncate_tg_caption(caption, TG_MAX_CAPTION_LEN) if caption else ""
-        data: dict[str, str] = {"chat_id": str(chat_id)}
+        data: dict[str, str] = _attach_thread_id_form({"chat_id": str(chat_id)}, message_thread_id)
         if safe_caption:
             data["caption"] = safe_caption
             if parse_mode:
@@ -852,12 +892,41 @@ class TelegramMediaClient:
             logger.warning("Telegram sendPhoto failed: %s", safe_err)
             return MediaSendResult(ok=False, error=safe_err)
 
+    @staticmethod
+    def _build_media_group_multipart(
+        chat_id: str | int,
+        selected: list[MediaGroupItem],
+        *,
+        allow_parse_mode: bool,
+        message_thread_id: int | None = None,
+    ) -> tuple[dict[str, Any], dict[str, tuple[str, bytes, str]]]:
+        media_entries: list[dict[str, Any]] = []
+        files_map: dict[str, tuple[str, bytes, str]] = {}
+        for idx, item in enumerate(selected):
+            key = f"photo_{idx}"
+            fname = item.filename or f"photo_{idx}.png"
+            entry: dict[str, Any] = {"type": "photo", "media": f"attach://{key}"}
+            if item.caption:
+                if allow_parse_mode and item.parse_mode:
+                    entry["caption"] = truncate_tg_caption(item.caption, TG_MAX_CAPTION_LEN)
+                    entry["parse_mode"] = item.parse_mode
+                else:
+                    entry["caption"] = truncate_tg_caption(_strip_html(item.caption), TG_MAX_CAPTION_LEN)
+            media_entries.append(entry)
+            files_map[key] = (fname, item.photo_bytes, _guess_image_mime(fname))
+        form_data = _attach_thread_id_form(
+            {"chat_id": str(chat_id), "media": json.dumps(media_entries, ensure_ascii=False)},
+            message_thread_id,
+        )
+        return form_data, files_map
+
     async def send_media_group(
         self,
         chat_id: str | int,
         items: list[MediaGroupItem],
         *,
         max_items: int = 5,
+        message_thread_id: int | None = None,
     ) -> MediaSendResult:
         if not self.bot_token:
             return MediaSendResult(ok=False, error="Missing bot_token")
@@ -873,31 +942,25 @@ class TelegramMediaClient:
                 filename=only.filename or "card.png",
                 caption=only.caption,
                 parse_mode=only.parse_mode or None,
+                message_thread_id=message_thread_id,
             )
-
-        def _build_multipart(*, allow_parse_mode: bool) -> tuple[dict[str, Any], dict[str, tuple[str, bytes, str]]]:
-            media_entries: list[dict[str, Any]] = []
-            files_map: dict[str, tuple[str, bytes, str]] = {}
-            for idx, item in enumerate(selected):
-                key = f"photo_{idx}"
-                fname = item.filename or f"photo_{idx}.png"
-                entry: dict[str, Any] = {"type": "photo", "media": f"attach://{key}"}
-                if item.caption:
-                    if allow_parse_mode and item.parse_mode:
-                        entry["caption"] = truncate_tg_caption(item.caption, TG_MAX_CAPTION_LEN)
-                        entry["parse_mode"] = item.parse_mode
-                    else:
-                        entry["caption"] = truncate_tg_caption(_strip_html(item.caption), TG_MAX_CAPTION_LEN)
-                media_entries.append(entry)
-                files_map[key] = (fname, item.photo_bytes, _guess_image_mime(fname))
-            return {"chat_id": str(chat_id), "media": json.dumps(media_entries, ensure_ascii=False)}, files_map
 
         try:
             async with self._make_client() as client:
-                data, files = _build_multipart(allow_parse_mode=True)
+                data, files = self._build_media_group_multipart(
+                    chat_id,
+                    selected,
+                    allow_parse_mode=True,
+                    message_thread_id=message_thread_id,
+                )
                 resp = await self._post_with_429_retry(client, "sendMediaGroup", data=data, files=files)
                 if resp.status_code == 400 and any(it.caption and it.parse_mode for it in selected):
-                    data2, files2 = _build_multipart(allow_parse_mode=False)
+                    data2, files2 = self._build_media_group_multipart(
+                        chat_id,
+                        selected,
+                        allow_parse_mode=False,
+                        message_thread_id=message_thread_id,
+                    )
                     resp = await self._post_with_429_retry(client, "sendMediaGroup", data=data2, files=files2)
                 if resp.status_code == 200:
                     mids = _extract_message_ids(_extract_json(resp))
@@ -924,6 +987,7 @@ class TelegramMediaClient:
         caption: str = "",
         parse_mode: str | None = "HTML",
         buttons: list[list[dict[str, str]]] | None = None,
+        message_thread_id: int | None = None,
     ) -> MediaSendResult:
         if not self.bot_token or not file_bytes:
             return MediaSendResult(ok=False, error="Missing bot_token or file_bytes")
@@ -931,7 +995,7 @@ class TelegramMediaClient:
             return MediaSendResult(ok=False, error="Tệp vượt quá giới hạn 48 MiB của Telegram.")
 
         safe_caption = truncate_tg_caption(caption, TG_MAX_CAPTION_LEN) if caption else ""
-        data: dict[str, str] = {"chat_id": str(chat_id)}
+        data: dict[str, str] = _attach_thread_id_form({"chat_id": str(chat_id)}, message_thread_id)
         if safe_caption:
             data["caption"] = safe_caption
             if parse_mode:
@@ -978,12 +1042,13 @@ async def send_chat_action(
     chat_id: str | int,
     action: Literal["typing", "upload_photo", "upload_document"] = "typing",
     *,
+    message_thread_id: int | None = None,
     api_root: str = "https://api.telegram.org",
     timeout: float = 10.0,
     client_factory: Callable[[float], Any] | None = None,
 ) -> bool:
     client = TelegramMediaClient(bot_token, api_root=api_root, timeout=timeout, client_factory=client_factory)
-    return await client.send_chat_action(chat_id, action=action)
+    return await client.send_chat_action(chat_id, action=action, message_thread_id=message_thread_id)
 
 
 async def send_photo(
@@ -995,6 +1060,7 @@ async def send_photo(
     caption: str = "",
     parse_mode: str | None = "HTML",
     buttons: list[list[dict[str, str]]] | None = None,
+    message_thread_id: int | None = None,
     api_root: str = "https://api.telegram.org",
     timeout: float = 30.0,
     client_factory: Callable[[float], Any] | None = None,
@@ -1007,6 +1073,7 @@ async def send_photo(
         caption=caption,
         parse_mode=parse_mode,
         buttons=buttons,
+        message_thread_id=message_thread_id,
     )
 
 
@@ -1016,12 +1083,13 @@ async def send_media_group(
     items: list[MediaGroupItem],
     *,
     max_items: int = 5,
+    message_thread_id: int | None = None,
     api_root: str = "https://api.telegram.org",
     timeout: float = 45.0,
     client_factory: Callable[[float], Any] | None = None,
 ) -> MediaSendResult:
     client = TelegramMediaClient(bot_token, api_root=api_root, timeout=timeout, client_factory=client_factory)
-    return await client.send_media_group(chat_id, items, max_items=max_items)
+    return await client.send_media_group(chat_id, items, max_items=max_items, message_thread_id=message_thread_id)
 
 
 async def send_document(
@@ -1033,6 +1101,7 @@ async def send_document(
     caption: str = "",
     parse_mode: str | None = "HTML",
     buttons: list[list[dict[str, str]]] | None = None,
+    message_thread_id: int | None = None,
     api_root: str = "https://api.telegram.org",
     timeout: float = 45.0,
     client_factory: Callable[[float], Any] | None = None,
@@ -1045,6 +1114,7 @@ async def send_document(
         caption=caption,
         parse_mode=parse_mode,
         buttons=buttons,
+        message_thread_id=message_thread_id,
     )
 
 
@@ -1059,12 +1129,14 @@ class LiveProgressMessage:
         min_interval_sec: float = 1.2,
         parse_mode: str = "HTML",
         clock: Callable[[], float] | None = None,
+        message_thread_id: int | None = None,
     ) -> None:
         self.media = media
         self.chat_id = chat_id
         self.min_interval_sec = max(_DEFAULT_MIN_PROGRESS_INTERVAL, float(min_interval_sec))
         self.parse_mode = parse_mode
         self._clock = clock or time.monotonic
+        self.message_thread_id: int | None = _normalize_thread_id(message_thread_id)
         self._message_id: int | None = None
         self._last_text: str = ""
         self._last_edit_ts: float = 0.0
@@ -1099,14 +1171,18 @@ class LiveProgressMessage:
             return True
         return False
 
+    def _thread_kwargs(self) -> dict[str, int]:
+        return {"message_thread_id": self.message_thread_id} if self.message_thread_id is not None else {}
+
     async def start(
         self,
         initial_text: str,
         *,
         action: Literal["typing", "upload_photo", "upload_document"] = "typing",
     ) -> int | None:
-        await self.media.send_chat_action(self.chat_id, action=action)
-        res = await self.media.send_message(self.chat_id, initial_text, parse_mode=self.parse_mode)
+        tkw = self._thread_kwargs()
+        await self.media.send_chat_action(self.chat_id, action=action, **tkw)
+        res = await self.media.send_message(self.chat_id, initial_text, parse_mode=self.parse_mode, **tkw)
         if res.ok and res.message_id is not None:
             self._message_id = res.message_id
             self._last_text = initial_text
@@ -1133,6 +1209,7 @@ class LiveProgressMessage:
                 text,
                 parse_mode=self.parse_mode,
                 retry_on_429=False,
+                **self._thread_kwargs(),
             )
             after = float(self._clock())
             if res.ok:
@@ -1156,6 +1233,7 @@ class LiveProgressMessage:
         self._finished = True
         self._pending_text = None
         now = float(self._clock())
+        tkw = self._thread_kwargs()
         if self._message_id is not None and _tg_utf16_len(str(final_text or "")) <= TG_MAX_TEXT_LEN:
             if now < self._cooldown_until:
                 return MediaSendResult(
@@ -1173,6 +1251,7 @@ class LiveProgressMessage:
                 parse_mode=self.parse_mode,
                 buttons=buttons,
                 retry_on_429=False,
+                **tkw,
             )
             if res.ok:
                 self._last_text = final_text
@@ -1187,6 +1266,7 @@ class LiveProgressMessage:
             final_text,
             parse_mode=self.parse_mode,
             buttons=buttons,
+            **tkw,
         )
 
     def make_sync_progress_cb(self, loop: asyncio.AbstractEventLoop) -> Callable[[str, dict[str, Any]], None]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import html
 import logging
 import os
@@ -657,70 +658,32 @@ def build_selected_task_context_prefix(
     )
 
 
-def render_home_menu(
-    user_id: str | int,
-    store: PersistentWebMemoryStore,
-    secret: str,
+def _build_home_action_buttons(
     *,
-    edit_message: bool = False,
-    is_admin: bool = True,
-    owner_ids: set[str] | None = None,
-    permissions: UserPermissions | None = None,
-    chat_id: str | int | None = None,
-) -> dict[str, Any]:
-    perms = _effective_permissions(is_admin, permissions)
+    secret: str,
+    is_admin: bool,
+    perms: UserPermissions,
+    bundles_count: int,
+    form_target: str,
+    eff_chat: str | int,
+) -> list[list[dict[str, Any]]]:
+    can_chat = is_admin or bool(perms.can_use_chat)
     can_delivery = is_admin or bool(perms.can_use_delivery)
     can_sales = is_admin or bool(perms.can_use_sales)
     can_pricing = is_admin or bool(perms.can_view_pricing_catalog)
-    eff_chat = chat_id if chat_id is not None else user_id
 
-    bundles = store.list_document_bundles(limit=20, owner_ids=owner_ids) if can_delivery else []
-    selected_tid = get_selected_task(user_id, store) if can_delivery else ""
-    selected = (_find_bundle(selected_tid, store, owner_ids=owner_ids) or (bundles[0] if bundles else None)) if can_delivery else None
-    if can_delivery:
-        if selected and selected["task_id"] != selected_tid:
-            selected_tid = selected["task_id"]
-            set_selected_task(user_id, selected_tid, store)
-        elif not selected:
-            selected_tid = ""
-
-    scope_label = "Toàn hệ thống (Admin)" if is_admin else "Hồ sơ doanh nghiệp của bạn"
-    lines = [
-        "ISO Agent Platform (v3.0 Hybrid) đã sẵn sàng trên Telegram.",
-    ]
-    if can_delivery:
-        lines.append(f"Phạm vi ({scope_label}): <b>{len(bundles)} đợt hồ sơ</b>")
-        if selected:
-            sys_txt = ", ".join(selected.get("systems") or ["Chưa rõ chuẩn"])
-            lines.extend(
-                [
-                    "",
-                    f"📌 <b>Đang chọn:</b> <code>{_esc_nfc(selected['task_id'])}</code>",
-                    f"🏢 <b>Công ty:</b> {_esc_nfc(selected.get('company_name') or 'Chưa đặt tên')}",
-                    f"📅 <b>Thời gian:</b> {_esc_nfc(format_vn_datetime(selected.get('built_at', '')))}",
-                    f"🏷️ <b>Hệ thống:</b> {_esc_nfc(sys_txt)}",
-                    f"📄 <b>Tài liệu:</b> {selected.get('doc_count', 0)} file (QA đạt {selected.get('qa_passed_count', 0)})  •  📋 <b>Biểu mẫu:</b> {selected.get('form_count', 0)}",
-                ]
-            )
-        else:
-            lines.append("Chưa có bộ hồ sơ ISO nào thuộc tài khoản của bạn. Hãy hỏi đáp hoặc lập kế hoạch mới!")
-    else:
-        lines.append(f"Phạm vi ({scope_label}): <b>Tư vấn Sales &amp; Hỏi đáp ISO</b>")
-
-    hint = (
-        "• Gõ câu hỏi bất kỳ, gửi ảnh ĐKKD/tệp hoặc dùng <code>/import</code>."
-        if is_admin
-        else "• Gõ câu hỏi ISO hoặc dùng các nút chức năng bên dưới."
-    )
-    lines.extend(["", hint])
-
-    msg = frame_box("ISO AGENT PLATFORM — TRẠM ĐIỀU HÀNH TELEGRAM", lines, footer="Chọn chức năng bên dưới")
-    form_target = selected_tid if selected_tid else "none"
     action_btns: list[dict[str, Any] | None] = []
+    if can_chat:
+        action_btns.extend(
+            [
+                make_signed_button("➕ Phiên mới", "c", "new", "go", secret=secret),
+                make_signed_button("🗂 Đổi phiên", "c", "lst", "p0", secret=secret),
+            ]
+        )
     if can_delivery:
         action_btns.extend(
             [
-                make_signed_button(f"📚 Kho Hồ sơ ({len(bundles)})", "m", "blds", "p0", secret=secret),
+                make_signed_button(f"📚 Kho Hồ sơ ({bundles_count})", "m", "blds", "p0", secret=secret),
                 make_signed_button("📋 Biểu mẫu HITL #3", "m", form_target, "frm", secret=secret),
                 make_signed_button("📝 Xây dựng Hồ sơ", "m", "newd", "go", secret=secret),
             ]
@@ -746,15 +709,107 @@ def render_home_menu(
     action_btns.append(make_webapp_button("📱 Mở Mini App", "", chat_id=eff_chat))
     if is_admin:
         action_btns.append(make_webapp_button("🔐 Quản trị RBAC", "?view=admin", chat_id=eff_chat))
+    return pack_thumb_rows(action_btns, max_per_row=2)
+
+
+def _build_home_bundle_section(
+    user_id: str | int,
+    store: PersistentWebMemoryStore,
+    *,
+    is_admin: bool,
+    can_delivery: bool,
+    owner_ids: set[str] | None,
+) -> tuple[list[str], int, str]:
+    scope_label = "Toàn hệ thống (Admin)" if is_admin else "Hồ sơ doanh nghiệp của bạn"
+    if not can_delivery:
+        return [f"Phạm vi ({scope_label}): <b>Tư vấn Sales &amp; Hỏi đáp ISO</b>"], 0, "none"
+
+    bundles = store.list_document_bundles(limit=20, owner_ids=owner_ids)
+    selected_tid = get_selected_task(user_id, store)
+    selected = _find_bundle(selected_tid, store, owner_ids=owner_ids) or (bundles[0] if bundles else None)
+    if selected and selected["task_id"] != selected_tid:
+        selected_tid = selected["task_id"]
+        set_selected_task(user_id, selected_tid, store)
+    elif not selected:
+        selected_tid = ""
+
+    lines = [f"Phạm vi ({scope_label}): <b>{len(bundles)} đợt hồ sơ</b>"]
+    if selected:
+        sys_txt = ", ".join(selected.get("systems") or ["Chưa rõ chuẩn"])
+        lines.extend(
+            [
+                "",
+                f"📌 <b>Đang chọn:</b> <code>{_esc_nfc(selected['task_id'])}</code>",
+                f"🏢 <b>Công ty:</b> {_esc_nfc(selected.get('company_name') or 'Chưa đặt tên')}",
+                f"📅 <b>Thời gian:</b> {_esc_nfc(format_vn_datetime(selected.get('built_at', '')))}",
+                f"🏷️ <b>Hệ thống:</b> {_esc_nfc(sys_txt)}",
+                f"📄 <b>Tài liệu:</b> {selected.get('doc_count', 0)} file (QA đạt {selected.get('qa_passed_count', 0)})  •  📋 <b>Biểu mẫu:</b> {selected.get('form_count', 0)}",
+            ]
+        )
+    else:
+        lines.append("Chưa có bộ hồ sơ ISO nào thuộc tài khoản của bạn. Hãy hỏi đáp hoặc lập kế hoạch mới!")
+    return lines, len(bundles), (selected_tid or "none")
+
+
+def render_home_menu(
+    user_id: str | int,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    edit_message: bool = False,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
+    permissions: UserPermissions | None = None,
+    chat_id: str | int | None = None,
+    active_session_id: str = "",
+    active_session_title: str = "",
+) -> dict[str, Any]:
+    perms = _effective_permissions(is_admin, permissions)
+    can_delivery = is_admin or bool(perms.can_use_delivery)
+    eff_chat = chat_id if chat_id is not None else user_id
+
+    clean_sid = str(active_session_id or "").strip()
+    clean_stitle = str(active_session_title or "").strip()
+    lines = ["ISO Agent Platform (v3.0 Hybrid) đã sẵn sàng trên Telegram."]
+    if clean_sid or clean_stitle:
+        title_disp = _esc_nfc(clean_stitle or "Phiên tư vấn ISO")
+        sid_disp = f" (<code>{_esc_nfc(clean_sid)}</code>)" if clean_sid else ""
+        lines.append(f"💬 <b>Phiên chat:</b> {title_disp}{sid_disp}")
+
+    scope_lines, bundles_count, form_target = _build_home_bundle_section(
+        user_id,
+        store,
+        is_admin=is_admin,
+        can_delivery=can_delivery,
+        owner_ids=owner_ids,
+    )
+    lines.extend(scope_lines)
+
+    hint = (
+        "• Gõ câu hỏi bất kỳ, gửi ảnh ĐKKD/tệp hoặc dùng <code>/import</code>."
+        if is_admin
+        else "• Gõ câu hỏi ISO hoặc dùng các nút chức năng bên dưới."
+    )
+    lines.extend(["", hint])
+
+    msg = frame_box("ISO AGENT PLATFORM — TRẠM ĐIỀU HÀNH TELEGRAM", lines, footer="Chọn chức năng bên dưới")
+    buttons = _build_home_action_buttons(
+        secret=secret,
+        is_admin=is_admin,
+        perms=perms,
+        bundles_count=bundles_count,
+        form_target=form_target,
+        eff_chat=eff_chat,
+    )
 
     return {
         "ok": True,
         "allowed": True,
-        "session_id": f"TG-{str(user_id).strip()}",
+        "session_id": clean_sid or f"TG-{str(user_id).strip()}",
         "reply": msg,
         "message": msg,
         "parse_mode": "HTML",
-        "buttons": pack_thumb_rows(action_btns, max_per_row=2),
+        "buttons": buttons,
         "edit_message": edit_message,
     }
 
@@ -1375,3 +1430,243 @@ def build_chat_next_step_buttons(
         selected.append(home_btn)
 
     return pack_thumb_rows(selected[:4], max_per_row=2)
+
+
+def encode_session_cb_ref(session_id: str) -> str:
+    """Mã hóa `session_id` thành tham chiếu ngắn (<= 28B) để token HMAC-SHA256 luôn <= 64B."""
+    sid = str(session_id or "").strip()
+    if len(sid.encode("utf-8")) <= 28 and ":" not in sid:
+        return sid
+    return f"~{hashlib.sha256(sid.encode('utf-8')).hexdigest()[:12]}"
+
+
+def resolve_session_cb_ref(
+    ref: str,
+    store: Any,
+    *,
+    owner_ids: set[str],
+) -> str | None:
+    """Giải mã ref từ callback `c:<ref>:<act>`; với ref băm `~...` chỉ tra trong phiên thuộc `owner_ids`."""
+    clean = str(ref or "").strip()
+    if not clean:
+        return None
+    if not clean.startswith("~"):
+        return clean
+    allowed = {str(x).strip() for x in (owner_ids or set()) if str(x).strip()}
+    if not allowed or store is None:
+        return None
+    try:
+        sessions = store.list_sessions(limit=200, owner_ids=allowed, include_archived=True)
+    except TypeError:
+        sessions = store.list_sessions(limit=200, owner_ids=allowed)
+    for ses in sessions or []:
+        sid = str((ses or {}).get("session_id") or "").strip()
+        if sid and encode_session_cb_ref(sid) == clean:
+            return sid
+    return None
+
+
+def _truncate_session_title(title: str, max_len: int = 36) -> str:
+    clean = re.sub(r"\s+", " ", normalize_tcvn6909(str(title or ""))).strip()
+    if not clean:
+        return "Phiên tư vấn ISO"
+    return clean if len(clean) <= max_len else f"{clean[: max_len - 1]}…"
+
+
+def _session_origin_badge(session_id: str) -> str:
+    sid = str(session_id or "").strip()
+    if sid.startswith("SES-"):
+        return "🌐 Web"
+    if sid.startswith("TG-"):
+        return "📱 TG"
+    return "💬 Chat"
+
+
+def _get_session_msg_counts(store: Any, session_ids: list[str]) -> dict[str, int]:
+    if not session_ids or store is None or not hasattr(store, "count_session_messages"):
+        return {}
+    try:
+        res = store.count_session_messages(session_ids)
+        return dict(res) if isinstance(res, dict) else {}
+    except Exception as exc:
+        logger.debug("Bỏ qua count_session_messages: %s", exc)
+        return {}
+
+
+def _list_active_owned_sessions(
+    user_id: str | int,
+    store: Any,
+    *,
+    is_admin: bool,
+    owner_ids: set[str] | None,
+) -> list[dict[str, Any]]:
+    eff_owners = (
+        {str(x).strip() for x in owner_ids if str(x).strip()}
+        if owner_ids is not None
+        else (None if is_admin else {f"tg:{str(user_id).strip()}", f"TG-{str(user_id).strip()}"})
+    )
+    try:
+        raw = store.list_sessions(limit=50, owner_ids=eff_owners, include_archived=False)
+    except TypeError:
+        raw = store.list_sessions(limit=50, owner_ids=eff_owners)
+    return [s for s in (raw or []) if str((s or {}).get("status") or "active").strip().lower() != "archived"]
+
+
+def render_sessions_list(
+    user_id: str | int,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    active_session_id: str = "",
+    page: int = 0,
+    edit_message: bool = False,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
+    chat_id: str | int | None = None,
+) -> dict[str, Any]:
+    """Dựng thẻ HTML `/sessions` phân trang (5 phiên/trang, Web ↔ Telegram, tối đa 2 nút/hàng)."""
+    _ = chat_id  # giữ tham số thống nhất cho caller Group/Topics
+    sessions = _list_active_owned_sessions(user_id, store, is_admin=is_admin, owner_ids=owner_ids)
+    if not sessions:
+        msg = frame_box(
+            "QUẢN LÝ PHIÊN CHAT (WEB ↔ TELEGRAM)",
+            [
+                "Chưa có phiên trò chuyện nào thuộc tài khoản của bạn.",
+                "Bấm <b>➕ Phiên mới</b> hoặc dùng <code>/new</code> để tạo phiên sạch ngữ cảnh.",
+            ],
+        )
+        return {
+            "ok": True,
+            "allowed": True,
+            "reply": msg,
+            "message": msg,
+            "parse_mode": "HTML",
+            "buttons": _clean_rows(
+                [[_signed_btn("➕ Phiên mới", "c", "new", "go", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]]
+            ),
+            "edit_message": edit_message,
+        }
+
+    per_page = 5
+    total_pages = max(1, (len(sessions) + per_page - 1) // per_page)
+    cur_page = max(0, min(int(page), total_pages - 1))
+    start = cur_page * per_page
+    slice_items = sessions[start : start + per_page]
+    counts = _get_session_msg_counts(store, [str(s.get("session_id") or "") for s in slice_items])
+
+    lines: list[str] = []
+    buttons: list[list[dict[str, Any]]] = []
+    for idx, ses in enumerate(slice_items, start=start + 1):
+        sid = str(ses.get("session_id") or "").strip()
+        title = str(ses.get("title") or "").strip() or "Phiên tư vấn ISO"
+        is_active = bool(active_session_id and sid == active_session_id)
+        badge = "🟢" if is_active else "💬"
+        active_tag = " <i>(đang dùng)</i>" if is_active else ""
+        origin = _session_origin_badge(sid)
+        msg_n = int(counts.get(sid, 0))
+        updated = format_vn_datetime(str(ses.get("updated_at") or ses.get("created_at") or ""))
+        lines.extend(
+            [
+                f"{badge} <b>{idx}. {_esc_nfc(_truncate_session_title(title, 42))}</b>{active_tag}",
+                f"{origin} • <code>{_esc_nfc(sid)}</code> • 💬 {msg_n} tin • 🕒 {_esc_nfc(updated)}",
+            ]
+        )
+        cb_ref = encode_session_cb_ref(sid)
+        sw_btn = make_signed_button(f"{badge} #{idx} {_truncate_session_title(title, 18)}", "c", cb_ref, "sw", secret=secret)
+        vw_btn = make_signed_button("⚙️", "c", cb_ref, "vw", secret=secret)
+        row = [b for b in (sw_btn, vw_btn) if isinstance(b, dict)]
+        if row:
+            buttons.append(row)
+
+    nav_row = build_pagination_row("c", "lst", page=cur_page, total_pages=total_pages, secret=secret, page_prefix="p")
+    if nav_row:
+        buttons.append(nav_row)
+    buttons.extend(
+        _clean_rows(
+            [[_signed_btn("➕ Phiên mới", "c", "new", "go", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]]
+        )
+    )
+
+    msg = frame_box(
+        f"QUẢN LÝ PHIÊN CHAT (Trang {cur_page + 1}/{total_pages})",
+        lines,
+        footer="Bấm tên phiên để chuyển nhanh · ⚙️ để đổi tên/lưu trữ",
+    )
+    return {
+        "ok": True,
+        "allowed": True,
+        "reply": msg,
+        "message": msg,
+        "parse_mode": "HTML",
+        "buttons": buttons,
+        "edit_message": edit_message,
+    }
+
+
+def _build_session_detail_rows(
+    cb_ref: str,
+    *,
+    is_active: bool,
+    is_archived: bool,
+    secret: str,
+) -> list[list[dict[str, Any]]]:
+    sw_btn = _signed_btn("✅ Chọn phiên này", "c", cb_ref, "sw", secret=secret) if (not is_active and not is_archived) else None
+    rn_btn = _signed_btn("✏️ Đổi tên", "c", cb_ref, "rn", secret=secret)
+    ar_btn = _signed_btn("🗄️ Lưu trữ", "c", cb_ref, "ar", secret=secret) if not is_archived else None
+    lst_btn = _signed_btn("◀️ Danh sách phiên", "c", "lst", "p0", secret=secret)
+    home_btn = _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)
+    return _clean_rows([[sw_btn, rn_btn], [ar_btn, lst_btn], [home_btn]])
+
+
+def render_session_detail(
+    session: dict[str, Any],
+    secret: str,
+    *,
+    active_session_id: str = "",
+    message_count: int = 0,
+    edit_message: bool = True,
+    chat_id: str | int | None = None,
+) -> dict[str, Any]:
+    """Dựng thẻ HTML chi tiết 1 phiên chat kèm các nút hành động HMAC (<= 2 nút/hàng)."""
+    _ = chat_id
+    sid = str(session.get("session_id") or "").strip()
+    title = str(session.get("title") or "").strip() or "Phiên tư vấn ISO"
+    company = str(session.get("company_name") or "").strip() or "Chưa gắn công ty"
+    tax_code = str(session.get("tax_code") or "").strip() or "—"
+    active_task = str(session.get("active_task_id") or "").strip() or "—"
+    status = str(session.get("status") or "active").strip().lower()
+    updated = format_vn_datetime(str(session.get("updated_at") or session.get("created_at") or ""))
+    created = format_vn_datetime(str(session.get("created_at") or ""))
+    is_active = bool(active_session_id and sid == active_session_id)
+    is_archived = status == "archived"
+    badge = "🟢 Đang hoạt động" if is_active else ("🗄️ Đã lưu trữ" if is_archived else "💬 Sẵn sàng")
+    origin = _session_origin_badge(sid)
+
+    lines = [
+        f"📌 <b>Trạng thái:</b> {badge}  •  <b>Nguồn:</b> {origin}",
+        f"🏷️ <b>Tên phiên:</b> {_esc_nfc(title)}",
+        f"🆔 <b>Mã phiên:</b> <code>{_esc_nfc(sid)}</code>",
+        f"🏢 <b>Công ty:</b> {_esc_nfc(company)}  •  <b>MST:</b> <code>{_esc_nfc(tax_code)}</code>",
+        f"📁 <b>Đợt hồ sơ:</b> <code>{_esc_nfc(active_task)}</code>  •  💬 <b>Tin nhắn:</b> <b>{max(0, int(message_count))}</b>",
+        f"🕒 <b>Cập nhật:</b> {_esc_nfc(updated)}  •  <b>Tạo lúc:</b> {_esc_nfc(created)}",
+    ]
+
+    msg = frame_box(
+        f"CHI TIẾT PHIÊN CHAT • {_truncate_session_title(title, 28)}",
+        lines,
+        footer="Phiên đồng bộ 2 chiều giữa Web Tab 1 và Telegram",
+    )
+    return {
+        "ok": True,
+        "allowed": True,
+        "reply": msg,
+        "message": msg,
+        "parse_mode": "HTML",
+        "buttons": _build_session_detail_rows(
+            encode_session_cb_ref(sid),
+            is_active=is_active,
+            is_archived=is_archived,
+            secret=secret,
+        ),
+        "edit_message": edit_message,
+    }
