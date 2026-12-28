@@ -117,12 +117,21 @@
   ]);
 
   const TAB_TO_COMPANION = {
+    crm: "sales",
     chat: "advisor",
     builder: "boss",
     knowledge: "guardian",
     skills: "secretary",
     sales: "sales",
   };
+
+  const TAB_GREETING_OVERRIDES = {
+    crm: "CRM 360 sẵn sàng: Hồ sơ DN, Năng lực & Bảng giá!",
+  };
+
+  function _greetingForTab(tabName, roleId) {
+    return TAB_GREETING_OVERRIDES[tabName] || CHIBI_ROSTER[roleId].greeting;
+  }
 
   let _uidCounter = 0;
 
@@ -476,7 +485,7 @@
       const active = nav.querySelector(".tab-btn.active");
       if (active?.dataset?.tab) {
         const role = TAB_TO_COMPANION[active.dataset.tab] || "advisor";
-        setCompanion(role, _defaultIdleState(), CHIBI_ROSTER[role].greeting);
+        setCompanion(role, _defaultIdleState(), _greetingForTab(active.dataset.tab, role));
       }
     });
     nav.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -612,7 +621,7 @@
         const role = TAB_TO_COMPANION[activeTab] || "advisor";
         setCompanion("guardian", "success", "Chào mừng trở lại Sky Studio!");
         setTimeout(() => {
-          setCompanion(role, _defaultIdleState(), CHIBI_ROSTER[role].greeting);
+          setCompanion(role, _defaultIdleState(), _greetingForTab(activeTab, role));
         }, 2600);
       } else if (!wasOpen && isOpen) {
         setLoginMood(_defaultIdleState(), _defaultIdleState(), "Xin chào! Đăng nhập nhé");
@@ -1126,7 +1135,7 @@
 
     const activeTab = document.querySelector(".tab-btn.active")?.dataset?.tab || "chat";
     const startRole = TAB_TO_COMPANION[activeTab] || "advisor";
-    setCompanion(startRole, _defaultIdleState(), CHIBI_ROSTER[startRole].greeting);
+    setCompanion(startRole, _defaultIdleState(), _greetingForTab(activeTab, startRole));
   }
 
   function setCompanion(roleId, stateId, message) {
