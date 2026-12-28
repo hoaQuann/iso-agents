@@ -99,6 +99,27 @@ def _dual_track_rag_search(
     }
 
 
+def _build_legacy_quote_intake(args: dict[str, Any], curr_mode: str) -> CustomerIntakeInput:
+    """Build `CustomerIntakeInput` from legacy `calculate_iso_quotation` MCP arguments."""
+    extra_sites = max(0, int(args.get("audit_sites_count", 1) or 1) - 1)
+    extras = [AuditSiteRecord(name=f"Site phụ {i + 2}", address="Việt Nam") for i in range(extra_sites)]
+    return CustomerIntakeInput(
+        company_name=_nfc(args.get("company_name")) or "Doanh nghiệp Khách hàng",
+        business_scope=_nfc(args.get("business_scope", "")) or "Sản xuất kinh doanh",
+        estimated_total_employees=max(1, int(args.get("employees", 25) or 25)),
+        department_count=max(1, int(args.get("departments", 4) or 4)),
+        farming_area_ha=(float(args["farming_area_ha"]) if args.get("farming_area_ha") else None),
+        additional_audit_sites=extras,
+        requested_standards=[_nfc(s) for s in (args.get("standards") or []) if _nfc(s)],
+        include_iaf_mark=bool(args.get("include_iaf_mark", False)),
+        include_layout_consulting=bool(args.get("include_layout_consulting", False)),
+        layout_facility_count=max(1, int(args.get("layout_facility_count", 1) or 1)),
+        awareness_cert_trainees=max(0, int(args.get("awareness_cert_trainees", 0) or 0)),
+        internal_audit_cert_trainees=max(0, int(args.get("internal_audit_cert_trainees", 0) or 0)),
+        display_currency=curr_mode,  # type: ignore[arg-type]
+    )
+
+
 class SalesMCPServer:
     """JSON-RPC 2.0 MCP Server scoped by authenticated `AuthPrincipal`."""
 
@@ -279,26 +300,9 @@ class SalesMCPServer:
         eff_p: AuthPrincipal,
     ) -> dict[str, Any]:
         """Execute legacy calculate_iso_quotation MCP tool."""
-        scope = _nfc(args.get("business_scope", "")) or "Sản xuất kinh doanh"
-        extra_sites = max(0, int(args.get("audit_sites_count", 1) or 1) - 1)
-        extras = [AuditSiteRecord(name=f"Site phụ {i + 2}", address="Việt Nam") for i in range(extra_sites)]
         raw_curr = str(args.get("display_currency", "VND")).upper()
         curr_mode = raw_curr if raw_curr in ("VND", "USD", "BOTH") else "VND"
-        intake = CustomerIntakeInput(
-            company_name=_nfc(args.get("company_name")) or "Doanh nghiệp Khách hàng",
-            business_scope=scope,
-            estimated_total_employees=max(1, int(args.get("employees", 25) or 25)),
-            department_count=max(1, int(args.get("departments", 4) or 4)),
-            farming_area_ha=(float(args["farming_area_ha"]) if args.get("farming_area_ha") else None),
-            additional_audit_sites=extras,
-            requested_standards=[_nfc(s) for s in (args.get("standards") or []) if _nfc(s)],
-            include_iaf_mark=bool(args.get("include_iaf_mark", False)),
-            include_layout_consulting=bool(args.get("include_layout_consulting", False)),
-            layout_facility_count=max(1, int(args.get("layout_facility_count", 1) or 1)),
-            awareness_cert_trainees=max(0, int(args.get("awareness_cert_trainees", 0) or 0)),
-            internal_audit_cert_trainees=max(0, int(args.get("internal_audit_cert_trainees", 0) or 0)),
-            display_currency=curr_mode,  # type: ignore[arg-type]
-        )
+        intake = _build_legacy_quote_intake(args, curr_mode)
         profile = run_intake_agent(intake)
         analysis = run_classifier_agent(profile)
         fx = get_vietcombank_usd_rate(allow_network=False)
