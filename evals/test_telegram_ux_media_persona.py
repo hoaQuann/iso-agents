@@ -2396,11 +2396,10 @@ def test_ms_new_session_context_isolation_sk18_and_autotitle(isolated_tg_env: Si
         owner_id=p_mem.canonical_owner_id,
     )
     env.store.append_message("TG-90002", role="user", content="Tin nhắn lịch sử phiên cũ", client_key="0309998888")
-    env.store.upsert_client_long_term_memory(
-        memory_key="0309998888",
+    env.store.upsert_client_memory(
         company_name="Công ty Cổ phần Cũ",
         tax_code="0309998888",
-        learned_facts=["Ưu tiên riêng của Công ty Cũ: dùng mẫu cũ ABC-OLD"],
+        new_facts=["Ưu tiên riêng của Công ty Cũ: dùng mẫu cũ ABC-OLD"],
     )
     save_wizard_state("90002", {"active": True, "step": "a_name"}, env.store)
     set_selected_task("90002", "ISO-OLD-1", env.store)
@@ -2735,6 +2734,7 @@ def test_ms_telegram_topics_thread_isolation_forwarding_and_group_webapp(
         await client.send_chat_action(group_cid, "typing", message_thread_id=101)
         await client.send_message(group_cid, "<b>Topic msg</b>", message_thread_id=101)
         await client.edit_message_text(group_cid, 500, "<b>Edit fallback</b>", message_thread_id=101)
+        await client.edit_message_text(group_cid, 0, "<b>Fallback to sendMessage</b>", message_thread_id=101)
         await client.send_photo(group_cid, _TINY_PNG_BYTES, caption="Ảnh topic", message_thread_id=101)
         await client.send_media_group(
             group_cid,
@@ -2749,9 +2749,9 @@ def test_ms_telegram_topics_thread_isolation_forwarding_and_group_webapp(
         await lp.start("⏳ Topic progress")
 
         topic_calls = list(media_calls)
-        assert len(topic_calls) >= 8
+        assert len(topic_calls) >= 9
         edit_calls = [rec for rec in topic_calls if rec["endpoint"] == "editMessageText"]
-        assert len(edit_calls) == 1 and "message_thread_id" not in (edit_calls[0].get("json") or {})
+        assert len(edit_calls) >= 1 and all("message_thread_id" not in (c.get("json") or {}) for c in edit_calls)
         for rec in topic_calls:
             if rec["endpoint"] == "editMessageText":
                 continue
