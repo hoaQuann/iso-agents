@@ -116,6 +116,7 @@ const _CRM_VIEW_IDS = Object.freeze({
   capabilities: "crmViewCapabilities",
   pricing: "crmViewPricing",
   knowledge: "crmViewKnowledge",
+  analytics: "crmViewAnalytics",
 });
 
 const _crmUiState = {

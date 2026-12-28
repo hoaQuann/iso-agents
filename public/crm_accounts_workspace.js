@@ -73,6 +73,9 @@
     folderFiles: [],
     selectedFolderKey: "00_LEGAL",
     activities: [],
+    salesSessions: [],
+    deliveryProjects: [],
+    memoryFacts: [],
     listLoading: false,
     detailLoading: false,
     filesLoading: false,
@@ -121,6 +124,11 @@
   function _fmtBytes(bytes) {
     const fn = _ui().fmtBytes;
     return typeof fn === "function" ? fn(bytes) : `${Number(bytes || 0)} B`;
+  }
+
+  function _fmtVnd(val) {
+    const fn = _ui().fmtVnd;
+    return typeof fn === "function" ? fn(val) : `${Math.round(Number(val || 0)).toLocaleString("vi-VN")} đ`;
   }
 
   function _toast(msg, type = "info") {
@@ -216,6 +224,23 @@
       }
       html[data-theme="dark"] .crm-btn-danger { color:#fecaca; }
       .crm-btn-danger:hover:not(:disabled) { background:rgba(239,68,68,0.24); }
+      .crm-acc-ssot-grid {
+        display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:10px; margin-bottom:14px;
+      }
+      .crm-acc-ssot-card {
+        display:flex; flex-direction:column; gap:6px; padding:11px 12px;
+        border-radius:var(--crm-radius-sm); background:var(--crm-surface-alt); border:1px solid var(--crm-border);
+      }
+      .crm-acc-ssot-head { display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:12.5px; font-weight:800; }
+      .crm-acc-ssot-list { display:flex; flex-direction:column; gap:6px; max-height:175px; overflow-y:auto; }
+      .crm-acc-ssot-item {
+        padding:6px 8px; border-radius:8px; background:var(--crm-surface); border:1px solid var(--crm-border);
+        font-size:12px; display:flex; flex-direction:column; gap:2px;
+      }
+      .crm-acc-facts { display:flex; flex-direction:column; gap:4px; margin:0; padding-left:16px; font-size:12px; color:var(--text); }
+      @media (max-width:920px) {
+        .crm-acc-ssot-grid { grid-template-columns:minmax(0,1fr); }
+      }
       @media (max-width:720px) {
         .crm-acc-filter-row, .crm-acc-form-grid { grid-template-columns:minmax(0,1fr); }
       }
@@ -396,6 +421,7 @@
             <span class="crm-badge">MST: ${_esc(acc.tax_code || "Chưa có")}</span>
             <span class="crm-badge">Mã: ${_esc(acc.account_code)}</span>
             <span class="crm-badge">Owner: ${_esc(acc.owner_id)}</span>
+            <span class="crm-badge crm-badge-primary">Sales: ${_esc(_state.salesSessions.length)} · HITL: ${_esc(_state.deliveryProjects.length)} · Trí nhớ: ${_esc(_state.memoryFacts.length)}</span>
             ${siteHtml}
           </div>
           <div class="crm-acc-meta-pills" style="margin-top:8px;">
@@ -451,9 +477,74 @@
     }
   }
 
+  function _renderUnifiedSsotCards() {
+    const salesHtml = _state.salesSessions.length
+      ? _state.salesSessions
+          .map(
+            (s) => `
+              <div class="crm-acc-ssot-item">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                  <code>${_esc(s.session_id)}</code>
+                  <span class="crm-badge ${_statusBadgeClass(s.lifecycle_status)}">${_esc(s.lifecycle_status || "LEAD")}</span>
+                </div>
+                <div class="crm-muted">Giá trị: <strong>${_esc(_fmtVnd(s.total_vnd))}</strong>${Number(s.discount_pct || 0) > 0 ? ` · CK ${_esc(s.discount_pct)}%` : ""}</div>
+              </div>
+            `
+          )
+          .join("")
+      : `<div class="crm-muted">Chưa có phiên Sales liên kết.</div>`;
+
+    const delivHtml = _state.deliveryProjects.length
+      ? _state.deliveryProjects
+          .map(
+            (d) => `
+              <div class="crm-acc-ssot-item">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                  <code>${_esc(d.task_id)}</code>
+                  <span class="crm-badge ${_statusBadgeClass(d.status)}">${_esc(d.status || "IN_DELIVERY")}</span>
+                </div>
+                <div class="crm-muted">Phụ trách: ${_esc(d.owner_id || "—")}</div>
+              </div>
+            `
+          )
+          .join("")
+      : `<div class="crm-muted">Chưa có dự án Chuyên gia HITL #1–#3.</div>`;
+
+    const factsHtml = _state.memoryFacts.length
+      ? `<ul class="crm-acc-facts">${_state.memoryFacts.map((f) => `<li>${_esc(f)}</li>`).join("")}</ul>`
+      : `<div class="crm-muted">Chưa có trí nhớ dài hạn AI được ghi nhận.</div>`;
+
+    return `
+      <div class="crm-acc-ssot-grid" aria-label="Dữ liệu liên kết SSOT">
+        <div class="crm-acc-ssot-card">
+          <div class="crm-acc-ssot-head">
+            <span>Phiên Sales</span>
+            <span class="crm-badge">${_esc(_state.salesSessions.length)}</span>
+          </div>
+          <div class="crm-acc-ssot-list">${salesHtml}</div>
+        </div>
+        <div class="crm-acc-ssot-card">
+          <div class="crm-acc-ssot-head">
+            <span>Dự án Chuyên gia HITL #1–#3</span>
+            <span class="crm-badge">${_esc(_state.deliveryProjects.length)}</span>
+          </div>
+          <div class="crm-acc-ssot-list">${delivHtml}</div>
+        </div>
+        <div class="crm-acc-ssot-card">
+          <div class="crm-acc-ssot-head">
+            <span>Trí nhớ Dài hạn AI</span>
+            <span class="crm-badge">${_esc(_state.memoryFacts.length)}</span>
+          </div>
+          <div class="crm-acc-ssot-list">${factsHtml}</div>
+        </div>
+      </div>
+    `;
+  }
+
   function _renderProfileTab(acc) {
     const safeDriveRoot = _safeUrl(acc.drive_root_web_link);
     return `
+      ${_renderUnifiedSsotCards()}
       <form id="crmAccProfileForm" class="crm-acc-form-grid">
         <div class="crm-acc-field crm-acc-field-full">
           <label for="crmEdCompanyName">Tên đầy đủ doanh nghiệp *</label>
@@ -707,6 +798,7 @@
           <div class="crm-muted">Chuẩn hóa <code>00_LEGAL .. 06_SALES</code> dưới <code>99_DU_AN_KHACH_HANG_DAU_RA</code></div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+          <span class="crm-badge crm-badge-success">Lưu cục bộ máy chủ — Bảo mật nội bộ</span>
           ${safeRootUrl ? `<a class="btn btn-secondary btn-sm" href="${_esc(safeRootUrl)}" target="_blank" rel="noopener noreferrer">Mở Thư mục Gốc Drive ↗</a>` : ""}
           <button type="button" class="btn btn-primary btn-sm" id="crmAccBtnProvisionWs">Khởi tạo / Đồng bộ 7 Thư mục</button>
         </div>
@@ -1553,6 +1645,13 @@
     _state.activities = Array.isArray(res?.items) ? res.items : [];
   }
 
+  function _applyFolderFilesFromAll(folderKey) {
+    const folderRec = _state.folders.find((f) => f.folder_key === folderKey);
+    _state.folderFiles = folderRec
+      ? _state.allFiles.filter((file) => file.folder_id === folderRec.folder_id)
+      : [];
+  }
+
   async function _selectAccount(accountId) {
     const seq = ++_state.selectSeq;
     _state.selectedAccountId = accountId;
@@ -1562,16 +1661,42 @@
     _renderDetailPane();
 
     try {
-      const acc = await _api(`/api/v1/crm/accounts/${encodeURIComponent(accountId)}`);
-      if (seq !== _state.selectSeq) return;
-      _state.selectedAccount = acc;
-      await Promise.all([
-        _loadAccountContacts(accountId),
-        _loadAccountEngagements(accountId),
-        _loadAccountWorkspace(accountId),
-        _loadAccountActivities(accountId),
-      ]);
-      if (seq !== _state.selectSeq) return;
+      let loadedUnified = false;
+      try {
+        const unified = await _api(`/api/v1/crm/accounts/${encodeURIComponent(accountId)}/unified-360`);
+        if (seq !== _state.selectSeq) return;
+        if (unified && unified.account) {
+          _state.selectedAccount = unified.account;
+          _state.contacts = Array.isArray(unified.contacts) ? unified.contacts : [];
+          _state.engagements = Array.isArray(unified.engagements) ? unified.engagements : [];
+          _state.salesSessions = Array.isArray(unified.sales_sessions) ? unified.sales_sessions : [];
+          _state.deliveryProjects = Array.isArray(unified.delivery_projects) ? unified.delivery_projects : [];
+          _state.memoryFacts = Array.isArray(unified.long_term_memory_facts) ? unified.long_term_memory_facts : [];
+          _state.folders = Array.isArray(unified.workspace_folders) ? unified.workspace_folders : [];
+          _state.allFiles = Array.isArray(unified.workspace_files) ? unified.workspace_files : [];
+          _applyFolderFilesFromAll(_state.selectedFolderKey);
+          _state.activities = Array.isArray(unified.activity_logs) ? unified.activity_logs : [];
+          loadedUnified = true;
+        }
+      } catch (uErr) {
+        if (_isForbidden(uErr)) throw uErr;
+      }
+
+      if (!loadedUnified) {
+        const acc = await _api(`/api/v1/crm/accounts/${encodeURIComponent(accountId)}`);
+        if (seq !== _state.selectSeq) return;
+        _state.selectedAccount = acc;
+        _state.salesSessions = [];
+        _state.deliveryProjects = [];
+        _state.memoryFacts = [];
+        await Promise.all([
+          _loadAccountContacts(accountId),
+          _loadAccountEngagements(accountId),
+          _loadAccountWorkspace(accountId),
+          _loadAccountActivities(accountId),
+        ]);
+        if (seq !== _state.selectSeq) return;
+      }
       _updateKpis();
     } catch (err) {
       if (seq !== _state.selectSeq) return;
@@ -1581,6 +1706,9 @@
         _toast(`Lỗi tải hồ sơ doanh nghiệp: ${err?.message || err}`, "error");
       }
       _state.selectedAccount = null;
+      _state.salesSessions = [];
+      _state.deliveryProjects = [];
+      _state.memoryFacts = [];
     } finally {
       if (seq === _state.selectSeq) {
         _state.detailLoading = false;
@@ -1618,6 +1746,9 @@
         _state.allFiles = [];
         _state.folderFiles = [];
         _state.activities = [];
+        _state.salesSessions = [];
+        _state.deliveryProjects = [];
+        _state.memoryFacts = [];
         _updateKpis();
       }
     } catch (err) {
