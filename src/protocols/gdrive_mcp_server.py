@@ -5,11 +5,35 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from typing import Any, Callable, TypeVar
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+class _FallbackFastMCP:
+    """Stub tối thiểu khi môi trường không cài optional extra `mcp-stdio`."""
+
+    def __init__(self, name: str = "", instructions: str = "", **_: Any) -> None:
+        self.name = name
+        self.instructions = instructions
+
+    def tool(self, *_: Any, **__: Any) -> Callable[[_F], _F]:
+        return lambda fn: fn
+
+    def resource(self, *_: Any, **__: Any) -> Callable[[_F], _F]:
+        return lambda fn: fn
+
+    def run(self, *_: Any, **__: Any) -> None:
+        raise ImportError("Thiếu gói 'mcp' — cài bằng: uv sync --extra mcp-stdio")
+
 
 try:
     from mcp.server.fastmcp import FastMCP  # type: ignore[no-redef]
-except ImportError:  # mcp >= 2.0 renamed FastMCP -> MCPServer
-    from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore[no-redef]
+except ImportError:  # mcp >= 2.0 renamed FastMCP -> MCPServer, or `mcp` extra absent
+    try:
+        from mcp.server.mcpserver import MCPServer as FastMCP  # type: ignore[no-redef]
+    except ImportError:
+        FastMCP = _FallbackFastMCP  # type: ignore[misc,assignment]
 
 from src.protocols.mcp_client import DriveMCPClient, WORKSPACE_DRIVE_ROOT_LABEL
 
