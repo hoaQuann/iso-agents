@@ -31,6 +31,7 @@ from api.sales_routes import sales_router
 from api.telegram_webapp_routes import tg_webapp_router
 from api.enterprise_routes import enterprise_router
 from api.capability_routes import router as capability_router
+from api.pricing_routes import router as pricing_router
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
@@ -163,6 +164,7 @@ app.include_router(sales_router)
 app.include_router(tg_webapp_router)
 app.include_router(enterprise_router)
 app.include_router(capability_router)
+app.include_router(pricing_router)
 
 
 def _safe_upload_target(
@@ -286,6 +288,27 @@ def _require_topology_access(entity_id: str, request: Request) -> None:
     raise HTTPException(status_code=403, detail="Bạn không có quyền xem topology của người dùng khác.")
 
 
+def _resolve_member_authz_path(method: str, path: str) -> str:
+    """Ánh xạ đường dẫn `/api/v1/capabilities/*` và `/api/v1/pricing/*` sang policy `/api/v1/enterprise/*`."""
+    norm_path = path.rstrip("/") or "/"
+    m = str(method or "GET").upper()
+    if norm_path == "/api/v1/capabilities" or norm_path.startswith("/api/v1/capabilities/"):
+        if (
+            norm_path == "/api/v1/capabilities/organizations"
+            or norm_path.startswith("/api/v1/capabilities/organizations/")
+        ) and m != "GET":
+            return "/api/v1/enterprise/capabilities/organizations"
+        return "/api/v1/enterprise" + norm_path[len("/api/v1"):]
+    if norm_path == "/api/v1/pricing" or norm_path.startswith("/api/v1/pricing/"):
+        if (
+            norm_path == "/api/v1/pricing/catalog"
+            or norm_path.startswith("/api/v1/pricing/catalog/")
+        ) and m != "GET":
+            return "/api/v1/enterprise/pricing/items"
+        return "/api/v1/enterprise" + norm_path[len("/api/v1"):]
+    return path
+
+
 @app.middleware("http")
 async def optional_access_password_guard(request: Request, call_next: Any) -> Any:
     """Bảo vệ `/api/v1/*` & `/docs` bằng RBAC đa người dùng (`iso1.*` Bearer) hoặc `ACCESS_PASSWORD`."""
@@ -308,16 +331,7 @@ async def optional_access_password_guard(request: Request, call_next: Any) -> An
                 status_code=401,
                 content={"detail": "Cần đăng nhập (Tên đăng nhập + Mật khẩu hoặc mã ACCESS_PASSWORD) để sử dụng hệ thống ISO AI."},
             )
-        norm_path = path.rstrip("/") or "/"
-        authz_path = path
-        if norm_path == "/api/v1/capabilities" or norm_path.startswith("/api/v1/capabilities/"):
-            if (
-                norm_path == "/api/v1/capabilities/organizations"
-                or norm_path.startswith("/api/v1/capabilities/organizations/")
-            ) and request.method != "GET":
-                authz_path = "/api/v1/enterprise/capabilities/organizations"
-            else:
-                authz_path = "/api/v1/enterprise" + norm_path[len("/api/v1"):]
+        authz_path = _resolve_member_authz_path(request.method, path)
         if not principal.is_admin and not is_member_route_allowed(request.method, authz_path, principal=principal):
             return JSONResponse(
                 status_code=403,
