@@ -75,10 +75,15 @@ servers:
         - search_sales_hs_catalog
         - get_vietcombank_usd_rate
         - list_crm_companies
+        - lookup_multi_org_pricing
+        - compare_multi_org_quotation
+        - search_org_capabilities
       resources:
         - isocert://pricing/catalog
         - isocert://scales/rules
         - isocert://exchange-rate/vcb-usd
+        - pricing://multi-org/catalog
+        - capabilities://multi-org/registry
     security:
       rbac_enforced: true
       owner_scope_injected_by_python: true
