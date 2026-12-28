@@ -4,8 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ISO Agent Platform — Multi-Agent Hồ Sơ ISO & Trí Nhớ Bền Vững (TCVN 6909:2001)</title>
-  <link rel="stylesheet" href="/styles.css?v=enterprise-dark-6" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;500;600;700;800&display=swap" />
+  <link rel="stylesheet" href="/styles.css?v=enterprise-dark-7" />
   <link rel="stylesheet" href="/live_topology.css?v=live-topo-1" />
+  <link rel="stylesheet" href="/static/sky_studio.css?v=sky-studio-9" />
+  <link rel="stylesheet" href="/static/crm_suite.css?v=crm-ui-1" />
   <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
 </head>
@@ -17,21 +22,53 @@
         <div class="brand-badge">ISO</div>
         <div>
           <h1>ISO Agent Platform</h1>
-          <p>Gemini API • TCVN 6909:2001</p>
+          <p>Enterprise ISO CRM • AI • Drive</p>
         </div>
       </div>
 
+      <div class="sidebar-crm-search">
+        <input id="crmGlobalSearchInput" type="search" placeholder="Tìm nhanh CRM, MST, năng lực... (Ctrl+K)" aria-label="Tìm nhanh CRM" />
+      </div>
+
+      <nav class="sidebar-crm-nav" aria-label="Điều hướng CRM 360">
+        <button type="button" class="sidebar-crm-nav-btn active" data-crm-nav="accounts">
+          <span class="sidebar-crm-nav-label">Khách hàng 360</span>
+          <span id="crmNavBadgeAccounts" class="sidebar-crm-badge">0</span>
+        </button>
+        <button type="button" class="sidebar-crm-nav-btn" data-crm-nav="capabilities">
+          <span class="sidebar-crm-nav-label">Năng lực Đa Tổ chức</span>
+          <span id="crmNavBadgeExpiring" class="sidebar-crm-badge">0</span>
+        </button>
+        <button type="button" class="sidebar-crm-nav-btn" data-crm-nav="pricing">
+          <span class="sidebar-crm-nav-label">Bảng giá 4 Hoạt động</span>
+          <span id="crmNavBadgePricing" class="sidebar-crm-badge">4</span>
+        </button>
+        <button type="button" class="sidebar-crm-nav-btn" data-crm-nav="knowledge">
+          <span class="sidebar-crm-nav-label">Kho Tri thức &amp; Drive</span>
+          <span id="crmNavBadgeKnowledge" class="sidebar-crm-badge">0</span>
+        </button>
+        <button type="button" class="sidebar-crm-nav-btn" data-crm-nav="analytics">
+          <span class="sidebar-crm-nav-label">Phân tích &amp; BI</span>
+          <span id="crmNavBadgeAnalytics" class="sidebar-crm-badge">BI</span>
+        </button>
+      </nav>
+
       <button id="btnNewSession" class="btn btn-primary full-width">+ Phiên tư vấn mới</button>
 
-      <div class="sidebar-section-label">Lịch sử hội thoại & dự án đã lưu</div>
-      <div id="sessionList" class="session-list" role="list" aria-label="Các phiên hội thoại đã lưu">
-        <div class="empty-hint">Đang tải bộ nhớ phiên...</div>
-      </div>
+      <details class="sidebar-sessions-details" open>
+        <summary class="sidebar-section-label">Lịch sử hội thoại &amp; dự án đã lưu</summary>
+        <div id="sessionList" class="session-list" role="list" aria-label="Các phiên hội thoại đã lưu">
+          <div class="empty-hint">Đang tải bộ nhớ phiên...</div>
+        </div>
+      </details>
 
       <div class="sidebar-footer">
         <div id="currentUserBox" class="user-session-box hidden">
           <div id="currentUserLabel" class="hint-text" style="margin: 0; font-weight: 600;"></div>
-          <button type="button" id="btnLogout" class="btn btn-secondary btn-sm">Đăng xuất</button>
+          <div style="display:flex; gap:6px; align-items:center;">
+            <button type="button" id="btnOpenChangePassword" class="btn btn-secondary btn-sm hidden">Đổi MK</button>
+            <button type="button" id="btnLogout" class="btn btn-secondary btn-sm">Đăng xuất</button>
+          </div>
         </div>
         <div id="healthBadges" class="status-stack">
           <span class="pill pill-muted">Đang kiểm tra kết nối...</span>
@@ -49,22 +86,45 @@
     <!-- MAIN WORKSPACE -->
     <main class="main-area">
       <header class="topbar">
-        <div class="topbar-left">
-          <h2 id="activeSessionTitle">Phiên tư vấn ISO</h2>
-          <span id="activeSessionMeta" class="meta-text">Bộ nhớ đồng bộ tự động</span>
+        <div class="topbar-head-row">
+          <div class="topbar-left">
+            <h2 id="activeSessionTitle">Phiên tư vấn ISO</h2>
+            <span id="activeSessionMeta" class="meta-text">Bộ nhớ đồng bộ tự động</span>
+          </div>
+          <div class="topbar-utilities">
+            <button id="vnClockBadge" class="vn-clock-badge" type="button" title="Giờ Việt Nam thực tế (UTC+7) — Tự động đồng bộ Ngày/Đêm. Nhấn để bật lại đồng bộ tự động.">
+              <span class="vn-clock-dot" aria-hidden="true"></span>
+              <span id="vnClockPeriod" aria-hidden="true">☀️</span>
+              <span id="vnClockTime" class="vn-clock-time">--:--:--</span>
+              <span class="vn-clock-zone">VN</span>
+            </button>
+            <button id="themeToggle" class="theme-toggle sky-pill-toggle" type="button" aria-label="Chuyển sang giao diện sáng" title="Chuyển sang giao diện sáng" aria-pressed="true">
+              <span class="sky-pill-stars" aria-hidden="true">✦·</span>
+              <span class="sky-pill-cloud" aria-hidden="true"></span>
+              <span class="sky-pill-thumb" aria-hidden="true">
+                <svg class="theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"></path></svg>
+                <svg class="theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 15.4A8.5 8.5 0 0 1 8.6 3.8 8.5 8.5 0 1 0 20.2 15.4Z"></path></svg>
+              </span>
+            </button>
+            <button id="motionToggle" class="motion-toggle" type="button" aria-pressed="false" title="Giảm chuyển động nền để tập trung">Tập trung</button>
+            <button id="chibiOrbBtn" class="chibi-orb-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="Xem chi tiết Chibi Agent" title="Nhấn để xem chi tiết Chibi & chế độ di chuyển">
+              <span id="chibiOrbAvatar" class="chibi-orb-avatar"></span>
+              <span class="chibi-orb-status-dot" aria-hidden="true"></span>
+            </button>
+          </div>
         </div>
-        <div class="topbar-tools">
-          <nav class="tabs" role="tablist" aria-label="Khu vực làm việc">
-            <button id="tabBtnChat" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-chat" tabindex="0" data-tab="chat">1. Trò chuyện (Có trí nhớ)</button>
-            <button id="tabBtnBuilder" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-builder" tabindex="-1" data-tab="builder">2. Biểu mẫu 3 Khối & HITL</button>
-            <button class="tab-btn" data-tab="knowledge" id="tabBtnKnowledge" role="tab" aria-selected="false" aria-controls="tab-knowledge" tabindex="-1">3. Drive, RAG & Vá Skill</button>
-            <button id="tabBtnSkills" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-skills" tabindex="-1" data-tab="skills">4. 20 Skills &amp; Trí nhớ dài hạn</button>
+        <div class="topbar-nav-row">
+          <nav class="tabs sky-tabs" role="tablist" aria-label="Khu vực làm việc">
+            <span class="tab-sliding-indicator" aria-hidden="true"></span>
+            <button id="tabBtnCrm" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-crm" tabindex="-1" data-tab="crm">CRM 360</button>
+            <button id="tabBtnChat" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-chat" tabindex="0" data-tab="chat">1. Chatbot</button>
+            <button id="tabBtnBuilder" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-builder" tabindex="-1" data-tab="builder">2. Tư vấn, đào tạo</button>
+            <button class="tab-btn" data-tab="knowledge" id="tabBtnKnowledge" role="tab" aria-selected="false" aria-controls="tab-knowledge" tabindex="-1">3. Admin zone</button>
+            <button id="tabBtnSkills" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-skills" tabindex="-1" data-tab="skills">4. Skills Lists</button>
+            <button id="tabBtnSales" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-sales" tabindex="-1" data-tab="sales">5. Sales</button>
           </nav>
-          <button id="themeToggle" class="theme-toggle" type="button" aria-label="Chuyển sang giao diện sáng" title="Chuyển sang giao diện sáng" aria-pressed="true">
-            <svg class="theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"></path></svg>
-            <svg class="theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 15.4A8.5 8.5 0 0 1 8.6 3.8 8.5 8.5 0 1 0 20.2 15.4Z"></path></svg>
-          </button>
         </div>
+        <div id="topbarChibiRunway" class="topbar-chibi-runway" aria-hidden="true"></div>
       </header>
 
       <!-- THANH CẢNH BÁO BỘ NHỚ TẠM 7 NGÀY SẮP HẾT HẠN -->
@@ -73,9 +133,67 @@
         <button type="button" id="btnOpenStagingReview" class="btn btn-primary btn-sm">Xem bản tóm tắt & Duyệt ngay</button>
       </div>
 
+      <!-- TAB 0: ENTERPRISE ISO CRM 360 SUITE -->
+      <section id="tab-crm" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnCrm" tabindex="0">
+        <div id="crmSuiteRoot">
+          <div class="crm-exec-header">
+            <div class="crm-exec-title-wrap">
+              <h3>Enterprise ISO CRM 360°</h3>
+              <p>Quản trị hồ sơ doanh nghiệp, nghiệp vụ &amp; Drive 2 tầng, năng lực đa tổ chức, bảng giá 4 hoạt động và kho tri thức</p>
+            </div>
+            <div class="crm-exec-actions">
+              <span id="crmPrincipalPill" class="crm-badge crm-badge-primary">CRM Workspace</span>
+            </div>
+          </div>
+
+          <div id="crmKpiStrip" class="crm-kpi-grid" role="region" aria-label="Chỉ số tổng quan CRM">
+            <button type="button" class="crm-kpi-card" data-kpi="accounts">
+              <span class="crm-kpi-label">Doanh nghiệp 360</span>
+              <span class="crm-kpi-value">—</span>
+              <span class="crm-kpi-sub">Đang tải dữ liệu...</span>
+            </button>
+            <button type="button" class="crm-kpi-card" data-kpi="engagements">
+              <span class="crm-kpi-label">Nghiệp vụ triển khai</span>
+              <span class="crm-kpi-value">—</span>
+              <span class="crm-kpi-sub">Hồ sơ &amp; thư mục Drive</span>
+            </button>
+            <button type="button" class="crm-kpi-card" data-kpi="expiring">
+              <span class="crm-kpi-label">Năng lực sắp hết hạn ≤60d</span>
+              <span class="crm-kpi-value">—</span>
+              <span class="crm-kpi-sub">Theo dõi chứng nhận &amp; phép thử</span>
+            </button>
+            <button type="button" class="crm-kpi-card" data-kpi="vcb">
+              <span class="crm-kpi-label">Tỷ giá VCB USD</span>
+              <span class="crm-kpi-value">—</span>
+              <span class="crm-kpi-sub">Quy đổi báo giá đa ngoại tệ</span>
+            </button>
+            <button type="button" class="crm-kpi-card" data-kpi="knowledge">
+              <span class="crm-kpi-label">Kho Tri thức Drive</span>
+              <span class="crm-kpi-value">—</span>
+              <span class="crm-kpi-sub">Catalog &amp; tài liệu pháp lý</span>
+            </button>
+          </div>
+
+          <div id="crmSubNav" class="crm-subnav" role="navigation" aria-label="Phân hệ CRM 360">
+            <button type="button" class="crm-subnav-btn active" data-crm-view="accounts" aria-pressed="true">Khách hàng 360</button>
+            <button type="button" class="crm-subnav-btn" data-crm-view="capabilities" aria-pressed="false">Năng lực Đa Tổ chức</button>
+            <button type="button" class="crm-subnav-btn" data-crm-view="pricing" aria-pressed="false">Bảng giá 4 Hoạt động</button>
+            <button type="button" class="crm-subnav-btn" data-crm-view="knowledge" aria-pressed="false">Kho Tri thức &amp; Drive</button>
+            <button type="button" class="crm-subnav-btn" data-crm-view="analytics" aria-pressed="false">📊 Phân tích &amp; BI</button>
+          </div>
+
+          <div id="crmViewAccounts" class="crm-view-panel active" data-crm-panel="accounts"></div>
+          <div id="crmViewCapabilities" class="crm-view-panel hidden" data-crm-panel="capabilities"></div>
+          <div id="crmViewPricing" class="crm-view-panel hidden" data-crm-panel="pricing"></div>
+          <div id="crmViewKnowledge" class="crm-view-panel hidden" data-crm-panel="knowledge"></div>
+          <div id="crmViewAnalytics" class="crm-view-panel hidden" data-crm-panel="analytics" role="tabpanel" aria-label="Phân tích &amp; BI"></div>
+        </div>
+      </section>
+
       <!-- TAB 1: CHAT CÓ TRÍ NHỚ BỀN VỮNG -->
       <section id="tab-chat" class="tab-panel active" role="tabpanel" aria-labelledby="tabBtnChat" tabindex="0">
         <div class="chat-layout">
+          <div id="chatAssignedOrgBanner" class="hidden" style="margin:6px 12px 0;padding:8px 12px;border-radius:10px;border:1px solid rgba(56,189,248,0.45);background:rgba(56,189,248,0.12);font-size:0.86rem;font-weight:600;"></div>
           <div class="chat-toolbar">
             <div class="chat-bucket-bar">
               <span class="label-small">Phân luồng kho RAG (bỏ trống = AI tự định tuyến):</span>
@@ -104,6 +222,7 @@
       <!-- TAB 2: BIỂU MẪU 3 KHỐI + HITL #1 + XUẤT FILE TCVN 6909:2001 -->
       <section id="tab-builder" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnBuilder" tabindex="0">
         <div class="builder-scroll">
+          <div id="builderAssignedOrgBanner" class="hidden" style="margin:0 0 12px;padding:8px 12px;border-radius:10px;border:1px solid rgba(56,189,248,0.45);background:rgba(56,189,248,0.12);font-size:0.86rem;font-weight:600;"></div>
           <!-- KHỐI A -->
           <div class="card">
             <h3>Khối A — Thông tin định danh & địa điểm doanh nghiệp</h3>
@@ -356,11 +475,38 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
               <div class="field"><label for="newUserPass">Mật khẩu (≥ 6 ký tự) *</label><input id="newUserPass" type="password" placeholder="Nhập mật khẩu" required /></div>
               <div class="field"><label for="newUserDisplay">Tên hiển thị</label><input id="newUserDisplay" type="text" placeholder="VD: Công ty ABC / Anh Minh" /></div>
               <div class="field"><label for="newUserTgId">Telegram User ID (tùy chọn)</label><input id="newUserTgId" type="text" placeholder="VD: 123456789" /></div>
-              <div class="field"><label for="newUserRole">Vai trò</label><select id="newUserRole"><option value="member">Member (Chỉ Tab 1 &amp; 2 + Hồ sơ riêng)</option><option value="admin">Admin (Toàn quyền kể cả Tab 3)</option></select></div>
+              <div class="field"><label for="newUserRole">Vai trò</label><select id="newUserRole"><option value="member">Member (Chỉ Tab 1, 2 &amp; 5 + Hồ sơ riêng)</option><option value="admin">Admin (Toàn quyền kể cả Tab 3)</option></select></div>
+              <div class="field"><label for="newUserOrg">Tổ chức trực thuộc (Chuyên gia / Sales)</label><select id="newUserOrg"><option value="">-- Chưa gán tổ chức --</option></select></div>
+              <div class="field"><label for="newPermMaxDiscount">Trần chiết khấu Sales (%)</label><input id="newPermMaxDiscount" type="number" min="0" max="50" value="10" /></div>
+              <div class="field" style="grid-column: span 3;">
+                <div class="inline-checks" style="flex-wrap: wrap; gap: 10px;">
+                  <label class="check-label"><input id="newPermChat" type="checkbox" checked /> Chat AI</label>
+                  <label class="check-label"><input id="newPermDelivery" type="checkbox" checked /> Delivery (Tab 2)</label>
+                  <label class="check-label"><input id="newPermSales" type="checkbox" checked /> Sales (Tab 5)</label>
+                  <label class="check-label"><input id="newPermExportSales" type="checkbox" checked /> Xuất tệp Sales</label>
+                  <label class="check-label"><input id="newPermHandoff" type="checkbox" checked /> Chuyển giao HITL #1</label>
+                  <label class="check-label"><input id="newPermViewPricing" type="checkbox" checked /> Xem bảng giá</label>
+                </div>
+              </div>
               <div class="field"><button type="submit" class="btn btn-primary">+ Tạo tài khoản</button></div>
             </form>
             <div id="adminUserStatus" class="hint-text"></div>
             <div id="adminUsersTableWrap"></div>
+          </div>
+
+          <!-- CARD ADMIN: GIÁM SÁT SALES MULTI-AGENT & 12 GOLDEN EVALS -->
+          <div class="card" id="salesAdminOpsCard">
+            <div class="sub-box-header">
+              <div>
+                <h3>Giám Sát Sales Multi-Agent &amp; 12 Golden Evals</h3>
+                <p class="hint-text" style="margin: 2px 0 0;">Kiểm tra nhật ký <code>sales_agent_traces</code> và chạy bộ 12 bài kiểm thử vàng (<code>E01–E12</code>) cho phân hệ Sales.</p>
+              </div>
+              <div class="inline-checks">
+                <button type="button" id="btnLoadSalesTraces" class="btn btn-secondary btn-sm">Tải Sales Traces</button>
+                <button type="button" id="btnRunSalesGoldenEvals" class="btn btn-primary btn-sm">Chạy 12 Sales Golden Evals</button>
+              </div>
+            </div>
+            <div id="salesAdminOpsOutput" class="hint-text"></div>
           </div>
 
           <!-- CARD A: DUYỆT TAY THẦM LẶNG ĐỀ XUẤT VÁ SKILL (TRÍ NHỚ CHAT TỰ LƯU DÀI HẠN) -->
@@ -666,8 +812,11 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
 
           <!-- CARD B: DÁN LINK GOOGLE DRIVE -> TỰ ĐỒNG BỘ VÀO 7 KHO RAG (3 TRỤ CỘT) -->
           <div class="card">
-            <h3 id="driveSyncHeading">Đồng bộ trực tiếp thư mục Google Drive (3 Trụ cột) → 7 Kho Tri Thức RAG</h3>
-            <p class="hint-text">Dán link thư mục Google Drive (gồm 3 trụ cột: <code>01_TAI_LIEU_MAU</code>, <code>02_TIEU_CHUAN_VA_PHUONG_PHAP</code>, <code>03_VAN_BAN_PHAP_LUAT_VIET_NAM</code>). <strong>Agent 9 (SK-14)</strong> tự gắn tag nhận diện: tệp DOCX/XLSX/MD/PDF có chữ chạy bằng <strong>Ollama Local (0đ)</strong>, còn <strong>PDF scan dạng ảnh</strong> sẽ tự động chuyển sang <strong>Gemini Native PDF OCR (chia lô trang)</strong> rồi <strong>Agent 8 (SK-13)</strong> chuyển sang Markdown nạp vào đúng 7 kho RAG.</p>
+            <div class="sub-box-header">
+              <h3 id="driveSyncHeading">Đồng bộ trực tiếp thư mục Google Drive (3 Trụ cột) → Kho Tri Thức RAG</h3>
+              <span id="tesseractMcpBadge" class="pill pill-info">Tesseract OCR MCP: Đang kiểm tra...</span>
+            </div>
+            <p class="hint-text">Dán link thư mục Google Drive (gồm 3 trụ cột: <code>01_TAI_LIEU_MAU</code>, <code>02_TIEU_CHUAN_VA_PHUONG_PHAP</code>, <code>03_VAN_BAN_PHAP_LUAT_VIET_NAM</code>). Công cụ ngoài <strong>Tesseract OCR MCP (<code>clone/tesseract</code> • <code>vie+eng</code> • 260 DPI)</strong> tự động quét <strong>100% số trang</strong> của PDF scan ảnh, PDF lai có phụ lục scan và tệp ảnh (<code>.png/.jpg/.tif</code>) 0đ API trước khi <strong>Agent 8 (SK-13)</strong> chuyển sang Markdown nạp vào đúng kho RAG.</p>
             <div class="grid-3">
               <div class="field">
                 <label for="driveSyncLinkInput">Link thư mục Google Drive hoặc Folder ID (trống = mặc định)</label>
@@ -707,18 +856,40 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
             </div>
 
             <div class="card">
-              <h3>Nạp lẻ từng tệp vào 7 Kho Tri Thức RAG</h3>
-              <p id="ragUploadHint" class="hint-text">Tải tệp `.md`, `.txt`, `.docx`, `.pdf` (cả chữ &amp; scan ảnh) hoặc `.xlsx` trực tiếp lên trình duyệt — dữ liệu được lưu bền vững vào Database hiện hành.</p>
+              <h3>Nạp lẻ từng tệp &amp; Quét Tesseract OCR MCP vào Kho Tri Thức RAG</h3>
+              <p id="ragUploadHint" class="hint-text">Tải tệp `.docx`, `.doc`, `.xlsx`, `.xls`, `.pdf` (cả chữ &amp; scan đa trang), ảnh scan (`.png`, `.jpg`, `.webp`, `.tif`), `.md` hoặc `.txt` — công cụ ngoài <code>tesseract_ocr_mcp</code> tự động quét trọn 100% trang scan sang Markdown chuẩn TCVN 6909:2001.</p>
               <form id="ragUploadForm" class="field">
                 <label for="ragUploadBucket">Chọn kho tri thức phân luồng đích</label>
                 <select id="ragUploadBucket"></select>
-                <label for="ragUploadFile" style="margin-top: 8px;">Chọn tệp khung tài liệu nguồn</label>
-                <input id="ragUploadFile" type="file" accept=".md,.txt,.docx,.pdf,.xlsx" required />
-                <div class="action-bar">
-                  <button type="submit" class="btn btn-primary">Nạp vào kho RAG</button>
+                <label for="ragUploadFile" style="margin-top: 8px;">Chọn tệp tài liệu hoặc bản scan (.docx, .doc, .xlsx, .xls, .pdf, .png, .jpg, .tif, .md, .txt — tối đa 250 MB)</label>
+                <input id="ragUploadFile" type="file" accept=".md,.txt,.docx,.doc,.pdf,.xlsx,.xls,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.html,.htm" required />
+                <div class="action-bar" style="margin-top: 6px; flex-wrap: wrap; gap: 8px;">
+                  <label class="check-label"><input id="ragUploadBackgroundMode" type="checkbox" /> Chạy nền + Checkpoint (PDF dài 500+ trang)</label>
+                  <button type="submit" class="btn btn-primary">Quét &amp; Nạp vào kho RAG</button>
                 </div>
                 <div id="ragUploadStatus" class="hint-text"></div>
               </form>
+              <div id="ocrJobProgressBox" class="hidden" style="margin-top: 10px; padding: 10px 12px; border: 1px solid rgba(56,189,248,0.35); border-radius: 10px; background: rgba(15,23,42,0.55);">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                  <strong id="ocrJobProgressTitle" style="font-size: 0.9rem;">Tác vụ OCR nền đang chạy...</strong>
+                  <button type="button" id="btnCancelOcrJob" class="btn btn-secondary btn-sm">Hủy (giữ checkpoint)</button>
+                </div>
+                <div style="width: 100%; height: 8px; margin: 8px 0; border-radius: 999px; background: rgba(148,163,184,0.22); overflow: hidden;">
+                  <div id="ocrJobProgressBarFill" style="width: 0%; height: 100%; background: linear-gradient(90deg, #38bdf8, #22c55e); transition: width 0.35s ease;"></div>
+                </div>
+                <div id="ocrJobProgressMeta" class="hint-text">Đang khởi tạo...</div>
+              </div>
+              <details class="gov-details" style="margin-top: 10px;">
+                <summary>Quét trực tiếp 1 File ID trên Google Drive bằng <code>tesseract_ocr_mcp</code> (Ép OCR 100% trang)</summary>
+                <div class="field" style="margin-top: 8px;">
+                  <input id="ocrDriveFileIdInput" type="text" placeholder="Nhập Google Drive File ID hoặc đường dẫn mirror cần ép OCR 100% trang..." />
+                  <div class="action-bar" style="margin-top: 6px;">
+                    <label class="check-label"><input id="ocrForceAllPages" type="checkbox" checked /> Ép OCR lại mọi trang</label>
+                    <button type="button" id="btnRunTesseractDriveOcr" class="btn btn-secondary btn-sm">Quét Tesseract MCP → Nạp RAG</button>
+                  </div>
+                  <div id="ocrDriveMcpStatus" class="hint-text"></div>
+                </div>
+              </details>
 
               <hr class="divider" />
               <h3>Kiểm thử Hybrid Search (Vector + BM25)</h3>
@@ -749,18 +920,35 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
           </div>
         </div>
       </section>
+
+      <!-- TAB 5: TƯ VẤN & BÁN HÀNG (SALES MULTI-AGENT) -->
+      <section id="tab-sales" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnSales" tabindex="0">
+        <div class="builder-scroll">
+          <div id="salesConsoleRoot"></div>
+          <div id="enterpriseHubRoot" style="margin-top: 16px;"></div>
+        </div>
+      </section>
     </main>
   </div>
 
-  <div id="loginModal" class="auth-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+  <div id="loginModal" class="auth-modal-backdrop sky-login-gate hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
     <div class="auth-modal-card card">
+      <div id="loginChibiStage" class="login-chibi-stage" aria-hidden="true">
+        <div id="loginChibiGuardian" class="login-chibi-slot"></div>
+        <div id="loginChibiAdvisor" class="login-chibi-slot secondary"></div>
+        <span id="loginChibiBubble" class="login-chibi-bubble">Xin chào! Đăng nhập nhé</span>
+      </div>
+      <button type="button" id="loginThemeToggle" class="login-theme-corner" aria-label="Đổi giao diện Bình minh / Đêm sao">☀️ Bình minh</button>
       <h3 id="loginModalTitle">Đăng nhập ISO Agent Platform</h3>
       <p class="hint-text">Nhập <strong>Username &amp; Mật khẩu</strong> được cấp. Tài khoản thường chỉ xem được doanh nghiệp của mình ở Tab 1 &amp; Tab 2.</p>
       <form id="loginForm" class="field">
         <label for="loginUsername">Tên đăng nhập (Username)</label>
         <input id="loginUsername" type="text" autocomplete="username" placeholder="admin hoặc username của bạn" required />
         <label for="loginPassword" style="margin-top: 8px;">Mật khẩu</label>
-        <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu" required />
+        <div class="password-input-wrap">
+          <input id="loginPassword" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu" required />
+          <button type="button" id="btnToggleLoginPassword" class="password-eye-btn" aria-label="Hiện mật khẩu" title="Hiện/ẩn mật khẩu">👁</button>
+        </div>
         <div id="loginErrorText" class="hint-text" style="color: #f87171; min-height: 18px; margin-top: 6px;"></div>
         <div class="action-bar" style="margin-top: 10px;">
           <button type="submit" id="btnLoginSubmit" class="btn btn-primary full-width">Đăng nhập</button>
@@ -769,8 +957,37 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
     </div>
   </div>
 
+  <div id="changePasswordModal" class="auth-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="changePasswordModalTitle">
+    <div class="auth-modal-card card">
+      <h3 id="changePasswordModalTitle">Đổi mật khẩu tài khoản</h3>
+      <p class="hint-text">Nhập mật khẩu hiện tại và mật khẩu mới (tối thiểu 6 ký tự). Nếu quên mật khẩu, liên hệ Admin để reset trực tiếp.</p>
+      <form id="changePasswordForm" class="field">
+        <label for="cpCurrentPassword">Mật khẩu hiện tại</label>
+        <input id="cpCurrentPassword" type="password" autocomplete="current-password" placeholder="Nhập mật khẩu hiện tại" required />
+        <label for="cpNewPassword" style="margin-top: 8px;">Mật khẩu mới</label>
+        <input id="cpNewPassword" type="password" autocomplete="new-password" minlength="6" maxlength="128" placeholder="Tối thiểu 6 ký tự" required />
+        <label for="cpConfirmPassword" style="margin-top: 8px;">Xác nhận mật khẩu mới</label>
+        <input id="cpConfirmPassword" type="password" autocomplete="new-password" minlength="6" maxlength="128" placeholder="Nhập lại mật khẩu mới" required />
+        <div id="changePasswordMsg" class="hint-text" style="min-height: 18px; margin-top: 6px;"></div>
+        <div class="action-bar" style="margin-top: 10px; display:flex; gap:8px;">
+          <button type="submit" id="btnChangePasswordSubmit" class="btn btn-primary" style="flex:1;">Lưu mật khẩu</button>
+          <button type="button" id="btnChangePasswordCancel" class="btn btn-secondary">Đóng</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="crmToastContainer" class="crm-toast-stack" aria-live="polite" aria-atomic="true"></div>
+
   <script src="/config.js"></script>
-  <script src="/app.js?v=enterprise-dark-8"></script>
-  <script src="/live_topology.js?v=live-topo-3" defer></script>
+  <script src="/app.js?v=crm-org-1"></script>
+  <script src="/live_topology.js?v=live-topo-4" defer></script>
+  <script src="/static/sales_console.js?v=sales-org-1"></script>
+  <script src="/static/enterprise_hub.js?v=ent-2" defer></script>
+  <script src="/static/crm_accounts_workspace.js?v=crm-ssot-1" defer></script>
+  <script src="/static/crm_capabilities_hub.js?v=crm-ui-1" defer></script>
+  <script src="/static/crm_pricing_studio.js?v=crm-ui-1" defer></script>
+  <script src="/static/crm_analytics_dashboard.js?v=crm-bi-1" defer></script>
+  <script src="/static/chibi_cast.js?v=crm-ui-1" defer></script>
 </body>
 </html>

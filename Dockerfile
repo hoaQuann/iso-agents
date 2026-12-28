@@ -10,6 +10,7 @@ FROM python:3.12-slim
 ARG INSTALL_LIBREOFFICE=false
 ARG INSTALL_DOCKER_FULL=false
 ARG INSTALL_DOCLING=false
+ARG INSTALL_SALES=true
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -40,6 +41,7 @@ COPY pyproject.toml uv.lock README.md ./
 RUN EXTRA_FLAGS="" && \
     if [ "$INSTALL_DOCKER_FULL" = "true" ]; then EXTRA_FLAGS="$EXTRA_FLAGS --extra docker-full"; fi && \
     if [ "$INSTALL_DOCLING" = "true" ]; then EXTRA_FLAGS="$EXTRA_FLAGS --extra rag-prod"; fi && \
+    if [ "$INSTALL_SALES" = "true" ]; then EXTRA_FLAGS="$EXTRA_FLAGS --extra sales"; fi && \
     uv sync --frozen --no-dev --no-install-project $EXTRA_FLAGS
 
 # 4. Copy mã nguồn, cấu hình, 11 Skills Markdown và 6 Kho tri thức RAG
@@ -54,6 +56,7 @@ COPY public ./public
 RUN EXTRA_FLAGS="" && \
     if [ "$INSTALL_DOCKER_FULL" = "true" ]; then EXTRA_FLAGS="$EXTRA_FLAGS --extra docker-full"; fi && \
     if [ "$INSTALL_DOCLING" = "true" ]; then EXTRA_FLAGS="$EXTRA_FLAGS --extra rag-prod"; fi && \
+    if [ "$INSTALL_SALES" = "true" ]; then EXTRA_FLAGS="$EXTRA_FLAGS --extra sales"; fi && \
     uv sync --frozen --no-dev $EXTRA_FLAGS && \
     mkdir -p /app/data /app/outputs
 

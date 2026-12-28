@@ -1,0 +1,119 @@
+version: "1.1"
+encoding: "UTF-8 (Unicode NFC — TCVN 6909:2001)"
+description: >
+  Kho tri thức Hệ thống Quản lý CHUNG (Universal Management Systems) — áp dụng được cho đa ngành
+  (đồng bộ nhóm `co_ban` và nhóm Chuyển đổi Xanh / An toàn thông tin mở rộng).
+
+universal_standards:
+  - code: "ISO 9001:2015"
+    name: "Hệ thống Quản lý Chất lượng (QMS)"
+    category: "UNIVERSAL"
+    applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+    priority_by_scale:
+      SMALL: "CORE"
+      SMALL_TO_MEDIUM: "CORE"
+      MEDIUM_TO_LARGE: "CORE"
+      LARGE: "CORE"
+    requires_product_testing: false
+    summary: "Tiêu chuẩn nền tảng toàn cầu giúp chuẩn hóa quy trình vận hành, tăng điểm năng lực đấu thầu và được xem xét miễn, giảm mẫu thử nghiệm giám sát hợp quy (Khoản 6, 7 Điều 5 Thông tư 14/2026/TT-BKHCN)."
+    business_benefits:
+      - "Chuẩn hóa quy trình phối hợp giữa các phòng ban, giảm sai lỗi và chi phí ẩn."
+      - "Điều kiện nền tảng tham gia đấu thầu (e-GP), chuỗi cung ứng FDI và công bố hợp quy theo Phương thức 5."
+      - "Khung cấu trúc bậc cao (HLS) tích hợp dễ dàng với ISO 14001, ISO 45001 và tiêu chuẩn đặc thù ngành."
+    legal_alignment: "Luật Chất lượng sản phẩm, hàng hóa sửa đổi số 78/2025/QH15, Nghị định 37/2026/NĐ-CP và Thông tư 14/2026/TT-BKHCN (dấu công nhận quốc tế IAF/APAC/MRA)."
+
+  - code: "ISO 14001:2015"
+    name: "Hệ thống Quản lý Môi trường (EMS)"
+    category: "UNIVERSAL"
+    applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+    priority_by_scale:
+      SMALL: "OPTIONAL"
+      SMALL_TO_MEDIUM: "RECOMMENDED"
+      MEDIUM_TO_LARGE: "CORE"
+      LARGE: "CORE"
+    requires_product_testing: false
+    summary: "Đặc biệt ưu tiên đối với các đơn vị sản xuất và xây dựng; kiểm soát khía cạnh môi trường, chất thải, khí thải, nước thải và trách nhiệm mở rộng của nhà sản xuất (EPR)."
+    business_benefits:
+      - "Giảm rủi ro xử phạt pháp lý về môi trường, tối ưu tiêu hao nguyên vật liệu."
+      - "Là 01 trong Bộ 3 tiêu chuẩn QHSE bắt buộc trong nhiều hồ sơ mời thầu và Vendor Audit của Tập đoàn FDI."
+    legal_alignment: "Luật Bảo vệ môi trường, cơ chế EPR và Nghị định 37/2026/NĐ-CP."
+
+  - code: "ISO 45001:2018"
+    name: "Hệ thống Quản lý An toàn và Sức khỏe Nghề nghiệp (OH&S)"
+    category: "UNIVERSAL"
+    applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+    priority_by_scale:
+      SMALL: "OPTIONAL"
+      SMALL_TO_MEDIUM: "RECOMMENDED"
+      MEDIUM_TO_LARGE: "CORE"
+      LARGE: "CORE"
+    requires_product_testing: false
+    summary: "Nhận diện mối nguy, đánh giá rủi ro an toàn lao động (HIRA / HIRADC) và ứng phó tình huống khẩn cấp tại nhà xưởng, công trường, kho bãi."
+    business_benefits:
+      - "Giảm tai nạn lao động, hoàn thiện Bộ 3 QHSE cho đấu thầu xây dựng và sản xuất công nghiệp."
+      - "Tích hợp trực tiếp với đội ngũ HSE tại doanh nghiệp vừa -> lớn và tập đoàn."
+    legal_alignment: "Luật An toàn, vệ sinh lao động và các yêu cầu thanh tra an toàn công trường/nhà máy."
+
+  - code: "ISO/IEC 27001:2022"
+    name: "Hệ thống Quản lý An toàn Thông tin (ISMS)"
+    category: "UNIVERSAL_ADVANCED"
+    applicable_scales: ["MEDIUM_TO_LARGE", "LARGE"]
+    priority_by_scale:
+      SMALL: "OPTIONAL"
+      SMALL_TO_MEDIUM: "OPTIONAL"
+      MEDIUM_TO_LARGE: "RECOMMENDED"
+      LARGE: "CORE"
+    requires_product_testing: false
+    summary: "Bảo mật dữ liệu, tài sản thông tin, mạng nội bộ, phần mềm, BigData/Data Warehouse theo 93 biện pháp kiểm soát Phụ lục A (SoA)."
+    business_benefits:
+      - "Cực kỳ phù hợp với doanh nghiệp có đội ngũ IT, nền tảng số, thương mại điện tử hoặc Data Warehouse."
+      - "Đáp ứng Điều 18 và Điều 19 Nghị định 37/2026/NĐ-CP về an toàn thông tin chuỗi cung ứng điện tử."
+    legal_alignment: "Luật An ninh mạng, Bảo vệ dữ liệu cá nhân và Điều 18, 19 Nghị định 37/2026/NĐ-CP."
+
+  - code: "ISO 50001:2018"
+    name: "Hệ thống Quản lý Năng lượng (EnMS)"
+    category: "UNIVERSAL_ADVANCED"
+    applicable_scales: ["MEDIUM_TO_LARGE", "LARGE"]
+    priority_by_scale:
+      SMALL: "OPTIONAL"
+      SMALL_TO_MEDIUM: "OPTIONAL"
+      MEDIUM_TO_LARGE: "RECOMMENDED"
+      LARGE: "RECOMMENDED"
+    requires_product_testing: false
+    summary: "Tối ưu hóa hiệu suất sử dụng điện, nhiệt, nhiên liệu cho nhà máy, xưởng sản xuất có cường độ tiêu thụ năng lượng cao."
+    business_benefits:
+      - "Cắt giảm trực tiếp chi phí năng lượng vận hành dây chuyền sản xuất."
+      - "Nền tảng chuyển đổi xanh và báo cáo phát thải carbon."
+    legal_alignment: "Luật Sử dụng năng lượng tiết kiệm và hiệu quả."
+
+  - code: "ISO 14064-1:2018"
+    name: "Kiểm kê và Báo cáo Phát thải Khí nhà kính cấp Tổ chức (GHG / ESG)"
+    category: "UNIVERSAL_ADVANCED"
+    applicable_scales: ["MEDIUM_TO_LARGE", "LARGE"]
+    priority_by_scale:
+      SMALL: "OPTIONAL"
+      SMALL_TO_MEDIUM: "OPTIONAL"
+      MEDIUM_TO_LARGE: "RECOMMENDED"
+      LARGE: "CORE"
+    requires_product_testing: false
+    summary: "Kiểm kê phát thải khí nhà kính tổ chức, phục vụ nghĩa vụ pháp lý kiểm kê KNK, báo cáo ESG, cơ chế CBAM và tín chỉ Các-bon."
+    business_benefits:
+      - "Đáp ứng yêu cầu kiểm kê KNK bắt buộc của Chính phủ và đối tác xuất khẩu EU (CBAM)."
+      - "Nâng cao xếp hạng tín nhiệm xanh cho khối tập đoàn và chuỗi cung ứng xuất khẩu."
+    legal_alignment: "Quy định giảm nhẹ phát thải khí nhà kính, báo cáo CBAM và chuyển đổi xanh."
+
+  - code: "ISO 14067:2018"
+    name: "Định lượng Dấu chân Các-bon của Sản phẩm (CFP / CBAM)"
+    category: "UNIVERSAL_ADVANCED"
+    applicable_scales: ["MEDIUM_TO_LARGE", "LARGE"]
+    priority_by_scale:
+      SMALL: "OPTIONAL"
+      SMALL_TO_MEDIUM: "OPTIONAL"
+      MEDIUM_TO_LARGE: "OPTIONAL"
+      LARGE: "RECOMMENDED"
+    requires_product_testing: false
+    summary: "Tính toán và thẩm định dấu chân các-bon trên từng đơn vị sản phẩm phục vụ xuất khẩu sang thị trường EU/Mỹ và báo cáo CBAM."
+    business_benefits:
+      - "Minh bạch lượng phát thải theo từng mã hàng xuất khẩu (thép, xi măng, nhôm, dệt may, nông sản chế biến)."
+      - "Giảm rủi ro thuế biên giới carbon (CBAM) và mở rộng tệp khách hàng ESG."
+    legal_alignment: "Chuẩn mực quốc tế ISO 14067 gắn với cơ chế điều chỉnh biên giới carbon (CBAM)."

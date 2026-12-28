@@ -107,6 +107,398 @@ function applyAuthHeaders(headers) {
 
 let _loginWaiters = [];
 let _currentPrincipal = null;
+let _activateTabHandler = null;
+let _crmInitialAutoLandDone = false;
+let _userManuallySelectedTab = false;
+
+const _CRM_VIEW_IDS = Object.freeze({
+  accounts: "crmViewAccounts",
+  capabilities: "crmViewCapabilities",
+  pricing: "crmViewPricing",
+  knowledge: "crmViewKnowledge",
+  analytics: "crmViewAnalytics",
+});
+
+const _crmUiState = {
+  activeView: "accounts",
+  views: new Map(),
+  loadingViews: new Set(),
+};
+
+function _getPrincipalAccess(user = _currentPrincipal) {
+  const isAdmin = !user || user.role === "admin" || user.is_admin === true;
+  const perms = (user && user.permissions) || {};
+  const canSales = isAdmin || perms.can_use_sales !== false;
+  const canDelivery = isAdmin || perms.can_use_delivery !== false;
+  const canCrm = isAdmin || canSales || canDelivery;
+  const canPricing = isAdmin || (canSales && perms.can_view_pricing_catalog !== false);
+  return { isAdmin, perms, canSales, canDelivery, canCrm, canPricing };
+}
+
+function _safeUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s.startsWith("//")) return "";
+  try {
+    const u = new URL(s, window.location.origin);
+    if (u.protocol === "http:" || u.protocol === "https:") {
+      return s.startsWith("/") ? s : u.href;
+    }
+  } catch (_) {}
+  return "";
+}
+
+function _fmtVnd(n) {
+  if (n === null || n === undefined || n === "" || Number.isNaN(Number(n))) return "0 đ";
+  const num = Math.round(Number(n));
+  const neg = num < 0;
+  const formatted = Math.abs(num).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  return `${neg ? "-" : ""}${formatted} đ`;
+}
+
+function _fmtUsd(n) {
+  if (n === null || n === undefined || n === "" || Number.isNaN(Number(n))) return "$0.00";
+  const num = Number(n);
+  const neg = num < 0;
+  const formatted = Math.abs(num).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  return `${neg ? "-" : ""}$${formatted}`;
+}
+
+function _fmtDate(iso) {
+  if (iso === null || iso === undefined || iso === "") return "—";
+  const raw = String(iso).trim();
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const yyyy = d.getFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+function _fmtBytes(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  const idx = Math.min(Math.floor(Math.log(num) / Math.log(1024)), units.length - 1);
+  const val = num / Math.pow(1024, idx);
+  return `${idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
+}
+
+function _showCrmToast(message, type = "info") {
+  const container = document.getElementById("crmToastContainer");
+  if (!container) return;
+  const safeType = ["info", "success", "warn", "error"].includes(type) ? type : "info";
+  while (container.children.length >= 5) {
+    container.firstElementChild?.remove();
+  }
+  const el = document.createElement("div");
+  el.className = `crm-toast crm-toast-${safeType}`;
+  el.setAttribute("role", "status");
+  el.innerHTML = `
+    <span>${escapeHtml(String(message ?? ""))}</span>
+    <button type="button" class="crm-toast-close" aria-label="Đóng thông báo">×</button>
+  `;
+  const remove = () => {
+    if (el.parentNode) el.remove();
+  };
+  el.querySelector(".crm-toast-close")?.addEventListener("click", remove);
+  container.appendChild(el);
+  setTimeout(remove, 4200);
+}
+
+function _setCrmKpi(key, value, subtext) {
+  const card = document.querySelector(`#crmKpiStrip [data-kpi="${key}"]`);
+  if (card) {
+    const valEl = card.querySelector(".crm-kpi-value");
+    const subEl = card.querySelector(".crm-kpi-sub");
+    if (valEl) valEl.textContent = value !== undefined && value !== null && value !== "" ? String(value) : "—";
+    if (subEl && subtext !== undefined) subEl.textContent = String(subtext);
+  }
+  const badgeMap = {
+    accounts: "crmNavBadgeAccounts",
+    expiring: "crmNavBadgeExpiring",
+    knowledge: "crmNavBadgeKnowledge",
+  };
+  const badgeId = badgeMap[key];
+  if (badgeId && value !== undefined && value !== null && value !== "") {
+    const badgeEl = document.getElementById(badgeId);
+    if (badgeEl) {
+      badgeEl.textContent = String(value);
+      if (key === "expiring") {
+        const num = Number(String(value).replace(/[^\d.-]/g, ""));
+        badgeEl.classList.toggle("is-warn", Number.isFinite(num) && num > 0);
+      }
+    }
+  }
+}
+
+function _syncCrmNavChrome(viewName) {
+  document.querySelectorAll("#crmSubNav [data-crm-view]").forEach((btn) => {
+    const active = btn.dataset.crmView === viewName;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  document.querySelectorAll(".sidebar-crm-nav [data-crm-nav]").forEach((btn) => {
+    const active = btn.dataset.crmNav === viewName;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-current", active ? "page" : "false");
+  });
+  Object.entries(_CRM_VIEW_IDS).forEach(([k, id]) => {
+    const panel = document.getElementById(id);
+    if (!panel) return;
+    const active = k === viewName;
+    panel.classList.toggle("active", active);
+    panel.classList.toggle("hidden", !active);
+  });
+}
+
+function _renderLockedPricingPanel() {
+  const panel = document.getElementById(_CRM_VIEW_IDS.pricing);
+  if (!panel) return;
+  panel.innerHTML = `
+    <div class="crm-locked-card">
+      <h4>Bảng giá 4 Hoạt động bị khóa theo phân quyền</h4>
+      <p>Tài khoản hiện tại chưa được cấp quyền <code>can_view_pricing_catalog</code>. Vui lòng liên hệ Quản trị viên (Admin) nếu cần mở quyền xem danh mục giá đa tổ chức.</p>
+    </div>
+  `;
+}
+
+function _openTopTab(tabName, opts = {}) {
+  const btn = document.querySelector(`.tab-btn[data-tab="${tabName}"]`);
+  if (!btn || btn.classList.contains("hidden")) return false;
+  if (typeof _activateTabHandler === "function") {
+    _activateTabHandler(btn, Boolean(opts.moveFocus), {
+      autoLand: Boolean(opts.autoLand),
+      skipCrmAutoLoad: Boolean(opts.skipCrmAutoLoad),
+    });
+  } else {
+    btn.click();
+  }
+  return true;
+}
+
+async function _runCrmViewLifecycle(viewName, opts = {}) {
+  const panelId = _CRM_VIEW_IDS[viewName];
+  const panelEl = panelId ? document.getElementById(panelId) : null;
+  if (!panelEl) return;
+  const { canPricing } = _getPrincipalAccess();
+  if (viewName === "pricing" && !canPricing) {
+    _renderLockedPricingPanel();
+    return;
+  }
+  const entry = _crmUiState.views.get(viewName);
+  if (!entry) {
+    if (!panelEl.children.length) {
+      panelEl.innerHTML = `
+        <div class="crm-empty-state">
+          <h4>Đang khởi tạo phân hệ CRM...</h4>
+          <p>Dữ liệu phân hệ <strong>${escapeHtml(viewName)}</strong> sẽ hiển thị ngay sau khi mô-đun hoàn tất nạp.</p>
+        </div>
+      `;
+    }
+    return;
+  }
+  if (_crmUiState.loadingViews.has(viewName) && !opts.force) return;
+  _crmUiState.loadingViews.add(viewName);
+  try {
+    if (!entry._initialized && typeof entry.init === "function") {
+      entry._initialized = true;
+      await entry.init(panelEl, opts);
+    }
+    if (!opts.skipLoad && typeof entry.load === "function") {
+      await entry.load(opts);
+    }
+  } catch (err) {
+    _showCrmToast(`Lỗi tải phân hệ ${viewName}: ${err?.message || err}`, "error");
+  } finally {
+    _crmUiState.loadingViews.delete(viewName);
+  }
+}
+
+async function _openCrmView(viewName, opts = {}) {
+  const targetView = _CRM_VIEW_IDS[viewName] ? viewName : "accounts";
+  const { canCrm, canPricing } = _getPrincipalAccess();
+  if (!canCrm) return false;
+
+  if (targetView === "pricing" && !canPricing) {
+    _showCrmToast("Tài khoản chưa có quyền xem Bảng giá 4 Hoạt động.", "warn");
+    if (!opts.allowLockedPreview) {
+      if (_crmUiState.activeView === "pricing") {
+        _crmUiState.activeView = "accounts";
+      }
+      _syncCrmNavChrome(_crmUiState.activeView);
+      return false;
+    }
+  }
+
+  _crmUiState.activeView = targetView;
+  _syncCrmNavChrome(targetView);
+
+  if (!opts.stayOnTab) {
+    const activeTopTab = document.querySelector(".tab-btn.active")?.dataset?.tab;
+    if (activeTopTab !== "crm") {
+      _openTopTab("crm", { skipCrmAutoLoad: true, autoLand: Boolean(opts.autoLand) });
+    }
+  }
+
+  await _runCrmViewLifecycle(targetView, opts);
+  return true;
+}
+
+function _registerCrmView(viewName, handlers = {}) {
+  if (!_CRM_VIEW_IDS[viewName]) {
+    console.warn(`[ISOCrmUI] Unknown CRM view: ${viewName}`);
+    return;
+  }
+  const entry = {
+    init: typeof handlers.init === "function" ? handlers.init : null,
+    load: typeof handlers.load === "function" ? handlers.load : null,
+    onSearch: typeof handlers.onSearch === "function" ? handlers.onSearch : null,
+    onPrincipalChange: typeof handlers.onPrincipalChange === "function" ? handlers.onPrincipalChange : null,
+    _initialized: false,
+  };
+  _crmUiState.views.set(viewName, entry);
+
+  const isCrmTabActive = document.getElementById("tab-crm")?.classList.contains("active");
+  if (isCrmTabActive && _crmUiState.activeView === viewName) {
+    Promise.resolve().then(() => _runCrmViewLifecycle(viewName));
+  }
+}
+
+function _openAccountInBuilder(account = {}) {
+  const name = account.company_name || account.company_full_name || account.short_name || "";
+  const tax = account.tax_code || "";
+  const hq = account.hq_address || account.address || "";
+  const factories = Array.isArray(account.factory_addresses)
+    ? account.factory_addresses.join("; ")
+    : (account.factory_address || "");
+  const scope = account.assessment_scope || account.scope || account.scope_vi || account.business_scope || "";
+  const certScope = account.certification_scope || "";
+
+  if (name) {
+    const el = document.getElementById("fCompanyName");
+    if (el) el.value = name;
+  }
+  if (tax) {
+    const el = document.getElementById("fTaxCode");
+    if (el) el.value = tax;
+  }
+  if (hq) {
+    const el = document.getElementById("fHqAddr");
+    if (el) el.value = hq;
+  }
+  if (factories) {
+    const el = document.getElementById("fFactoryAddr");
+    if (el) el.value = factories;
+  }
+  if (scope) {
+    const el = document.getElementById("fScopeAssess");
+    if (el) el.value = scope;
+  }
+  if (certScope) {
+    const el = document.getElementById("fScopeCert");
+    if (el) el.value = certScope;
+  }
+
+  if (!_openTopTab("builder")) {
+    _showCrmToast("Tài khoản không có quyền mở Tab Tư vấn, đào tạo.", "warn");
+    return false;
+  }
+  _showCrmToast(`Đã chuyển hồ sơ${name ? ` "${name}"` : ""} sang Tab 2 (Tư vấn, đào tạo).`, "success");
+  return true;
+}
+
+function _openAccountInSales(account = {}) {
+  if (!_openTopTab("sales")) {
+    _showCrmToast("Tài khoản không có quyền mở Tab Sales.", "warn");
+    return false;
+  }
+  const name = account.company_name || account.company_full_name || "";
+  const tax = account.tax_code || "";
+  const fillSalesInputs = () => {
+    const nameEl = document.getElementById("sCompanyName");
+    const taxEl = document.getElementById("sTaxCode");
+    if (nameEl && name) nameEl.value = name;
+    if (taxEl && tax) taxEl.value = tax;
+  };
+  fillSalesInputs();
+  setTimeout(fillSalesInputs, 120);
+  window.dispatchEvent(new CustomEvent("iso-crm-open-sales", { detail: account }));
+  _showCrmToast(`Đã chuyển${name ? ` "${name}"` : " doanh nghiệp"} sang Tab 5 (Sales).`, "success");
+  return true;
+}
+
+function _openAccountInChat(account = {}) {
+  if (!_openTopTab("chat")) return false;
+  const name = account.company_name || account.company_full_name || "";
+  const tax = account.tax_code || "";
+  const chatInput = document.getElementById("chatInput");
+  if (chatInput) {
+    if (!chatInput.value.trim() && name) {
+      chatInput.value = `Tư vấn tiêu chuẩn ISO & năng lực triển khai cho ${name}${tax ? ` (MST: ${tax})` : ""}: `;
+    }
+    chatInput.focus();
+  }
+  _showCrmToast(`Đã mở Chatbot AI${name ? ` cho "${name}"` : ""}.`, "info");
+  return true;
+}
+
+window.ISOCrmUI = {
+  api: (...args) => api(...args),
+  apiUrl: (...args) => apiUrl(...args),
+  applyAuthHeaders: (...args) => applyAuthHeaders(...args),
+  downloadFile: (...args) => downloadProtectedFile(...args),
+  esc: (...args) => escapeHtml(...args),
+  safeUrl: _safeUrl,
+  fmtVnd: _fmtVnd,
+  fmtUsd: _fmtUsd,
+  fmtDate: _fmtDate,
+  fmtBytes: _fmtBytes,
+  getPrincipal: () => _currentPrincipal,
+  toast: _showCrmToast,
+  setKpi: _setCrmKpi,
+  openTab: _openTopTab,
+  openCrmView: _openCrmView,
+  registerView: _registerCrmView,
+  openAccountInBuilder: _openAccountInBuilder,
+  openAccountInSales: _openAccountInSales,
+  openAccountInChat: _openAccountInChat,
+  _onPrincipalChange(user) {
+    const { canCrm, canPricing } = _getPrincipalAccess(user);
+    const pricingSubBtn = document.querySelector('#crmSubNav [data-crm-view="pricing"]');
+    const pricingSideBtn = document.querySelector('.sidebar-crm-nav [data-crm-nav="pricing"]');
+    [pricingSubBtn, pricingSideBtn].forEach((btn) => {
+      if (!btn) return;
+      btn.classList.toggle("hidden", !canPricing);
+      btn.classList.toggle("locked", !canPricing);
+      btn.disabled = !canPricing;
+    });
+    if (!canPricing) {
+      _renderLockedPricingPanel();
+      if (_crmUiState.activeView === "pricing" && canCrm) {
+        _crmUiState.activeView = "accounts";
+        _syncCrmNavChrome("accounts");
+      }
+    }
+    _crmUiState.views.forEach((entry) => {
+      if (typeof entry.onPrincipalChange === "function") {
+        try {
+          entry.onPrincipalChange(user);
+        } catch (err) {
+          console.warn("[ISOCrmUI] onPrincipalChange error:", err);
+        }
+      }
+    });
+  },
+  _onTabActivated(tabName) {
+    if (tabName === "crm") {
+      _syncCrmNavChrome(_crmUiState.activeView);
+      _runCrmViewLifecycle(_crmUiState.activeView);
+    }
+  },
+};
 
 function openLoginModal(message = "") {
   const modal = document.getElementById("loginModal");
@@ -126,11 +518,19 @@ function resolveLoginWaiters(ok) {
 
 function applyPrincipalUi(user) {
   _currentPrincipal = user || null;
-  const isAdmin = !user || user.role === "admin" || user.is_admin === true;
+  const { isAdmin, canSales, canDelivery, canCrm } = _getPrincipalAccess(user);
+  document.getElementById("tabBtnCrm")?.classList.toggle("hidden", !canCrm);
+  document.getElementById("tab-crm")?.classList.toggle("hidden", !canCrm);
+  document.querySelector(".sidebar-crm-nav")?.classList.toggle("hidden", !canCrm);
+  document.querySelector(".sidebar-crm-search")?.classList.toggle("hidden", !canCrm);
   document.getElementById("tabBtnKnowledge")?.classList.toggle("hidden", !isAdmin);
   document.getElementById("tab-knowledge")?.classList.toggle("hidden", !isAdmin);
   document.getElementById("tabBtnSkills")?.classList.toggle("hidden", !isAdmin);
   document.getElementById("tab-skills")?.classList.toggle("hidden", !isAdmin);
+  document.getElementById("tabBtnSales")?.classList.toggle("hidden", !canSales);
+  document.getElementById("tab-sales")?.classList.toggle("hidden", !canSales);
+  document.getElementById("tabBtnBuilder")?.classList.toggle("hidden", !canDelivery);
+  document.getElementById("tab-builder")?.classList.toggle("hidden", !canDelivery);
   if (!isAdmin) {
     document.getElementById("stagingAlertBanner")?.classList.add("hidden");
   }
@@ -138,18 +538,68 @@ function applyPrincipalUi(user) {
 
   const userBox = document.getElementById("currentUserBox");
   const userLbl = document.getElementById("currentUserLabel");
+  const crmPill = document.getElementById("crmPrincipalPill");
+  if (crmPill) {
+    crmPill.textContent = user
+      ? `${user.display_name || user.username || "User"} • ${isAdmin ? "Admin" : "Member"}`
+      : "CRM Workspace";
+  }
   if (userBox && userLbl) {
     if (user && (getAuthToken() || getAccessPassword())) {
       const roleTag = isAdmin ? "Admin" : "Member";
-      userLbl.textContent = `${user.display_name || user.username} (${roleTag})`;
+      const orgCode = String(user.organization_code || "").trim().toUpperCase();
+      userLbl.textContent = orgCode
+        ? `${user.display_name || user.username} (${roleTag} • ${orgCode})`
+        : `${user.display_name || user.username} (${roleTag})`;
       userBox.classList.remove("hidden");
+      const canSelfChangePw = Boolean(user.user_id && user.user_id !== "admin");
+      document.getElementById("btnOpenChangePassword")?.classList.toggle("hidden", !canSelfChangePw);
     } else {
       userBox.classList.add("hidden");
+      document.getElementById("btnOpenChangePassword")?.classList.add("hidden");
     }
   }
+  const orgBanner = document.getElementById("chatAssignedOrgBanner");
+  const builderOrgBanner = document.getElementById("builderAssignedOrgBanner");
+  const oc = String(user?.organization_code || "").trim().toUpperCase();
+  const on = String(user?.organization_name || oc).trim();
+  const orgMsg = oc
+    ? `Chuyên gia / Nhân sự đại diện tổ chức: ${on} (${oc}) — Tự động đồng nhất bối cảnh tư vấn, hồ sơ & CRM theo tổ chức này.`
+    : "";
+  [orgBanner, builderOrgBanner].forEach((el) => {
+    if (!el) return;
+    if (orgMsg) {
+      el.textContent = orgMsg;
+      el.classList.remove("hidden");
+    } else {
+      el.classList.add("hidden");
+      el.textContent = "";
+    }
+  });
+
+  window.ISOCrmUI?._onPrincipalChange(user);
+
   const activeTab = document.querySelector(".tab-btn.active")?.dataset?.tab || "";
-  if (!isAdmin && ["knowledge", "skills"].includes(activeTab)) {
-    document.getElementById("tabBtnChat")?.click();
+  if (
+    (!isAdmin && ["knowledge", "skills"].includes(activeTab)) ||
+    (!canSales && activeTab === "sales") ||
+    (!canDelivery && activeTab === "builder") ||
+    (!canCrm && activeTab === "crm")
+  ) {
+    _openTopTab("chat", { autoLand: true });
+  } else {
+    const hasSessionQueryParam = Boolean(new URLSearchParams(window.location.search).get("session"));
+    if (!_crmInitialAutoLandDone && !_userManuallySelectedTab && canCrm && !hasSessionQueryParam) {
+      const crmBtn = document.getElementById("tabBtnCrm");
+      if (crmBtn && !crmBtn.classList.contains("hidden")) {
+        _crmInitialAutoLandDone = true;
+        _openTopTab("crm", { autoLand: true });
+      }
+    }
+  }
+
+  if (typeof window.initSalesConsole === "function") {
+    window.initSalesConsole(user);
   }
 }
 
@@ -335,7 +785,7 @@ async function loadHealth(retryOnWake = true) {
       }
       const uploadHint = document.getElementById("ragUploadHint");
       if (uploadHint) {
-        uploadHint.textContent = `Tải tệp .md, .txt, .docx, .pdf (cả lớp chữ & scan ảnh) hoặc .xlsx trực tiếp — dữ liệu được lưu bền vững vào ${state.storageLabel}.`;
+        uploadHint.textContent = `Tải tệp .docx, .doc, .xlsx, .xls, .pdf (cả lớp chữ & scan ảnh), .md hoặc .txt trực tiếp — dữ liệu được lưu bền vững vào ${state.storageLabel}.`;
       }
 
       const dbBadge = h.storage_mode === "postgresql"
@@ -881,7 +1331,7 @@ function renderChatMessages(messages) {
     wrap.innerHTML = `
       <div class="empty-chat">
         <h3>Trợ lý ISO AI có trí nhớ bền vững</h3>
-        <p>Hãy bắt đầu trò chuyện hoặc chuyển sang tab <strong>Biểu mẫu 3 Khối & HITL</strong> để lập bộ hồ sơ ISO. Toàn bộ hội thoại của bạn sẽ được lưu vĩnh viễn theo phiên này.</p>
+        <p>Hãy bắt đầu trò chuyện hoặc chuyển sang tab <strong>Tư vấn, đào tạo</strong> để lập bộ hồ sơ ISO. Toàn bộ hội thoại của bạn sẽ được lưu vĩnh viễn theo phiên này.</p>
       </div>`;
     return;
   }
@@ -1479,23 +1929,69 @@ async function loadChatBucketChips() {
   cachedBucketEntries = entries;
   if (!chips) return bucketsInfo;
   chips.innerHTML = "";
-  for (const [id] of entries) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `chip ${state.selectedChatBuckets.has(id) ? "selected" : ""}`;
-    btn.textContent = id.replace("kb_", "");
-    btn.onclick = () => {
-      if (state.selectedChatBuckets.has(id)) {
-        state.selectedChatBuckets.delete(id);
-        btn.classList.remove("selected");
-      } else {
-        state.selectedChatBuckets.add(id);
-        btn.classList.add("selected");
-      }
-    };
-    chips.appendChild(btn);
+
+  const tierGroups = [
+    { label: "Tổng quát:", filter: ([, info]) => (info.tier || "general") === "general" },
+    { label: "Chuyên gia:", filter: ([, info]) => info.domain === "delivery" },
+    { label: "Sales:", filter: ([, info]) => info.domain === "sales" },
+  ];
+  for (const grp of tierGroups) {
+    const items = entries.filter(grp.filter);
+    if (!items.length) continue;
+    const tag = document.createElement("span");
+    tag.className = "hint-text";
+    tag.style.margin = "0 2px 0 6px";
+    tag.style.fontWeight = "600";
+    tag.textContent = grp.label;
+    chips.appendChild(tag);
+    for (const [id, info] of items) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `chip ${state.selectedChatBuckets.has(id) ? "selected" : ""}`;
+      btn.title = info.name || id;
+      btn.textContent = id.replace("kb_", "");
+      btn.onclick = () => {
+        if (state.selectedChatBuckets.has(id)) {
+          state.selectedChatBuckets.delete(id);
+          btn.classList.remove("selected");
+        } else {
+          state.selectedChatBuckets.add(id);
+          btn.classList.add("selected");
+        }
+      };
+      chips.appendChild(btn);
+    }
+  }
+  const hsCount = bucketsInfo.taxonomy?.shared_catalogs?.sales_hs_catalog_fts;
+  if (typeof hsCount === "number" && hsCount > 0) {
+    const hsPill = document.createElement("span");
+    hsPill.className = "chip";
+    hsPill.style.opacity = "0.75";
+    hsPill.style.cursor = "default";
+    hsPill.title = "Danh mục Mã HS-code dùng chung (Kiến thức Tổng quát — FTS5)";
+    hsPill.textContent = `hs_code (${hsCount})`;
+    chips.appendChild(hsPill);
   }
   return bucketsInfo;
+}
+
+let _adminUsersCache = [];
+let _adminAvailableOrgs = [];
+
+function _buildOrgSelectOptions(selectedCode) {
+  const want = String(selectedCode || "").trim().toUpperCase();
+  const base = ['<option value="">-- Chưa gán tổ chức --</option>'];
+  const seen = new Set();
+  for (const o of _adminAvailableOrgs) {
+    const code = String(o.org_code || "").trim().toUpperCase();
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    base.push(`<option value="${escapeHtml(code)}" ${code === want ? "selected" : ""}>${escapeHtml(code)} — ${escapeHtml(o.org_name || code)}</option>`);
+  }
+  if (want && !seen.has(want)) {
+    base.push(`<option value="${escapeHtml(want)}" selected>${escapeHtml(want)}</option>`);
+  }
+  return base.join("");
 }
 
 async function loadAdminUsersTable() {
@@ -1504,25 +2000,44 @@ async function loadAdminUsersTable() {
   try {
     const data = await api("/api/v1/admin/users");
     const users = data.users || [];
+    _adminUsersCache = users;
+    _adminAvailableOrgs = Array.isArray(data.available_organizations) ? data.available_organizations : [];
+    const newOrgSel = document.getElementById("newUserOrg");
+    if (newOrgSel) newOrgSel.innerHTML = _buildOrgSelectOptions(newOrgSel.value);
     if (!users.length) {
       wrap.innerHTML = `<p class="hint-text">Chưa có tài khoản riêng trong DB (đang dùng tài khoản Admin mặc định <code>${escapeHtml(data.env_admin_username || "admin")}</code>).</p>`;
       return;
     }
     const rows = users.map((u) => {
       const toggleTxt = u.is_active ? "Khóa" : "Mở khóa";
+      const p = u.permissions || {};
+      const tags = [
+        p.can_use_chat !== false ? "Chat" : "",
+        p.can_use_delivery !== false ? "Delivery" : "",
+        p.can_use_sales !== false ? "Sales" : "",
+        p.can_export_sales_files !== false ? "Export" : "",
+        p.can_handoff_to_delivery !== false ? "Handoff" : "",
+        `CK≤${Number(p.max_discount_pct ?? 10)}%`,
+      ].filter(Boolean).join(" · ");
+      const orgBadge = u.organization_code
+        ? `<span class="pill pill-muted">${escapeHtml(u.organization_code)}</span>`
+        : `<span class="hint-text">—</span>`;
       return `<tr>
         <td><code>${escapeHtml(u.username)}</code></td>
         <td>${escapeHtml(u.display_name || "—")}</td>
         <td><span class="pill ${u.role === "admin" ? "pill-warn" : "pill-ok"}">${escapeHtml(u.role)}</span></td>
+        <td>${orgBadge}</td>
         <td><code>${escapeHtml(u.telegram_user_id || "—")}</code></td>
+        <td><span class="hint-text">${escapeHtml(tags)}</span></td>
         <td>${u.is_active ? "Hoạt động" : "Đã khóa"}</td>
         <td>
+          <button type="button" class="btn btn-secondary btn-sm btn-usr-perms" data-uid="${escapeHtml(u.user_id)}">Sửa / Quyền</button>
           <button type="button" class="btn btn-secondary btn-sm btn-usr-toggle" data-uid="${escapeHtml(u.user_id)}" data-active="${u.is_active ? "1" : "0"}">${toggleTxt}</button>
           <button type="button" class="btn btn-secondary btn-sm btn-usr-del" data-uid="${escapeHtml(u.user_id)}">Xóa</button>
         </td>
       </tr>`;
     }).join("");
-    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Username</th><th>Tên hiển thị</th><th>Vai trò</th><th>Telegram ID</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>${rows}</tbody></table>`;
+    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Username</th><th>Tên hiển thị</th><th>Vai trò</th><th>Tổ chức</th><th>Telegram ID</th><th>Quyền hạn</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>${rows}</tbody></table>`;
   } catch (err) {
     wrap.innerHTML = `<p class="hint-text">Không tải được danh sách người dùng: ${escapeHtml(err?.message || err)}</p>`;
   }
@@ -1537,17 +2052,28 @@ async function loadKnowledgeTab() {
   const sel = document.getElementById("ragUploadBucket");
   const syncSel = document.getElementById("driveSyncBucketOverride");
   const entries = Object.entries(bucketsInfo.buckets || {});
-
-  sel.innerHTML = entries
-    .map(([id, info]) => `<option value="${id}">${id} — ${escapeHtml(info.name)} (${(bucketsInfo.stats || {})[id] || 0} chunks)</option>`)
+  const stats = bucketsInfo.stats || {};
+  const optGroups = [
+    { label: "1. Kiến thức Tổng quát (Dùng chung)", items: entries.filter(([, i]) => (i.tier || "general") === "general") },
+    { label: "2. Nghiệp vụ — Chuyên gia (Delivery)", items: entries.filter(([, i]) => i.domain === "delivery") },
+    { label: "3. Nghiệp vụ — Sales", items: entries.filter(([, i]) => i.domain === "sales") },
+  ].filter((g) => g.items.length > 0);
+  const renderOptGroups = (prefix = "") => optGroups
+    .map((g) => `<optgroup label="${escapeHtml(g.label)}">${g.items.map(([id, info]) => `<option value="${id}">${prefix}${id} — ${escapeHtml(info.name)} (${stats[id] || 0} chunks)</option>`).join("")}</optgroup>`)
     .join("");
+
+  sel.innerHTML = renderOptGroups("");
 
   if (syncSel) {
     syncSel.innerHTML =
-      `<option value="">Tự động phân loại khoa học vào 7 kho (Khuyên dùng)</option>` +
-      entries
-        .map(([id, info]) => `<option value="${id}">Ép nạp toàn bộ vào: ${id} — ${escapeHtml(info.name)}</option>`)
-        .join("");
+      `<option value="">Tự động phân loại khoa học vào các kho (Khuyên dùng)</option>` +
+      renderOptGroups("Ép nạp: ");
+  }
+  const driveMetaEl = document.getElementById("driveMeta");
+  const hsCnt = bucketsInfo.taxonomy?.shared_catalogs?.sales_hs_catalog_fts || 0;
+  const planned = (bucketsInfo.taxonomy?.planned_domains || []).map((d) => d.label_vi).join(", ");
+  if (driveMetaEl) {
+    driveMetaEl.textContent = `Chế độ: ${tree.mode} • Tổng nút: ${tree.total_nodes} • HS-code chung: ${hsCnt} đoạn${planned ? ` • Dự kiến: ${planned}` : ""}`;
   }
 
   await Promise.allSettled([
@@ -1928,8 +2454,8 @@ async function loadStagingDigest() {
 
     if (tabBtn) {
       tabBtn.textContent = digest.total_pending > 0
-        ? `3. Drive, RAG & Vá Skill (${digest.total_pending})`
-        : "3. Drive, RAG & Vá Skill";
+        ? `3. Admin zone (${digest.total_pending})`
+        : "3. Admin zone";
     }
 
     // Duyệt tay thầm lặng cho bản vá Skill — luôn ẩn thanh cảnh báo spam ở đầu trang
@@ -2461,12 +2987,125 @@ async function updateCodeProposalStatus(proposalId, status) {
   }
 }
 
+let _ocrJobPollTimer = null;
+let _activeOcrJobId = null;
+
+function _stopOcrJobPolling() {
+  if (_ocrJobPollTimer) {
+    clearInterval(_ocrJobPollTimer);
+    _ocrJobPollTimer = null;
+  }
+}
+
+async function pollOcrBackgroundJob(jobId, statusEl, doneCallback) {
+  _stopOcrJobPolling();
+  _activeOcrJobId = jobId;
+  const box = document.getElementById("ocrJobProgressBox");
+  const titleEl = document.getElementById("ocrJobProgressTitle");
+  const barEl = document.getElementById("ocrJobProgressBarFill");
+  const metaEl = document.getElementById("ocrJobProgressMeta");
+  const cancelBtn = document.getElementById("btnCancelOcrJob");
+
+  if (box) box.classList.remove("hidden");
+  if (cancelBtn) {
+    cancelBtn.disabled = false;
+    cancelBtn.style.display = "inline-flex";
+  }
+
+  const renderSnapshot = async (snap) => {
+    const pct = Math.max(0, Math.min(100, Number(snap.percent || 0)));
+    const st = String(snap.status || "queued");
+    const resumed = Number(snap.resumed_pages || 0);
+    const etaTxt = snap.eta_seconds != null && st === "running" ? ` • ETA ~${snap.eta_seconds}s` : "";
+    const resumedTxt = resumed > 0 ? ` • Khôi phục ${resumed} trang từ checkpoint` : "";
+    const workersTxt = snap.workers_used ? ` • ${snap.workers_used} luồng CPU` : "";
+
+    if (barEl) barEl.style.width = `${pct}%`;
+    if (titleEl) titleEl.textContent = `OCR nền: ${snap.file_name || jobId} (${st.toUpperCase()})`;
+    if (metaEl) {
+      metaEl.textContent =
+        `Tiến độ: ${snap.current_page || 0}/${snap.total_pages || "?"} trang (${pct.toFixed(1)}%)` +
+        `${workersTxt}${resumedTxt}${etaTxt} • Đã chạy ${snap.elapsed_seconds || 0}s`;
+    }
+
+    if (st === "completed") {
+      _stopOcrJobPolling();
+      _activeOcrJobId = null;
+      if (cancelBtn) cancelBtn.style.display = "none";
+      const msg =
+        `Hoàn tất OCR nền '${snap.file_name || jobId}': ${snap.current_page || 0}/${snap.total_pages || 0} trang ` +
+        `(${snap.char_count || 0} ký tự${resumedTxt}) → Đã nạp ${snap.chunks_added || 0} chunks vào ${snap.bucket_id || "RAG"}.`;
+      if (statusEl) statusEl.textContent = msg;
+      if (metaEl) metaEl.textContent = msg;
+      if (typeof doneCallback === "function") doneCallback();
+      await loadKnowledgeTab();
+    } else if (st === "cancelled") {
+      _stopOcrJobPolling();
+      _activeOcrJobId = null;
+      if (cancelBtn) cancelBtn.style.display = "none";
+      const msg = `Đã tạm dừng tác vụ OCR '${snap.file_name || jobId}' — checkpoint đã được lưu an toàn để chạy tiếp.`;
+      if (statusEl) statusEl.textContent = msg;
+      if (metaEl) metaEl.textContent = msg;
+      if (typeof doneCallback === "function") doneCallback();
+    } else if (st === "failed") {
+      _stopOcrJobPolling();
+      _activeOcrJobId = null;
+      if (cancelBtn) cancelBtn.style.display = "none";
+      const msg = `Lỗi OCR nền '${snap.file_name || jobId}': ${snap.error || "Không rõ nguyên nhân"}`;
+      if (statusEl) statusEl.textContent = msg;
+      if (metaEl) metaEl.textContent = msg;
+      if (typeof doneCallback === "function") doneCallback();
+    }
+  };
+
+  try {
+    const initial = await api(`/api/v1/ocr/jobs/${encodeURIComponent(jobId)}`);
+    await renderSnapshot(initial);
+    if (!["completed", "cancelled", "failed"].includes(String(initial.status || ""))) {
+      _ocrJobPollTimer = setInterval(async () => {
+        try {
+          const snap = await api(`/api/v1/ocr/jobs/${encodeURIComponent(jobId)}`);
+          await renderSnapshot(snap);
+        } catch (pollErr) {
+          _stopOcrJobPolling();
+          if (metaEl) metaEl.textContent = `Mất kết nối theo dõi tác vụ ${jobId}: ${pollErr?.message || pollErr}`;
+        }
+      }, 1500);
+    }
+  } catch (err) {
+    if (statusEl) statusEl.textContent = `Không đọc được trạng thái job ${jobId}: ${err?.message || err}`;
+    if (typeof doneCallback === "function") doneCallback();
+  }
+}
+
+async function refreshTesseractMcpStatus() {
+  const badge = document.getElementById("tesseractMcpBadge");
+  if (!badge) return;
+  try {
+    const st = await api("/api/v1/ocr/status");
+    if (st && st.available) {
+      const repoTag = st.using_cloned_repo_tessdata ? "clone/tesseract" : "system";
+      const wk = st.max_workers || 3;
+      const maxMb = st.max_ocr_upload_size_mb || 250;
+      badge.className = "pill pill-ok";
+      badge.textContent = `Tesseract MCP ON (${repoTag} • ${st.default_lang || "vie"} • ${st.default_dpi || 300} DPI • ${wk} luồng • ${maxMb} MB)`;
+      badge.title = `${st.version || ""} | Batch checkpoint: ${st.checkpoint_batch_pages || 25} trang | Binary: ${st.binary_path || ""}`;
+    } else {
+      badge.className = "pill pill-warn";
+      badge.textContent = "Tesseract MCP: Chưa sẵn sàng (dùng Cloud OCR fallback)";
+    }
+  } catch (_) {
+    badge.className = "pill pill-info";
+    badge.textContent = "Tesseract MCP: Chỉ dành cho Admin";
+  }
+}
+
 async function runSyncDriveToRag() {
   const btn = document.getElementById("btnSyncDriveToRag");
   const statusEl = document.getElementById("driveSyncStatus");
   const resBox = document.getElementById("driveSyncResultBox");
   btn.disabled = true;
-  statusEl.textContent = `Đang quét cây Google Drive → Agent 9 (SK-14) nhận diện tag & tự chuyển Gemini OCR cho PDF scan → nạp vào ${state.storageLabel}...`;
+  statusEl.textContent = `Đang quét cây Google Drive → Tesseract OCR MCP (clone/tesseract) quét 100% trang scan + Agent 8 (SK-13) nạp vào ${state.storageLabel}...`;
   resBox.classList.add("hidden");
 
   try {
@@ -2641,7 +3280,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Tab switching
   const tabs = Array.from(document.querySelectorAll(".tab-btn[role='tab']"));
-  const activateTab = (btn, moveFocus = false) => {
+  const activateTab = (btn, moveFocus = false, opts = {}) => {
+    if (!opts.autoLand) {
+      _userManuallySelectedTab = true;
+    }
     tabs.forEach((tab) => {
       const selected = tab === btn;
       tab.classList.toggle("active", selected);
@@ -2649,8 +3291,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       tab.tabIndex = selected ? 0 : -1;
     });
     document.querySelectorAll(".tab-panel").forEach((panel) => panel.classList.remove("active"));
-    document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
-    if (btn.dataset.tab === "knowledge") {
+    document.getElementById(`tab-${btn.dataset.tab}`)?.classList.add("active");
+    if (btn.dataset.tab === "crm" && !opts.skipCrmAutoLoad) {
+      window.ISOCrmUI?._onTabActivated("crm");
+    } else if (btn.dataset.tab === "knowledge") {
       loadKnowledgeTab();
       window.ISOLiveTopology?.setChannel("evolution", "evolution");
       if (window.ISOLiveTopology?.isOpen) window.ISOLiveTopology.switchView("evolution", { reconnect: true });
@@ -2661,8 +3305,18 @@ document.addEventListener("DOMContentLoaded", async () => {
       window.ISOLiveTopology.switchView("iso_pipeline", { reconnect: true });
     }
     if (btn.dataset.tab === "skills") loadSkillsAndMemory();
+    if (btn.dataset.tab === "sales") {
+      window.loadSalesConsoleData?.();
+      if (typeof window.openSalesTopology === "function") {
+        window.openSalesTopology(false);
+      } else if (window.ISOLiveTopology?.isOpen) {
+        window.ISOLiveTopology.switchView("sales_pipeline", { reconnect: true });
+      }
+    }
     if (moveFocus) btn.focus();
   };
+  _activateTabHandler = activateTab;
+
   tabs.forEach((btn, index) => {
     btn.onclick = () => activateTab(btn);
     btn.onkeydown = (event) => {
@@ -2676,6 +3330,74 @@ document.addEventListener("DOMContentLoaded", async () => {
       activateTab(tabs[nextIndex], true);
     };
   });
+
+  // CRM 360 Workspace Rail, SubNav, KPI Strip & Global Search (Ctrl+K + Enter)
+  document.querySelectorAll(".sidebar-crm-nav [data-crm-nav]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      _userManuallySelectedTab = true;
+      window.ISOCrmUI?.openCrmView(btn.dataset.crmNav);
+    });
+  });
+  document.querySelectorAll("#crmSubNav [data-crm-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      _userManuallySelectedTab = true;
+      window.ISOCrmUI?.openCrmView(btn.dataset.crmView);
+    });
+  });
+  const kpiToViewMap = {
+    accounts: "accounts",
+    engagements: "accounts",
+    expiring: "capabilities",
+    vcb: "pricing",
+    knowledge: "knowledge",
+  };
+  document.querySelectorAll("#crmKpiStrip [data-kpi]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const targetView = kpiToViewMap[card.dataset.kpi];
+      if (targetView) {
+        _userManuallySelectedTab = true;
+        window.ISOCrmUI?.openCrmView(targetView);
+      }
+    });
+  });
+  const crmSearchInput = document.getElementById("crmGlobalSearchInput");
+  if (crmSearchInput) {
+    document.addEventListener("keydown", (ev) => {
+      if ((ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "k") {
+        if (!crmSearchInput.closest(".hidden")) {
+          ev.preventDefault();
+          crmSearchInput.focus();
+          crmSearchInput.select();
+        }
+      }
+    });
+    crmSearchInput.addEventListener("keydown", async (ev) => {
+      if (ev.key === "Escape") {
+        if (crmSearchInput.value) {
+          crmSearchInput.value = "";
+        } else {
+          crmSearchInput.blur();
+        }
+        return;
+      }
+      if (ev.key !== "Enter") return;
+      ev.preventDefault();
+      const q = crmSearchInput.value.trim();
+      _userManuallySelectedTab = true;
+      const activeView = _crmUiState.activeView || "accounts";
+      const activeEntry = _crmUiState.views.get(activeView);
+      if (activeEntry && typeof activeEntry.onSearch === "function") {
+        await window.ISOCrmUI.openCrmView(activeView, { query: q, skipLoad: true });
+        await activeEntry.onSearch(q);
+      } else {
+        await window.ISOCrmUI.openCrmView("accounts", { query: q });
+        const accEntry = _crmUiState.views.get("accounts");
+        if (accEntry && typeof accEntry.onSearch === "function") {
+          await accEntry.onSearch(q);
+        }
+      }
+    });
+  }
 
   // Conditional branch toggles
   document.getElementById("fModeConsulting").onchange = (e) =>
@@ -2855,10 +3577,29 @@ document.addEventListener("DOMContentLoaded", async () => {
     const bucket = document.getElementById("ragUploadBucket").value;
     const statusEl = document.getElementById("ragUploadStatus");
     const submitBtn = ragUploadForm.querySelector('button[type="submit"]');
+    const bgChk = document.getElementById("ragUploadBackgroundMode");
     if (!file) return;
+
+    const isPdf = file.name.toLowerCase().endsWith(".pdf");
+    const useBackgroundJob = Boolean((bgChk && bgChk.checked) || (isPdf && file.size > 10 * 1024 * 1024));
     if (submitBtn) submitBtn.disabled = true;
-    if (statusEl) statusEl.textContent = `Đang nạp '${file.name}' vào ${bucket}...`;
+
     try {
+      if (useBackgroundJob) {
+        if (statusEl) statusEl.textContent = `Đang tải streaming '${file.name}' (${(file.size / 1048576).toFixed(1)} MB) vào hàng đợi OCR nền...`;
+        const fd = new FormData();
+        fd.append("file", file);
+        fd.append("bucket_id", bucket);
+        fd.append("ingest_to_rag", "true");
+        const job = await api("/api/v1/ocr/jobs/upload", { method: "POST", body: fd });
+        if (statusEl) statusEl.textContent = `Đã tạo tác vụ OCR nền ${job.job_id} — đang theo dõi tiến độ trực tiếp...`;
+        await pollOcrBackgroundJob(job.job_id, statusEl, () => {
+          if (submitBtn) submitBtn.disabled = false;
+        });
+        return;
+      }
+
+      if (statusEl) statusEl.textContent = `Đang nạp '${file.name}' vào ${bucket}...`;
       const fd = new FormData();
       fd.append("bucket", bucket);
       fd.append("file", file);
@@ -2867,10 +3608,63 @@ document.addEventListener("DOMContentLoaded", async () => {
       await loadKnowledgeTab();
     } catch (err) {
       if (statusEl) statusEl.textContent = `Lỗi nạp tài liệu RAG: ${err?.message || err}`;
-    } finally {
       if (submitBtn) submitBtn.disabled = false;
+    } finally {
+      if (!useBackgroundJob && submitBtn) submitBtn.disabled = false;
     }
   };
+
+  const btnCancelOcrJob = document.getElementById("btnCancelOcrJob");
+  if (btnCancelOcrJob) {
+    btnCancelOcrJob.onclick = async () => {
+      if (!_activeOcrJobId) return;
+      btnCancelOcrJob.disabled = true;
+      try {
+        await api(`/api/v1/ocr/jobs/${encodeURIComponent(_activeOcrJobId)}/cancel`, { method: "POST" });
+      } catch (err) {
+        const metaEl = document.getElementById("ocrJobProgressMeta");
+        if (metaEl) metaEl.textContent = `Lỗi hủy tác vụ: ${err?.message || err}`;
+        btnCancelOcrJob.disabled = false;
+      }
+    };
+  }
+
+  const btnRunTesseractDriveOcr = document.getElementById("btnRunTesseractDriveOcr");
+  if (btnRunTesseractDriveOcr) {
+    btnRunTesseractDriveOcr.onclick = async () => {
+      const fidInput = document.getElementById("ocrDriveFileIdInput");
+      const forceChk = document.getElementById("ocrForceAllPages");
+      const bucketSel = document.getElementById("ragUploadBucket");
+      const stEl = document.getElementById("ocrDriveMcpStatus");
+      const fid = fidInput ? fidInput.value.trim() : "";
+      if (!fid) {
+        if (stEl) stEl.textContent = "Vui lòng nhập Google Drive File ID hoặc đường dẫn file trên Drive.";
+        return;
+      }
+      btnRunTesseractDriveOcr.disabled = true;
+      if (stEl) stEl.textContent = `Đang khởi tạo tác vụ nền OCR đa luồng cho Drive ID '${fid}'...`;
+      try {
+        const job = await api("/api/v1/ocr/jobs/drive", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            drive_file_id: fid,
+            bucket_id: bucketSel ? bucketSel.value : "",
+            force_ocr_all_pages: forceChk ? forceChk.checked : true,
+            ingest_to_rag: true,
+          }),
+        });
+        if (stEl) stEl.textContent = `Đã tạo tác vụ nền ${job.job_id} — đang quét đa luồng (không vướng timeout 100s)...`;
+        await pollOcrBackgroundJob(job.job_id, stEl, () => {
+          btnRunTesseractDriveOcr.disabled = false;
+        });
+      } catch (err) {
+        if (stEl) stEl.textContent = `Lỗi Tesseract MCP: ${err?.message || err}`;
+        btnRunTesseractDriveOcr.disabled = false;
+      }
+    };
+  }
+  refreshTesseractMcpStatus();
 
   const btnTestRag = document.getElementById("btnTestRag");
   btnTestRag.onclick = async () => {
@@ -3311,6 +4105,71 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (ok) window.location.reload();
   });
 
+  const cpModal = document.getElementById("changePasswordModal");
+  const cpForm = document.getElementById("changePasswordForm");
+  const cpMsg = document.getElementById("changePasswordMsg");
+  document.getElementById("btnOpenChangePassword")?.addEventListener("click", () => {
+    if (!cpModal) return;
+    cpForm?.reset();
+    if (cpMsg) {
+      cpMsg.textContent = "";
+      cpMsg.style.color = "";
+    }
+    cpModal.classList.remove("hidden");
+    document.getElementById("cpCurrentPassword")?.focus();
+  });
+  document.getElementById("btnChangePasswordCancel")?.addEventListener("click", () => {
+    cpModal?.classList.add("hidden");
+  });
+  cpForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const curPw = String(document.getElementById("cpCurrentPassword")?.value || "");
+    const newPw = String(document.getElementById("cpNewPassword")?.value || "");
+    const confirmPw = String(document.getElementById("cpConfirmPassword")?.value || "");
+    if (newPw.length < 6) {
+      if (cpMsg) { cpMsg.style.color = "#f87171"; cpMsg.textContent = "Mật khẩu mới phải có ít nhất 6 ký tự."; }
+      return;
+    }
+    if (newPw !== confirmPw) {
+      if (cpMsg) { cpMsg.style.color = "#f87171"; cpMsg.textContent = "Mật khẩu xác nhận không khớp."; }
+      return;
+    }
+    try {
+      await api("/api/v1/auth/change-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current_password: curPw, new_password: newPw }),
+      });
+      if (cpMsg) { cpMsg.style.color = "#34d399"; cpMsg.textContent = "Đã đổi mật khẩu thành công!"; }
+      cpForm.reset();
+      setTimeout(() => cpModal?.classList.add("hidden"), 900);
+    } catch (err) {
+      if (cpMsg) { cpMsg.style.color = "#f87171"; cpMsg.textContent = `Lỗi: ${err?.message || err}`; }
+    }
+  });
+
+  document.getElementById("btnLoadSalesTraces")?.addEventListener("click", async () => {
+    const out = document.getElementById("salesAdminOpsOutput");
+    if (!out) return;
+    out.textContent = "Đang tải nhật ký sales_agent_traces...";
+    try {
+      const data = await api("/api/v1/sales/traces?limit=25");
+      const rows = (data.traces || []).map((t) => `<tr><td><code>${escapeHtml(t.session_id)}</code></td><td><code>${escapeHtml(t.owner_id)}</code></td><td>${escapeHtml(t.node_name)}</td><td>${escapeHtml(t.status)}</td><td>${Number(t.latency_ms || 0).toFixed(0)} ms</td></tr>`).join("");
+      out.innerHTML = rows ? `<table class="data-table" style="margin-top:8px;"><thead><tr><th>Phiên</th><th>Owner</th><th>Node</th><th>Trạng thái</th><th>Độ trễ</th></tr></thead><tbody>${rows}</tbody></table>` : "Chưa có trace Sales nào.";
+    } catch (err) { out.textContent = `Lỗi: ${err?.message || err}`; }
+  });
+  document.getElementById("btnRunSalesGoldenEvals")?.addEventListener("click", async () => {
+    const out = document.getElementById("salesAdminOpsOutput");
+    if (!out) return;
+    out.textContent = "Đang chạy 12 bài kiểm thử vàng Sales (E01–E12)...";
+    try {
+      const data = await api("/api/v1/sales/evals/run", { method: "POST" });
+      const rep = data.report || {};
+      const rows = (rep.results || []).map((c) => `<tr><td><code>${escapeHtml(c.case_id)}</code></td><td>${c.passed ? "✅ PASS" : "❌ FAIL"}</td><td>${Number(c.latency_ms || 0).toFixed(1)} ms</td><td>${escapeHtml(c.details)}</td></tr>`).join("");
+      out.innerHTML = `<div class="summary-banner" style="margin-top:8px;"><strong>Kết quả: ${rep.passed_cases || 0}/${rep.total_cases || 0} PASS (${rep.accuracy_percent || 0}%)</strong></div><table class="data-table" style="margin-top:6px;"><thead><tr><th>Case</th><th>Trạng thái</th><th>Độ trễ</th><th>Chi tiết</th></tr></thead><tbody>${rows}</tbody></table>`;
+    } catch (err) { out.textContent = `Lỗi: ${err?.message || err}`; }
+  });
+
   document.getElementById("btnRefreshUsers")?.addEventListener("click", loadAdminUsersTable);
   const createUserForm = document.getElementById("createUserForm");
   if (createUserForm) {
@@ -3327,6 +4186,16 @@ document.addEventListener("DOMContentLoaded", async () => {
             display_name: document.getElementById("newUserDisplay").value.trim(),
             telegram_user_id: document.getElementById("newUserTgId").value.trim(),
             role: document.getElementById("newUserRole").value,
+            organization_code: String(document.getElementById("newUserOrg")?.value || "").trim().toUpperCase(),
+            permissions: {
+              can_use_chat: document.getElementById("newPermChat")?.checked ?? true,
+              can_use_delivery: document.getElementById("newPermDelivery")?.checked ?? true,
+              can_use_sales: document.getElementById("newPermSales")?.checked ?? true,
+              can_export_sales_files: document.getElementById("newPermExportSales")?.checked ?? true,
+              can_handoff_to_delivery: document.getElementById("newPermHandoff")?.checked ?? true,
+              can_view_pricing_catalog: document.getElementById("newPermViewPricing")?.checked ?? true,
+              max_discount_pct: Number(document.getElementById("newPermMaxDiscount")?.value ?? 10),
+            },
           }),
         });
         createUserForm.reset();
@@ -3338,6 +4207,93 @@ document.addEventListener("DOMContentLoaded", async () => {
     };
   }
   document.getElementById("adminUsersTableWrap")?.addEventListener("click", async (e) => {
+    const permBtn = e.target.closest(".btn-usr-perms");
+    if (permBtn) {
+      const uid = permBtn.dataset.uid;
+      const usr = _adminUsersCache.find((u) => u.user_id === uid);
+      const stEl = document.getElementById("adminUserStatus");
+      if (!usr || !stEl) return;
+      const p = usr.permissions || {};
+      stEl.innerHTML = `<div class="summary-banner" id="adminUserPermEditor" style="margin:8px 0;">
+        <strong>Sửa thông tin &amp; quyền cho <code>${escapeHtml(usr.username)}</code></strong>
+        <div class="inline-checks" style="flex-wrap:wrap;gap:10px;margin:10px 0;">
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:170px;">
+            <span class="hint-text">Tên hiển thị</span>
+            <input type="text" id="edUsrDisplayName" maxlength="100" value="${escapeHtml(usr.display_name || "")}" placeholder="Họ tên / Bộ phận" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:150px;">
+            <span class="hint-text">Telegram ID (số)</span>
+            <input type="text" id="edUsrTelegramId" maxlength="24" value="${escapeHtml(usr.telegram_user_id || "")}" placeholder="Trống = gỡ liên kết" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:120px;">
+            <span class="hint-text">Vai trò</span>
+            <select id="edUsrRole">
+              <option value="member" ${usr.role === "member" ? "selected" : ""}>member</option>
+              <option value="admin" ${usr.role === "admin" ? "selected" : ""}>admin</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:190px;">
+            <span class="hint-text">Tổ chức trực thuộc</span>
+            <select id="edUsrOrg">${_buildOrgSelectOptions(usr.organization_code || "")}</select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:210px;">
+            <span class="hint-text">Đặt lại mật khẩu (đè trực tiếp)</span>
+            <input type="password" id="edUsrNewPassword" autocomplete="new-password" minlength="6" maxlength="128" placeholder="Để trống nếu giữ nguyên" />
+          </label>
+        </div>
+        <div class="inline-checks" style="flex-wrap:wrap;gap:10px;margin:8px 0;">
+          <label class="check-label"><input type="checkbox" id="edPermChat" ${p.can_use_chat !== false ? "checked" : ""} /> Chat AI</label>
+          <label class="check-label"><input type="checkbox" id="edPermDelivery" ${p.can_use_delivery !== false ? "checked" : ""} /> Delivery (Tab 2)</label>
+          <label class="check-label"><input type="checkbox" id="edPermSales" ${p.can_use_sales !== false ? "checked" : ""} /> Sales (Tab 5)</label>
+          <label class="check-label"><input type="checkbox" id="edPermExport" ${p.can_export_sales_files !== false ? "checked" : ""} /> Xuất tệp Sales</label>
+          <label class="check-label"><input type="checkbox" id="edPermHandoff" ${p.can_handoff_to_delivery !== false ? "checked" : ""} /> Chuyển giao HITL #1</label>
+          <label class="check-label"><input type="checkbox" id="edPermPricing" ${p.can_view_pricing_catalog !== false ? "checked" : ""} /> Xem bảng giá</label>
+          <label>Trần CK (%) <input type="number" id="edPermMaxDisc" min="0" max="50" value="${Number(p.max_discount_pct ?? 10)}" style="width:68px;" /></label>
+        </div>
+        <div class="inline-checks" style="gap:6px;">
+          <button type="button" id="btnSaveUserPerms" class="btn btn-primary btn-sm">Lưu thay đổi</button>
+          <button type="button" id="btnCloseUserPerms" class="btn btn-secondary btn-sm">Đóng</button>
+        </div>
+      </div>`;
+      document.getElementById("btnCloseUserPerms")?.addEventListener("click", () => { stEl.textContent = ""; });
+      document.getElementById("btnSaveUserPerms")?.addEventListener("click", async () => {
+        const nextPw = String(document.getElementById("edUsrNewPassword")?.value || "");
+        if (nextPw && nextPw.length < 6) {
+          alert("Mật khẩu mới phải có ít nhất 6 ký tự.");
+          return;
+        }
+        const payload = {
+          display_name: String(document.getElementById("edUsrDisplayName")?.value || "").trim(),
+          telegram_user_id: String(document.getElementById("edUsrTelegramId")?.value || "").trim(),
+          role: String(document.getElementById("edUsrRole")?.value || usr.role),
+          organization_code: String(document.getElementById("edUsrOrg")?.value || "").trim().toUpperCase(),
+          permissions: {
+            can_use_chat: document.getElementById("edPermChat")?.checked ?? true,
+            can_use_delivery: document.getElementById("edPermDelivery")?.checked ?? true,
+            can_use_sales: document.getElementById("edPermSales")?.checked ?? true,
+            can_export_sales_files: document.getElementById("edPermExport")?.checked ?? true,
+            can_handoff_to_delivery: document.getElementById("edPermHandoff")?.checked ?? true,
+            can_view_pricing_catalog: document.getElementById("edPermPricing")?.checked ?? true,
+            max_discount_pct: Number(document.getElementById("edPermMaxDisc")?.value ?? 10),
+          },
+        };
+        if (nextPw) payload.new_password = nextPw;
+        try {
+          await api(`/api/v1/admin/users/${encodeURIComponent(uid)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          stEl.textContent = nextPw
+            ? `Đã cập nhật thông tin, quyền và reset mật khẩu cho ${usr.username}.`
+            : `Đã cập nhật thông tin & quyền cho ${usr.username}.`;
+          await loadAdminUsersTable();
+        } catch (err) {
+          stEl.textContent = `Lỗi lưu thay đổi: ${err?.message || err}`;
+        }
+      });
+      return;
+    }
     const toggleBtn = e.target.closest(".btn-usr-toggle");
     if (toggleBtn) {
       const active = toggleBtn.dataset.active === "1";

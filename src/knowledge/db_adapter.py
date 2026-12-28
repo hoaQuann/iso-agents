@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -124,9 +125,21 @@ class DualDatabaseAdapter:
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         adapted = self._adapt_sql(sql)
-        with self.connect() as conn:
-            cur = conn.cursor()
-            cur.execute(adapted, params)
+        delays = (0.25, 0.5, 1.0)
+        for attempt in range(len(delays) + 1):
+            try:
+                with self.connect() as conn:
+                    cur = conn.cursor()
+                    cur.execute(adapted, params)
+                return
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                is_transient_lock = (not self.is_postgres) and ("locked" in msg or "busy" in msg)
+                if is_transient_lock and attempt < len(delays):
+                    logger.warning("SQLite tạm bận (%s), thử lại lần %d...", exc, attempt + 1)
+                    time.sleep(delays[attempt])
+                    continue
+                raise
 
     def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> tuple[Any, ...] | None:
         adapted = self._adapt_sql(sql)

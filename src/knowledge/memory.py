@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 from pathlib import Path
 from typing import Any
 
 from src.core.state import CompanyProfile
 from src.knowledge.db_adapter import DualDatabaseAdapter
+
+logger = logging.getLogger("iso_agent.memory")
 
 
 class ClientMemoryStore:
@@ -83,6 +86,44 @@ class ClientMemoryStore:
                 now,
             ),
         )
+        self._sync_project_to_crm_safe(
+            task_id=task_id,
+            profile=profile,
+            status=status,
+            output_dir=output_dir,
+            fallback_owner=clean_owner,
+        )
+
+    def _sync_project_to_crm_safe(
+        self,
+        *,
+        task_id: str,
+        profile: CompanyProfile,
+        status: str,
+        output_dir: str,
+        fallback_owner: str,
+    ) -> None:
+        """Non-fatal local-first write-through sync into CRM SSOT."""
+        try:
+            from src.crm.unified_sync_service import sync_delivery_project_to_crm
+
+            row = self.db.fetchone("SELECT owner_id FROM client_projects WHERE task_id = ?", (task_id,))
+            persisted_owner = str(row[0] or fallback_owner) if row is not None else fallback_owner
+            sync_delivery_project_to_crm(
+                self.db,
+                {
+                    "task_id": task_id,
+                    "company_name": profile.company_full_name,
+                    "tax_code": profile.tax_code,
+                    "profile": profile.model_dump(),
+                    "status": status,
+                    "output_dir": output_dir,
+                    "owner_id": persisted_owner,
+                },
+                provision_local_folders=True,
+            )
+        except Exception as exc:
+            logger.debug("Skip CRM SSOT sync on save_project (%s): %s", task_id, exc)
 
     def list_recent_projects(
         self,

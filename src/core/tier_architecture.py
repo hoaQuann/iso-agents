@@ -66,6 +66,7 @@ AGENT_TIER_REGISTRY: tuple[dict[str, Any], ...] = (
     {"module": "skill_evolution_engine.py", "agent_id": "skill_evolution_engine", "skills": ["SK-15"], "tier": "tier_2_qa_director", "can_write_rag": False, "role_vi": "Scorecard, Shadow A/B & Skill Compaction"},
     {"module": "python_tool_optimizer_agent.py", "agent_id": "python_tool_optimizer_agent", "skills": ["SK-19"], "tier": "tier_2_qa_director", "can_write_rag": False, "role_vi": "Tối ưu/tự sửa Challenger-Champion Python Tool"},
     {"module": "code_advisor_agent.py", "agent_id": "code_advisor_agent", "skills": ["SK-20"], "tier": "tier_2_qa_director", "can_write_rag": False, "role_vi": "Cố vấn sức khỏe mã nguồn (Read-Only)"},
+    {"module": "intent_dispatcher_agent.py", "agent_id": "intent_dispatcher_agent", "skills": ["SK-25"], "tier": "tier_2_expert_horizontal", "can_write_rag": False, "role_vi": "Điều phối đầu vào, khoanh vùng 3 lớp & phân rã task đa Agent"},
     # Tầng 3 — Thư ký
     {"module": "secretary_reporter_agent.py", "agent_id": "secretary_reporter_agent", "skills": [], "tier": "tier_3_secretary", "can_write_rag": False, "role_vi": "Tổng hợp 6 nhóm KPI, xuất .md/.json/.csv & biểu đồ"},
 )

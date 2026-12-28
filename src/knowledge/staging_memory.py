@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from src.core.llm_router import GeminiRouter, get_gemini_router
 from src.core.skill_loader import (
@@ -22,6 +23,8 @@ from src.formatting.tcvn6909_validator import normalize_tcvn6909
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.ingestion import classify_document_to_bucket, ingest_text_to_bucket
 
+
+logger = logging.getLogger("iso_agent.staging_memory")
 
 DEFAULT_STAGING_TTL_DAYS = 7
 DEFAULT_EXPIRY_WARNING_HOURS = 48
@@ -67,10 +70,9 @@ class ExtractedKnowledgeCandidate(BaseModel):
     """Một mục tri thức được AI tổng hợp & phân loại từ cuộc trò chuyện để đưa vào Bộ nhớ tạm 7 ngày."""
 
     worth_staging: bool = Field(default=True, description="False nếu chỉ là chào hỏi/xã giao không có giá trị tri thức")
-    title: str = Field(..., min_length=4, description="Tiêu đề ngắn gọn, khoa học mô tả tri thức")
+    title: str = Field(..., description="Tiêu đề ngắn gọn, khoa học mô tả tri thức")
     synthesized_content: str = Field(
         ...,
-        min_length=15,
         description="Nội dung tri thức đã tổng hợp chuẩn hóa TCVN 6909:2001, đã tổng quát hóa (không lẫn tên riêng khách hàng nhạy cảm)",
     )
     knowledge_category: Literal[
@@ -93,6 +95,24 @@ class ExtractedKnowledgeCandidate(BaseModel):
         "kb_vietnam_laws",
     ] = "kb_iso_standards"
     confidence_score: float = Field(default=0.8, ge=0.0, le=1.0)
+
+    @field_validator("title")
+    @classmethod
+    def validate_title_length(cls, value: str) -> str:
+        """Kiểm tra độ dài tối thiểu bằng Python sau khi parse thay vì ép vào JSON Schema."""
+        cleaned = value.strip()
+        if len(cleaned) < 4:
+            raise ValueError("title phải có ít nhất 4 ký tự.")
+        return cleaned
+
+    @field_validator("synthesized_content")
+    @classmethod
+    def validate_content_length(cls, value: str) -> str:
+        """Kiểm tra độ dài tối thiểu bằng Python sau khi parse thay vì ép vào JSON Schema."""
+        cleaned = value.strip()
+        if len(cleaned) < 15:
+            raise ValueError("synthesized_content phải có ít nhất 15 ký tự.")
+        return cleaned
 
 
 class StagingExtractionBatch(BaseModel):
@@ -689,7 +709,12 @@ class KnowledgeStagingStore:
                 )
                 if batch is not None:
                     candidates = [c for c in batch.candidates if c.worth_staging]
-            except Exception:
+            except Exception as exc:
+                logger.warning(
+                    "Lỗi trích xuất tri thức có cấu trúc từ LLM cho phiên '%s', fallback sang heuristic: %s",
+                    session_id,
+                    exc,
+                )
                 candidates = self._heuristic_extract(user_message, assistant_reply)
         else:
             candidates = self._heuristic_extract(user_message, assistant_reply)

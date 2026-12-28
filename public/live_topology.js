@@ -60,8 +60,67 @@
     return "";
   }
 
-  /* Định nghĩa 3 góc nhìn (Views) khớp chính xác với kiến trúc repo hoaquann/iso-agents */
+  /* Định nghĩa 4 góc nhìn (Views) khớp chính xác với kiến trúc repo hoaquann/iso-agents */
   const VIEWS = {
+    sales_pipeline: {
+      label: "Tư vấn Sales (8 Agents)",
+      viewBox: "0 0 1320 430",
+      zones: [
+        { x: 16, y: 18, w: 432, h: 266, label: "1. Intake, OCR & 4D HS/VSIC/IAF Verifier (SK-21..22)" },
+        { x: 468, y: 18, w: 386, h: 266, label: "2. Lộ trình, Báo giá 4×7 & 12-Slide Deck (SK-23)" },
+        { x: 874, y: 18, w: 430, h: 266, label: "3. QA Critic, CRM Gate, TCVN 6909 & Handoff (SK-24)" },
+        { x: 168, y: 312, w: 984, h: 100, label: "4. Dual-Track Knowledge, CRM Memory & Local/Cloud LLM Bridge" },
+      ],
+      nodes: [
+        { id: "sales_guardrails", title: "Guardrails & PII", sub: "Che CCCD · Giữ MST", x: 32, y: 54, w: 182, h: 48, desc: "Kiểm tra prompt injection, che CCCD/thẻ/API key và bảo toàn Mã số thuế doanh nghiệp." },
+        { id: "sales_intake_ocr", title: "SK-21 Intake & OCR", sub: "6 Nhóm · Vision ĐKKD", x: 32, y: 130, w: 182, h: 48, desc: "Chuẩn hóa 6 nhóm thông tin khách hàng, bóc tách tin nhắn thô, OCR ảnh/PDF ĐKKD & kiểm tra đa địa điểm." },
+        { id: "sales_classifier", title: "SK-21 Classifier", sub: "Quy mô Ha/NV · 8 Ngành", x: 248, y: 54, w: 184, h: 48, desc: "Phân hạng quy mô kép (Ha nông nghiệp hoặc Nhân sự/Phòng ban) & khớp ranh giới từ Unicode trên 8 nhóm ngành + IT/HSE boost." },
+        { id: "sales_hs_scanner", title: "SK-22 HS / FTS5", sub: "2,424 Dòng Thuế · 28 Ngành", x: 248, y: 130, w: 184, h: 48, desc: "Lọc từ dừng nghiệp vụ, mở rộng song ngữ Việt–Anh, loại dòng 'trừ/other than' và trích đúng mã nhánh trên cây Biểu thuế XNK." },
+        { id: "sales_code_verifier", title: "4D Code Verifier", sub: "HS↔VSIC↔IAF↔ISO22003", x: 248, y: 206, w: 184, h: 48, desc: "Cổng xác minh 4 chiều: tách Dịch vụ phi hàng hóa vs Hàng hóa, khóa khớp Heading 4 số Chương HS ↔ VSIC ↔ IAF và chặn rò rỉ ISO 22003 sang ngành phi thực phẩm." },
+
+        { id: "sales_roadmap", title: "SK-23 Roadmap", sub: "PDCA · Mốc M1–M10", x: 488, y: 54, w: 168, h: 48, desc: "Xây dựng Phương pháp luận triển khai PA1 (Chuyên sâu 8 bước) / PA2 (Cơ bản 5 bước) và lịch trình M1–M10." },
+        { id: "sales_pricing_fx", title: "Pricing 4×7 & FX", sub: "PA1/PA2 · VAT 5% · VCB", x: 488, y: 130, w: 168, h: 48, desc: "Tính mandays theo quy mô, phí chuẩn hóa PA2, IMS 80%/60%, phụ cấp học viên, IAF, Layout, TCCS/QCVN/OCOP, VAT 5% & tỷ giá VCB." },
+        { id: "sales_deck", title: "SK-23 Slide Deck", sub: "12 Slides Thuyết trình", x: 676, y: 92, w: 162, h: 52, desc: "Tổng hợp bộ Pitch Deck 12 trang chuẩn tư vấn doanh nghiệp gắn mã HS/VSIC/IAF đã xác minh." },
+        { id: "sales_copilot", title: "SK-24 Copilot SSE", sub: "Tinh chỉnh & Ghi nhớ", x: 580, y: 206, w: 174, h: 48, desc: "Nhận yêu cầu đột biến báo giá/tiêu chuẩn/chiết khấu qua SSE, lưu SessionRevision và trích ký ức dài hạn." },
+
+        { id: "sales_qa_critic", title: "SK-24 QA Critic", sub: "7 Bất biến · Tự sửa <=3x", x: 892, y: 92, w: 174, h: 52, desc: "Kiểm định 7 bất biến tất định (toán học PA1/PA2, khóa IAF=0, Layout, học viên, trần CK RBAC, gỡ rò rỉ ISO 22003, NFC & 12 slides) kèm vòng tự sửa <= 3 lần." },
+        { id: "sales_hitl_crm", title: "RBAC & CRM Gate", sub: "Duyệt CK · Hợp đồng · M1–10", x: 892, y: 206, w: 174, h: 48, desc: "Kiểm soát trần chiết khấu RBAC (Admin duyệt vượt trần), chốt phiên bản, ký Hợp đồng và theo dõi M1–M10." },
+        { id: "sales_exporters", title: "TCVN 6909 Export", sub: "QC 8/8 · DOCX/PPTX/ZIP", x: 1102, y: 74, w: 184, h: 52, desc: "Xuất 9+ định dạng (DOCX 3 section Portrait/Landscape/Portrait, PPTX 12 slides, SVG/PNG 300 DPI, ZIP) qua cổng PDCA QC 8/8." },
+        { id: "sales_handoff", title: "Handoff HITL #1", sub: "Chuyển giao sang Tab 2", x: 1102, y: 190, w: 184, h: 52, desc: "Chuyển giao toàn bộ hồ sơ khách hàng, phạm vi & tiêu chuẩn đã chốt sang luồng xây dựng tài liệu ISO (Tab 2 HITL #1)." },
+
+        { id: "sales_hs_fts_db", title: "HS FTS5 & 28 Catalog", sub: "Lọc từ dừng · Dịch vụ/Hàng", x: 194, y: 344, w: 288, h: 52, desc: "Bảng độc lập sales_hs_catalog_fts (2,424 chunks Biểu thuế XNK) + từ điển 28 nhóm ngành VSIC 2018 / 39 mã IAF ID 1." },
+        { id: "sales_rag_memory", title: "2-Tier RAG & CRM Mem", sub: "9 Kho RBAC · Ký ức KH", x: 516, y: 344, w: 288, h: 52, desc: "Truy xuất song song kho Tổng quát (Luật, ISO, Hợp quy, Sản phẩm) + Kho Sales Playbook + client_long_term_memory theo owner_id." },
+        { id: "sales_llm_bridge", title: "SalesLLMBridge", sub: "Ollama Qwen/Gemma · Gemini", x: 838, y: 344, w: 288, h: 52, desc: "Cầu nối đa mô hình hỗ trợ chạy Local Ollama (qwen2.5:7b / gemma3:12b), Gemini Cloud Vision OCR và chế độ Mock tất định." },
+      ],
+      edges: [
+        { from: "sales_guardrails", to: "sales_intake_ocr", d: "M 123 102 L 123 130" },
+        { from: "sales_guardrails", to: "sales_hs_scanner", d: "M 214 78 C 232 78, 232 146, 248 146" },
+        { from: "sales_guardrails", to: "sales_copilot", d: "M 214 86 C 430 245, 500 230, 580 230", kind: "resource" },
+        { from: "sales_intake_ocr", to: "sales_classifier", d: "M 214 146 C 232 146, 232 78, 248 78" },
+        { from: "sales_intake_ocr", to: "sales_rag_memory", d: "M 150 178 C 150 296, 560 296, 610 344", kind: "resource" },
+        { from: "sales_classifier", to: "sales_hs_scanner", d: "M 340 102 L 340 130" },
+        { from: "sales_hs_scanner", to: "sales_code_verifier", d: "M 340 178 L 340 206" },
+        { from: "sales_hs_scanner", to: "sales_hs_fts_db", d: "M 304 178 C 280 260, 290 300, 310 344", kind: "resource" },
+        { from: "sales_classifier", to: "sales_llm_bridge", d: "M 432 70 C 660 32, 920 280, 940 344", kind: "resource" },
+        { from: "sales_intake_ocr", to: "sales_llm_bridge", d: "M 182 178 C 260 305, 840 305, 890 344", kind: "resource" },
+
+        { from: "sales_code_verifier", to: "sales_roadmap", d: "M 432 222 C 462 222, 456 78, 488 78" },
+        { from: "sales_code_verifier", to: "sales_pricing_fx", d: "M 432 230 C 462 230, 462 154, 488 154" },
+        { from: "sales_roadmap", to: "sales_deck", d: "M 656 78 C 666 78, 666 110, 676 110" },
+        { from: "sales_pricing_fx", to: "sales_deck", d: "M 656 154 C 666 154, 666 128, 676 128" },
+        { from: "sales_copilot", to: "sales_roadmap", d: "M 610 206 C 590 140, 580 112, 572 102" },
+        { from: "sales_copilot", to: "sales_pricing_fx", d: "M 620 206 C 600 185, 585 182, 572 178" },
+        { from: "sales_copilot", to: "sales_rag_memory", d: "M 660 254 L 660 344", kind: "resource" },
+        { from: "sales_copilot", to: "sales_llm_bridge", d: "M 754 236 C 830 268, 910 305, 955 344", kind: "resource" },
+
+        { from: "sales_deck", to: "sales_qa_critic", d: "M 838 118 L 892 118" },
+        { from: "sales_qa_critic", to: "sales_pricing_fx", d: "M 940 92 C 870 30, 650 30, 572 130", kind: "retry" },
+        { from: "sales_qa_critic", to: "sales_exporters", d: "M 1066 108 L 1102 100" },
+        { from: "sales_qa_critic", to: "sales_hitl_crm", d: "M 979 144 L 979 206" },
+        { from: "sales_hitl_crm", to: "sales_handoff", d: "M 1066 226 L 1102 216" },
+      ],
+    },
+
     iso_pipeline: {
       label: "Hồ sơ ISO (LangGraph)",
       viewBox: "0 0 1288 405",
@@ -136,12 +195,12 @@
       nodes: [
         { id: "gateway", title: "Web / Telegram", sub: "Per-Chat asyncio.Lock", x: 24, y: 170, w: 158, h: 56 },
         { id: "chat_memory", title: "SK-11 Chat Agent", sub: "Hot Memory + FTS5", x: 236, y: 170, w: 172, h: 56 },
-        { id: "tool_dispatcher", title: "Tool Loop <= 4", sub: "15 Native Tools", x: 462, y: 170, w: 162, h: 56 },
+        { id: "tool_dispatcher", title: "Tool Loop <= 4", sub: "22 Native RBAC Tools", x: 462, y: 170, w: 162, h: 56 },
 
         { id: "deep_research", title: "Deep Research", sub: "deep_research_engine", x: 714, y: 58, w: 174, h: 52 },
-        { id: "searxng", title: "SearXNG / Web", sub: "Search & Crawler", x: 924, y: 58, w: 150, h: 52 },
+        { id: "searxng", title: "SearXNG / Legal CTE", sub: "Web + 6 Bảng Pháp lý", x: 924, y: 58, w: 150, h: 52 },
 
-        { id: "rag_7_buckets", title: "7-Bucket RAG", sub: "Hybrid RRF + Boost", x: 714, y: 172, w: 174, h: 52 },
+        { id: "rag_7_buckets", title: "2-Tier 9-Bucket RAG", sub: "RRF + HS FTS5 (2,424)", x: 714, y: 172, w: 174, h: 52 },
         { id: "autonomous_loop", title: "Research Loop", sub: "autonomous_research", x: 924, y: 172, w: 150, h: 52 },
 
         { id: "python_sandbox", title: "Vault & Sandbox", sub: "Python Execution", x: 714, y: 288, w: 174, h: 52 },
@@ -200,11 +259,13 @@
       this.currentView = "iso_pipeline";
       this.currentTaskId = null;
       this.viewChannels = {
+        sales_pipeline: null,
         iso_pipeline: null,
         chat_research: null,
         evolution: "evolution",
       };
       this.nodeStatesByView = {
+        sales_pipeline: new Map(),
         iso_pipeline: new Map(),
         chat_research: new Map(),
         evolution: new Map(),
@@ -532,7 +593,36 @@
       this.els.fabDot.classList.add("is-live");
 
       let timeline = [];
-      if (targetView === "chat_research") {
+      if (targetView === "sales_pipeline") {
+        const isSeq = mode !== "parallel";
+        const provLabel = isSeq ? "ollama:qwen2.5:7b + gemma3:12b" : "gemini + parallel";
+        timeline = [
+          [0, { node_id: "sales_guardrails", status: "done", meta: { execution_mode: isSeq ? "sequential_ollama" : "parallel", pii_masked: 0, mst_preserved: true } }],
+          [220, { node_id: "sales_intake_ocr", status: "running", edge_from: "sales_guardrails", edge_to: "sales_intake_ocr", meta: { scope: "Vận hành sân golf & kinh doanh gậy golf, bóng golf" } }],
+          [520, { node_id: "sales_intake_ocr", status: "done", meta: { audit_sites: 2, employees: 85, elapsed_ms: 290 } }],
+          [600, { node_id: "sales_rag_memory", status: "running", edge_from: "sales_intake_ocr", edge_to: "sales_rag_memory", meta: { buckets: ["kb_sales_playbook", "kb_org_products", "kb_iso_standards"] } }],
+          [750, { node_id: "sales_classifier", status: "running", edge_from: "sales_intake_ocr", edge_to: "sales_classifier", meta: { provider: provLabel } }],
+          [920, { node_id: "sales_llm_bridge", status: "waiting_tool", edge_from: "sales_classifier", edge_to: "sales_llm_bridge", meta: { model: provLabel } }],
+          [1250, { node_id: "sales_rag_memory", status: "done", meta: { rag_hits: 4, crm_memories: 2 } }],
+          [1450, { node_id: "sales_llm_bridge", status: "done", meta: { structured_ok: true } }],
+          [1550, { node_id: "sales_classifier", status: "done", meta: { scale: "SMALL_TO_MEDIUM", group_key: "co_ban", standards: ["ISO 9001:2015", "ISO 14001:2015"] } }],
+          [1680, { node_id: "sales_hs_scanner", status: "running", edge_from: "sales_classifier", edge_to: "sales_hs_scanner", meta: { stopwords_filtered: true } }],
+          [1850, { node_id: "sales_hs_fts_db", status: "waiting_tool", edge_from: "sales_hs_scanner", edge_to: "sales_hs_fts_db", meta: { table: "sales_hs_catalog_fts (2,424 rows)", catalog_domains: 28 } }],
+          [2250, { node_id: "sales_hs_fts_db", status: "done", meta: { chapter: "Chương 95", matched_lines: 3 } }],
+          [2400, { node_id: "sales_hs_scanner", status: "done", meta: { hs_codes: ["9506.31.00", "9506.32.00", "9506.39.00", "Không áp dụng (Dịch vụ sân golf)"] } }],
+          [2580, { node_id: "sales_code_verifier", status: "done", edge_from: "sales_hs_scanner", edge_to: "sales_code_verifier", meta: { verdict: "[ĐÃ XÁC MINH HS/VSIC/IAF] Chương 95 ↔ VSIC 3230/9311 ↔ IAF 23/39", iso22003_stripped: true } }],
+          [2800, { node_id: "sales_roadmap", status: "running", edge_from: "sales_code_verifier", edge_to: "sales_roadmap", meta: { option: "OPTION_1_INTENSIVE" } }],
+          [2950, { node_id: "sales_pricing_fx", status: "running", edge_from: "sales_code_verifier", edge_to: "sales_pricing_fx", meta: { vcb_usd: 25940, vat_pct: 5 } }],
+          [3400, { node_id: "sales_roadmap", status: "done", meta: { stages: 6, milestones: "M1–M10" } }],
+          [3550, { node_id: "sales_pricing_fx", status: "done", meta: { ims_discount: "80%", multi_site: 2 } }],
+          [3700, { node_id: "sales_deck", status: "running", edge_from: "sales_roadmap", edge_to: "sales_deck", meta: { slides: 12 } }],
+          [4200, { node_id: "sales_deck", status: "done", edge_from: "sales_pricing_fx", edge_to: "sales_deck", meta: { slides_ready: 12 } }],
+          [4400, { node_id: "sales_qa_critic", status: "running", edge_from: "sales_deck", edge_to: "sales_qa_critic", meta: { invariants: 7 } }],
+          [4850, { node_id: "sales_qa_critic", status: "done", meta: { passed: true, checked_invariants: 7, attempts: 1 } }],
+          [5100, { node_id: "sales_exporters", status: "done", edge_from: "sales_qa_critic", edge_to: "sales_exporters", meta: { tcvn6909_qc: "8/8 PASS", formats: ["DOCX", "PPTX", "HTML", "SVG", "ZIP"] } }],
+          [5300, { node_id: "sales_hitl_crm", status: "hitl_paused", edge_from: "sales_qa_critic", edge_to: "sales_hitl_crm", meta: { lifecycle: "DRAFT_DEMO -> Chờ chốt Hợp đồng / Handoff" } }],
+        ];
+      } else if (targetView === "chat_research") {
         timeline =
           mode === "parallel"
             ? [
@@ -806,17 +896,19 @@
       const ev = this.nodeStates.get(nodeId);
       const nodeDef = VIEWS[this.currentView]?.nodes.find((n) => n.id === nodeId);
       const title = nodeDef ? `${nodeDef.title} (${nodeDef.sub})` : nodeId;
+      const roleDesc = nodeDef && nodeDef.desc ? nodeDef.desc : "";
       const status = ev ? ev.status : "idle";
-      const metaText = ev ? JSON.stringify(ev.meta || {}, null, 2) : "Chưa có sự kiện cho khung này.";
-      const isHitl = ["hitl_1", "hitl_2", "hitl_3", "hitl_tab3"].includes(nodeId);
-      const targetTab = nodeId === "hitl_tab3" ? "knowledge" : "builder";
+      const metaText = ev ? JSON.stringify(ev.meta || {}, null, 2) : "Chưa có sự kiện trực tiếp cho khung này (hãy thao tác trên tab hoặc bấm Mô phỏng).";
+      const isHitl = ["hitl_1", "hitl_2", "hitl_3", "hitl_tab3", "sales_hitl_crm", "sales_code_verifier", "sales_handoff"].includes(nodeId);
+      const targetTab = nodeId === "hitl_tab3" ? "knowledge" : (nodeId.startsWith("sales_") ? "sales" : "builder");
       const jumpBtnHtml = isHitl
-        ? `<button type="button" class="iso-topo-jump-btn" id="iso-topo-jump-hitl" data-jump-tab="${targetTab}">Đi tới khu vực duyệt</button>`
+        ? `<button type="button" class="iso-topo-jump-btn" id="iso-topo-jump-hitl" data-jump-tab="${targetTab}">Đi tới khu vực thao tác</button>`
         : "";
 
       this.els.inspector.innerHTML = `
         <h4>Node Inspector</h4>
         <div><strong>${escapeHtml(title)}</strong></div>
+        ${roleDesc ? `<div style="font-size:12px;opacity:0.88;margin:4px 0 6px;line-height:1.45;">${escapeHtml(roleDesc)}</div>` : ""}
         <div class="iso-topo-inspector-status">Trạng thái: <code>${escapeHtml(status)}</code></div>
         ${jumpBtnHtml}
         <pre>${escapeHtml(metaText)}</pre>

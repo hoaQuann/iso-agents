@@ -26,6 +26,13 @@ from sse_starlette.sse import EventSourceResponse
 
 from api.auth_routes import auth_router
 from api.forms_bulk_routes import forms_bulk_router
+from api.ocr_routes import ocr_router
+from api.sales_routes import sales_router
+from api.telegram_webapp_routes import tg_webapp_router
+from api.enterprise_routes import enterprise_router
+from api.capability_routes import router as capability_router
+from api.pricing_routes import router as pricing_router
+from api.crm_routes import router as crm_router
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
@@ -54,7 +61,7 @@ from src.knowledge.ingestion import (
 )
 from src.knowledge.memory import ClientMemoryStore
 from src.knowledge.persistent_store import get_web_memory_store
-from src.knowledge.rag_pipeline import get_rag_pipeline
+from src.knowledge.rag_pipeline import allowed_buckets_for_principal, get_rag_pipeline
 from src.knowledge.staging_memory import get_staging_store
 from src.protocols.a2a_server import build_agent_card
 from src.protocols.mcp_client import DriveMCPClient
@@ -126,8 +133,8 @@ app = FastAPI(
 class _SelectiveGZipMiddleware:
     """Nén GZip chọn lọc cho JSON/HTML/CSS/JS, bỏ qua luồng SSE và tệp nhị phân đã nén để không gây trễ buffer."""
 
-    _SKIP_SUBSTRINGS = ("/stream", "/download", "/artifacts/")
-    _SKIP_SUFFIXES = (".zip", ".docx", ".xlsx", ".png", ".jpg", ".jpeg", ".webp", ".pdf")
+    _SKIP_SUBSTRINGS = ("/stream", "/download", "/artifacts/", "/files/")
+    _SKIP_SUFFIXES = (".zip", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".png", ".jpg", ".jpeg", ".webp", ".pdf")
 
     def __init__(self, app: Any, minimum_size: int = 800, compresslevel: int = 5) -> None:
         self._raw_app = app
@@ -153,6 +160,13 @@ app.add_middleware(
 )
 app.include_router(auth_router)
 app.include_router(forms_bulk_router)
+app.include_router(ocr_router)
+app.include_router(sales_router)
+app.include_router(tg_webapp_router)
+app.include_router(enterprise_router)
+app.include_router(capability_router)
+app.include_router(pricing_router)
+app.include_router(crm_router)
 
 
 def _safe_upload_target(
@@ -258,9 +272,45 @@ def _require_topology_access(entity_id: str, request: Request) -> None:
     owner_ids = _req_owner_ids(request)
     if owner_ids is None:
         return
+    clean_id = str(entity_id or "").strip()
+    if any(clean_id == f"sales_live_{oid}" for oid in owner_ids):
+        return
     st = get_web_memory_store()
-    if not (st.can_access_task(entity_id, owner_ids) or st.can_access_session(entity_id, owner_ids)):
-        raise HTTPException(status_code=403, detail="Bạn không có quyền xem topology của người dùng khác.")
+    if st.can_access_task(clean_id, owner_ids) or st.can_access_session(clean_id, owner_ids):
+        return
+    principal = getattr(request.state, "principal", None)
+    if isinstance(principal, AuthPrincipal) and clean_id.startswith("SAL-"):
+        try:
+            from src.sales.repository import SalesRepository
+
+            if SalesRepository(adapter=st.db).get_session(principal, clean_id) is not None:
+                return
+        except Exception as exc:
+            logger.debug("Bỏ qua kiểm tra quyền topology phiên Sales '%s': %s", clean_id, exc)
+    raise HTTPException(status_code=403, detail="Bạn không có quyền xem topology của người dùng khác.")
+
+
+def _resolve_member_authz_path(method: str, path: str) -> str:
+    """Ánh xạ đường dẫn `/api/v1/capabilities/*` và `/api/v1/pricing/*` sang policy `/api/v1/enterprise/*`."""
+    norm_path = path.rstrip("/") or "/"
+    m = str(method or "GET").upper()
+    if norm_path == "/api/v1/capabilities" or norm_path.startswith("/api/v1/capabilities/"):
+        if (
+            norm_path == "/api/v1/capabilities/organizations"
+            or norm_path.startswith("/api/v1/capabilities/organizations/")
+        ) and m != "GET":
+            return "/api/v1/enterprise/capabilities/organizations"
+        return "/api/v1/enterprise" + norm_path[len("/api/v1"):]
+    if norm_path == "/api/v1/pricing" or norm_path.startswith("/api/v1/pricing/"):
+        if (
+            norm_path == "/api/v1/pricing/catalog"
+            or norm_path.startswith("/api/v1/pricing/catalog/")
+        ) and m != "GET":
+            return "/api/v1/enterprise/pricing/items"
+        return "/api/v1/enterprise" + norm_path[len("/api/v1"):]
+    if norm_path == "/api/v1/crm" or norm_path.startswith("/api/v1/crm/"):
+        return "/api/v1/enterprise/crm/" if norm_path == "/api/v1/crm" else "/api/v1/enterprise" + norm_path[len("/api/v1"):]
+    return path
 
 
 @app.middleware("http")
@@ -269,7 +319,7 @@ async def optional_access_password_guard(request: Request, call_next: Any) -> An
     expected_pw = (get_settings().access_password or "").strip()
     auth_required = bool(expected_pw) or get_user_auth_store().has_any_users()
     path = request.url.path
-    if path in ("/api/v1/auth/status", "/api/v1/auth/login", "/api/v1/auth/logout"):
+    if path in ("/api/v1/auth/status", "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/tg-webapp/auth", "/api/v1/webhooks/lead"):
         return await call_next(request)
 
     principal = _resolve_request_principal(request)
@@ -285,7 +335,8 @@ async def optional_access_password_guard(request: Request, call_next: Any) -> An
                 status_code=401,
                 content={"detail": "Cần đăng nhập (Tên đăng nhập + Mật khẩu hoặc mã ACCESS_PASSWORD) để sử dụng hệ thống ISO AI."},
             )
-        if not principal.is_admin and not is_member_route_allowed(request.method, path):
+        authz_path = _resolve_member_authz_path(request.method, path)
+        if not principal.is_admin and not is_member_route_allowed(request.method, authz_path, principal=principal):
             return JSONResponse(
                 status_code=403,
                 content={"detail": "Chỉ Quản trị viên (Admin) mới được phép truy cập Tab 3 / chức năng quản trị."},
@@ -563,6 +614,8 @@ def chat_in_conversation(session_id: str, req: ChatRequest, request: Request) ->
         user_role=p.role,
         owner_id=p.primary_owner_id,
         owner_ids=_req_owner_ids(request),
+        can_use_sales=bool(p.is_admin or p.permissions.can_use_sales),
+        principal=p,
     )
 
 
@@ -591,6 +644,8 @@ async def stream_chat_in_conversation(session_id: str, req: ChatRequest, request
                 user_role=p.role,
                 owner_id=p.primary_owner_id,
                 owner_ids=_req_owner_ids(request),
+                can_use_sales=bool(p.is_admin or p.permissions.can_use_sales),
+                principal=p,
             )
             loop.call_soon_threadsafe(queue.put_nowait, ("_final", res))
         except Exception as exc:
@@ -963,11 +1018,14 @@ def run_housekeeping_endpoint(
 
 
 @app.get("/api/v1/rag/buckets")
-def list_rag_buckets() -> dict[str, Any]:
+def list_rag_buckets(request: Request) -> dict[str, Any]:
     rag = get_rag_pipeline()
+    p = _req_principal(request)
+    allowed = allowed_buckets_for_principal(p, rag.kb_cfg)
     return {
-        "buckets": rag.list_buckets(),
-        "stats": rag.bucket_stats(),
+        "buckets": rag.list_buckets(allowed_buckets=allowed),
+        "stats": rag.bucket_stats(allowed_buckets=allowed),
+        "taxonomy": rag.taxonomy_summary(principal=p),
     }
 
 
@@ -982,9 +1040,38 @@ async def upload_knowledge_doc(
     bucket: str = Form(...),
     file: UploadFile = File(...),
 ) -> dict[str, Any]:
-    """Cho phép tải thêm khung hồ sơ tài liệu trực tiếp từ Web UI vào 1 trong 7 kho RAG bền vững."""
+    """Cho phép tải thêm khung hồ sơ tài liệu (.docx, .doc, .xlsx, .xls, .pdf, .md, .txt, .html) trực tiếp từ Web UI vào kho RAG bền vững."""
     upload_dir = get_settings().resolved_output_dir / "_rag_uploads"
     target = _safe_upload_target(upload_dir, file.filename, default_name=f"{uuid4().hex[:8]}.md")
+    allowed_rag_exts = (
+        ".md",
+        ".txt",
+        ".docx",
+        ".doc",
+        ".pdf",
+        ".xlsx",
+        ".xls",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".bmp",
+        ".tif",
+        ".tiff",
+        ".html",
+        ".htm",
+        ".yaml",
+        ".yml",
+        ".json",
+    )
+    if target.suffix.lower() not in allowed_rag_exts:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Định dạng '{target.suffix}' chưa hỗ trợ nạp RAG. "
+                "Hỗ trợ: .docx, .doc, .xlsx, .xls, .pdf, .png, .jpg, .webp, .tif, .md, .txt, .html."
+            ),
+        )
     raw_bytes = await _read_upload_bytes_limited(file)
 
     def _save_and_ingest() -> int:
@@ -999,12 +1086,23 @@ async def upload_knowledge_doc(
 
 
 @app.post("/api/v1/rag/search")
-def rag_search(req: RAGSearchRequest) -> dict[str, Any]:
+def rag_search(req: RAGSearchRequest, request: Request) -> dict[str, Any]:
     rag = get_rag_pipeline()
-    hits = rag.multi_bucket_search(req.query, buckets=req.buckets, top_k_per_bucket=req.top_k_per_bucket)
+    p = _req_principal(request)
+    allowed = set(allowed_buckets_for_principal(p, rag.kb_cfg))
+    if req.buckets is not None and not p.is_admin:
+        denied = [b for b in req.buckets if b not in allowed]
+        if denied:
+            raise HTTPException(status_code=403, detail=f"Tài khoản không có quyền truy cập kho tri thức nghiệp vụ: {', '.join(denied)}.")
+    hits = rag.multi_bucket_search(
+        req.query,
+        buckets=req.buckets,
+        top_k_per_bucket=req.top_k_per_bucket,
+        allowed_buckets=allowed,
+    )
     return {
         "query": req.query,
-        "selected_buckets": req.buckets or rag.route_buckets_for_query(req.query),
+        "selected_buckets": req.buckets or rag.route_buckets_for_query(req.query, allowed_buckets=allowed),
         "results": [h.to_dict() for h in hits],
     }
 
@@ -1081,6 +1179,28 @@ def create_plan(req: PlanRequest, request: Request) -> dict[str, Any]:
         hitl_1_feedback=req.hitl_1_feedback,
         owner_id=p.primary_owner_id,
     )
+    if res.get("task_id"):
+        try:
+            from src.crm.unified_sync_service import sync_delivery_project_to_crm
+
+            org_code = str(getattr(p, "organization_code", "") or "").strip().upper() or "ISOCERT"
+            prof_dict = req.profile.model_dump() if hasattr(req.profile, "model_dump") else dict(req.profile or {})
+            sync_delivery_project_to_crm(
+                DualDatabaseAdapter(),
+                {
+                    "task_id": res["task_id"],
+                    "company_name": prof_dict.get("company_full_name") or prof_dict.get("company_name") or "",
+                    "tax_code": prof_dict.get("tax_code") or "",
+                    "owner_id": p.primary_owner_id,
+                    "assigned_expert_id": p.canonical_owner_id,
+                    "provider_org_code": org_code,
+                    "profile": prof_dict,
+                    "status": res.get("status") or "hitl_1_pending",
+                },
+                provision_local_folders=False,
+            )
+        except Exception as sync_exc:
+            logger.debug("Non-fatal CRM org sync on /api/v1/plan: %s", sync_exc)
     return {
         "task_id": res["task_id"],
         "session_id": res.get("session_id"),
@@ -2316,12 +2436,21 @@ def list_recent_projects(request: Request) -> list[dict[str, Any]]:
 
 
 class _CachedStaticFiles(StaticFiles):
-    """StaticFiles có kèm Cache-Control hợp lý cho tài nguyên tĩnh dưới /static."""
+    """StaticFiles có kèm Cache-Control hợp lý cho tài nguyên tĩnh dưới /static và /tg-app."""
+
+    def __init__(self, *args: Any, no_cache_index: bool = False, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._no_cache_index = no_cache_index
 
     async def get_response(self, path: str, scope: Any) -> Response:
         response = await super().get_response(path, scope)
-        if response.status_code == 200 and "cache-control" not in response.headers:
-            response.headers["Cache-Control"] = "public, max-age=3600, must-revalidate"
+        if response.status_code == 200:
+            clean_path = str(path or "").strip("/").lower()
+            scope_path = str((scope or {}).get("path") or "").rstrip("/").lower()
+            if self._no_cache_index and (clean_path in ("", ".", "index.html") or scope_path.endswith("/tg-app")):
+                response.headers["Cache-Control"] = "no-cache, must-revalidate"
+            elif "cache-control" not in response.headers:
+                response.headers["Cache-Control"] = "public, max-age=3600, must-revalidate"
         return response
 
 
@@ -2373,6 +2502,12 @@ if _PUBLIC_DIR.exists():
         return _static_file_response(_PUBLIC_DIR / "live_topology.css", media_type="text/css", version=v)
 
     app.mount("/static", _CachedStaticFiles(directory=str(_PUBLIC_DIR)), name="static")
+    if (_PUBLIC_DIR / "tg-app").is_dir():
+        app.mount(
+            "/tg-app",
+            _CachedStaticFiles(directory=str(_PUBLIC_DIR / "tg-app"), html=True, no_cache_index=True),
+            name="tg-app",
+        )
 
 
 @app.get("/api/v1/topology/{task_id}")

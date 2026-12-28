@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from docx import Document
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from src.core.state import CompanyProfile, DocumentPlanItem, QAReport
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
@@ -53,10 +53,18 @@ MAX_SLOTS_IN_PROMPT = 360
 class TextReplacement(BaseModel):
     """Một cặp tìm-và-thay áp dụng trên toàn bộ file .docx (body, bảng, header, footer, textbox)."""
 
-    old_text: str = Field(..., min_length=2, description="Chuỗi cũ xuất hiện nguyên văn trong file mẫu cần thay.")
+    old_text: str = Field(..., description="Chuỗi cũ xuất hiện nguyên văn trong file mẫu cần thay.")
     new_text: str = Field(..., description="Chuỗi mới thay vào (để rỗng hoặc placeholder '[Bổ sung ...]' nếu cần xóa dữ liệu khách hàng cũ).")
     case_insensitive: bool = Field(default=False, description="True nếu muốn khớp không phân biệt hoa/thường.")
     reason: str = Field(default="", description="Lý do ngắn gọn (VD: tên công ty cũ, MST, địa chỉ, năm tiêu chuẩn).")
+
+    @field_validator("old_text")
+    @classmethod
+    def validate_old_text_length(cls, value: str) -> str:
+        """Kiểm tra độ dài tối thiểu bằng Python sau khi parse thay vì ép vào JSON Schema."""
+        if len(value.strip()) < 2:
+            raise ValueError("old_text phải có ít nhất 2 ký tự.")
+        return value
 
 
 class SlotUpdate(BaseModel):
@@ -83,6 +91,18 @@ class TemplateEditPlan(BaseModel):
         description="Chỉ liệt kê các slot THẬT SỰ cần căn chỉnh câu chữ/phạm vi/phòng ban/điều khoản; KHÔNG lặp lại đoạn giữ nguyên.",
     )
     summary_vi: str = Field(default="", description="Tóm tắt ngắn gọn các hạng mục đã sửa.")
+
+    @field_validator("global_replacements", mode="before")
+    @classmethod
+    def filter_short_replacements(cls, value: Any) -> Any:
+        """Lọc bỏ mục old_text quá ngắn từ LLM trước khi validate từng phần tử."""
+        if not isinstance(value, list):
+            return value
+        return [
+            item
+            for item in value
+            if not (isinstance(item, dict) and isinstance(item.get("old_text"), str) and len(item["old_text"].strip()) < 2)
+        ]
 
 
 @dataclass

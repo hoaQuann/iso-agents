@@ -1,0 +1,1829 @@
+/* ============================================================================
+ * ISO AGENT PLATFORM — DAY <-> NIGHT CHIBI SKY STUDIO (DOT 1)
+ * Non-destructive overlay stylesheet layered on top of styles.css
+ * Preserves all existing DOM IDs, RBAC rules, tables, and Live Topology UI.
+ * ============================================================================ */
+
+:root {
+  --sky-font-sans: "Nunito", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --sky-font-mono: "Nunito", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --sky-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --sky-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --sky-glass-blur: 14px;
+}
+
+/* ---------- DAY MODE (Bình Minh / Ban Ngày) ---------- */
+html[data-theme="light"] {
+  color-scheme: light;
+  --bg: #dff3ff;
+  --surface: rgba(255, 255, 255, 0.86);
+  --surface-raised: rgba(255, 255, 255, 0.94);
+  --surface-subtle: rgba(240, 249, 255, 0.78);
+  --sidebar: rgba(246, 251, 255, 0.84);
+  --sidebar-hover: rgba(37, 99, 235, 0.08);
+  --sidebar-active: rgba(37, 99, 235, 0.14);
+  --primary: #2563eb;
+  --primary-hover: #1d4ed8;
+  --primary-fill: #2563eb;
+  --success: #10b981;
+  --border: rgba(30, 41, 59, 0.13);
+  --text: #0f172a;
+  --muted: #334155;
+  --focus-ring: rgba(37, 99, 235, 0.42);
+  --sky-grad-a: #cfefff;
+  --sky-grad-b: #e4f6ff;
+  --sky-grad-c: #f6fbff;
+  --sky-card-border: rgba(255, 255, 255, 0.92);
+  --sky-card-shadow: 0 10px 30px rgba(37, 99, 235, 0.08), 0 1px 2px rgba(15, 23, 42, 0.05);
+  --sky-accent-glow: rgba(37, 99, 235, 0.22);
+  --sky-cloud-fill: rgba(255, 255, 255, 0.92);
+  --sky-cloud-shadow: rgba(147, 197, 253, 0.35);
+}
+
+/* ---------- NIGHT MODE (Đêm Sao / Yên Tĩnh) ---------- */
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0b1124;
+  --surface: rgba(15, 23, 42, 0.8);
+  --surface-raised: rgba(22, 32, 58, 0.86);
+  --surface-subtle: rgba(30, 41, 69, 0.72);
+  --sidebar: rgba(11, 17, 36, 0.78);
+  --sidebar-hover: rgba(56, 189, 248, 0.1);
+  --sidebar-active: rgba(56, 189, 248, 0.18);
+  --primary: #38bdf8;
+  --primary-hover: #7dd3fc;
+  --primary-fill: #0284c7;
+  --success: #34d399;
+  --border: rgba(148, 163, 184, 0.22);
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --focus-ring: rgba(56, 189, 248, 0.58);
+  --sky-grad-a: #0b1124;
+  --sky-grad-b: #15193d;
+  --sky-grad-c: #24245e;
+  --sky-card-border: rgba(148, 163, 184, 0.22);
+  --sky-card-shadow: 0 12px 34px rgba(2, 6, 23, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --sky-accent-glow: rgba(56, 189, 248, 0.28);
+  --sky-cloud-fill: rgba(129, 140, 248, 0.14);
+  --sky-cloud-shadow: rgba(15, 23, 42, 0.45);
+}
+
+/* Global Nunito typography across the entire app (including codes, inputs, buttons, badges) */
+html,
+body,
+button,
+input,
+select,
+textarea,
+code,
+pre,
+.mono,
+.code-preview,
+#activeSessionMeta,
+.meta-text,
+.chibi-card-role {
+  font-family: var(--sky-font-sans) !important;
+}
+
+body {
+  background: linear-gradient(165deg, var(--sky-grad-a) 0%, var(--sky-grad-b) 50%, var(--sky-grad-c) 100%) !important;
+  transition: color 360ms var(--sky-ease), background 600ms var(--sky-ease);
+}
+
+html[data-theme="dark"] body {
+  background: linear-gradient(165deg, var(--sky-grad-a) 0%, var(--sky-grad-b) 50%, var(--sky-grad-c) 100%) !important;
+}
+
+/* Layering so fixed living sky sits cleanly behind everything */
+.app-shell {
+  position: relative;
+  z-index: 1;
+  background: transparent;
+}
+
+/* ============================================================================
+ * 1. MULTI-LAYER PARALLAX SKY BACKDROP
+ * ============================================================================ */
+#skyBackdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: linear-gradient(165deg, var(--sky-grad-a) 0%, var(--sky-grad-b) 52%, var(--sky-grad-c) 100%);
+  transition: background 600ms var(--sky-ease);
+}
+
+.sky-celestial {
+  position: absolute;
+  top: 42px;
+  right: 7%;
+  width: 92px;
+  height: 92px;
+  transition: transform 650ms var(--sky-spring), opacity 480ms var(--sky-ease);
+}
+
+.sky-sun {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: radial-gradient(circle at 38% 35%, #fff7d6 0%, #ffd166 55%, #f59e0b 100%);
+  box-shadow: 0 0 42px rgba(255, 209, 102, 0.72), 0 0 110px rgba(255, 209, 102, 0.36);
+  transition: transform 600ms var(--sky-spring), opacity 450ms var(--sky-ease);
+}
+
+.sky-sunbeam {
+  position: absolute;
+  top: -120px;
+  right: -40px;
+  width: 520px;
+  height: 520px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(255, 224, 130, 0.32) 0%, rgba(255, 209, 102, 0.1) 42%, transparent 72%);
+  transition: opacity 550ms var(--sky-ease);
+}
+
+.sky-moon {
+  position: absolute;
+  inset: 6px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 30% 30%, #f8fafc 0%, #e0f2fe 58%, #93c5fd 100%);
+  box-shadow: 0 0 36px rgba(186, 230, 253, 0.55), 0 0 90px rgba(99, 102, 241, 0.25);
+  transition: transform 600ms var(--sky-spring), opacity 450ms var(--sky-ease);
+}
+
+.sky-moon::after {
+  content: "";
+  position: absolute;
+  top: -6px;
+  right: -8px;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: var(--sky-grad-a);
+  transition: background 600ms var(--sky-ease);
+}
+
+html[data-theme="light"] .sky-sun { transform: scale(1) rotate(0deg); opacity: 1; }
+html[data-theme="light"] .sky-sunbeam { opacity: 1; }
+html[data-theme="light"] .sky-moon { transform: translateY(34px) scale(0.55) rotate(-25deg); opacity: 0; }
+
+html[data-theme="dark"] .sky-sun { transform: translateY(-34px) scale(0.55) rotate(25deg); opacity: 0; }
+html[data-theme="dark"] .sky-sunbeam { opacity: 0; }
+html[data-theme="dark"] .sky-moon { transform: scale(1) rotate(0deg); opacity: 1; }
+
+/* Parallax clouds */
+.sky-cloud {
+  position: absolute;
+  width: var(--c-w, 220px);
+  height: var(--c-h, 64px);
+  border-radius: 999px;
+  background: var(--sky-cloud-fill);
+  box-shadow: 0 12px 26px var(--sky-cloud-shadow);
+  opacity: var(--c-op, 0.72);
+  top: var(--c-top, 18%);
+  left: -280px;
+  animation: skyCloudDrift var(--c-dur, 72s) linear infinite;
+  animation-delay: var(--c-delay, 0s);
+  transition: background 600ms var(--sky-ease), box-shadow 600ms var(--sky-ease);
+}
+
+.sky-cloud::before,
+.sky-cloud::after {
+  content: "";
+  position: absolute;
+  background: inherit;
+  border-radius: 50%;
+}
+
+.sky-cloud::before {
+  width: 46%;
+  height: 135%;
+  left: 16%;
+  top: -58%;
+}
+
+.sky-cloud::after {
+  width: 34%;
+  height: 108%;
+  right: 18%;
+  top: -42%;
+}
+
+/* Soft cloud horizon deck */
+.sky-cloud-deck {
+  position: absolute;
+  left: -5%;
+  right: -5%;
+  bottom: -48px;
+  height: 118px;
+  border-radius: 50% 50% 0 0 / 70px 70px 0 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.58) 0%, rgba(255, 255, 255, 0.25) 100%);
+  filter: blur(4px);
+  transition: background 600ms var(--sky-ease), opacity 600ms var(--sky-ease);
+}
+
+html[data-theme="dark"] .sky-cloud-deck {
+  background: linear-gradient(180deg, rgba(79, 70, 229, 0.16) 0%, rgba(15, 23, 42, 0.05) 100%);
+}
+
+/* Stars & fireflies (Night Mode only) */
+.sky-stars,
+.sky-fireflies {
+  position: absolute;
+  inset: 0;
+  transition: opacity 550ms var(--sky-ease);
+}
+
+html[data-theme="light"] .sky-stars,
+html[data-theme="light"] .sky-fireflies { opacity: 0; }
+html[data-theme="dark"] .sky-stars,
+html[data-theme="dark"] .sky-fireflies { opacity: 1; }
+
+.sky-star {
+  position: absolute;
+  border-radius: 50%;
+  background: #e0f2fe;
+  box-shadow: 0 0 6px rgba(224, 242, 254, 0.85);
+  animation: skyStarTwinkle var(--tw-dur, 3.2s) ease-in-out infinite;
+  animation-delay: var(--tw-delay, 0s);
+}
+
+.sky-firefly {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #fde68a;
+  box-shadow: 0 0 10px 3px rgba(251, 191, 36, 0.55);
+  animation: skyFireflyFloat var(--ff-dur, 11s) ease-in-out infinite;
+  animation-delay: var(--ff-delay, 0s);
+}
+
+@keyframes skyCloudDrift {
+  from { transform: translateX(0); }
+  to { transform: translateX(calc(100vw + 560px)); }
+}
+
+@keyframes skyStarTwinkle {
+  0%, 100% { opacity: 0.25; transform: scale(0.8); }
+  50% { opacity: 0.95; transform: scale(1.25); }
+}
+
+@keyframes skyFireflyFloat {
+  0%, 100% { transform: translate(0, 0) scale(0.85); opacity: 0.3; }
+  35% { transform: translate(22px, -28px) scale(1.15); opacity: 0.95; }
+  70% { transform: translate(-18px, -46px) scale(0.95); opacity: 0.6; }
+}
+
+/* ============================================================================
+ * 2. SOFT GLASSMORPHISM SHELL (Sidebar + Topbar + Cards)
+ * ============================================================================ */
+.sidebar {
+  background: var(--sidebar) !important;
+  backdrop-filter: blur(var(--sky-glass-blur));
+  -webkit-backdrop-filter: blur(var(--sky-glass-blur));
+  border-right: 1px solid var(--sky-card-border);
+  box-shadow: 4px 0 24px rgba(15, 23, 42, 0.08);
+  transition: background 420ms var(--sky-ease), color 320ms var(--sky-ease), border-color 420ms var(--sky-ease);
+}
+
+html[data-theme="light"] .sidebar {
+  color: #1e293b;
+  border-right-color: rgba(37, 99, 235, 0.14);
+}
+
+html[data-theme="light"] .brand {
+  border-bottom-color: rgba(30, 41, 59, 0.12);
+}
+
+html[data-theme="light"] .brand-badge {
+  background: linear-gradient(135deg, #2563eb 0%, #38bdf8 100%);
+  color: #ffffff;
+  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.28);
+}
+
+html[data-theme="light"] .brand h1 { color: #0f172a; }
+html[data-theme="light"] .brand p,
+html[data-theme="light"] .sidebar-section-label,
+html[data-theme="light"] .empty-hint { color: #475569; }
+
+/* Clean reset for session button in BOTH Day & Night modes (removes ugly browser button box) */
+.session-open {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  margin: 0;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  text-align: left;
+  cursor: pointer;
+  color: inherit;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+html[data-theme="light"] .session-item {
+  background: rgba(255, 255, 255, 0.9);
+  border: 1px solid rgba(30, 41, 59, 0.14);
+  border-radius: 10px;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .session-item:hover,
+html[data-theme="light"] .session-item:focus-visible {
+  background: #ffffff;
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+html[data-theme="light"] .session-item.active {
+  background: #eff6ff;
+  border-color: #2563eb;
+  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.14);
+}
+
+html[data-theme="light"] .session-open,
+html[data-theme="light"] .session-open strong,
+html[data-theme="light"] .session-title,
+html[data-theme="light"] .session-open .session-title,
+html[data-theme="light"] .session-item .title,
+html[data-theme="light"] .session-item strong {
+  color: #0f172a !important;
+  font-weight: 700;
+}
+
+html[data-theme="light"] .session-sub,
+html[data-theme="light"] .session-open .session-sub,
+html[data-theme="light"] .session-open small,
+html[data-theme="light"] .session-open .session-meta,
+html[data-theme="light"] .session-item small,
+html[data-theme="light"] .session-item .meta {
+  color: #334155 !important;
+  font-weight: 600;
+}
+
+html[data-theme="light"] .session-del { color: #475569 !important; }
+html[data-theme="light"] .session-del:hover { color: #dc2626 !important; background: rgba(220, 38, 38, 0.08); }
+
+html[data-theme="light"] .sidebar-footer {
+  border-top-color: rgba(30, 41, 59, 0.14);
+  color: #0f172a;
+}
+
+html[data-theme="light"] .user-session-box {
+  background: rgba(255, 255, 255, 0.92) !important;
+  border: 1px solid rgba(30, 41, 59, 0.16) !important;
+  color: #0f172a !important;
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+
+html[data-theme="light"] #currentUserLabel {
+  color: #0f172a !important;
+  font-weight: 700;
+}
+
+html[data-theme="light"] .sidebar-footer .hint-text { color: #334155; }
+html[data-theme="light"] .sidebar-footer .btn-secondary {
+  background: #ffffff;
+  color: #0f172a;
+  border: 1px solid rgba(30, 41, 59, 0.22);
+  font-weight: 700;
+}
+
+html[data-theme="light"] .pill-muted {
+  background: #e2e8f0 !important;
+  color: #1e293b !important;
+  border: 1px solid #cbd5e1 !important;
+  font-weight: 600;
+}
+
+html[data-theme="light"] .pill-ok {
+  background: #dcfce7 !important;
+  color: #166534 !important;
+  border: 1px solid #86efac !important;
+  font-weight: 700;
+}
+
+html[data-theme="light"] .pill-info {
+  background: #e0f2fe !important;
+  color: #075985 !important;
+  border: 1px solid #7dd3fc !important;
+  font-weight: 700;
+}
+
+html[data-theme="light"] .pill-warn {
+  background: #fef3c7 !important;
+  color: #92400e !important;
+  border: 1px solid #fcd34d !important;
+  font-weight: 700;
+}
+
+html[data-theme="light"] input::placeholder,
+html[data-theme="light"] textarea::placeholder {
+  color: #475569 !important;
+  opacity: 1;
+}
+html[data-theme="light"] .backend-config-box summary { color: #2563eb; }
+html[data-theme="light"] .backend-config-inner input {
+  background: rgba(255, 255, 255, 0.92);
+  color: #0f172a;
+  border-color: rgba(30, 41, 59, 0.18);
+}
+
+html[data-theme="dark"] .brand-badge {
+  background: linear-gradient(135deg, #38bdf8 0%, #6366f1 100%);
+  color: #0b1124;
+  box-shadow: 0 6px 18px rgba(56, 189, 248, 0.32);
+}
+
+.topbar {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 18px 0 !important;
+  background: var(--surface) !important;
+  backdrop-filter: blur(var(--sky-glass-blur));
+  -webkit-backdrop-filter: blur(var(--sky-glass-blur));
+  border-bottom: 1px solid var(--sky-card-border) !important;
+  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.06);
+  overflow: visible;
+}
+
+.topbar-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.topbar-utilities {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.topbar-nav-row {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+/* ---------- Vietnam Real-Time Digital Clock ---------- */
+.vn-clock-badge {
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.06);
+  transition: border-color 200ms var(--sky-ease), transform 200ms var(--sky-spring), box-shadow 200ms var(--sky-ease);
+}
+
+.vn-clock-badge:hover {
+  border-color: var(--primary);
+  transform: translateY(-1px);
+}
+
+.vn-clock-badge.manual-override {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.16);
+}
+
+.vn-clock-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+  flex-shrink: 0;
+}
+
+.vn-clock-badge.manual-override .vn-clock-dot {
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+}
+
+.vn-clock-time {
+  letter-spacing: 0.03em;
+}
+
+.vn-clock-zone {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--sidebar-active);
+  color: var(--primary);
+}
+
+/* ---------- Top-Right Circular Chibi Orb & Detail Popover ---------- */
+.chibi-orb-btn {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  padding: 2px;
+  border-radius: 50%;
+  border: 2px solid var(--primary);
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.96), rgba(224, 242, 254, 0.9));
+  box-shadow: 0 4px 14px var(--sky-accent-glow);
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  transition: transform 240ms var(--sky-spring), box-shadow 220ms var(--sky-ease), border-color 220ms var(--sky-ease);
+}
+
+html[data-theme="dark"] .chibi-orb-btn {
+  background: linear-gradient(145deg, rgba(30, 41, 59, 0.95), rgba(15, 23, 42, 0.95));
+  border-color: #38bdf8;
+}
+
+.chibi-orb-btn:hover {
+  transform: scale(1.09);
+  box-shadow: 0 6px 20px var(--sky-accent-glow);
+}
+
+.chibi-orb-btn > * {
+  pointer-events: none;
+}
+
+.chibi-orb-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  overflow: hidden;
+  display: block;
+}
+
+.chibi-orb-avatar .chibi-svg {
+  width: 38px;
+  height: 38px;
+  margin-left: -2px;
+  margin-top: -1px;
+}
+
+.chibi-orb-status-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #10b981;
+  border: 2px solid var(--surface-raised);
+}
+
+.chibi-detail-popover {
+  position: fixed;
+  top: 62px;
+  right: 18px;
+  width: min(355px, calc(100vw - 24px));
+  padding: 16px;
+  border-radius: 20px;
+  background: var(--surface-raised);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--sky-card-border);
+  box-shadow: 0 22px 54px rgba(15, 23, 42, 0.28), var(--sky-card-shadow);
+  color: var(--text);
+  z-index: 1150;
+  transform-origin: top right;
+  transition: opacity 200ms var(--sky-ease), transform 260ms var(--sky-spring);
+}
+
+.chibi-detail-popover.hidden {
+  display: none !important;
+}
+
+.chibi-popover-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.chibi-popover-stage {
+  width: 78px;
+  height: 78px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  display: grid;
+  place-items: center;
+  padding: 4px;
+}
+
+.chibi-popover-title {
+  min-width: 0;
+  flex: 1;
+}
+
+.chibi-popover-title h4 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--text);
+}
+
+.chibi-popover-code {
+  display: inline-block;
+  margin-top: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--sidebar-active);
+  color: var(--primary);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.chibi-popover-close {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 18px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.chibi-popover-close:hover {
+  background: var(--sidebar-hover);
+  color: var(--text);
+}
+
+.chibi-popover-desc {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.chibi-popover-meta {
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 10px;
+}
+
+.chibi-popover-meta strong {
+  color: var(--text);
+}
+
+.chibi-travel-pills {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  margin-bottom: 10px;
+}
+
+.chibi-travel-pill {
+  padding: 5px 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 180ms var(--sky-ease);
+  white-space: nowrap;
+}
+
+.chibi-travel-pill:hover {
+  border-color: var(--primary);
+}
+
+.chibi-travel-pill.active {
+  background: linear-gradient(135deg, var(--primary-fill) 0%, var(--primary) 100%);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+html[data-theme="dark"] .chibi-travel-pill.active {
+  color: #0b1124;
+}
+
+.chibi-popover-actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* ---------- Topbar 5-Scene Living Chibi Diorama ---------- */
+.topbar-chibi-runway {
+  position: relative;
+  width: 100%;
+  height: 52px;
+  margin: 2px 0 8px;
+  border-radius: 12px;
+  overflow: hidden;
+  pointer-events: none;
+  border: 1px solid var(--border);
+  transition: background 600ms var(--sky-ease), border-color 400ms var(--sky-ease);
+}
+
+/* 5 Distinct Time-of-Day Backgrounds */
+.topbar-chibi-runway.scene-morning {
+  background: linear-gradient(180deg, #bae6fd 0%, #e0f2fe 58%, #bbf7d0 59%, #86efac 100%);
+}
+.topbar-chibi-runway.scene-noon {
+  background: linear-gradient(180deg, #dbeafe 0%, #fef3c7 56%, #d9f99d 57%, #a3e635 100%);
+}
+.topbar-chibi-runway.scene-afternoon {
+  background: linear-gradient(180deg, #f8fafc 0%, #e2e8f0 68%, #cbd5e1 69%, #94a3b8 100%);
+}
+.topbar-chibi-runway.scene-evening {
+  background: linear-gradient(180deg, #1e1b4b 0%, #312e81 55%, #334155 56%, #1e293b 100%);
+}
+.topbar-chibi-runway.scene-night {
+  background: linear-gradient(180deg, #020617 0%, #0f172a 60%, #1e1b4b 61%, #172554 100%);
+}
+
+.diorama-bg {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.diorama-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  z-index: 2;
+}
+
+.diorama-prop {
+  position: absolute;
+  bottom: 2px;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.diorama-actor {
+  position: absolute;
+  bottom: 1px;
+  width: 44px;
+  height: 44px;
+  will-change: transform, left;
+  z-index: 3;
+}
+
+.diorama-actor.actor-wide {
+  width: 68px;
+}
+
+.diorama-actor svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+  overflow: visible;
+}
+
+/* Morning park elements */
+.dio-tree {
+  position: absolute;
+  bottom: 12px;
+  width: 28px;
+  height: 36px;
+}
+.dio-bird {
+  position: absolute;
+  top: 7px;
+  font-size: 9px;
+  color: #0f172a;
+  opacity: 0.55;
+  animation: dioBirdFly 16s linear infinite;
+}
+.dio-flower {
+  position: absolute;
+  bottom: 4px;
+  font-size: 8px;
+  animation: dioFlowerSway 3s ease-in-out infinite;
+}
+.dio-ball {
+  position: absolute;
+  bottom: 22px;
+  left: 60%;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 30% 30%, #fef08a, #f97316);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.35);
+  z-index: 4;
+  animation: dioBallArc 1.6s ease-in-out infinite alternate;
+}
+
+/* Noon cafe elements */
+.dio-cafe-awning {
+  position: absolute;
+  left: 8%;
+  top: 2px;
+  width: 92px;
+  height: 44px;
+}
+.dio-bench {
+  position: absolute;
+  left: 48%;
+  transform: translateX(-50%);
+  bottom: 4px;
+  width: 84px;
+  height: 22px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #e2e8f0 0%, #94a3b8 100%);
+  border: 1px solid #475569;
+  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.2);
+}
+.dio-bench::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: -8px;
+  height: 6px;
+  border-radius: 3px;
+  background: #cbd5e1;
+  border: 1px solid #64748b;
+}
+.dio-leaf {
+  position: absolute;
+  top: 0;
+  font-size: 8px;
+  opacity: 0.78;
+  animation: dioLeafFall 5.5s linear infinite;
+}
+
+/* Afternoon office & photocopier */
+.dio-window {
+  position: absolute;
+  top: 5px;
+  width: 44px;
+  height: 20px;
+  border-radius: 4px;
+  background: linear-gradient(180deg, #bae6fd 0%, #e0f2fe 100%);
+  border: 2px solid #94a3b8;
+}
+.dio-photocopier {
+  position: absolute;
+  right: 12%;
+  bottom: 2px;
+  width: 52px;
+  height: 36px;
+}
+.dio-paper-eject {
+  transform-box: fill-box;
+  transform-origin: left center;
+  animation: dioPaperEject 2.2s ease-in-out infinite;
+}
+.dio-scan-led {
+  animation: dioScanBlink 0.9s steps(2) infinite;
+}
+.dio-desk-prop {
+  position: absolute;
+  left: 10%;
+  bottom: 2px;
+  width: 56px;
+  height: 28px;
+}
+
+/* Evening streetlamps & fireflies */
+.dio-lamp {
+  position: absolute;
+  bottom: 2px;
+  width: 58px;
+  height: 48px;
+}
+.dio-lamp-cone {
+  animation: dioLampGlow 2.8s ease-in-out infinite alternate;
+}
+.dio-firefly {
+  position: absolute;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #fde047;
+  box-shadow: 0 0 8px 2px rgba(253, 224, 71, 0.7);
+  animation: skyFireflyFloat 5.5s ease-in-out infinite;
+}
+
+/* Night sleeping stars & shooting star */
+.dio-star {
+  position: absolute;
+  width: 2.5px;
+  height: 2.5px;
+  border-radius: 50%;
+  background: #f8fafc;
+  animation: skyStarTwinkle 2.6s ease-in-out infinite;
+}
+.dio-shooting-star {
+  position: absolute;
+  top: 9px;
+  left: -40px;
+  width: 36px;
+  height: 2px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, #fde68a, #ffffff);
+  animation: dioShootingStar 7.5s ease-in infinite;
+}
+.dio-zzz {
+  position: absolute;
+  top: 1px;
+  font-size: 9px;
+  font-weight: 800;
+  color: #bae6fd;
+  animation: dioZzzDrift 2.6s ease-in-out infinite;
+}
+
+/* Actor Movement Classes */
+.dio-cruise-jog { left: 14%; animation: dioCruiseAcross 15s linear infinite; }
+.dio-cruise-bike { left: 42%; animation: dioCruiseAcross 11s linear infinite; animation-delay: -5.5s; }
+.dio-pace-cafe { left: 26%; animation: dioPaceCafe 9.5s ease-in-out infinite; }
+.dio-pace-office { left: 32%; animation: dioPaceOffice 9s ease-in-out infinite; }
+.dio-pace-qa { left: 60%; animation: dioPaceQa 11s ease-in-out infinite; }
+.dio-pace-sales { left: 46%; animation: dioPaceSales 10s ease-in-out infinite; }
+.dio-pace-noon-walk { left: 74%; animation: dioPaceNoonWalk 12s ease-in-out infinite; }
+.dio-stroll-pair-a { left: 22%; animation: dioStrollA 16s linear infinite; }
+.dio-stroll-pair-b { left: 64%; animation: dioStrollB 19s linear infinite; }
+
+.dio-bob { animation: dioPlayBounce 0.72s ease-in-out infinite; transform-origin: center bottom; }
+.dio-bob-slow { animation: dioClinkBob 1.8s ease-in-out infinite; transform-origin: center bottom; }
+.dio-breathe { animation: dioSleepBreathe 2.8s ease-in-out infinite; transform-origin: center bottom; }
+.dio-cloud-drift { animation: dioCloudSleep 4.5s ease-in-out infinite; }
+.chibi-wheel { transform-box: fill-box; transform-origin: center; animation: chibiWheelSpin 0.65s linear infinite; }
+
+@keyframes dioCruiseAcross {
+  0% { left: -8%; }
+  100% { left: 106%; }
+}
+@keyframes dioPaceCafe {
+  0% { left: 16%; transform: scaleX(1); }
+  45% { left: 39%; transform: scaleX(1); }
+  50% { left: 39%; transform: scaleX(-1); }
+  95% { left: 16%; transform: scaleX(-1); }
+  100% { left: 16%; transform: scaleX(1); }
+}
+@keyframes dioPaceNoonWalk {
+  0% { left: 66%; transform: scaleX(1); }
+  45% { left: 86%; transform: scaleX(1); }
+  50% { left: 86%; transform: scaleX(-1); }
+  95% { left: 66%; transform: scaleX(-1); }
+  100% { left: 66%; transform: scaleX(1); }
+}
+@keyframes dioPaceOffice {
+  0% { left: 22%; transform: scaleX(1); }
+  44% { left: 74%; transform: scaleX(1); }
+  50% { left: 74%; transform: scaleX(-1); }
+  94% { left: 22%; transform: scaleX(-1); }
+  100% { left: 22%; transform: scaleX(1); }
+}
+@keyframes dioPaceQa {
+  0% { left: 60%; transform: scaleX(-1); }
+  46% { left: 32%; transform: scaleX(-1); }
+  52% { left: 32%; transform: scaleX(1); }
+  96% { left: 60%; transform: scaleX(1); }
+  100% { left: 60%; transform: scaleX(-1); }
+}
+@keyframes dioPaceSales {
+  0% { left: 42%; transform: scaleX(1); }
+  45% { left: 66%; transform: scaleX(1); }
+  50% { left: 66%; transform: scaleX(-1); }
+  95% { left: 42%; transform: scaleX(-1); }
+  100% { left: 42%; transform: scaleX(1); }
+}
+@keyframes dioStrollA {
+  0% { left: -10%; }
+  100% { left: 108%; }
+}
+@keyframes dioStrollB {
+  0% { left: 106%; transform: scaleX(-1); }
+  100% { left: -12%; transform: scaleX(-1); }
+}
+@keyframes dioBallArc {
+  0% { transform: translate(0, 0); }
+  50% { transform: translate(48px, -16px); }
+  100% { transform: translate(96px, 0); }
+}
+@keyframes dioPlayBounce {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-5px); }
+}
+@keyframes dioClinkBob {
+  0%, 100% { transform: translateY(0) rotate(-1.5deg); }
+  50% { transform: translateY(-2px) rotate(1.5deg); }
+}
+@keyframes dioBirdFly {
+  0% { left: -5%; transform: translateY(0); }
+  50% { transform: translateY(4px); }
+  100% { left: 105%; transform: translateY(-2px); }
+}
+@keyframes dioFlowerSway {
+  0%, 100% { transform: rotate(-6deg); }
+  50% { transform: rotate(6deg); }
+}
+@keyframes dioLeafFall {
+  0% { transform: translate(0, -4px) rotate(0deg); opacity: 0.85; }
+  100% { transform: translate(26px, 46px) rotate(140deg); opacity: 0; }
+}
+@keyframes dioPaperEject {
+  0%, 25% { transform: translateX(0) scaleX(0.3); opacity: 0; }
+  65% { transform: translateX(8px) scaleX(1); opacity: 1; }
+  100% { transform: translateX(16px) translateY(-4px) scaleX(1); opacity: 0; }
+}
+@keyframes dioScanBlink {
+  0%, 100% { fill: #22c55e; }
+  50% { fill: #38bdf8; }
+}
+@keyframes dioLampGlow {
+  from { opacity: 0.42; }
+  to { opacity: 0.68; }
+}
+@keyframes dioSleepBreathe {
+  0%, 100% { transform: scaleY(1); }
+  50% { transform: scaleY(1.06) translateY(-1px); }
+}
+@keyframes dioZzzDrift {
+  0% { transform: translateY(4px) scale(0.8); opacity: 0; }
+  50% { opacity: 0.95; }
+  100% { transform: translateY(-12px) translateX(6px) scale(1.1); opacity: 0; }
+}
+@keyframes dioShootingStar {
+  0%, 72% { transform: translateX(0) rotate(10deg); opacity: 0; }
+  76% { opacity: 1; }
+  92% { transform: translateX(calc(100vw - 260px)) translateY(22px) rotate(10deg); opacity: 0; }
+  100% { opacity: 0; }
+}
+@keyframes dioCloudSleep {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-4px); }
+}
+@keyframes chibiWheelSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* Hide legacy bottom-left dock (replaced by top-right circular Chibi orb) */
+.chibi-companion-dock {
+  display: none !important;
+}
+
+.main-area {
+  background: transparent !important;
+  position: relative;
+}
+
+.card {
+  background: var(--surface) !important;
+  backdrop-filter: blur(var(--sky-glass-blur));
+  -webkit-backdrop-filter: blur(var(--sky-glass-blur));
+  border: 1px solid var(--sky-card-border) !important;
+  box-shadow: var(--sky-card-shadow) !important;
+  border-radius: 16px;
+}
+
+.chat-input-bar {
+  background: var(--surface-raised) !important;
+  backdrop-filter: blur(var(--sky-glass-blur));
+  -webkit-backdrop-filter: blur(var(--sky-glass-blur));
+  border-top: 1px solid var(--sky-card-border);
+}
+
+.chat-toolbar {
+  background: var(--surface-subtle);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+/* ============================================================================
+ * 3. ANIMATED 5-TAB SLIDING PILL
+ * ============================================================================ */
+.tabs.sky-tabs {
+  position: relative;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 14px;
+  overflow: hidden;
+  max-width: 100%;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+.tabs.sky-tabs .tab-sliding-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  border-radius: 10px;
+  background: linear-gradient(135deg, var(--primary-fill) 0%, var(--primary) 100%);
+  box-shadow: 0 6px 16px var(--sky-accent-glow);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+  transition:
+    transform 380ms var(--sky-spring),
+    width 360ms var(--sky-spring),
+    height 320ms var(--sky-ease),
+    opacity 220ms var(--sky-ease);
+}
+
+.tabs.sky-tabs .tab-btn {
+  position: relative;
+  z-index: 1;
+  padding: 6px 11px !important;
+  min-height: 32px !important;
+  font-size: 12.5px !important;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  max-width: 100%;
+  border-radius: 10px !important;
+  background: transparent !important;
+  border-color: transparent !important;
+  transition: color 220ms var(--sky-ease), transform 220ms var(--sky-spring);
+}
+
+.tabs.sky-tabs .tab-btn:hover {
+  transform: translateY(-1px);
+}
+
+.tabs.sky-tabs .tab-btn.active {
+  color: #ffffff !important;
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+html[data-theme="dark"] .tabs.sky-tabs .tab-btn.active {
+  color: #0b1124 !important;
+  font-weight: 700;
+}
+
+/* ============================================================================
+ * 4. SKY PILL THEME TOGGLE & MOTION TOGGLE
+ * ============================================================================ */
+#themeToggle.sky-pill-toggle {
+  position: relative;
+  width: 64px;
+  height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.55);
+  overflow: hidden;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  background: linear-gradient(135deg, #38bdf8 0%, #7dd3fc 100%);
+  box-shadow: inset 0 2px 6px rgba(15, 23, 42, 0.12), 0 4px 12px rgba(56, 189, 248, 0.25);
+  transition: background 520ms var(--sky-ease), border-color 420ms var(--sky-ease), box-shadow 420ms var(--sky-ease);
+}
+
+html[data-theme="dark"] #themeToggle.sky-pill-toggle {
+  background: linear-gradient(135deg, #0f172a 0%, #312e81 100%);
+  border-color: rgba(125, 211, 252, 0.35);
+  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.4), 0 4px 14px rgba(56, 189, 248, 0.2);
+}
+
+.sky-pill-thumb {
+  position: relative;
+  z-index: 2;
+  width: 24px;
+  height: 24px;
+  margin-left: 3px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, #fef08a 0%, #fbbf24 100%);
+  color: #92400e;
+  box-shadow: 0 2px 8px rgba(245, 158, 11, 0.55);
+  transform: translateX(0) rotate(0deg);
+  transition: transform 560ms var(--sky-spring), background 480ms var(--sky-ease), color 360ms var(--sky-ease), box-shadow 480ms var(--sky-ease);
+}
+
+html[data-theme="dark"] .sky-pill-thumb {
+  transform: translateX(32px) rotate(360deg);
+  background: linear-gradient(135deg, #f8fafc 0%, #bae6fd 100%);
+  color: #1e293b;
+  box-shadow: 0 0 12px rgba(186, 230, 253, 0.72);
+}
+
+.sky-pill-thumb svg {
+  width: 14px;
+  height: 14px;
+  position: absolute;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 2;
+  transition: opacity 280ms var(--sky-ease), transform 380ms var(--sky-spring);
+}
+
+html[data-theme="light"] .sky-pill-thumb .theme-icon-sun { opacity: 1; transform: scale(1); }
+html[data-theme="light"] .sky-pill-thumb .theme-icon-moon { opacity: 0; transform: scale(0.4); }
+html[data-theme="dark"] .sky-pill-thumb .theme-icon-sun { opacity: 0; transform: scale(0.4); }
+html[data-theme="dark"] .sky-pill-thumb .theme-icon-moon { opacity: 1; transform: scale(1); fill: currentColor; }
+
+.sky-pill-cloud {
+  position: absolute;
+  right: 8px;
+  bottom: 6px;
+  width: 20px;
+  height: 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  transition: transform 520ms var(--sky-spring), opacity 320ms var(--sky-ease);
+}
+
+.sky-pill-cloud::before {
+  content: "";
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: inherit;
+  left: 3px;
+  top: -5px;
+}
+
+html[data-theme="dark"] .sky-pill-cloud {
+  transform: translateX(26px);
+  opacity: 0;
+}
+
+.sky-pill-stars {
+  position: absolute;
+  left: 9px;
+  top: 7px;
+  font-size: 9px;
+  line-height: 1;
+  color: #fef08a;
+  letter-spacing: 2px;
+  opacity: 0;
+  transform: translateY(-8px);
+  transition: opacity 380ms var(--sky-ease), transform 520ms var(--sky-spring);
+}
+
+html[data-theme="dark"] .sky-pill-stars {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.motion-toggle {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--muted);
+  font-family: var(--sky-font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 220ms var(--sky-ease), color 220ms var(--sky-ease), background 220ms var(--sky-ease);
+}
+
+.motion-toggle:hover {
+  border-color: var(--primary);
+  color: var(--text);
+}
+
+.motion-toggle[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--sidebar-active);
+  color: var(--primary);
+}
+
+/* ============================================================================
+ * 5. LOGIN SKY GATE
+ * ============================================================================ */
+#loginModal.sky-login-gate {
+  background: transparent !important;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  overflow: hidden;
+  transition: opacity 320ms var(--sky-ease);
+}
+
+/* Hide main workspace behind open Login Sky Gate so living sky shines through cleanly */
+body:has(#loginModal.sky-login-gate:not(.hidden)) .app-shell,
+body:has(#loginModal.sky-login-gate:not(.hidden)) #chibiCompanionDock {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.password-input-wrap input[type="password"],
+.password-input-wrap input[type="text"],
+#loginModal.sky-login-gate input[type="text"],
+#loginModal.sky-login-gate input[type="password"] {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 12px;
+  font-family: var(--sky-font-sans);
+  font-size: 13px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  outline: none;
+  transition: border-color 180ms var(--sky-ease), box-shadow 180ms var(--sky-ease);
+}
+
+#loginModal.sky-login-gate input[type="text"]:focus,
+#loginModal.sky-login-gate input[type="password"]:focus {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+.password-input-wrap input[type="password"],
+.password-input-wrap input[type="text"] {
+  padding-right: 44px;
+}
+
+#loginModal.sky-login-gate.hidden {
+  display: none !important;
+}
+
+#loginModal.sky-login-gate::after {
+  content: "";
+  position: absolute;
+  left: -10%;
+  right: -10%;
+  bottom: -60px;
+  height: 180px;
+  border-radius: 50% 50% 0 0 / 90px 90px 0 0;
+  background: var(--sky-cloud-fill);
+  box-shadow: 0 -20px 60px var(--sky-cloud-shadow);
+  pointer-events: none;
+  z-index: 0;
+}
+
+#loginModal.sky-login-gate .auth-modal-card {
+  position: relative;
+  z-index: 2;
+  width: min(440px, calc(100vw - 28px));
+  max-width: 440px;
+  padding: 58px 26px 24px;
+  margin-top: 44px;
+  border-radius: 22px;
+  overflow: visible;
+  box-shadow: 0 24px 60px rgba(15, 23, 42, 0.22), var(--sky-card-shadow) !important;
+}
+
+.login-theme-corner {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-family: var(--sky-font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 220ms var(--sky-ease), transform 220ms var(--sky-spring);
+}
+
+.login-theme-corner:hover {
+  border-color: var(--primary);
+  transform: scale(1.04);
+}
+
+.login-chibi-stage {
+  position: absolute;
+  top: -78px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.login-chibi-slot {
+  width: 96px;
+  height: 96px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  filter: drop-shadow(0 8px 14px rgba(15, 23, 42, 0.2));
+}
+
+.login-chibi-slot.secondary {
+  width: 78px;
+  height: 78px;
+  margin-bottom: 6px;
+}
+
+.login-chibi-bubble {
+  position: absolute;
+  top: -22px;
+  right: -52px;
+  max-width: 170px;
+  padding: 5px 10px;
+  border-radius: 12px 12px 12px 4px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.14);
+  transition: opacity 240ms var(--sky-ease), transform 280ms var(--sky-spring);
+}
+
+.password-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.password-input-wrap input {
+  width: 100%;
+  padding-right: 44px;
+}
+
+.password-eye-btn {
+  position: absolute;
+  right: 8px;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+}
+
+.password-eye-btn:hover {
+  color: var(--primary);
+  background: var(--sidebar-hover);
+}
+
+/* ============================================================================
+ * 6. CHIBI COMPANION DOCK (Bottom-Left) & GALLERY MODAL (7 Chibi x 6 States)
+ * ============================================================================ */
+.chibi-companion-dock {
+  position: fixed;
+  left: 296px;
+  bottom: 96px;
+  z-index: 42;
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.chibi-companion-card {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px 6px 6px;
+  border-radius: 999px;
+  background: var(--surface-raised);
+  backdrop-filter: blur(var(--sky-glass-blur));
+  -webkit-backdrop-filter: blur(var(--sky-glass-blur));
+  border: 1px solid var(--sky-card-border);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18);
+  max-width: 330px;
+  transition: transform 280ms var(--sky-spring), box-shadow 280ms var(--sky-ease), opacity 220ms var(--sky-ease);
+}
+
+.chibi-companion-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 14px 30px rgba(15, 23, 42, 0.24);
+}
+
+.chibi-companion-avatar {
+  width: 48px;
+  height: 48px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+}
+
+.chibi-companion-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.chibi-companion-name {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--primary);
+  white-space: nowrap;
+}
+
+.chibi-companion-msg {
+  font-size: 11px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 175px;
+}
+
+.chibi-gallery-trigger {
+  border: 1px solid var(--border);
+  background: var(--sidebar-active);
+  color: var(--primary);
+  border-radius: 999px;
+  font-family: var(--sky-font-sans);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 5px 9px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: transform 200ms var(--sky-spring), background 200ms var(--sky-ease);
+}
+
+.chibi-gallery-trigger:hover {
+  transform: scale(1.06);
+}
+
+.chibi-gallery-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(15, 23, 42, 0.56);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  display: grid;
+  place-items: center;
+  padding: 18px;
+}
+
+.chibi-gallery-modal.hidden {
+  display: none !important;
+}
+
+.chibi-gallery-panel {
+  width: min(980px, 96vw);
+  max-height: 88vh;
+  overflow-y: auto;
+  padding: 20px 22px;
+  border-radius: 22px;
+  background: var(--surface-raised);
+  border: 1px solid var(--sky-card-border);
+  box-shadow: 0 24px 64px rgba(2, 6, 23, 0.45);
+  color: var(--text);
+}
+
+.chibi-gallery-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.chibi-gallery-header h3 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.chibi-state-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.chibi-state-pill {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-family: var(--sky-font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 220ms var(--sky-ease);
+}
+
+.chibi-state-pill.active {
+  background: linear-gradient(135deg, var(--primary-fill) 0%, var(--primary) 100%);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+html[data-theme="dark"] .chibi-state-pill.active {
+  color: #0b1124;
+}
+
+.chibi-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: 12px;
+}
+
+.chibi-card {
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+  transition: transform 240ms var(--sky-spring), border-color 220ms var(--sky-ease);
+}
+
+.chibi-card:hover {
+  transform: translateY(-3px);
+  border-color: var(--primary);
+}
+
+.chibi-card-stage {
+  width: 108px;
+  height: 108px;
+  display: grid;
+  place-items: center;
+}
+
+.chibi-card-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.chibi-card-role {
+  font-size: 11px;
+  color: var(--muted);
+  font-family: var(--sky-font-mono);
+}
+
+.chibi-card-prop {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Chibi Animation States */
+.chibi-svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  display: block;
+}
+
+.chibi-state-idle_day .chibi-body-group,
+.chibi-state-idle_night .chibi-body-group {
+  transform-origin: 60px 92px;
+  animation: chibiFloat 3.4s ease-in-out infinite;
+}
+
+.chibi-state-thinking .chibi-body-group {
+  transform-origin: 60px 92px;
+  animation: chibiThinkBob 1.1s ease-in-out infinite;
+}
+
+.chibi-state-success .chibi-body-group {
+  transform-origin: 60px 92px;
+  animation: chibiHop 0.72s cubic-bezier(0.34, 1.56, 0.64, 1) infinite;
+}
+
+.chibi-state-alert .chibi-body-group {
+  transform-origin: 60px 92px;
+  animation: chibiShake 0.48s ease-in-out infinite;
+}
+
+.chibi-state-handoff .chibi-body-group {
+  transform-origin: 60px 92px;
+  animation: chibiDash 1.2s ease-in-out infinite;
+}
+
+.chibi-state-covering_eyes .chibi-body-group {
+  transform-origin: 60px 92px;
+  animation: chibiFloat 2.8s ease-in-out infinite;
+}
+
+.chibi-fx-spark {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: chibiSparkle 1.4s ease-in-out infinite;
+}
+
+@keyframes chibiFloat {
+  0%, 100% { transform: translateY(0) scale(1); }
+  50% { transform: translateY(-4px) scale(1.015); }
+}
+
+@keyframes chibiThinkBob {
+  0%, 100% { transform: translateY(0) rotate(-1.8deg); }
+  50% { transform: translateY(-3px) rotate(1.8deg); }
+}
+
+@keyframes chibiHop {
+  0%, 100% { transform: translateY(0) scaleY(1); }
+  40% { transform: translateY(-10px) scaleY(1.04); }
+  75% { transform: translateY(1px) scaleY(0.95); }
+}
+
+@keyframes chibiShake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-3px) rotate(-2deg); }
+  75% { transform: translateX(3px) rotate(2deg); }
+}
+
+@keyframes chibiDash {
+  0%, 100% { transform: translateX(-3px) rotate(-3deg); }
+  50% { transform: translateX(5px) translateY(-4px) rotate(4deg); }
+}
+
+@keyframes chibiSparkle {
+  0%, 100% { opacity: 0.35; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.2); }
+}
+
+/* Push companion dock cleanly only after styles.css collapses the sidebar at <= 900px */
+@media (max-width: 900px) {
+  .chibi-companion-dock {
+    left: 14px;
+    bottom: 12px;
+  }
+  .chibi-companion-msg {
+    max-width: 130px;
+  }
+}
+
+@media (max-width: 720px) {
+  .chibi-companion-copy { display: none; }
+  .chibi-companion-card { padding: 4px 8px 4px 4px; }
+  .login-chibi-bubble { display: none; }
+}
+
+/* Lively walking bounce on pacing Chibis */
+.dio-pace-office svg,
+.dio-pace-qa svg,
+.dio-pace-sales svg,
+.dio-pace-cafe svg,
+.dio-pace-noon-walk svg {
+  animation: dioWalkStep 0.56s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+@keyframes dioWalkStep {
+  0%, 100% { transform: translateY(0) rotate(-3deg); }
+  50% { transform: translateY(-4px) rotate(3deg); }
+}
+
+/* Respect explicit in-app Focus Mode toggle ("Tập trung") */
+html[data-reduce-motion="true"] .sky-cloud,
+html[data-reduce-motion="true"] .sky-star,
+html[data-reduce-motion="true"] .sky-firefly,
+html[data-reduce-motion="true"] .chibi-body-group,
+html[data-reduce-motion="true"] .chibi-fx-spark,
+html[data-reduce-motion="true"] .diorama-actor,
+html[data-reduce-motion="true"] .diorama-actor *,
+html[data-reduce-motion="true"] .diorama-bg * {
+  animation: none !important;
+}

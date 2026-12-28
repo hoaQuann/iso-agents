@@ -50,6 +50,33 @@ tiers:
     default_model: gemini-embedding-001
     dimensions: 768
 
+  sales_deep_reasoning:
+    model_env: GEMINI_MODEL_PRO
+    default_model: gemini-2.5-pro
+    temperature: 0.2
+    max_output_tokens: 8192
+    use_cases:
+      - Lập phương pháp luận, lộ trình PDCA & thuyết trình tư vấn bán hàng ISO
+      - QA Critic kiểm chứng 7 bất biến báo giá & đề xuất
+
+  sales_fast_extraction:
+    model_env: GEMINI_MODEL_FLASH
+    default_model: gemini-2.5-flash
+    fallback_models: [gemini-2.5-flash, gemini-4-hydrogen]
+    temperature: 0.1
+    max_output_tokens: 4096
+    use_cases:
+      - Chuẩn hóa Intake khách hàng, tra cứu HS/VSIC/IAF & trích xuất trí nhớ Sales
+
+  sales_multimodal_vision:
+    model_env: GEMINI_MODEL_FLASH
+    default_model: gemini-2.5-flash
+    fallback_models: [gemini-2.5-flash, gemini-4-hydrogen]
+    temperature: 0.0
+    max_output_tokens: 4096
+    use_cases:
+      - OCR giấy chứng nhận ĐKKD & hồ sơ vùng trồng của khách hàng Sales
+
 agent_routing:
   intake_agent: gemini_flash
   boss_agent: gemini_pro

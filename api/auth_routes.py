@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
@@ -16,6 +18,7 @@ from src.core.user_auth import (
     issue_session_token,
 )
 
+logger = logging.getLogger("iso_agent.auth_routes")
 auth_router = APIRouter(prefix="/api/v1", tags=["auth"])
 
 
@@ -36,6 +39,9 @@ class CreateUserRequest(BaseModel):
     role: Literal["admin", "member"] = "member"
     telegram_user_id: str = Field(default="", max_length=24)
     is_active: bool = True
+    permissions: dict[str, Any] | None = None
+    organization_code: str = Field(default="", max_length=40)
+    organization_name: str = Field(default="", max_length=120)
 
 
 class UpdateUserRequest(BaseModel):
@@ -44,6 +50,9 @@ class UpdateUserRequest(BaseModel):
     telegram_user_id: str | None = Field(default=None, max_length=24)
     is_active: bool | None = None
     new_password: str | None = Field(default=None, min_length=6, max_length=128)
+    permissions: dict[str, Any] | None = None
+    organization_code: str | None = Field(default=None, max_length=40)
+    organization_name: str | None = Field(default=None, max_length=120)
 
 
 def _principal_to_json(p: AuthPrincipal) -> dict[str, Any]:
@@ -55,6 +64,11 @@ def _principal_to_json(p: AuthPrincipal) -> dict[str, Any]:
         "is_admin": p.is_admin,
         "telegram_user_id": p.telegram_user_id,
         "primary_owner_id": p.primary_owner_id,
+        "canonical_owner_id": p.canonical_owner_id,
+        "allowed_owner_ids": sorted(p.allowed_owner_ids),
+        "permissions": p.permissions.model_dump(),
+        "organization_code": p.organization_code,
+        "organization_name": p.organization_name,
     }
 
 
@@ -126,8 +140,14 @@ def auth_change_password(req: ChangePasswordRequest, request: Request) -> dict[s
         raise HTTPException(status_code=401, detail="Mật khẩu hiện tại không đúng.")
     try:
         store.update_user(principal.user_id, new_password=req.new_password)
-    except ValueError as exc:
+    except (ValueError, sqlite3.IntegrityError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.OperationalError as exc:
+        logger.warning("DB tạm bận khi đổi mật khẩu '%s': %s", principal.username, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Cơ sở dữ liệu đang bận xử lý tác vụ khác. Vui lòng thử lại sau vài giây.",
+        ) from exc
     return {"ok": True, "message": "Đã cập nhật mật khẩu thành công."}
 
 
@@ -136,8 +156,16 @@ def admin_list_users(request: Request) -> dict[str, Any]:
     _require_admin(request)
     s = get_settings()
     store = get_user_auth_store()
+    available_orgs: list[dict[str, Any]] = []
+    try:
+        from src.crm.org_pricing_catalog_service import list_pricing_catalog_orgs
+
+        available_orgs = list_pricing_catalog_orgs(store.db)
+    except Exception as exc:
+        logger.debug("Bỏ qua tải danh sách tổ chức cho admin/users: %s", exc)
     return {
         "users": store.list_users(),
+        "available_organizations": available_orgs,
         "env_admin_username": (s.admin_username or "admin").strip() or "admin",
         "gateway_allowed_user_ids": [x.strip() for x in (s.gateway_allowed_user_ids or "").replace(";", ",").split(",") if x.strip()],
         "gateway_admin_user_ids": [x.strip() for x in (s.gateway_admin_user_ids or "").replace(";", ",").split(",") if x.strip()],
@@ -156,9 +184,23 @@ def admin_create_user(req: CreateUserRequest, request: Request) -> dict[str, Any
             role=req.role,
             telegram_user_id=req.telegram_user_id,
             is_active=req.is_active,
+            permissions=req.permissions,
+            organization_code=req.organization_code,
+            organization_name=req.organization_name,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Tên đăng nhập hoặc Telegram User ID đã tồn tại trong hệ thống.",
+        ) from exc
+    except sqlite3.OperationalError as exc:
+        logger.warning("DB tạm bận khi tạo tài khoản '%s': %s", req.username, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Cơ sở dữ liệu đang bận (có thể đang nạp/OCR tài liệu). Vui lòng thử lại sau vài giây.",
+        ) from exc
     return {"ok": True, "user": user}
 
 
@@ -174,9 +216,23 @@ def admin_update_user(user_id: str, req: UpdateUserRequest, request: Request) ->
             telegram_user_id=req.telegram_user_id,
             is_active=req.is_active,
             new_password=req.new_password,
+            permissions=req.permissions,
+            organization_code=req.organization_code,
+            organization_name=req.organization_name,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Tên đăng nhập hoặc Telegram User ID đã thuộc về tài khoản khác.",
+        ) from exc
+    except sqlite3.OperationalError as exc:
+        logger.warning("DB tạm bận khi cập nhật tài khoản '%s': %s", user_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Cơ sở dữ liệu đang bận xử lý tác vụ khác. Vui lòng thử lại sau vài giây.",
+        ) from exc
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy tài khoản '{user_id}'.")
     return {"ok": True, "user": updated}
@@ -185,6 +241,14 @@ def admin_update_user(user_id: str, req: UpdateUserRequest, request: Request) ->
 @auth_router.delete("/admin/users/{user_id}")
 def admin_delete_user(user_id: str, request: Request) -> dict[str, Any]:
     _require_admin(request)
-    if not get_user_auth_store().delete_user(user_id):
+    try:
+        deleted = get_user_auth_store().delete_user(user_id)
+    except sqlite3.OperationalError as exc:
+        logger.warning("DB tạm bận khi xóa tài khoản '%s': %s", user_id, exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Cơ sở dữ liệu đang bận xử lý tác vụ khác. Vui lòng thử lại sau vài giây.",
+        ) from exc
+    if not deleted:
         raise HTTPException(status_code=404, detail=f"Không tìm thấy tài khoản '{user_id}'.")
     return {"ok": True, "deleted": user_id}

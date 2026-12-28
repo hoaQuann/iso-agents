@@ -224,28 +224,48 @@ class PersistentWebMemoryStore:
                     )
                     """
                 )
-                # Gán client_key mặc định cho tin nhắn cũ (ưu tiên tax_code của phiên, nếu trống lấy session_id)
-                cur.execute(
-                    """
-                    UPDATE conversation_messages
-                    SET client_key = COALESCE(
-                        NULLIF((SELECT c.tax_code FROM conversations c WHERE c.session_id = conversation_messages.session_id), ''),
-                        session_id
+                # Chỉ chạy UPDATE khi thực sự còn tin nhắn chưa có client_key (tránh giữ khóa ghi DB)
+                has_empty = cur.execute(
+                    "SELECT 1 FROM conversation_messages WHERE client_key = '' LIMIT 1"
+                ).fetchone()
+                if has_empty is not None:
+                    cur.execute(
+                        """
+                        UPDATE conversation_messages
+                        SET client_key = COALESCE(
+                            NULLIF((SELECT c.tax_code FROM conversations c WHERE c.session_id = conversation_messages.session_id), ''),
+                            session_id
+                        )
+                        WHERE client_key = ''
+                        """
                     )
-                    WHERE client_key = ''
-                    """
-                )
-                # Backfill các dòng chưa được đánh chỉ mục FTS5
-                cur.execute(
-                    """
-                    INSERT INTO conversation_messages_fts (message_id, session_id, client_key, role, content)
-                    SELECT m.message_id, m.session_id, m.client_key, m.role, m.content
-                    FROM conversation_messages m
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM conversation_messages_fts f WHERE f.message_id = m.message_id
-                    )
-                    """
-                )
+                # Backfill tuyến tính O(N) thay vì WHERE NOT EXISTS bậc hai O(N^2) trên cột UNINDEXED
+                msg_cnt = int((cur.execute("SELECT COUNT(*) FROM conversation_messages").fetchone() or (0,))[0] or 0)
+                fts_cnt = int((cur.execute("SELECT COUNT(*) FROM conversation_messages_fts").fetchone() or (0,))[0] or 0)
+                if msg_cnt != fts_cnt:
+                    if fts_cnt == 0 and msg_cnt > 0:
+                        cur.execute(
+                            """
+                            INSERT INTO conversation_messages_fts (message_id, session_id, client_key, role, content)
+                            SELECT message_id, session_id, client_key, role, content FROM conversation_messages
+                            """
+                        )
+                    else:
+                        existing_ids = {
+                            str(r[0]) for r in cur.execute("SELECT message_id FROM conversation_messages_fts").fetchall()
+                        }
+                        missing_rows = [
+                            row
+                            for row in cur.execute(
+                                "SELECT message_id, session_id, client_key, role, content FROM conversation_messages"
+                            ).fetchall()
+                            if str(row[0]) not in existing_ids
+                        ]
+                        if missing_rows:
+                            cur.executemany(
+                                "INSERT INTO conversation_messages_fts (message_id, session_id, client_key, role, content) VALUES (?, ?, ?, ?, ?)",
+                                missing_rows,
+                            )
         except Exception as exc:
             logger.debug("Bỏ qua khởi tạo bảng ảo conversation_messages_fts: %s", exc)
 
@@ -259,6 +279,9 @@ class PersistentWebMemoryStore:
         if clean:
             return clean
         sid = str(session_id or "").strip()
+        m = re.match(r"^TG-(\d+)(?:-|$)", sid)
+        if m:
+            return f"tg:{m.group(1)}"
         if sid.startswith("TG-") and sid[3:].strip():
             return f"tg:{sid[3:].strip()}"
         return "admin"
@@ -339,11 +362,13 @@ class PersistentWebMemoryStore:
         limit: int = 30,
         *,
         owner_ids: set[str] | None = None,
+        include_archived: bool = False,
     ) -> list[dict[str, Any]]:
+        where_clause = "" if include_archived else "WHERE COALESCE(status, 'active') <> 'archived' "
         rows = self.db.fetchall(
-            """
+            f"""
             SELECT session_id, title, company_name, tax_code, active_task_id, status, created_at, updated_at, owner_id
-            FROM conversations ORDER BY updated_at DESC LIMIT ?
+            FROM conversations {where_clause}ORDER BY updated_at DESC LIMIT ?
             """,
             (limit if owner_ids is None else max(limit * 4, 200),),
         )
@@ -372,6 +397,45 @@ class PersistentWebMemoryStore:
             "UPDATE conversations SET title = ?, updated_at = ? WHERE session_id = ?",
             (new_title.strip() or "Phiên tư vấn ISO", now, session_id),
         )
+
+    def archive_session(self, session_id: str) -> bool:
+        """Lưu trữ mềm phiên trò chuyện (`status = 'archived'`), giữ nguyên dữ liệu lịch sử."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.db.connect() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                self.db._adapt_sql(
+                    "UPDATE conversations SET status = 'archived', updated_at = ? WHERE session_id = ?"
+                ),
+                (now, sid),
+            )
+            return bool(cur.rowcount and cur.rowcount > 0)
+
+    def count_session_messages(self, session_ids: list[str]) -> dict[str, int]:
+        """Đếm nhanh số tin nhắn theo từng `session_id` bằng `GROUP BY` (phục vụ thẻ `/sessions`)."""
+        clean_ids = [str(s).strip() for s in (session_ids or []) if str(s).strip()]
+        if not clean_ids:
+            return {}
+        unique_ids = list(dict.fromkeys(clean_ids))
+        counts: dict[str, int] = {sid: 0 for sid in unique_ids}
+        for idx in range(0, len(unique_ids), 200):
+            batch = unique_ids[idx : idx + 200]
+            placeholders = ", ".join("?" for _ in batch)
+            rows = self.db.fetchall(
+                f"""
+                SELECT session_id, COUNT(*)
+                FROM conversation_messages
+                WHERE session_id IN ({placeholders})
+                GROUP BY session_id
+                """,
+                tuple(batch),
+            )
+            for sid, cnt in rows:
+                counts[str(sid)] = int(cnt or 0)
+        return counts
 
     def delete_session(self, session_id: str) -> None:
         if not self.db.is_postgres:

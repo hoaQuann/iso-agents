@@ -1,0 +1,496 @@
+version: "1.1"
+encoding: "UTF-8 (Unicode NFC — TCVN 6909:2001)"
+description: >
+  Kho tri thức Phân biệt 08 Nhóm Ngành nghề & Đối tượng chuẩn hóa đồng bộ với hệ thống phân loại Sales
+  (thuc_pham, co_ban, cntt, xnk, yte, nong_nghiep, xd, hiep_hoi) cùng các ngành mở rộng.
+
+industries:
+  # ----------------------------------------------------------------------------
+  # NHÓM 1: thuc_pham — DOANH NGHIỆP THỰC PHẨM
+  # ----------------------------------------------------------------------------
+  - id: "FOOD_AND_BEVERAGE"
+    group_key: "thuc_pham"
+    name: "Ngành Thực phẩm, Chế biến & Đóng gói Đồ uống / Nông sản chế biến"
+    requires_product_testing: true
+    testing_note: >
+      Phạm vi dự án liên quan trực tiếp đến sản phẩm thực phẩm / nông sản chế biến: doanh nghiệp BẮT BUỘC
+      thực hiện thử nghiệm chỉ tiêu an toàn thực phẩm tại phòng thử nghiệm độc lập được công nhận (ISO/IEC 17025)
+      hoặc cơ quan nhà nước chỉ định. Tiến độ và chi phí Phương pháp luận CHƯA BAO GỒM thời gian và công việc gửi mẫu thử nghiệm bên thứ 3.
+    legal_context: >
+      Tuân thủ Luật An toàn thực phẩm (cùng các dự thảo sửa đổi, Thông tư và Nghị định hướng dẫn mới nhất),
+      Luật Chất lượng sản phẩm, hàng hóa sửa đổi số 78/2025/QH15 và Nghị định 37/2026/NĐ-CP về an toàn thực phẩm lưu thông nội địa và xuất khẩu.
+    keywords:
+      - "thực phẩm"
+      - "chè"
+      - "trà xanh"
+      - "trà đen"
+      - "trà ô long"
+      - "trà thảo mộc"
+      - "trà túi lọc"
+      - "chè xanh"
+      - "chè sen"
+      - "cà phê"
+      - "đồ uống"
+      - "nước giải khát"
+      - "bánh kẹo"
+      - "sữa"
+      - "chế biến thực phẩm"
+      - "đóng gói thực phẩm"
+      - "gia vị"
+      - "nước mắm"
+      - "yến sào"
+      - "mật ong"
+      - "hạt điều"
+      - "gạo"
+      - "trái cây sấy"
+      - "thức ăn chăn nuôi"
+      - "suất ăn"
+      - "nhà hàng"
+      - "bếp ăn"
+      - "thực phẩm chức năng"
+      - "nông sản chế biến"
+    standards:
+      - code: "ISO 22000:2018"
+        name: "Hệ thống Quản lý An toàn Thực phẩm (FSMS)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Kết hợp toàn diện nguyên tắc HACCP với hệ thống quản lý chuẩn ISO, được công nhận rộng rãi cho kênh siêu thị (AEON, WinMart, Co.opmart...) và xuất khẩu."
+      - code: "HACCP (TCVN 5603:2023)"
+        name: "Hệ thống Phân tích Mối nguy và Điểm kiểm soát tới hạn (HACCP)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Kiểm soát mối nguy sinh học, hóa học, vật lý xuyên suốt công đoạn chế biến và đóng gói; tối ưu ngay từ xưởng quy mô nhỏ."
+      - code: "GMP (Thực hành sản xuất tốt)"
+        name: "Thực hành Sản xuất Tốt (GMP)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Chuẩn hóa điều kiện nhà xưởng, thiết bị, vệ sinh và kiểm soát quá trình sản xuất thực phẩm / thực phẩm bảo vệ sức khỏe."
+      - code: "FSSC 22000 v6"
+        name: "Chương trình Chứng nhận Hệ thống An toàn Thực phẩm FSSC 22000 (Foundation FSSC)"
+        applicable_scales: ["MEDIUM_TO_LARGE", "LARGE"]
+        priority: "ADVANCED"
+        rationale: "Chương trình chứng nhận toàn diện được GFSI thừa nhận, dành cho doanh nghiệp vừa -> lớn và tập đoàn xuất khẩu chuỗi bán lẻ toàn cầu."
+      - code: "Halal"
+        name: "Chứng nhận Thực phẩm Halal"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "OPTIONAL"
+        rationale: "Mở rộng xuất khẩu sang thị trường Hồi giáo (Trung Đông, Malaysia, Indonesia)."
+    expected_documents:
+      - "Chính sách & Mục tiêu An toàn Thực phẩm"
+      - "Chương trình Tiên quyết (PRPs) và Quy phạm vệ sinh chuẩn (SSOP): vệ sinh nhà xưởng, nguồn nước, kiểm soát côn trùng, vệ sinh cá nhân"
+      - "Kế hoạch HACCP: Phân tích mối nguy, xác định điểm kiểm soát tới hạn (CCP / OPRP) và biểu mẫu giám sát"
+      - "Quy trình Kiểm soát tài liệu, Kiểm soát hồ sơ, Đánh giá nội bộ và Xem xét của Lãnh đạo"
+      - "Quy trình Truy xuất nguồn gốc, Thu hồi sản phẩm không an toàn và Kế hoạch kiểm nghiệm định kỳ sản phẩm"
+      - "Tài liệu chuyên sâu đặc thù của GMP / FSSC 22000 (phòng vệ thực phẩm, chống gian lận thực phẩm — áp dụng khi chọn gói nâng cao)"
+
+  # ----------------------------------------------------------------------------
+  # NHÓM 2: nong_nghiep — DOANH NGHIỆP NÔNG NGHIỆP, THỦY SẢN, HTX, NÔNG HỘ
+  # ----------------------------------------------------------------------------
+  - id: "AGRICULTURE_PRIMARY"
+    group_key: "nong_nghiep"
+    name: "Ngành Nông nghiệp & Thủy sản (Trồng trọt, Chăn nuôi, Thủy sản — HTX / Nông hộ / Trang trại)"
+    requires_product_testing: true
+    testing_note: >
+      Phạm vi dự án liên quan đến hàng nông sản / vùng nuôi trồng: doanh nghiệp/HTX BẮT BUỘC thực hiện
+      thử nghiệm mẫu sản phẩm và mẫu môi trường (đất, nước tưới, không khí theo yêu cầu VietGAP/GlobalG.A.P./Organic)
+      tại phòng thử nghiệm độc lập được công nhận (ISO/IEC 17025) hoặc cơ quan nhà nước chỉ định. Tiến độ Phương pháp luận
+      CHƯA BAO GỒM thời gian, chi phí gửi mẫu thử nghiệm tại tổ chức độc lập thứ 3.
+    legal_context: >
+      Căn cứ Luật Chất lượng sản phẩm, hàng hóa sửa đổi số 78/2025/QH15 (Điều 6 khoản 4 và Điều 6d), Nghị định 37/2026/NĐ-CP
+      và Thông tư 14/2026/TT-BKHCN: Nhà nước ưu tiên hỗ trợ áp dụng GAP, Nông nghiệp hữu cơ (Organic), năng suất xanh,
+      truy xuất nguồn gốc chuỗi cung ứng và xem xét miễn, giảm kiểm tra chất lượng.
+    keywords:
+      - "trồng trọt"
+      - "vùng trồng"
+      - "nông hộ"
+      - "hợp tác xã"
+      - "htx"
+      - "rau củ"
+      - "trái cây"
+      - "chăn nuôi"
+      - "nuôi trồng thủy sản"
+      - "thủy sản"
+      - "trang trại"
+      - "nông nghiệp"
+      - "sầu riêng"
+      - "thanh long"
+      - "bưởi"
+      - "lúa"
+      - "cây ăn trái"
+      - "vườn chè"
+      - "ocop"
+      - "hữu cơ"
+      - "organic"
+      - "vietgap"
+      - "globalgap"
+    standards:
+      - code: "VietGAP (TCVN 11892-1:2026)"
+        name: "Thực hành Sản xuất Nông nghiệp Tốt tại Việt Nam — VietGAP (Trồng trọt / Chăn nuôi / Thủy sản)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Chuẩn mực trọng tâm cho nông hộ, HTX và trang trại để cung ứng vào hệ thống siêu thị lớn và gắn mã số định danh/tọa độ vùng trồng."
+      - code: "OCOP (1 – 5 sao)"
+        name: "Tư vấn Hồ sơ Đánh giá, Phân hạng Sản phẩm Chương trình Mỗi xã một sản phẩm — OCOP (1 đến 5 sao, hiệu lực 36 tháng)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Nâng tầm thương hiệu đặc sản vùng miền, chuẩn hóa câu chuyện sản phẩm, bao bì nhãn mác và hồ sơ minh chứng chấm điểm Hội đồng Huyện/Tỉnh/Trung ương."
+      - code: "GlobalG.A.P."
+        name: "Thực hành Nông nghiệp Tốt Toàn cầu (GlobalG.A.P.)"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Cần thiết khi doanh nghiệp/HTX hướng đến xuất khẩu nông sản tươi sang EU, Mỹ, Nhật Bản, Hàn Quốc."
+      - code: "Organic (TCVN 11041 / USDA / EU Organic)"
+        name: "Chứng nhận Nông nghiệp Hữu cơ (Organic)"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "ADVANCED"
+        rationale: "Gia tăng giá trị phân khúc nông sản sạch cao cấp với kế hoạch chuyển đổi hữu cơ và kiểm soát phân bón/BVTV sinh học."
+    expected_documents:
+      - "Sơ đồ quy hoạch vùng trồng trọt, chuồng trại chăn nuôi, ao nuôi thủy sản (gắn mã số định danh/tọa độ theo TCVN 11892-1:2026)"
+      - "Kết quả phân tích mẫu môi trường (đất, nước tưới, không khí) và mẫu nông sản tại phòng thử nghiệm độc lập ISO/IEC 17025"
+      - "Quy trình kỹ thuật canh tác / chăn nuôi / nuôi trồng thủy sản chuẩn VietGAP hoặc GlobalG.A.P."
+      - "Sổ Nhật ký sản xuất đồng ruộng / trang trại (lưu trữ tối thiểu 12 tháng), kiểm soát giống, phân bón, thuốc BVTV/thú y và thời gian cách ly"
+      - "Quy trình kiểm soát thu hoạch, sơ chế, bảo quản, an toàn lao động & Hệ thống mã số truy xuất nguồn gốc điện tử QR Code / Blockchain"
+      - "Kế hoạch chuyển đổi hữu cơ (nếu làm Organic) và Bộ hồ sơ Câu chuyện sản phẩm, bao bì nhãn mác minh chứng tiêu chí OCOP (1 – 5 sao)"
+
+  # ----------------------------------------------------------------------------
+  # NHÓM 3: cntt — DOANH NGHIỆP CÔNG NGHỆ THÔNG TIN, PHẦN MỀM & DỮ LIỆU
+  # ----------------------------------------------------------------------------
+  - id: "IT_SOFTWARE_DATA"
+    group_key: "cntt"
+    name: "Ngành Công nghệ Thông tin, Phần mềm, Thương mại Điện tử & Dữ liệu"
+    requires_product_testing: false
+    testing_note: ""
+    legal_context: >
+      Tuân thủ Luật An ninh mạng, quy định Bảo vệ dữ liệu cá nhân, đặc biệt là Điều 18 và Điều 19 Nghị định 37/2026/NĐ-CP
+      hướng dẫn Luật Chất lượng sản phẩm, hàng hóa sửa đổi (Luật số 78/2025/QH15) về trách nhiệm bảo đảm an toàn thông tin,
+      bảo mật dữ liệu khi vận hành nền tảng số và chuỗi cung ứng điện tử.
+    keywords:
+      - "phần mềm"
+      - "công nghệ thông tin"
+      - "cntt"
+      - "it"
+      - "saas"
+      - "bigdata"
+      - "data warehouse"
+      - "ai"
+      - "trí tuệ nhân tạo"
+      - "trung tâm dữ liệu"
+      - "viễn thông"
+      - "fintech"
+      - "thương mại điện tử"
+      - "chuyển đổi số"
+      - "nền tảng số"
+      - "bảo mật"
+    standards:
+      - code: "ISO/IEC 27001:2022"
+        name: "Hệ thống Quản lý An toàn Thông tin (ISMS)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Tiêu chuẩn tiên quyết bảo vệ tài sản thông tin, hạ tầng kỹ thuật và dữ liệu theo 93 biện pháp kiểm soát Phụ lục A (SoA)."
+      - code: "ISO/IEC 27701:2019"
+        name: "Hệ thống Quản lý Thông tin Riêng tư & Bảo vệ Dữ liệu Cá nhân (PIMS)"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Mở rộng trực tiếp từ ISO/IEC 27001 nhằm tuân thủ nghiêm ngặt quy định bảo vệ dữ liệu cá nhân trong và ngoài nước."
+      - code: "ISO/IEC 20000-1:2018"
+        name: "Hệ thống Quản lý Dịch vụ CNTT (ITSM)"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Chuẩn hóa vận hành SLA, quản trị sự cố và nâng cao chất lượng cung cấp dịch vụ CNTT / Outsourcing."
+      - code: "ISO/IEC 42001:2023"
+        name: "Hệ thống Quản lý Trí tuệ Nhân tạo (AIMS)"
+        applicable_scales: ["MEDIUM_TO_LARGE", "LARGE"]
+        priority: "ADVANCED"
+        rationale: "Hệ thống quản trị tiên tiến hàng đầu cho tập đoàn và doanh nghiệp phát triển/vận hành giải pháp AI."
+    expected_documents:
+      - "Chính sách & Mục tiêu An toàn thông tin và Bảo mật dữ liệu"
+      - "Danh mục Tài sản thông tin, Quy trình Đánh giá & Xử lý rủi ro bảo mật"
+      - "Bản Tuyên bố Áp dụng (SoA — Statement of Applicability) theo 93 biện pháp kiểm soát Phụ lục A của ISO/IEC 27001:2022"
+      - "Quy trình Kiểm soát truy cập, Mã hóa dữ liệu, An toàn mạng và Ứng phó sự cố an ninh mạng"
+      - "Hệ thống hồ sơ nhật ký (Logs), sao lưu – khôi phục (BCP/DRP) và bảo mật phát triển phần mềm (SDLC)"
+      - "Tài liệu chuyên sâu đặc thù của ISO/IEC 27701 (bảo vệ DLCN) hoặc ISO/IEC 20000-1 (quản lý SLA/ITSM)"
+
+  # ----------------------------------------------------------------------------
+  # NHÓM 4: xnk — DOANH NGHIỆP SẢN XUẤT & XNK HÀNG HÓA NHÓM 2 (HỢP QUY QCVN)
+  # ----------------------------------------------------------------------------
+  - id: "IMPORT_EXPORT_GROUP2"
+    group_key: "xnk"
+    name: "Doanh nghiệp Sản xuất & Xuất Nhập Khẩu Hàng hóa Nhóm 2 (Chứng nhận & Công bố Hợp quy QCVN)"
+    requires_product_testing: false
+    testing_note: >
+      Lưu ý đối với sản phẩm, hàng hóa Nhóm 2 thuộc diện Hợp quy (QCVN): doanh nghiệp bắt buộc lấy mẫu đại diện
+      thử nghiệm tại Tổ chức thử nghiệm được công nhận/chỉ định theo quy chuẩn kỹ thuật tương ứng (Phương thức 1, 2, 5 hoặc 7).
+      Nếu áp dụng kèm ISO 9001:2015 (Phương thức 5), doanh nghiệp được hưởng cơ chế miễn, giảm mẫu thử nghiệm giám sát theo Khoản 6, 7 Điều 5 Thông tư 14/2026/TT-BKHCN.
+    legal_context: >
+      Căn cứ Luật Chất lượng sản phẩm, hàng hóa sửa đổi (78/2025/QH15), Luật Tiêu chuẩn và Quy chuẩn kỹ thuật sửa đổi (70/2025/QH15),
+      Nghị định 37/2026/NĐ-CP (Điều 33, 66, 68) và Thông tư 14/2026/TT-BKHCN (Điều 5, 11, 12, 13, Phụ lục IV & V):
+      Hàng hóa Nhóm 2 (rủi ro trung bình và cao) BẮT BUỘC Chứng nhận & Công bố Hợp quy (CR) trước khi thông quan hoặc lưu thông
+      (tránh rủi ro phạt 30 – 150 triệu đồng hoặc buộc thu hồi/tái xuất).
+    keywords:
+      - "xuất nhập khẩu"
+      - "xnk"
+      - "nhập khẩu"
+      - "xuất khẩu"
+      - "hợp quy"
+      - "qcvn"
+      - "nhóm 2"
+      - "thông quan"
+      - "hải quan"
+      - "đồ chơi"
+      - "điện gia dụng"
+      - "thiết bị điện"
+      - "mũ bảo hiểm"
+      - "dây cáp điện"
+      - "phân bón"
+      - "hóa chất công nghiệp"
+      - "mã hs"
+    standards:
+      - code: "Chứng nhận & Công bố Hợp quy (CR / QCVN)"
+        name: "Chứng nhận Hợp quy & Công bố Hợp quy Sản phẩm Nhóm 2 theo Thông tư 14/2026/TT-BKHCN"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Nghĩa vụ pháp lý bắt buộc trước khi thông quan hoặc lưu thông hàng hóa nhóm 2 (Phương thức 5 hiệu lực tới 05 năm cho nhà máy sản xuất; Phương thức 7 theo lô hàng nhập khẩu)."
+      - code: "ISO 9001:2015"
+        name: "Hệ thống Quản lý Chất lượng (QMS — Hỗ trợ Phương thức 5 miễn, giảm thử nghiệm giám sát)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Theo Khoản 6, 7 Điều 5 Thông tư 14/2026/TT-BKHCN, có ISO 9001:2015 giúp doanh nghiệp được hưởng quyền miễn, giảm mẫu thử nghiệm giám sát và đánh giá quá trình sản xuất."
+      - code: "Hợp chuẩn (TCVN) & Hộ chiếu số sản phẩm / GS1"
+        name: "Chứng nhận Hợp chuẩn (TCVN), Nhãn điện tử / Hộ chiếu số & Mã số mã vạch GS1"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Đáp ứng Điều 33, Điều 68 Nghị định 37/2026/NĐ-CP về nhãn hàng hóa vật lý, nhãn điện tử, hộ chiếu số sản phẩm và hiển thị trên sàn TMĐT."
+    expected_documents:
+      - "Bản rà soát danh mục hàng hóa, Mã HS, phân loại mức độ rủi ro (Nhóm 2) và Quy chuẩn kỹ thuật quốc gia (QCVN) tương ứng"
+      - "Bản thuyết minh kỹ thuật, bản vẽ thiết kế và thông số đặc tính kỹ thuật sản phẩm"
+      - "Quy trình sản xuất & Hệ thống quản lý chất lượng ISO 9001:2015 (đối với Phương thức 5) hoặc Bộ hồ sơ lô hàng XNK (Hợp đồng, Invoice, Packing List, Tờ khai hải quan, C/Q đối với Phương thức 7)"
+      - "Phiếu kết quả thử nghiệm mẫu đại diện tại Tổ chức thử nghiệm được công nhận/chỉ định"
+      - "Mẫu nhãn hàng hóa vật lý, nhãn điện tử hoặc Hộ chiếu số sản phẩm (Điều 33, 68 Nghị định 37/2026/NĐ-CP)"
+      - "Bản đăng ký công bố hợp quy (Phụ lục IV Thông tư 14/2026/TT-BKHCN) & Báo cáo tự đánh giá hợp quy (Phụ lục V) nộp trên CSDL quốc gia / Cổng Một cửa Quốc gia"
+
+  # ----------------------------------------------------------------------------
+  # NHÓM 5: yte — DOANH NGHIỆP TRANG THIẾT BỊ Y TẾ & VẬT TƯ Y TẾ
+  # ----------------------------------------------------------------------------
+  - id: "MEDICAL_HEALTHCARE"
+    group_key: "yte"
+    name: "Ngành Trang thiết bị Y tế, Vật tư Y tế, Hóa chất Xét nghiệm & Sinh phẩm"
+    requires_product_testing: false
+    testing_note: "Lưu ý kiểm định/thử nghiệm tính năng an toàn sinh học, hiệu chuẩn thiết bị y tế và thẩm định môi trường phòng sạch theo quy định Bộ Y tế (nếu thuộc diện lưu hành)."
+    legal_context: >
+      Tuân thủ quy định quản lý Trang thiết bị Y tế của Bộ Y tế & Sở Y tế, Luật 78/2025/QH15 và Nghị định 37/2026/NĐ-CP
+      (bao gồm quy định ghi nhãn rõ chủ sở hữu trang thiết bị y tế và chủ sở hữu số lưu hành). ISO 13485:2016 là điều kiện tiên quyết
+      để công bố đủ điều kiện sản xuất, đăng ký số lưu hành và đấu thầu bệnh viện toàn quốc.
+    keywords:
+      - "y tế"
+      - "thiết bị y tế"
+      - "trang thiết bị y tế"
+      - "vật tư y tế"
+      - "hóa chất xét nghiệm"
+      - "sinh phẩm"
+      - "khẩu trang"
+      - "găng tay y tế"
+      - "dược phẩm"
+      - "mỹ phẩm"
+      - "phòng khám"
+      - "bệnh viện"
+    standards:
+      - code: "ISO 13485:2016"
+        name: "Hệ thống Quản lý Chất lượng Trang thiết bị Y tế"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Điều kiện tiên quyết để công bố đủ điều kiện sản xuất, đăng ký số lưu hành tại Bộ Y tế/Sở Y tế và tham gia đấu thầu bệnh viện."
+      - code: "ISO 9001:2015"
+        name: "Hệ thống Quản lý Chất lượng (Tích hợp QMS)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Tích hợp nâng cao hiệu quả quản trị tổng thể doanh nghiệp và bổ trợ hồ sơ năng lực."
+      - code: "GMP / CGMP / ISO 22716"
+        name: "Thực hành Sản xuất Tốt (GMP / Mỹ phẩm / Dược phẩm)"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Áp dụng theo đặc thù sản phẩm y tế, mỹ phẩm hoặc dược phẩm/thực phẩm bảo vệ sức khỏe."
+    expected_documents:
+      - "Sổ tay Chất lượng, Chính sách & Mục tiêu Chất lượng Trang thiết bị Y tế (ISO 13485:2016)"
+      - "Hồ sơ Kỹ thuật Trang thiết bị Y tế (Medical Device File / CSDT)"
+      - "Quy trình Quản lý rủi ro đối với Trang thiết bị Y tế trong suốt vòng đời sản phẩm (định hướng ISO 14971)"
+      - "Quy trình kiểm soát môi trường sản xuất, kiểm soát nhiễm khuẩn, tiệt trùng, phòng sạch và thẩm định quá trình"
+      - "Quy trình định danh, truy xuất nguồn gốc, ghi nhãn TTBYT (chủ sở hữu TTBYT & chủ sở hữu số lưu hành theo NĐ 37/2026/NĐ-CP)"
+      - "Quy trình giám sát sau bán hàng, xử lý khiếu nại và thông báo sự cố bất lợi / thu hồi sản phẩm (Vigilance)"
+
+  # ----------------------------------------------------------------------------
+  # NHÓM 6: xd — NGÀNH XÂY DỰNG, CƠ ĐIỆN (M&E), PCCC & VẬT LIỆU XÂY DỰNG (VLXD)
+  # ----------------------------------------------------------------------------
+  - id: "CONSTRUCTION_AND_MATERIALS"
+    group_key: "xd"
+    name: "Ngành Xây dựng, Cơ điện (M&E), PCCC & Vật liệu Xây dựng (VLXD)"
+    requires_product_testing: false
+    testing_note: >
+      Đối với đơn vị sản xuất/nhập khẩu Vật liệu xây dựng (VLXD): cần lấy mẫu đại diện thử nghiệm chỉ tiêu cơ lý, hóa, chống cháy
+      tại phòng thử nghiệm đạt chuẩn LAS-XD / VILAS (ISO/IEC 17025) được Bộ Xây dựng chỉ định để chứng nhận Hợp quy QCVN 16:2023/BXD.
+      Khi có chứng chỉ ISO 9001:2015 (IAF/APAC), doanh nghiệp được miễn, giảm mẫu thử nghiệm & đánh giá quá trình sản xuất trong kỳ giám sát hợp quy (Khoản 6, 7 Điều 5 Thông tư 14/2026/TT-BKHCN).
+    legal_context: >
+      Đáp ứng yêu cầu Hồ sơ mời thầu trên Hệ thống mạng đấu thầu quốc gia (e-GP) và điều kiện làm Nhà thầu phụ cho Tổng thầu/FDI
+      (Bộ 3 QHSE). Với VLXD: tuân thủ Luật 78/2025/QH15, Nghị định 37/2026/NĐ-CP, Thông tư 14/2026/TT-BKHCN (Khoản 6, 7 Điều 5)
+      và QCVN 16:2023/BXD để đủ điều kiện nghiệm thu công trình và thanh quyết toán.
+    keywords:
+      - "xây dựng"
+      - "xây lắp"
+      - "thi công"
+      - "nhà thầu"
+      - "thầu phụ"
+      - "cơ điện"
+      - "m&e"
+      - "pccc"
+      - "hạ tầng"
+      - "vật liệu xây dựng"
+      - "vlxd"
+      - "xi măng"
+      - "bê tông"
+      - "gạch"
+      - "thép xây dựng"
+      - "sơn"
+      - "kính xây dựng"
+      - "cửa chống cháy"
+      - "qcvn 16"
+    standards:
+      - code: "ISO 9001:2015"
+        name: "Hệ thống Quản lý Chất lượng Xây dựng (QMS — Bộ 3 Đấu thầu QHSE)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Ghi chuẩn xác phạm vi mã ngành xây dựng gói thầu e-GP; đồng thời giúp nhà máy VLXD hưởng miễn, giảm mẫu thử nghiệm giám sát hợp quy theo TT 14/2026/TT-BKHCN."
+      - code: "ISO 14001:2015"
+        name: "Hệ thống Quản lý Môi trường Công trường & Nhà máy (EMS — Bộ 3 Đấu thầu QHSE)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Kiểm soát bụi, tiếng ồn, chất thải rắn xây dựng; tiêu chí chấm điểm năng lực kỹ thuật trong hồ sơ mời thầu."
+      - code: "ISO 45001:2018"
+        name: "Hệ thống Quản lý An toàn & Sức khỏe Nghề nghiệp (OH&S — Bộ 3 Đấu thầu QHSE)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Bắt buộc cho nhà thầu xây lắp/M&E/PCCC kiểm soát rủi ro làm việc trên cao, an toàn điện, giàn giáo (HIRADC)."
+      - code: "Chứng nhận Hợp quy VLXD (QCVN 16:2023/BXD) / Hợp chuẩn (TCVN)"
+        name: "Chứng nhận & Công bố Hợp quy Vật liệu Xây dựng (QCVN 16:2023/BXD) và Hợp chuẩn TCVN"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Bắt buộc đối với đơn vị sản xuất/nhập khẩu VLXD (Phương thức 5 hiệu lực tới 05 năm hoặc Phương thức 1, 7 cho lô hàng nhập khẩu) để nghiệm thu công trình."
+    expected_documents:
+      - "Chính sách & Mục tiêu Tích hợp QHSE (Chất lượng thi công – Bảo vệ môi trường – An toàn công trường/nhà máy)"
+      - "Quy trình Quản lý thi công xây lắp, kiểm soát thiết kế, quản lý nhà thầu phụ, kiểm tra vật tư đầu vào và nghiệm thu bàn giao (ISO 9001:2015)"
+      - "Hồ sơ Nhận diện khía cạnh môi trường, kiểm soát bụi, tiếng ồn, chất thải rắn xây dựng (ISO 14001:2015)"
+      - "Ma trận Nhận diện mối nguy & Đánh giá rủi ro an toàn công trường (HIRADC), biện pháp làm việc trên cao, an toàn điện, giàn giáo (ISO 45001:2018)"
+      - "Quy trình kiểm soát chất lượng quá trình sản xuất (FPC) & Bản thuyết minh kỹ thuật phục vụ Hợp quy QCVN 16:2023/BXD / Hợp chuẩn TCVN"
+      - "Phiếu kết quả thử nghiệm mẫu VLXD tại phòng thí nghiệm LAS-XD / VILAS (ISO/IEC 17025) & Hồ sơ Công bố hợp quy nộp Sở Xây dựng (Phụ lục IV TT 14/2026)"
+
+  # ----------------------------------------------------------------------------
+  # NHÓM 7: hiep_hoi — HIỆP HỘI DOANH NGHIỆP & HỘI NGÀNH HÀNG (ĐỐI TÁC MOU)
+  # ----------------------------------------------------------------------------
+  - id: "BUSINESS_ASSOCIATION"
+    group_key: "hiep_hoi"
+    name: "Hiệp hội Doanh nghiệp & Hội Ngành hàng (Hợp tác Chiến lược MOU & Hỗ trợ Hội viên)"
+    requires_product_testing: false
+    testing_note: ""
+    legal_context: >
+      Đồng hành cùng Ban Chấp hành Hiệp hội phổ biến đồng loạt Luật 78/2025/QH15, Luật 70/2025/QH15, Nghị định 37/2026/NĐ-CP
+      và Thông tư 14/2026/TT-BKHCN; hỗ trợ doanh nghiệp hội viên tiếp cận cơ chế miễn giảm thử nghiệm, tài trợ Chương trình Quốc gia
+      nâng cao năng suất chất lượng và Giải thưởng Chất lượng Quốc gia.
+    keywords:
+      - "hiệp hội"
+      - "hội ngành hàng"
+      - "hội doanh nghiệp"
+      - "hội doanh nhân"
+      - "liên minh hợp tác xã"
+      - "câu lạc bộ doanh nhân"
+      - "hội viên"
+      - "mou"
+    standards:
+      - code: "Chương trình Hợp tác Chiến lược (MOU) & Hội thảo Pháp lý 2026"
+        name: "Ký kết MOU, Đồng tổ chức Hội thảo Pháp lý 2026 & Đào tạo Nhận thức miễn phí cho Hội viên"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Tạo giá trị thiết thực cho cộng đồng hội viên về Luật 78/2025/QH15, ATTP, EPR, CBAM và mở khóa kênh Siêu thị / FDI / Đấu thầu."
+      - code: "Gói Hệ thống Quản lý & Chứng nhận Đa ngành cho Hội viên (ISO / HACCP / VietGAP / Hợp quy)"
+        name: "Gói ưu đãi đặc quyền cho Hội viên (ISO 9001/14001/45001/27001/13485, ISO 22000/HACCP/VietGAP/OCOP, QCVN/TCVN/GS1)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Chính sách ưu đãi phí riêng cho doanh nghiệp có giấy giới thiệu Hiệp hội kèm cơ chế trích lập quỹ đồng hành phát triển Hội."
+      - code: "Gói Chuyển đổi Xanh & Khí nhà kính (ISO 14064-1 / ISO 14067 CFP / ISO 50001 / CBAM)"
+        name: "Tư vấn Chuyển đổi Xanh, Kiểm kê Khí nhà kính & Tín chỉ Các-bon cho Hội viên xuất khẩu"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Đón đầu yêu cầu xuất khẩu xanh, báo cáo CBAM và ESG cho các hội ngành hàng xuất khẩu chủ lực."
+    expected_documents:
+      - "Dự thảo Biên bản Ghi nhớ Hợp tác Chiến lược (MOU) giữa Tổ chức Chứng nhận & Quý Hiệp hội"
+      - "Kế hoạch Đồng tổ chức Hội thảo / Tập huấn Chuyên đề Pháp lý 2026 miễn phí cho Doanh nghiệp Hội viên"
+      - "Bộ Checklist chẩn đoán miễn phí Hồ sơ Đấu thầu, Kênh Siêu thị (AEON, WinMart, Co.opmart, Lotte...) và Vendor Audit FDI"
+      - "Chính sách Ưu đãi Đặc quyền dành cho Hội viên & Cơ chế đồng hành xây dựng Quỹ hoạt động Hội"
+
+  # ----------------------------------------------------------------------------
+  # NHÓM 8: co_ban — DOANH NGHIỆP SẢN XUẤT CÔNG NGHIỆP, THƯƠNG MẠI & DỊCH VỤ CHUNG
+  # ----------------------------------------------------------------------------
+  - id: "GENERAL_PRODUCTION_SERVICE"
+    group_key: "co_ban"
+    name: "Doanh nghiệp Sản xuất Công nghiệp, Thương mại & Dịch vụ Chung (Nhóm Cơ bản)"
+    requires_product_testing: false
+    testing_note: ""
+    legal_context: >
+      Theo Luật Chất lượng sản phẩm, hàng hóa sửa đổi (Luật số 78/2025/QH15), Nghị định 37/2026/NĐ-CP và Thông tư 14/2026/TT-BKHCN,
+      Nhà nước ưu tiên trong quản lý, xem xét miễn giảm kiểm tra chất lượng đối với doanh nghiệp áp dụng hệ thống quản lý tiên tiến
+      theo tiêu chuẩn quốc tế, đồng thời siết chặt yêu cầu an toàn vệ sinh lao động và bảo vệ môi trường.
+    keywords:
+      - "sản xuất"
+      - "cơ khí"
+      - "điện tử"
+      - "linh kiện"
+      - "ô tô"
+      - "bao bì"
+      - "nhựa"
+      - "dệt may"
+      - "da giày"
+      - "gỗ"
+      - "nội thất"
+      - "gia công"
+      - "thương mại"
+      - "dịch vụ"
+      - "logistics"
+      - "vận tải"
+      - "kho bãi"
+      - "giáo dục"
+      - "đào tạo"
+      - "tư vấn"
+      - "du lịch"
+      - "khách sạn"
+      - "phòng thử nghiệm"
+      - "hiệu chuẩn"
+    standards:
+      - code: "ISO 9001:2015"
+        name: "Hệ thống Quản lý Chất lượng (QMS)"
+        applicable_scales: ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "CORE"
+        rationale: "Chuẩn hóa quy trình sản xuất/cung cấp dịch vụ, nâng cao năng lực đấu thầu và kiểm soát chất lượng xuyên suốt."
+      - code: "ISO 14001:2015"
+        name: "Hệ thống Quản lý Môi trường (EMS — Ưu tiên đặc biệt cho đơn vị sản xuất)"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Kiểm soát chất thải, khí thải, nước thải và tuân thủ pháp luật môi trường tại nhà xưởng sản xuất."
+      - code: "ISO 45001:2018"
+        name: "Hệ thống Quản lý An toàn và Sức khỏe Nghề nghiệp (OH&S)"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "RECOMMENDED"
+        rationale: "Nhận diện mối nguy, đánh giá rủi ro an toàn lao động (HIRA) và phòng ngừa tai nạn lao động tại nhà máy/kho."
+      - code: "IATF 16949:2016"
+        name: "Hệ thống Quản lý Chất lượng Ngành Ô tô (nếu thuộc chuỗi cung ứng linh kiện ô tô)"
+        applicable_scales: ["MEDIUM_TO_LARGE", "LARGE"]
+        priority: "ADVANCED"
+        rationale: "Áp dụng cho doanh nghiệp cơ khí/điện tử tham gia chuỗi cung ứng linh kiện ô tô (Tier 1, Tier 2)."
+      - code: "ISO/IEC 17025:2017"
+        name: "Năng lực Phòng Thử nghiệm và Hiệu chuẩn (nếu có phòng Lab nội bộ/dịch vụ)"
+        applicable_scales: ["SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"]
+        priority: "OPTIONAL"
+        rationale: "Áp dụng nếu doanh nghiệp vận hành phòng thí nghiệm/hiệu chuẩn cần công nhận VILAS."
+    expected_documents:
+      - "Chính sách & Mục tiêu Chất lượng – Môi trường – An toàn và Sức khỏe nghề nghiệp"
+      - "Sổ tay Chất lượng & Các quy trình kiểm soát quá trình sản xuất / cung cấp dịch vụ (ISO 9001:2015)"
+      - "Quy trình Kiểm soát tài liệu, Kiểm soát hồ sơ, Đánh giá nội bộ, Kiểm soát sự không phù hợp (CAR) và Xem xét của Lãnh đạo"
+      - "Hồ sơ Nhận diện khía cạnh môi trường, kiểm soát chất thải & tuân thủ pháp luật môi trường (ISO 14001:2015)"
+      - "Hồ sơ Nhận diện mối nguy, đánh giá rủi ro an toàn lao động (HIRA) & ứng phó tình huống khẩn cấp (ISO 45001:2018)"
+      - "Quy trình Quản lý nguồn lực, Mua hàng – Đánh giá nhà cung cấp, Bảo trì thiết bị và Đo lường sự hài lòng khách hàng"
