@@ -267,159 +267,76 @@ def _build_malformed_and_duplicate_workbooks(tmp_path: Path) -> tuple[Path, Path
     return missing_col_path, dup_cert_path
 
 
-def _seed_search_benchmark_dataset(db: DualDatabaseAdapter, svc: CapabilityRegistryService, admin: AuthPrincipal) -> dict[str, str]:
-    """Seed multi-org certificates & scopes covering all 4 validity states, NFD text, and special chars."""
+def _seed_benchmark_certificates(svc: CapabilityRegistryService, admin: AuthPrincipal) -> dict[str, str]:
+    """Seed 5 certificates covering ACTIVE, EXPIRING_SOON, EXPIRED, perpetual, and DRAFT."""
     today = date.today()
     svc.create_or_update_organization(
         admin,
         ProviderOrgCreate(org_code="QUATEST3", org_name="Trung tâm Kỹ thuật 3", org_type="TESTING_LAB", priority_rank=20),
     )
-
-    c_active = svc.upsert_certificate(
-        admin,
-        CapabilityCertificateCreate(
-            org_code="ISSQ",
-            cert_number="1821/QĐ-BKHCN",
-            doc_type="Quyết định",
+    specs = [
+        ("active", CapabilityCertificateCreate(
+            org_code="ISSQ", cert_number="1821/QĐ-BKHCN", doc_type="Quyết định",
             expiry_date=(today + timedelta(days=365)).isoformat(),
             drive_file_id="drv-active-1821",
             drive_web_link="https://drive.google.com/file/d/drv-active-1821/view",
             attachment_pdf_url="https://drive.google.com/file/d/drv-active-1821/view",
-        ),
-    )
-    c_expiring = svc.upsert_certificate(
-        admin,
-        CapabilityCertificateCreate(
-            org_code="ISSQ",
-            cert_number="3623/QĐ-GĐ",
-            doc_type="Quyết định",
+        )),
+        ("expiring", CapabilityCertificateCreate(
+            org_code="ISSQ", cert_number="3623/QĐ-GĐ", doc_type="Quyết định",
             expiry_date=(today + timedelta(days=30)).isoformat(),
             drive_file_id="drv-exp-3623",
             drive_web_link="https://drive.google.com/file/d/drv-exp-3623/view",
-        ),
-    )
-    c_expired = svc.upsert_certificate(
-        admin,
-        CapabilityCertificateCreate(
-            org_code="ISSQ",
-            cert_number="1238/QĐ-KĐ",
-            doc_type="Quyết định",
+        )),
+        ("expired", CapabilityCertificateCreate(
+            org_code="ISSQ", cert_number="1238/QĐ-KĐ", doc_type="Quyết định",
             expiry_date=(today - timedelta(days=10)).isoformat(),
-        ),
-    )
-    c_perpetual = svc.upsert_certificate(
-        admin,
-        CapabilityCertificateCreate(
-            org_code="ISSQ",
-            cert_number="01/GCN-TV",
-            doc_type="Thông báo",
-            is_perpetual=True,
-        ),
-    )
-    c_draft = svc.upsert_certificate(
-        admin,
-        CapabilityCertificateCreate(
-            org_code="ISSQ",
-            cert_number="DRAFT-999/GCN",
-            doc_type="Giấy chứng nhận",
-            expiry_date=(today + timedelta(days=200)).isoformat(),
-            publish_status="DRAFT",
-        ),
-    )
-
-    items = [
-        CapabilityItemCreate(
-            org_code="ISSQ",
-            cert_id=c_active.cert_id,
-            group_code="TN",
-            subtype_code="TNTB",
-            capability_name_vi=_nfd("Thử nghiệm thủy sản và hải sản đông lạnh"),
-            test_method_vi=_nfd("Xác định hàm lượng chì (Pb) và thủy ngân"),
-            standard_code="QCVN 8-2:2011/BYT",
-            iaf_ea_code="IAF 03",
-            hs_code_hint="HS 0306",
-        ),
-        CapabilityItemCreate(
-            org_code="ISSQ",
-            cert_id=c_active.cert_id,
-            group_code="CN",
-            subtype_code="CNSP",
-            capability_name_vi=_nfd("Chứng nhận phù hợp phòng thử nghiệm"),
-            test_method_vi=_nfd("Đánh giá năng lực hiệu chuẩn"),
-            standard_code="ISO/IEC 17025:2017",
-            iaf_ea_code="IAF 03",
-            hs_code_hint="HS 0306",
-        ),
-        CapabilityItemCreate(
-            org_code="ISSQ",
-            cert_id=c_expiring.cert_id,
-            group_code="GĐ",
-            subtype_code="GĐHH",
-            capability_name_vi=_nfd("Giám định chất lượng nước và môi trường"),
-            test_method_vi=_nfd("Phân tích chỉ tiêu theo TCVN 6909:2001"),
-            standard_code="TCVN 6909:2001",
-            iaf_ea_code="IAF 03",
-            hs_code_hint="HS 2201",
-        ),
-        CapabilityItemCreate(
-            org_code="ISSQ",
-            cert_id=c_expired.cert_id,
-            group_code="KĐ",
-            subtype_code="KĐKT",
-            capability_name_vi=_nfd("Kiểm định thiết bị nâng hết hạn"),
-            test_method_vi="Thử tải tĩnh hết hạn",
-            standard_code="QCVN 07:2012/BLĐTBXH",
-            iaf_ea_code="IAF 18",
-            hs_code_hint="HS 8426",
-        ),
-        CapabilityItemCreate(
-            org_code="ISSQ",
-            cert_id=c_perpetual.cert_id,
-            group_code="TV",
-            subtype_code="TVQL",
-            capability_name_vi=_nfd("Tư vấn hệ thống quản lý thủy sản vĩnh viễn"),
-            test_method_vi="Tư vấn triển khai IAF 03",
-            standard_code="ISO 9001:2015",
-            iaf_ea_code="IAF 03",
-            hs_code_hint="HS 0306",
-        ),
-        CapabilityItemCreate(
-            org_code="ISSQ",
-            cert_id=c_draft.cert_id,
-            group_code="CNPH",
-            subtype_code="CNPH",
-            capability_name_vi="Năng lực nội bộ nháp chưa công bố",
-            test_method_vi="Phép thử nội bộ nháp",
-            standard_code="TCVN 6909:2001",
-            iaf_ea_code="IAF 03",
-            hs_code_hint="HS 0306",
-        ),
+        )),
+        ("perpetual", CapabilityCertificateCreate(
+            org_code="ISSQ", cert_number="01/GCN-TV", doc_type="Thông báo", is_perpetual=True,
+        )),
+        ("draft", CapabilityCertificateCreate(
+            org_code="ISSQ", cert_number="DRAFT-999/GCN", doc_type="Giấy chứng nhận",
+            expiry_date=(today + timedelta(days=200)).isoformat(), publish_status="DRAFT",
+        )),
     ]
-    for it in items:
-        svc.upsert_capability_item(admin, it)
+    return {key: svc.upsert_certificate(admin, payload).cert_id for key, payload in specs}
 
+
+def _seed_search_benchmark_dataset(db: DualDatabaseAdapter, svc: CapabilityRegistryService, admin: AuthPrincipal) -> dict[str, str]:
+    """Seed multi-org certificates & scopes covering all 4 validity states, NFD text, and special chars."""
+    cert_ids = _seed_benchmark_certificates(svc, admin)
+    core_items = [
+        ("active", "TN", "TNTB", _nfd("Thử nghiệm thủy sản và hải sản đông lạnh"), _nfd("Xác định hàm lượng chì (Pb) và thủy ngân"), "QCVN 8-2:2011/BYT", "IAF 03", "HS 0306"),
+        ("active", "CN", "CNSP", _nfd("Chứng nhận phù hợp phòng thử nghiệm"), _nfd("Đánh giá năng lực hiệu chuẩn"), "ISO/IEC 17025:2017", "IAF 03", "HS 0306"),
+        ("expiring", "GĐ", "GĐHH", _nfd("Giám định chất lượng nước và môi trường"), _nfd("Phân tích chỉ tiêu theo TCVN 6909:2001"), "TCVN 6909:2001", "IAF 03", "HS 2201"),
+        ("expired", "KĐ", "KĐKT", _nfd("Kiểm định thiết bị nâng hết hạn"), "Thử tải tĩnh hết hạn", "QCVN 07:2012/BLĐTBXH", "IAF 18", "HS 8426"),
+        ("perpetual", "TV", "TVQL", _nfd("Tư vấn hệ thống quản lý thủy sản vĩnh viễn"), "Tư vấn triển khai IAF 03", "ISO 9001:2015", "IAF 03", "HS 0306"),
+        ("draft", "CNPH", "CNPH", "Năng lực nội bộ nháp chưa công bố", "Phép thử nội bộ nháp", "TCVN 6909:2001", "IAF 03", "HS 0306"),
+    ]
+    for ckey, grp, sub, name_vi, method_vi, std, iaf, hs in core_items:
+        svc.upsert_capability_item(
+            admin,
+            CapabilityItemCreate(
+                org_code="ISSQ", cert_id=cert_ids[ckey], group_code=grp, subtype_code=sub,
+                capability_name_vi=name_vi, test_method_vi=method_vi,
+                standard_code=std, iaf_ea_code=iaf, hs_code_hint=hs,
+            ),
+        )
     for idx in range(54):
         svc.upsert_capability_item(
             admin,
             CapabilityItemCreate(
                 org_code="QUATEST3" if idx % 2 else "ISOCERT",
-                group_code="CN",
-                subtype_code="CNSP",
+                group_code="CN", subtype_code="CNSP",
                 capability_name_vi=f"Chứng nhận sản phẩm công nghiệp mẫu số {idx}",
                 test_method_vi=f"Phép thử cơ lý mã {idx}",
                 standard_code=f"TCVN {7000 + idx}:2020",
-                iaf_ea_code="IAF 17",
-                hs_code_hint="HS 7214",
+                iaf_ea_code="IAF 17", hs_code_hint="HS 7214",
             ),
         )
     sync_capability_fts(db)
-    return {
-        "active": c_active.cert_id,
-        "expiring": c_expiring.cert_id,
-        "expired": c_expired.cert_id,
-        "perpetual": c_perpetual.cert_id,
-        "draft": c_draft.cert_id,
-    }
+    return cert_ids
 
 
 # ---------------------------------------------------------------------------
@@ -678,7 +595,7 @@ def test_importer_20_sheet_commit_nfc_idempotency_and_cli(tmp_path: Path) -> Non
             "certs": int(db.fetchone("SELECT COUNT(*) FROM capability_certificates")[0]),
             "refs": int(db.fetchone("SELECT COUNT(*) FROM capability_certificate_legal_refs")[0]),
             "scopes": int(db.fetchone("SELECT COUNT(*) FROM capability_scopes")[0]),
-            "fts": int(db.fetchone(f"SELECT COUNT(*) FROM {CAPABILITY_FTS_TABLE}")[0]),
+            "fts": int(db.fetchone("SELECT COUNT(*) FROM capability_scopes_fts")[0]),
         }
 
     snap1 = _snapshot_counts()
