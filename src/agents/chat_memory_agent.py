@@ -835,6 +835,47 @@ def _maybe_consolidate_memory_async(
     threading.Thread(target=_job, daemon=True, name=f"ltm-consolidate-{memory_key[:16]}").start()
 
 
+def _augment_kb_results_with_enterprise_hub(
+    db: Any,
+    principal: Any | None,
+    query: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """Đính kèm tóm tắt + link Google Drive/PDF từ Enterprise Knowledge Hub & Năng lực (lọc cứng RBAC)."""
+    if principal is None or not query:
+        return {"knowledge_hub_docs": [], "capability_matches": []}
+    docs_out: list[dict[str, Any]] = []
+    caps_out: list[dict[str, Any]] = []
+    try:
+        from src.enterprise.knowledge_hub_service import search_knowledge_hub
+        for d in search_knowledge_hub(db, principal, query, limit=3):
+            docs_out.append(
+                {
+                    "doc_code": d.get("doc_code", ""),
+                    "title": d.get("title", ""),
+                    "summary_vi": d.get("summary_vi", ""),
+                    "drive_web_link": d.get("drive_web_link", ""),
+                    "validity_status": d.get("validity_status", ""),
+                }
+            )
+    except Exception as exc:
+        logger.debug("Enterprise knowledge_hub chưa sẵn sàng: %s", exc)
+    try:
+        from src.enterprise.capability_importer import search_capabilities_for_principal
+        for c in search_capabilities_for_principal(db, principal, query, limit=3):
+            caps_out.append(
+                {
+                    "org_code": c.get("org_code", ""),
+                    "cert_number": c.get("cert_number", ""),
+                    "capability_name_vi": c.get("capability_name_vi", ""),
+                    "attachment_pdf_url": c.get("attachment_pdf_url", "") or c.get("drive_web_link", ""),
+                    "expiry_date": c.get("expiry_date", ""),
+                }
+            )
+    except Exception as exc:
+        logger.debug("Enterprise capability_scopes chưa sẵn sàng: %s", exc)
+    return {"knowledge_hub_docs": docs_out, "capability_matches": caps_out}
+
+
 def _build_chat_tools(
     *,
     rag_engine: PartitionedAgenticRAG,
@@ -1194,7 +1235,26 @@ def _build_chat_tools(
                     "content": hd["content"][:700],
                 }
             )
-        return {"ok": True, "buckets": bkts, "count": len(out_hits), "hits": out_hits}
+        eff_principal_for_hub = principal
+        if eff_principal_for_hub is None and eff_role == "admin":
+            from src.core.user_auth import ADMIN_PRINCIPAL
+            eff_principal_for_hub = ADMIN_PRINCIPAL
+        elif eff_principal_for_hub is None:
+            from src.core.user_auth import AuthPrincipal, normalize_permissions_for_role
+            eff_principal_for_hub = AuthPrincipal(
+                user_id="_chat", username="_chat", display_name="_chat", role="member",
+                telegram_user_id="", owner_keys=frozenset(), primary_owner_id="",
+                permissions=normalize_permissions_for_role("member", {"can_use_sales": bool(can_use_sales)}),
+            )
+        hub_extra = _augment_kb_results_with_enterprise_hub(mem.db, eff_principal_for_hub, query)
+        return {
+            "ok": True,
+            "buckets": bkts,
+            "count": len(out_hits),
+            "hits": out_hits,
+            "knowledge_hub_docs": hub_extra["knowledge_hub_docs"],
+            "capability_matches": hub_extra["capability_matches"],
+        }
 
     def _tool_search_mem(query: str) -> dict[str, Any]:
         hits = mem.search_past_sessions(query, client_key=client_key, limit=4)
@@ -2203,6 +2263,11 @@ def run_chat_with_memory(
             )
         if context_parts:
             full_system = f"{full_system}\n\n## Ngữ Cảnh Trí Nhớ Đang Áp Dụng\n" + "\n\n".join(context_parts)
+        full_system += (
+            "\n\n## Trích Dẫn Knowledge Hub & Năng Lực\n"
+            "- Khi `search_knowledge_base` trả về `knowledge_hub_docs` hoặc `capability_matches`, "
+            "hãy kèm tóm tắt tiếng Việt ngắn gọn và đường dẫn Google Drive / PDF hợp lệ (không bịa link)."
+        )
 
         # Xây dựng mảng lịch sử hội thoại chuẩn nhiều lượt (user / assistant) thay vì dồn 1 khối văn bản
         recent_msgs = lineage["recent_messages"]

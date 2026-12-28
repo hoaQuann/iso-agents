@@ -29,6 +29,7 @@ from api.forms_bulk_routes import forms_bulk_router
 from api.ocr_routes import ocr_router
 from api.sales_routes import sales_router
 from api.telegram_webapp_routes import tg_webapp_router
+from api.enterprise_routes import enterprise_router
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
@@ -159,6 +160,7 @@ app.include_router(forms_bulk_router)
 app.include_router(ocr_router)
 app.include_router(sales_router)
 app.include_router(tg_webapp_router)
+app.include_router(enterprise_router)
 
 
 def _safe_upload_target(

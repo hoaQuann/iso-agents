@@ -843,6 +843,26 @@ def _is_delivery_member_path(m: str, p: str) -> bool:
     return False
 
 
+def _is_enterprise_member_allowed(m: str, p: str, perms: UserPermissions) -> bool:
+    if p.startswith("/api/v1/enterprise/rbac/"):
+        return False
+    if p == "/api/v1/enterprise/pricing/items" and m != "GET":
+        return False
+    if p == "/api/v1/enterprise/knowledge/sync-drive-catalog":
+        return False
+    if p == "/api/v1/enterprise/capabilities/organizations" and m != "GET":
+        return False
+    if p.startswith("/api/v1/enterprise/knowledge/"):
+        return bool(perms.can_use_chat or perms.can_use_sales or perms.can_use_delivery) if m == "GET" else perms.can_use_delivery
+    if p.startswith("/api/v1/enterprise/capabilities/"):
+        return bool(perms.can_use_chat or perms.can_use_sales or perms.can_use_delivery) if m == "GET" else perms.can_use_delivery
+    if p.startswith("/api/v1/enterprise/pricing/") or p == "/api/v1/enterprise/quotes" or p.startswith("/api/v1/enterprise/quotes/"):
+        return bool(perms.can_use_sales or perms.can_use_delivery)
+    if p.startswith("/api/v1/enterprise/crm/"):
+        return bool(perms.can_use_sales or perms.can_use_delivery)
+    return False
+
+
 def is_member_route_allowed(
     method: str,
     path: str,
@@ -867,6 +887,8 @@ def is_member_route_allowed(
         return perms.can_use_sales
     if p.startswith("/api/v1/sales/"):
         return _is_sales_member_allowed(m, p, perms)
+    if p.startswith("/api/v1/enterprise/"):
+        return _is_enterprise_member_allowed(m, p, perms)
     return False
 
 

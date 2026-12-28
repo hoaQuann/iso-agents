@@ -1785,6 +1785,39 @@ def _handle_ocr_prompt_callback(
     }
 
 
+def _discount_already_reviewed_response(
+    approval_id: str,
+    existing_sid: str,
+    existing_status: str,
+    secret: str,
+) -> dict[str, Any]:
+    msg_dup = frame_box(
+        f"ĐÃ XỬ LÝ TRƯỚC ĐÓ • {approval_id}",
+        [
+            f"• Yêu cầu <code>{escape_tg_html(approval_id)}</code> đã ở trạng thái <b>{escape_tg_html(existing_status)}</b>.",
+            "Hệ thống bỏ qua thao tác bấm trùng để bảo vệ nhật ký phê duyệt.",
+        ],
+    )
+    btns_dup = _pack_thumb_rows(
+        [
+            _make_btn(f"🔎 Mở phiên {existing_sid}", "q", existing_sid, "det", secret=secret),
+            _make_btn("📂 Mở lại CRM", "q", "all", "crm", secret=secret),
+        ],
+        max_per_row=2,
+    )
+    return {
+        "ok": True,
+        "kind": "sales_discount",
+        "entity_id": approval_id,
+        "decision": existing_status,
+        "already_reviewed": True,
+        "message": msg_dup,
+        "reply": msg_dup,
+        "parse_mode": "HTML",
+        "buttons": btns_dup,
+    }
+
+
 def _handle_discount_callback(
     orch: SalesAdvisorOrchestrator,
     principal: AuthPrincipal,
@@ -1794,26 +1827,39 @@ def _handle_discount_callback(
 ) -> dict[str, Any]:
     if not principal.is_admin:
         return {"ok": False, "error": "⛔ Chỉ Quản trị viên (Admin) mới được duyệt chiết khấu vượt trần."}
-    res = orch.repo.review_discount_approval(principal, approval_id, decision=decision, review_note="Duyệt qua Telegram")
-    if res is None:
-        return {"ok": False, "error": f"Không tìm thấy yêu cầu `{approval_id}`."}
-    if decision == "approved":
-        sess = orch.repo.get_session(principal, res["session_id"])
-        if sess is not None:
-            payload = dict(sess.get("payload") or {})
-            payload["lifecycle_status"] = "DRAFT_DEMO"
-            orch.repo.upsert_session(
-                principal,
-                session_id=sess["session_id"],
-                company_key=sess["company_key"],
-                company_name=sess["company_name"],
-                lifecycle_status="DRAFT_DEMO",
-                discount_pct=sess["discount_pct"],
-                total_vnd=sess["total_vnd"],
-                linked_delivery_task_id=sess["linked_delivery_task_id"],
-                payload=payload,
-                milestones=sess["milestones"],
-            )
+    with _get_sales_action_lock(f"disc:{approval_id}"):
+        existing_row = orch.db.fetchone(
+            "SELECT session_id, status FROM sales_discount_approvals WHERE approval_id = ?",
+            (approval_id,),
+        )
+        if existing_row is None:
+            return {"ok": False, "error": f"Không tìm thấy yêu cầu `{approval_id}`."}
+        existing_sid, existing_status = str(existing_row[0]), str(existing_row[1] or "").lower()
+        if existing_status != "pending":
+            return _discount_already_reviewed_response(approval_id, existing_sid, existing_status, secret)
+        res = orch.repo.review_discount_approval(principal, approval_id, decision=decision, review_note="Duyệt qua Telegram")
+        if res is None:
+            return {"ok": False, "error": f"Không tìm thấy yêu cầu `{approval_id}`."}
+        actual_status = str(res.get("status") or "").lower()
+        if actual_status != decision:
+            return _discount_already_reviewed_response(approval_id, str(res["session_id"]), actual_status, secret)
+        if decision == "approved" and actual_status == "approved":
+            sess = orch.repo.get_session(principal, res["session_id"])
+            if sess is not None and sess.get("lifecycle_status") == "PENDING_DISCOUNT_APPROVAL":
+                payload = dict(sess.get("payload") or {})
+                payload["lifecycle_status"] = "DRAFT_DEMO"
+                orch.repo.upsert_session(
+                    principal,
+                    session_id=sess["session_id"],
+                    company_key=sess["company_key"],
+                    company_name=sess["company_name"],
+                    lifecycle_status="DRAFT_DEMO",
+                    discount_pct=sess["discount_pct"],
+                    total_vnd=sess["total_vnd"],
+                    linked_delivery_task_id=sess["linked_delivery_task_id"],
+                    payload=payload,
+                    milestones=sess["milestones"],
+                )
     verb = "ĐÃ DUYỆT" if decision == "approved" else "ĐÃ TỪ CHỐI"
     msg = frame_box(
         f"{verb} CHIẾT KHẤU",
@@ -1834,6 +1880,7 @@ def _handle_discount_callback(
         "kind": "sales_discount",
         "entity_id": approval_id,
         "decision": decision,
+        "already_reviewed": False,
         "message": msg,
         "reply": msg,
         "parse_mode": "HTML",

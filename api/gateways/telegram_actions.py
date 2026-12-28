@@ -16,11 +16,13 @@ from uuid import uuid4
 
 from api.gateways.base_gateway import (
     DEFAULT_NEW_SESSION_TITLE,
-    _KV_ACTIVE_SESSION_PREFIX,
-    _KV_SESSION_RENAME_PREFIX,
     _normalize_thread_id,
+    active_session_kv_key,
+    attach_source_session_notice_if_switched,
     principal_own_keys,
+    rename_session_kv_key,
     resolve_active_session,
+    resolve_pending_rename_kv_key,
     scope_key,
 )
 import api.gateways.telegram_ui as _tg_ui
@@ -214,7 +216,7 @@ def _handle_menu_cb(
             tid = bundles[0]["task_id"] if bundles else ""
         if tid:
             set_selected_task(user_id, tid, store)
-            return render_forms_page(tid, store, secret, page=0, edit_message=True)
+            return render_forms_page(tid, store, secret, page=0, edit_message=True, chat_id=chat_id)
         return render_bundles_list(user_id, store, secret, page=0, edit_message=True, is_admin=is_admin, owner_ids=owner_ids)
     active_sid, active_ses = resolve_active_session(
         user_id,
@@ -244,7 +246,13 @@ def _handle_menu_cb(
     return menu_res
 
 
-def _generate_forms_for_task(task_id: str, store: PersistentWebMemoryStore, secret: str) -> dict[str, Any]:
+def _generate_forms_for_task(
+    task_id: str,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    chat_id: str | int | None = None,
+) -> dict[str, Any]:
     from src.agents.form_builder_agent import extract_operational_form_drafts
 
     sid, ws = _load_or_build_workflow_state(task_id, store)
@@ -263,7 +271,7 @@ def _generate_forms_for_task(task_id: str, store: PersistentWebMemoryStore, secr
             "buttons": [[_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]],
         }
     saved = [store.create_operational_form_draft(form) for form in drafts]
-    page_res = render_forms_page(task_id, store, secret, page=0, edit_message=False)
+    page_res = render_forms_page(task_id, store, secret, page=0, edit_message=False, chat_id=chat_id)
     page_res["message"] = f"✨ Đã trích xuất/nạp <b>{len(saved)}</b> biểu mẫu HITL #3 cho <code>{escape_tg_html(task_id)}</code>!\n\n{page_res['message']}"
     return page_res
 
@@ -307,7 +315,13 @@ def _export_task_zip(task_id: str, store: PersistentWebMemoryStore, secret: str)
     }
 
 
-def _approve_all_forms_for_task(task_id: str, store: PersistentWebMemoryStore, secret: str) -> dict[str, Any]:
+def _approve_all_forms_for_task(
+    task_id: str,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    chat_id: str | int | None = None,
+) -> dict[str, Any]:
     from api.forms_bulk_routes import bulk_approve_pending_operational_forms
 
     with _get_bulk_approve_lock(task_id):
@@ -315,7 +329,7 @@ def _approve_all_forms_for_task(task_id: str, store: PersistentWebMemoryStore, s
         pending_n = sum(1 for f in existing if f.status == "pending_review")
         approved_n = sum(1 for f in existing if f.status == "approved")
         if pending_n == 0:
-            page_res = render_forms_page(task_id, store, secret, page=0, edit_message=True)
+            page_res = render_forms_page(task_id, store, secret, page=0, edit_message=True, chat_id=chat_id)
             page_res["message"] = (
                 f"ℹ️ Toàn bộ biểu mẫu HITL #3 của đợt <code>{escape_tg_html(task_id)}</code> "
                 f"đã được xử lý trước đó ({approved_n} đã duyệt). Không cần bấm lại.\n\n{page_res['message']}"
@@ -337,7 +351,7 @@ def _approve_all_forms_for_task(task_id: str, store: PersistentWebMemoryStore, s
             reviewer_note="Duyệt hàng loạt từ Telegram",
             workflow_state=loaded[1] if loaded else None,
         )
-        page_res = render_forms_page(task_id, store, secret, page=0, edit_message=False)
+        page_res = render_forms_page(task_id, store, secret, page=0, edit_message=False, chat_id=chat_id)
         skip_txt = f" (bỏ qua {res['skipped_count']})" if res["skipped_count"] else ""
         page_res["message"] = (
             f"✅ Đã duyệt hàng loạt <b>{res['approved_count']}</b> biểu mẫu HITL #3{skip_txt} "
@@ -357,20 +371,21 @@ def _handle_project_cb(
     *,
     is_admin: bool = True,
     owner_ids: set[str] | None = None,
+    chat_id: str | int | None = None,
 ) -> dict[str, Any]:
     if not store.can_access_task(task_id, owner_ids):
         return {"ok": False, "error": "⛔ Bạn không có quyền truy cập hồ sơ của người dùng khác."}
     set_selected_task(user_id, task_id, store)
     if action == "sel":
-        return render_bundle_detail(user_id, task_id, store, secret, edit_message=True, is_admin=is_admin, owner_ids=owner_ids)
+        return render_bundle_detail(user_id, task_id, store, secret, edit_message=True, is_admin=is_admin, owner_ids=owner_ids, chat_id=chat_id)
     if action.startswith("d") and action[1:].isdigit():
-        return render_docs_page(task_id, store, secret, page=int(action[1:]), edit_message=True)
+        return render_docs_page(task_id, store, secret, page=int(action[1:]), edit_message=True, chat_id=chat_id)
     if action.startswith("f") and action[1:].isdigit():
-        return render_forms_page(task_id, store, secret, page=int(action[1:]), edit_message=True)
+        return render_forms_page(task_id, store, secret, page=int(action[1:]), edit_message=True, chat_id=chat_id)
     if action == "fgen":
-        return _generate_forms_for_task(task_id, store, secret)
+        return _generate_forms_for_task(task_id, store, secret, chat_id=chat_id)
     if action == "fall":
-        return _approve_all_forms_for_task(task_id, store, secret)
+        return _approve_all_forms_for_task(task_id, store, secret, chat_id=chat_id)
     if action == "zip":
         return _export_task_zip(task_id, store, secret)
     if action == "ask":
@@ -492,7 +507,9 @@ def _handle_form_cb(
     if action == "vw":
         return render_form_detail(form, secret, edit_message=True)
     if action in ("ok", "no"):
-        return _apply_form_review(form, action, store, secret)
+        with _get_bulk_approve_lock(f"frm:{form.form_id}"):
+            fresh = store.get_operational_form_by_id(form_id) or form
+            return _apply_form_review(fresh, action, store, secret)
     if action in ("dx", "xl"):
         fmt = "docx" if action == "dx" else "xlsx"
         fetched = store.get_approved_operational_form_file(form.task_id, form.form_id, fmt)
@@ -742,10 +759,40 @@ def _handle_staging_cb(
         return render_staging_detail(entity_id, st_store, secret, edit_message=True)
     if action in ("ok", "no"):
         decision = "approve" if action == "ok" else "reject"
-        rev = st_store.review_candidates(
-            [{"candidate_id": entity_id, "decision": decision}],
-            router=gateway._get_router(),
-        )
+        with _get_bulk_approve_lock(f"stg:{entity_id}"):
+            all_items = st_store.list_items(status="all", limit=200)
+            cur_item = next((it for it in all_items if str(it.get("candidate_id")) == entity_id), None)
+            if cur_item is not None and str(cur_item.get("status") or "").lower() != "pending":
+                cur_status = str(cur_item.get("status") or "")
+                msg_dup = frame_box(
+                    f"ĐÃ XỬ LÝ TRƯỚC ĐÓ • {entity_id}",
+                    [
+                        f"🆔 <b>Mã mục:</b> <code>{escape_tg_html(entity_id)}</code>",
+                        f"• Mục Staging này đã ở trạng thái <b>{escape_tg_html(cur_status)}</b>. Bỏ qua thao tác bấm trùng.",
+                    ],
+                )
+                btns_dup = [
+                    [
+                        _signed_btn("📥 Danh sách Staging", "s", "lst", "p0", secret=secret),
+                        _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+                    ]
+                ]
+                return {
+                    "ok": True,
+                    "kind": "staging",
+                    "entity_id": entity_id,
+                    "decision": cur_status,
+                    "already_reviewed": True,
+                    "message": msg_dup,
+                    "reply": msg_dup,
+                    "parse_mode": "HTML",
+                    "buttons": [[b for b in r if isinstance(b, dict)] for r in btns_dup],
+                    "edit_message": True,
+                }
+            rev = st_store.review_candidates(
+                [{"candidate_id": entity_id, "decision": decision}],
+                router=gateway._get_router(),
+            )
         verb = "ĐÃ DUYỆT LƯU" if decision == "approve" else "ĐÃ LOẠI BỎ"
         msg = frame_box(
             f"{verb} • {entity_id}",
@@ -766,6 +813,7 @@ def _handle_staging_cb(
             "kind": "staging",
             "entity_id": entity_id,
             "decision": decision,
+            "already_reviewed": False,
             "result": rev,
             "message": msg,
             "reply": msg,
@@ -1078,10 +1126,19 @@ def create_new_chat_session(
         tax_code="",
         owner_id=eff_owner,
     )
-    store.set_kv(f"{_KV_ACTIVE_SESSION_PREFIX}{sk}", new_sid)
-    store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "")
-    clear_wizard_state(user_id, store)
-    set_selected_task(user_id, "", store)
+    own_keys = principal_own_keys(
+        principal,
+        uid,
+        is_admin=is_admin,
+        owner_ids=owner_ids,
+        owner_id=owner_id,
+    )
+    active_kv_key = active_session_kv_key(store, sk, uid, own_keys, tid)
+    store.set_kv(active_kv_key, new_sid)
+    store.set_kv(rename_session_kv_key(sk, uid, tid), "")
+    if tid is None:
+        clear_wizard_state(user_id, store)
+        set_selected_task(user_id, "", store)
 
     ref = _encode_session_cb_ref(new_sid)
     msg = frame_box(
@@ -1127,6 +1184,7 @@ def arm_session_rename(
     owner_id: str = "",
     active_session_id: str = "",
     edit_message: bool = True,
+    rename_kv_key: str = "",
 ) -> dict[str, Any]:
     if not store.can_access_session(target_sid, own_keys):
         return {"ok": False, "allowed": True, "error": "⛔ Bạn không có quyền truy cập phiên trò chuyện của người dùng khác."}
@@ -1136,7 +1194,8 @@ def arm_session_rename(
             return {"ok": False, "allowed": True, "error": f"Không tìm thấy phiên `{target_sid}`."}
         ses = store.ensure_session(target_sid, owner_id=owner_id or f"tg:{str(user_id).strip()}")
 
-    store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{scope_k}", target_sid)
+    rk = rename_kv_key or rename_session_kv_key(scope_k, user_id, None)
+    store.set_kv(rk, target_sid)
     ref = _encode_session_cb_ref(target_sid)
     msg = frame_box(
         "ĐỔI TÊN PHIÊN CHAT",
@@ -1179,9 +1238,11 @@ def complete_session_rename(
     active_session_id: str = "",
     chat_id: str | int | None = None,
     edit_message: bool = False,
+    rename_kv_key: str = "",
 ) -> dict[str, Any]:
+    rk = rename_kv_key or rename_session_kv_key(scope_k, user_id, None)
     if not store.can_access_session(target_sid, own_keys):
-        store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{scope_k}", "")
+        store.set_kv(rk, "")
         err = "⛔ Bạn không có quyền truy cập phiên trò chuyện của người dùng khác."
         return {"allowed": True, "ok": False, "session_id": active_session_id, "error": err, "reply": err}
 
@@ -1195,7 +1256,7 @@ def complete_session_rename(
     if store.get_session(target_sid) is None:
         store.ensure_session(target_sid, owner_id=owner_id or f"tg:{str(user_id).strip()}")
     store.rename_session(target_sid, clean_title)
-    store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{scope_k}", "")
+    store.set_kv(rk, "")
 
     ref = _encode_session_cb_ref(target_sid)
     msg = frame_box(
@@ -1308,12 +1369,14 @@ def _handle_chat_session_cb(
             return {"ok": False, "error": "⛔ Phiên trò chuyện này đã được lưu trữ (archived), không thể chuyển vào."}
         if target_ses is None:
             target_ses = store.ensure_session(target_sid, owner_id=eff_owner)
-        store.set_kv(f"{_KV_ACTIVE_SESSION_PREFIX}{sk}", target_sid)
-        store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "")
-        next_tid = str(target_ses.get("active_task_id") or "").strip()
-        if next_tid and not store.can_access_task(next_tid, owner_ids):
-            next_tid = ""
-        set_selected_task(user_id, next_tid, store)
+        active_kv_key = active_session_kv_key(store, sk, uid, own_keys, tid)
+        store.set_kv(active_kv_key, target_sid)
+        store.set_kv(rename_session_kv_key(sk, uid, tid), "")
+        if tid is None:
+            next_tid = str(target_ses.get("active_task_id") or "").strip()
+            if next_tid and not store.can_access_task(next_tid, owner_ids):
+                next_tid = ""
+            set_selected_task(user_id, next_tid, store)
 
         origin = "🌐 Web" if target_sid.startswith("SES-") else "📱 TG"
         msg = frame_box(
@@ -1367,29 +1430,34 @@ def _handle_chat_session_cb(
             owner_id=eff_owner,
             active_session_id=active_sid,
             edit_message=True,
+            rename_kv_key=rename_session_kv_key(sk, uid, tid),
         )
 
     if action == "ar":
         if target_ses is None:
             return {"ok": False, "error": f"Không tìm thấy phiên `{target_sid}`."}
         store.archive_session(target_sid)
-        if str(store.get_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "") or "").strip() == target_sid:
-            store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "")
+        rk, pending_rn = resolve_pending_rename_kv_key(store, sk, uid, own_keys, tid)
+        if pending_rn == target_sid:
+            store.set_kv(rk, "")
 
         new_active_sid = active_sid
         if target_sid == active_sid:
+            active_kv_key = active_session_kv_key(store, sk, uid, own_keys, tid)
             remaining = store.list_sessions(limit=10, owner_ids=own_keys, include_archived=False)
             next_ses = next((s for s in remaining if str(s.get("session_id") or "") != target_sid), None)
             if next_ses is not None:
                 new_active_sid = str(next_ses["session_id"])
-                store.set_kv(f"{_KV_ACTIVE_SESSION_PREFIX}{sk}", new_active_sid)
-                next_tid = str(next_ses.get("active_task_id") or "").strip()
-                if next_tid and not store.can_access_task(next_tid, owner_ids):
-                    next_tid = ""
-                set_selected_task(user_id, next_tid, store)
+                store.set_kv(active_kv_key, new_active_sid)
+                if tid is None:
+                    next_tid = str(next_ses.get("active_task_id") or "").strip()
+                    if next_tid and not store.can_access_task(next_tid, owner_ids):
+                        next_tid = ""
+                    set_selected_task(user_id, next_tid, store)
             else:
-                store.set_kv(f"{_KV_ACTIVE_SESSION_PREFIX}{sk}", "")
-                set_selected_task(user_id, "", store)
+                store.set_kv(active_kv_key, "")
+                if tid is None:
+                    set_selected_task(user_id, "", store)
                 new_active_sid, _ = resolve_active_session(
                     user_id,
                     store,
@@ -1506,7 +1574,7 @@ def _handle_next_cb(
     )
     html_reply = markdown_to_telegram_html(res["assistant_message"]["content"])
     artifacts = res.get("artifacts", [])
-    return {
+    out_next: dict[str, Any] = {
         "ok": True,
         "session_id": session_id,
         "message": html_reply,
@@ -1525,6 +1593,18 @@ def _handle_next_cb(
             permissions=permissions,
         ),
     }
+    return attach_source_session_notice_if_switched(
+        out_next,
+        source_session_id=session_id,
+        user_id=user_id,
+        store=store,
+        principal=principal,
+        chat_id=chat_id,
+        message_thread_id=message_thread_id,
+        is_admin=is_admin,
+        owner_ids=owner_ids,
+        owner_id=owner_id,
+    )
 
 
 def handle_interactive_callback(
@@ -1578,7 +1658,7 @@ def handle_interactive_callback(
             message_thread_id=message_thread_id,
         )
     if kind == "p":
-        return _handle_project_cb(user_id, entity_id, action, st, secret, is_admin=is_admin, owner_ids=owner_ids)
+        return _handle_project_cb(user_id, entity_id, action, st, secret, is_admin=is_admin, owner_ids=owner_ids, chat_id=chat_id)
     if kind == "d":
         return _handle_doc_dl_cb(entity_id, st, secret, owner_ids=owner_ids)
     if kind == "f":

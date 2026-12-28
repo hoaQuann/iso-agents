@@ -692,7 +692,7 @@ class SalesRepository:
             """
             UPDATE sales_discount_approvals
             SET status = ?, reviewed_by = ?, review_note = ?, reviewed_at = ?
-            WHERE approval_id = ?
+            WHERE approval_id = ? AND status = 'pending'
             """,
             (clean_dec, principal.canonical_owner_id, _nfc(review_note), now, approval_id),
         )

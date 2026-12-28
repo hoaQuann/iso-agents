@@ -100,6 +100,55 @@ def principal_own_keys(
     return keys
 
 
+def active_session_kv_key(
+    store: PersistentWebMemoryStore,
+    sk: str,
+    uid: str | int,
+    own_keys: set[str],
+    thread_id: int | None,
+) -> str:
+    """Chọn khóa KV phiên hoạt động: cô lập theo người dùng trong Topic chung nếu khóa chung thuộc người khác."""
+    base_key = f"{_KV_ACTIVE_SESSION_PREFIX}{sk}"
+    if thread_id is None:
+        return base_key
+    existing_sid = str(store.get_kv(base_key, "") or "").strip()
+    if existing_sid and not store.can_access_session(existing_sid, own_keys):
+        return f"{base_key}:u:{str(uid).strip()}"
+    return base_key
+
+
+def rename_session_kv_key(
+    sk: str,
+    uid: str | int,
+    thread_id: int | None,
+) -> str:
+    """Chọn khóa KV chờ đổi tên phiên: cô lập theo user_id trong Topic chung để tránh xung đột/xóa nhầm."""
+    base_key = f"{_KV_SESSION_RENAME_PREFIX}{sk}"
+    if thread_id is None:
+        return base_key
+    return f"{base_key}:u:{str(uid).strip()}"
+
+
+def resolve_pending_rename_kv_key(
+    store: PersistentWebMemoryStore,
+    sk: str,
+    uid: str | int,
+    own_keys: set[str],
+    thread_id: int | None,
+) -> tuple[str, str]:
+    """Trả về `(kv_key, target_session_id)` chờ đổi tên thuộc quyền sở hữu của user hiện tại."""
+    user_key = rename_session_kv_key(sk, uid, thread_id)
+    user_sid = str(store.get_kv(user_key, "") or "").strip()
+    if user_sid:
+        return user_key, user_sid
+    if thread_id is not None:
+        legacy_key = f"{_KV_SESSION_RENAME_PREFIX}{sk}"
+        legacy_sid = str(store.get_kv(legacy_key, "") or "").strip()
+        if legacy_sid and store.can_access_session(legacy_sid, own_keys):
+            return legacy_key, legacy_sid
+    return user_key, ""
+
+
 def resolve_active_session(
     user_id: str | int,
     store: PersistentWebMemoryStore,
@@ -124,11 +173,17 @@ def resolve_active_session(
         owner_id=owner_id,
     )
 
-    kv_sid = str(store.get_kv(f"{_KV_ACTIVE_SESSION_PREFIX}{sk}", "") or "").strip()
-    if kv_sid:
-        ses = store.get_session(kv_sid)
-        if ses is not None and ses.get("status") != "archived" and store.can_access_session(kv_sid, own_keys):
-            return kv_sid, ses
+    candidate_keys = (
+        (f"{_KV_ACTIVE_SESSION_PREFIX}{sk}:u:{uid}", f"{_KV_ACTIVE_SESSION_PREFIX}{sk}")
+        if tid is not None
+        else (f"{_KV_ACTIVE_SESSION_PREFIX}{sk}",)
+    )
+    for k in candidate_keys:
+        kv_sid = str(store.get_kv(k, "") or "").strip()
+        if kv_sid:
+            ses = store.get_session(kv_sid)
+            if ses is not None and ses.get("status") != "archived" and store.can_access_session(kv_sid, own_keys):
+                return kv_sid, ses
 
     if tid is not None:
         chat_tail = re.sub(r"[^0-9]", "", cid)[-8:] or "0"
@@ -143,6 +198,51 @@ def resolve_active_session(
 
     default_sid = f"TG-{uid}"
     return default_sid, store.get_session(default_sid)
+
+
+def attach_source_session_notice_if_switched(
+    out: dict[str, Any],
+    *,
+    source_session_id: str,
+    user_id: str | int,
+    store: PersistentWebMemoryStore,
+    principal: Any = None,
+    chat_id: str | int | None = None,
+    message_thread_id: int | None = None,
+    is_admin: bool = False,
+    owner_ids: set[str] | None = None,
+    owner_id: str = "",
+) -> dict[str, Any]:
+    """Nếu người dùng đã đổi sang phiên khác/bấm /new lúc LLM đang chạy, gắn rõ tên phiên nguồn vào phản hồi."""
+    cur_sid, _ = resolve_active_session(
+        user_id,
+        store,
+        principal=principal,
+        chat_id=chat_id,
+        message_thread_id=message_thread_id,
+        is_admin=is_admin,
+        owner_ids=owner_ids,
+        owner_id=owner_id,
+    )
+    if not cur_sid or cur_sid == source_session_id:
+        return out
+    from api.gateways.telegram_ui import escape_tg_html
+
+    src_ses = store.get_session(source_session_id) or {}
+    src_title = normalize_tcvn6909(str(src_ses.get("title") or source_session_id)).strip() or source_session_id
+    notice_html = (
+        f"↩️ <i>Phản hồi thuộc phiên:</i> <b>{escape_tg_html(src_title)}</b> "
+        f"(<code>{escape_tg_html(source_session_id)}</code>)\n\n"
+    )
+    if out.get("reply"):
+        out["reply"] = f"{notice_html}{out['reply']}"
+    if out.get("message"):
+        out["message"] = f"{notice_html}{out['message']}"
+    out["source_session_id"] = source_session_id
+    out["source_session_title"] = src_title
+    out["active_session_changed"] = True
+    out["active_session_id"] = cur_sid
+    return out
 
 
 def _build_auto_session_title(raw_text: str, *, max_len: int = 48) -> str:
@@ -451,6 +551,7 @@ class BaseMessagingGateway(ABC):
             own_keys = principal_own_keys(principal, user_id, is_admin=is_admin, owner_ids=owner_ids)
             eff_owner = principal.canonical_owner_id if principal is not None else f"tg:{str(user_id).strip()}"
             sk = scope_key(chat_id if chat_id is not None else user_id, message_thread_id, user_id=user_id)
+            rk = rename_session_kv_key(sk, user_id, _normalize_thread_id(message_thread_id))
             if not arg_text:
                 return arm_session_rename(
                     user_id,
@@ -462,6 +563,7 @@ class BaseMessagingGateway(ABC):
                     owner_id=eff_owner,
                     active_session_id=session_id,
                     edit_message=False,
+                    rename_kv_key=rk,
                 )
             return complete_session_rename(
                 user_id,
@@ -475,6 +577,7 @@ class BaseMessagingGateway(ABC):
                 active_session_id=session_id,
                 chat_id=chat_id,
                 edit_message=False,
+                rename_kv_key=rk,
             )
         if cmd in ("/sales", "/tuvan", "/quote", "/baogia", "/hs", "/crm"):
             if not can_sales:
@@ -537,8 +640,9 @@ class BaseMessagingGateway(ABC):
 
             st = get_web_memory_store()
             clear_wizard_state(user_id, st)
-            sk = scope_key(chat_id if chat_id is not None else user_id, message_thread_id, user_id=user_id)
-            st.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "")
+            tid_c = _normalize_thread_id(message_thread_id)
+            sk = scope_key(chat_id if chat_id is not None else user_id, tid_c, user_id=user_id)
+            st.set_kv(rename_session_kv_key(sk, user_id, tid_c), "")
             msg = frame_box("ĐÃ HỦY QUY TRÌNH NHẬP HỒ SƠ", ["Đã thoát trình hướng dẫn nhập liệu. Bạn có thể hỏi đáp hoặc bắt đầu lại bất cứ lúc nào."])
             return {
                 "allowed": True,
@@ -646,6 +750,13 @@ class BaseMessagingGateway(ABC):
             message_thread_id=tid,
         )
         clean = (text or "").strip()
+        cmd_tok = clean.lower().split()[0] if clean.startswith("/") else ""
+        if cmd_tok in ("/nangluc", "/cap", "/sosanhgia", "/gia", "/tailieu", "/hub", "/khachhang", "/crm_folder"):
+            from api.gateways.telegram_enterprise import handle_enterprise_slash_command
+
+            return handle_enterprise_slash_command(
+                principal, session_id, cmd_tok, clean[len(cmd_tok) :].strip(), secret=self.config.hmac_secret
+            )
         cmd_res = self._dispatch_slash_command(
             user_id,
             session_id,
@@ -661,10 +772,10 @@ class BaseMessagingGateway(ABC):
         if cmd_res is not None:
             return cmd_res
 
-        pending_rename_sid = str(st.get_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "") or "").strip()
+        rename_kv_key, pending_rename_sid = resolve_pending_rename_kv_key(st, sk, user_id, own_keys, tid)
         if pending_rename_sid and clean and not clean.startswith("/"):
             if not principal.is_admin and not principal.permissions.can_use_chat:
-                st.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "")
+                st.set_kv(rename_kv_key, "")
                 return {
                     "allowed": True,
                     "ok": False,
@@ -685,6 +796,7 @@ class BaseMessagingGateway(ABC):
                 active_session_id=session_id,
                 chat_id=chat_id,
                 edit_message=False,
+                rename_kv_key=rename_kv_key,
             )
 
         if not principal.is_admin and not principal.permissions.can_use_chat:
@@ -763,7 +875,18 @@ class BaseMessagingGateway(ABC):
         }
         if res.get("hitl_1_proposal"):
             out["hitl_1_proposal"] = res["hitl_1_proposal"]
-        return out
+        return attach_source_session_notice_if_switched(
+            out,
+            source_session_id=session_id,
+            user_id=user_id,
+            store=st,
+            principal=principal,
+            chat_id=chat_id,
+            message_thread_id=tid,
+            is_admin=principal.is_admin,
+            owner_ids=owner_ids,
+            owner_id=principal.canonical_owner_id,
+        )
 
     @staticmethod
     def _format_voice_response(
@@ -1152,7 +1275,11 @@ class BaseMessagingGateway(ABC):
         cap: str,
         st: PersistentWebMemoryStore,
         owner_ids: set[str] | None,
+        *,
+        chat_id: str | int | None = None,
+        message_thread_id: int | None = None,
     ) -> dict[str, Any]:
+        tid = _normalize_thread_id(message_thread_id)
         if not principal.is_admin and not principal.permissions.can_use_chat:
             return {
                 "allowed": True,
@@ -1203,7 +1330,7 @@ class BaseMessagingGateway(ABC):
             channel="telegram",
         )
         artifacts = res.get("artifacts", [])
-        return {
+        out_media: dict[str, Any] = {
             "allowed": True,
             "imported": False,
             "session_id": session_id,
@@ -1224,6 +1351,18 @@ class BaseMessagingGateway(ABC):
                 permissions=principal.permissions,
             ),
         }
+        return attach_source_session_notice_if_switched(
+            out_media,
+            source_session_id=session_id,
+            user_id=user_id,
+            store=st,
+            principal=principal,
+            chat_id=chat_id,
+            message_thread_id=tid,
+            is_admin=principal.is_admin,
+            owner_ids=owner_ids,
+            owner_id=principal.canonical_owner_id,
+        )
 
     def _validate_incoming_media_and_caption(
         self,
@@ -1330,7 +1469,19 @@ class BaseMessagingGateway(ABC):
                 self, user_id, file_bytes, safe_leaf, mime_type=eff_mime, caption=cap, store=st, owner_ids=owner_ids
             )
 
-        return self._handle_media_chat_analysis(principal, user_id, session_id, file_bytes, safe_leaf, suffix, cap, st, owner_ids)
+        return self._handle_media_chat_analysis(
+            principal,
+            user_id,
+            session_id,
+            file_bytes,
+            safe_leaf,
+            suffix,
+            cap,
+            st,
+            owner_ids,
+            chat_id=chat_id,
+            message_thread_id=tid,
+        )
 
     def handle_incoming_photo(
         self,
@@ -1473,8 +1624,8 @@ class BaseMessagingGateway(ABC):
                 return {"ok": False, "error": "⛔ Tài khoản của bạn không có quyền truy cập chức năng Sản xuất hồ sơ ISO (Delivery)."}
             if kind == "c" and not principal.is_admin and not principal.permissions.can_use_chat:
                 return {"ok": False, "error": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI."}
-            if kind == "s" and not principal.is_admin:
-                return {"ok": False, "error": "⛔ Chỉ Quản trị viên mới được duyệt Hàng chờ Tự học (Staging / Tab 3)."}
+            if kind in {"s", "r"} and not principal.is_admin:
+                return {"ok": False, "error": "⛔ Chỉ Quản trị viên mới được truy cập chức năng Nghiên cứu / SK-18 / Staging (Tab 3)."}
             from api.gateways.telegram_actions import handle_interactive_callback
 
             return handle_interactive_callback(

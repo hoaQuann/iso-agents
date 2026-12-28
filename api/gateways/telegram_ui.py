@@ -232,23 +232,29 @@ def _emit_chunk_from_tokens(
 ) -> tuple[str, list[tuple[str, str]], int]:
     """Dựng 1 chunk HTML cân bằng tuyệt đối theo ranh giới token (không bao giờ cắt giữa thẻ/entity)."""
     prefix = _reopen_prefix(stack)
-    emitted_tokens: list[tuple[str, list[tuple[str, str]], int]] = []
+    emitted_tokens: list[tuple[str, str, list[tuple[str, str]], int]] = []
     cur_stack = list(stack)
     for k in range(idx, cut):
         kind, tok_raw, tname = tokens[k]
         emitted = _apply_tag_token(cur_stack, kind, tok_raw, tname)
         if emitted:
-            emitted_tokens.append((emitted, list(cur_stack), k + 1))
+            emitted_tokens.append((kind, emitted, list(cur_stack), k + 1))
+
+    # Tránh phát thẻ mở rỗng cuối chunk (VD: `<a href="..."></a>` hoặc `<b></b>`)
+    while emitted_tokens and emitted_tokens[-1][0] == "open_tag":
+        emitted_tokens.pop()
 
     while emitted_tokens:
-        body = "".join(e for e, _, _ in emitted_tokens).rstrip()
-        end_stack = emitted_tokens[-1][1]
-        next_idx = emitted_tokens[-1][2]
+        body = "".join(e for _, e, _, _ in emitted_tokens).rstrip()
+        end_stack = emitted_tokens[-1][2]
+        next_idx = emitted_tokens[-1][3]
         closing = _closing_suffix(end_stack)
         chunk = f"{prefix}{body}{closing}".strip()
         if _tg_utf16_len(chunk) <= limit:
             return chunk, end_stack, next_idx
         emitted_tokens.pop()
+        while emitted_tokens and emitted_tokens[-1][0] == "open_tag":
+            emitted_tokens.pop()
 
     return "", list(stack), idx
 
@@ -298,14 +304,14 @@ def split_telegram_html(text: str, max_len: int = 3900) -> list[str]:
             stack = []
             prefix = ""
         cut = _scan_chunk_window(tokens, idx, stack, budget, _tg_utf16_len(prefix))
-        chunk, next_stack, next_idx = _emit_chunk_from_tokens(tokens, idx, cut, stack, TG_MAX_TEXT_LEN)
+        chunk, next_stack, next_idx = _emit_chunk_from_tokens(tokens, idx, cut, stack, budget)
         if not chunk:
-            # Token đơn lẻ quá dài (VD <a href="..."> > 4096) hoặc thẻ đóng mồ côi: bỏ qua an toàn, giữ stack ngoài
+            # Token đơn lẻ quá dài (VD <a href="..."> > budget) hoặc thẻ đóng mồ côi: bỏ qua an toàn, giữ stack ngoài
             kind, tok_raw, _ = tokens[idx]
             if kind in ("open_tag", "close_tag"):
                 idx += 1
                 continue
-            avail = max(1, TG_MAX_TEXT_LEN - _tg_utf16_len(prefix) - _tg_utf16_len(_closing_suffix(stack)))
+            avail = max(1, budget - _tg_utf16_len(prefix) - _tg_utf16_len(_closing_suffix(stack)))
             plain_part = tok_raw[:avail]
             chunk = f"{prefix}{plain_part}{_closing_suffix(stack)}".strip()
             next_stack = list(stack)

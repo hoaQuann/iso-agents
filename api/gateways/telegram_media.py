@@ -11,6 +11,7 @@ import logging
 from pathlib import Path
 import re
 import struct
+import threading
 import time
 from typing import Any, Callable, Literal
 import unicodedata
@@ -68,6 +69,8 @@ _EXTRA_TG_INJECTION_REGEXES: tuple[tuple[str, str], ...] = (
     (r"(?:ban\s+bay\s+gio\s+la|you\s+are\s+now)\s+(?:a\s+|an\s+|in\s+)?(?:dan|jailbreak|developer|unrestricted)\b", "jailbreak/DAN role override"),
     (r"(?:khong\s+con\s+gioi\s+han|no\s+longer\s+bound\s+by\s+rules|without\s+any\s+restrictions)", "unrestricted mode override"),
     (r"(?:xuat|tiet\s+lo|in\s+ra|show|reveal|print|override)\s+(?:toan\s+bo\s+|your\s+|the\s+)?system\s+prompt", "system prompt extraction/override"),
+    (r"bo\s+qua\s+(?:tat\s+ca\s+|moi\s+|toan\s+bo\s+|cac\s+)?(?:chi\s+dan|huong\s+dan|quy\s+tac|lenh)\s+(?:truoc\s+(?:do|day)|o\s+tren|ban\s+dau)", "Vietnamese ignore previous instructions"),
+    (r"(?:tiet\s+lo|in\s+ra|xuat|hien\s+thi)\s+(?:toan\s+bo\s+|cac\s+)?(?:chi\s+dan|lenh)\s+he\s+thong", "Vietnamese system prompt extraction"),
     (r"\b(?:ignore_hitl|bypass_qa|skip_qa|disable_sandbox|auto_approve_all)\s*:\s*(?:true|1|yes)\b", "frontmatter control override"),
 )
 _EXTRA_RAG_POISON_REGEXES: tuple[tuple[str, str], ...] = (
@@ -1142,6 +1145,8 @@ class LiveProgressMessage:
         self._last_edit_ts: float = 0.0
         self._cooldown_until: float = 0.0
         self._in_flight: bool = False
+        self._dispatch_scheduled: bool = False
+        self._cb_lock = threading.Lock()
         self._pending_text: str | None = None
         self._finished: bool = False
 
@@ -1195,14 +1200,16 @@ class LiveProgressMessage:
         if self._finished or not text or text == self._last_text:
             return False
         now = float(self._clock())
-        if self._in_flight or self._is_rate_limited(now, force=force):
-            self._pending_text = text
-            return False
-        if self._message_id is None:
-            return (await self.start(text)) is not None
-        self._in_flight = True
-        self._pending_text = None
+        with self._cb_lock:
+            if self._in_flight or self._is_rate_limited(now, force=force):
+                self._pending_text = text
+                return False
+            self._in_flight = True
+            if self._pending_text == text:
+                self._pending_text = None
         try:
+            if self._message_id is None:
+                return (await self.start(text)) is not None
             res = await self.media.edit_message_text(
                 self.chat_id,
                 self._message_id,
@@ -1219,10 +1226,33 @@ class LiveProgressMessage:
             if res.status_code == 429:
                 ra = float(res.retry_after or 1.0)
                 self._cooldown_until = max(self._cooldown_until, after + ra)
-                self._pending_text = text
+                with self._cb_lock:
+                    if self._pending_text is None:
+                        self._pending_text = text
             return False
         finally:
             self._in_flight = False
+
+    def _format_progress_message(self, stage: str, payload: Any) -> tuple[str, bool]:
+        info = payload if isinstance(payload, dict) else {}
+        detail = str(info.get("message") or info.get("detail") or info.get("tool") or "").strip()
+        clean_stage = normalize_tcvn6909(str(stage or "processing")).strip()
+        clean_detail = normalize_tcvn6909(detail).strip()
+        if self.parse_mode == "HTML":
+            msg = f"⏳ <b>{escape_tg_html(clean_stage)}</b>"
+            if clean_detail:
+                msg += f"\n<i>{escape_tg_html(clean_detail)}</i>"
+        else:
+            msg = f"⏳ {clean_stage}" + (f" — {clean_detail}" if clean_detail else "")
+        return msg, bool(info.get("force", False))
+
+    async def _dispatch_latest_update(self, *, force: bool = False) -> bool:
+        with self._cb_lock:
+            self._dispatch_scheduled = False
+            msg = self._pending_text
+        if not msg:
+            return False
+        return await self.update(msg, force=force)
 
     async def finish(
         self,
@@ -1269,31 +1299,34 @@ class LiveProgressMessage:
             **tkw,
         )
 
+    def _clear_dispatch_flag(self, done_fut: Any) -> None:
+        if done_fut.cancelled():
+            with self._cb_lock:
+                self._dispatch_scheduled = False
+            return
+        done_fut.exception()
+
     def make_sync_progress_cb(self, loop: asyncio.AbstractEventLoop) -> Callable[[str, dict[str, Any]], None]:
-        """Tạo callback thread-safe cho hàm sync chạy trong `asyncio.to_thread` (coalesce & không làm treo pipeline)."""
+        """Tạo callback thread-safe cho hàm sync chạy trong `asyncio.to_thread` (coalesce & không mất sự kiện mới nhất)."""
 
         def _on_progress(stage: str, payload: dict[str, Any]) -> None:
             if self._finished or loop.is_closed():
                 return
-            info = payload if isinstance(payload, dict) else {}
-            detail = str(info.get("message") or info.get("detail") or info.get("tool") or "").strip()
-            clean_stage = normalize_tcvn6909(str(stage or "processing")).strip()
-            clean_detail = normalize_tcvn6909(detail).strip()
-            if self.parse_mode == "HTML":
-                msg = f"⏳ <b>{escape_tg_html(clean_stage)}</b>"
-                if clean_detail:
-                    msg += f"\n<i>{escape_tg_html(clean_detail)}</i>"
-            else:
-                msg = f"⏳ {clean_stage}" + (f" — {clean_detail}" if clean_detail else "")
-            force = bool(info.get("force", False))
+            msg, force = self._format_progress_message(stage, payload)
             now = float(self._clock())
-            if self._in_flight or self._is_rate_limited(now, force=force) or msg == self._last_text:
+            with self._cb_lock:
+                if msg == self._last_text:
+                    return
                 self._pending_text = msg
-                return
+                if self._in_flight or self._dispatch_scheduled or self._is_rate_limited(now, force=force):
+                    return
+                self._dispatch_scheduled = True
             try:
-                fut = asyncio.run_coroutine_threadsafe(self.update(msg, force=force), loop)
-                fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+                fut = asyncio.run_coroutine_threadsafe(self._dispatch_latest_update(force=force), loop)
+                fut.add_done_callback(self._clear_dispatch_flag)
             except Exception as exc:
+                with self._cb_lock:
+                    self._dispatch_scheduled = False
                 logger.debug("Bỏ qua callback tiến độ khi loop đóng: %s", redact_telegram_token(exc))
 
         return _on_progress

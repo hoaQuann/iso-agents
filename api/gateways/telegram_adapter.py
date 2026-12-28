@@ -39,11 +39,13 @@ except ImportError:  # pragma: no cover - isolated pre-merge fallback
 
 try:
     from api.gateways.telegram_ui import (
+        _tg_utf16_len,
         resolve_telegram_webapp_url,
         split_telegram_html,
         strip_tg_html_safe,
     )
 except ImportError:  # pragma: no cover - isolated pre-merge fallback
+    _tg_utf16_len = None  # type: ignore[assignment]
     resolve_telegram_webapp_url = None  # type: ignore[assignment]
     split_telegram_html = None  # type: ignore[assignment]
     strip_tg_html_safe = None  # type: ignore[assignment]
@@ -405,7 +407,9 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         parse_mode: str | None = None,
         message_thread_id: int | None = None,
     ) -> bool:
-        if not self.config.bot_token or not message_id or len(text or "") > 3850:
+        raw_text = text or ""
+        too_long = (_tg_utf16_len(raw_text) > 4096) if _tg_utf16_len is not None else (len(raw_text) > 3850)
+        if not self.config.bot_token or not message_id or too_long:
             return await self._call_send_text(
                 chat_id, text, buttons=buttons, parse_mode=parse_mode, message_thread_id=message_thread_id
             )
@@ -457,6 +461,10 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             {"command": "quote", "description": "Báo giá nhanh 2 phương án ISO/VietGAP"},
             {"command": "hs", "description": "Tra cứu mã HS / VSIC / IAF EA"},
             {"command": "crm", "description": "Danh sách phiên Sales & duyệt chiết khấu"},
+            {"command": "nangluc", "description": "Tra cứu năng lực đa tổ chức (ISSQ/Đối tác)"},
+            {"command": "sosanhgia", "description": "So sánh giá 4 nhóm dịch vụ đa tổ chức"},
+            {"command": "tailieu", "description": "AI Knowledge Hub kèm tóm tắt & link Drive"},
+            {"command": "khachhang", "description": "CRM khách hàng & thư mục 2 tầng"},
             {"command": "research", "description": "Giám sát & chạy Nghiên cứu tự học"},
             {"command": "stats", "description": "Thống kê 7 Kho Tri Thức RAG & SK-17"},
             {"command": "digest", "description": "Duyệt hàng chờ tự học (Staging 7 ngày)"},
@@ -534,6 +542,8 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         if not self.config.bot_token or not photo_bytes:
             return False
         tid = _normalize_thread_id(message_thread_id)
+        low_name = str(filename or "").lower()
+        img_mime = "image/jpeg" if low_name.endswith((".jpg", ".jpeg")) else ("image/webp" if low_name.endswith(".webp") else "image/png")
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 data: dict[str, str] = {"chat_id": str(chat_id)}
@@ -544,7 +554,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                 resp = await client.post(
                     f"{self._api_base}/sendPhoto",
                     data=data,
-                    files={"photo": (filename, photo_bytes, "image/png")},
+                    files={"photo": (filename, photo_bytes, img_mime)},
                 )
                 if resp.status_code != 200:
                     logger.warning(
@@ -934,7 +944,8 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     message_thread_id=message_thread_id,
                 )
             return ""
-        if has_prog and len(body) <= 3850 and parse_mode in (None, "HTML"):
+        body_u16 = _tg_utf16_len(body) if _tg_utf16_len is not None else len(body)
+        if has_prog and body_u16 <= 4096 and parse_mode in (None, "HTML"):
             await self._finish_progress_or_deliver(
                 chat_id,
                 progress_msg,
@@ -1183,6 +1194,72 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         else:
             await self._call_send_text(chat_id, text, message_thread_id=message_thread_id)
 
+    def _is_instant_session_switch_cb(self, data: str) -> bool:
+        """Kiểm tra callback đổi/tạo/xem danh sách phiên có thể chạy ngay không phải chờ LLM lock."""
+        ok_p, payload_p, _ = verify_callback_payload(data, secret=self.config.hmac_secret)
+        if not ok_p or payload_p.get("kind") != "c":
+            return False
+        ent = str(payload_p.get("entity_id") or "")
+        act = str(payload_p.get("action") or "")
+        return (ent == "new" and act == "go") or (ent == "lst" and act.startswith("p")) or act in ("sw", "vw")
+
+    @staticmethod
+    def _is_instant_session_cmd(msg: dict[str, Any]) -> bool:
+        if any(msg.get(k) for k in ("photo", "document", "voice", "audio")):
+            return False
+        raw = str(msg.get("text") or "").strip()
+        if not raw.startswith("/"):
+            return False
+        cmd = raw.split()[0].lower().split("@", 1)[0]
+        return cmd in ("/new", "/moi", "/sessions", "/phien")
+
+    async def _execute_callback_body(
+        self,
+        uid: str,
+        chat_id: str,
+        msg_id: Any,
+        data: str,
+        thread_id: int | None,
+    ) -> dict[str, Any]:
+        progress_msg = await self._maybe_start_callback_progress(
+            chat_id, data, message_thread_id=thread_id
+        )
+        res, err = await self._run_with_typing(
+            chat_id,
+            uid,
+            "callback handling",
+            "Xin lỗi, bot gặp lỗi khi xử lý thao tác duyệt. Vui lòng thử lại sau.",
+            lambda: asyncio.to_thread(
+                _call_with_supported_kwargs,
+                self.handle_signed_callback,
+                uid,
+                data,
+                chat_id=chat_id,
+                message_thread_id=thread_id,
+            ),
+            message_thread_id=thread_id,
+        )
+        if err:
+            await self._deliver_callback_failure(
+                chat_id, str(res["reply"]), progress_msg, message_thread_id=thread_id
+            )
+            return {"ok": False, "error": err}
+        assert res is not None
+        if not res.get("ok"):
+            err_msg = redact_telegram_token(str(res.get("error", "Từ chối.")))
+            await self._deliver_callback_failure(
+                chat_id, f"Không thể thực hiện: {err_msg}", progress_msg, message_thread_id=thread_id
+            )
+            return res
+        await self._deliver_response_payload(
+            chat_id,
+            res,
+            edit_message_id=int(msg_id) if isinstance(msg_id, int) else None,
+            progress_msg=progress_msg,
+            message_thread_id=thread_id,
+        )
+        return res
+
     async def _handle_callback_update(self, cb: dict[str, Any]) -> dict[str, Any]:
         uid = str((cb.get("from") or {}).get("id", ""))
         cb_msg = cb.get("message") or {}
@@ -1193,49 +1270,16 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         data = str(cb.get("data", ""))
 
         if not self.is_user_allowed(uid):
-            await self._answer_callback_query(cb_id, "Từ chối truy cập.")
+            if not cb.get("_already_answered"):
+                await self._answer_callback_query(cb_id, "Từ chối truy cập.")
             return {"ok": False, "error": "Người dùng không thuộc danh sách trắng (GATEWAY_ALLOWED_USER_IDS)."}
 
-        await self._answer_callback_query(cb_id, "Đang xử lý yêu cầu...")
+        if not cb.get("_already_answered"):
+            await self._answer_callback_query(cb_id, "Đang xử lý yêu cầu...")
+        if self._is_instant_session_switch_cb(data):
+            return await self._execute_callback_body(uid, chat_id, msg_id, data, thread_id)
         async with self._get_chat_lock(chat_id, message_thread_id=thread_id):
-            progress_msg = await self._maybe_start_callback_progress(
-                chat_id, data, message_thread_id=thread_id
-            )
-            res, err = await self._run_with_typing(
-                chat_id,
-                uid,
-                "callback handling",
-                "Xin lỗi, bot gặp lỗi khi xử lý thao tác duyệt. Vui lòng thử lại sau.",
-                lambda: asyncio.to_thread(
-                    _call_with_supported_kwargs,
-                    self.handle_signed_callback,
-                    uid,
-                    data,
-                    chat_id=chat_id,
-                    message_thread_id=thread_id,
-                ),
-                message_thread_id=thread_id,
-            )
-            if err:
-                await self._deliver_callback_failure(
-                    chat_id, str(res["reply"]), progress_msg, message_thread_id=thread_id
-                )
-                return {"ok": False, "error": err}
-            assert res is not None
-            if not res.get("ok"):
-                err_msg = redact_telegram_token(str(res.get("error", "Từ chối.")))
-                await self._deliver_callback_failure(
-                    chat_id, f"Không thể thực hiện: {err_msg}", progress_msg, message_thread_id=thread_id
-                )
-                return res
-            await self._deliver_response_payload(
-                chat_id,
-                res,
-                edit_message_id=int(msg_id) if isinstance(msg_id, int) else None,
-                progress_msg=progress_msg,
-                message_thread_id=thread_id,
-            )
-            return res
+            return await self._execute_callback_body(uid, chat_id, msg_id, data, thread_id)
 
     async def _handle_document_update(
         self,
@@ -1422,6 +1466,29 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         if not self.is_user_allowed(uid):
             return {"allowed": False, "user_id": uid}
 
+        if self._is_instant_session_cmd(msg):
+            text = str(msg.get("text") or "").strip()
+            try:
+                res = await asyncio.to_thread(
+                    _call_with_supported_kwargs,
+                    self.handle_incoming_text,
+                    uid,
+                    text,
+                    chat_id=chat_id,
+                    message_thread_id=thread_id,
+                )
+            except Exception as exc:
+                safe_err = redact_telegram_token(f"{type(exc).__name__}: {exc}")
+                logger.error("Telegram instant command failed for user %s: %s", uid, safe_err)
+                res = {
+                    "allowed": True,
+                    "ok": False,
+                    "error": safe_err,
+                    "reply": "Xin lỗi, bot gặp lỗi khi thao tác phiên chat. Vui lòng thử lại sau.",
+                }
+            await self._deliver_response_payload(chat_id, res, message_thread_id=thread_id)
+            return res
+
         async with self._get_chat_lock(chat_id, message_thread_id=thread_id):
             photos = msg.get("photo")
             if isinstance(photos, list) and photos:
@@ -1471,9 +1538,17 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         sem = self._update_semaphore
 
         async def _runner() -> None:
+            cb_raw = upd.get("callback_query")
+            eff_upd = upd
+            if isinstance(cb_raw, dict) and cb_raw.get("id"):
+                cb_uid = str((cb_raw.get("from") or {}).get("id", ""))
+                cb_id = str(cb_raw.get("id") or "")
+                ans_txt = "Đang xử lý yêu cầu..." if self.is_user_allowed(cb_uid) else "Từ chối truy cập."
+                await self._answer_callback_query(cb_id, ans_txt)
+                eff_upd = {**upd, "callback_query": {**cb_raw, "_already_answered": True}}
             async with sem:
                 try:
-                    await self.process_update(upd)
+                    await self.process_update(eff_upd)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
