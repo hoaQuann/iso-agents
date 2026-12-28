@@ -13,11 +13,12 @@ from typing import Any, Callable, TypeVar
 from weakref import WeakSet
 
 from fastapi import APIRouter, Body, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from src.core.settings import get_settings
 from src.core.user_auth import AuthPrincipal
+from src.crm.analytics_service import CrmAnalyticsService
 from src.crm.crm_service import (
     CrmAccountCreate,
     CrmAccountUpdate,
@@ -29,6 +30,7 @@ from src.crm.crm_service import (
     CrmService,
     ensure_crm_360_schema,
 )
+from src.crm.unified_sync_service import get_unified_account_360, run_full_ssot_backfill
 from src.crm.workspace_drive_service import WorkspaceDriveService, sanitize_workspace_filename
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.persistent_store import get_web_memory_store
@@ -121,6 +123,14 @@ class AutoLinkDeliveryRequest(BaseModel):
     engagement_id: str = ""
 
 
+class SsotBackfillRequest(BaseModel):
+    """Payload tùy chọn khi chạy đồng bộ SSOT Backfill (Admin-only)."""
+
+    dry_run: bool = False
+    provision_local_folders: bool = True
+    seed_pricing: bool = True
+
+
 def get_crm_db() -> DualDatabaseAdapter:
     """Trả về adapter CSDL dùng chung (hỗ trợ monkeypatch và dependency_overrides)."""
     return get_web_memory_store().db
@@ -180,6 +190,26 @@ def _run_crm(request: Request, fn: Callable[[CrmService], _T]) -> _T:
 
 def _run_ws(request: Request, fn: Callable[[WorkspaceDriveService], _T]) -> _T:
     return fn(_resolve_workspace_service(request))
+
+
+def _resolve_crm_db(request: Request) -> DualDatabaseAdapter:
+    app_obj = getattr(request, "app", None)
+    overrides = getattr(app_obj, "dependency_overrides", None) or {}
+    db_override = overrides.get(get_crm_db)
+    if db_override is not None:
+        resolved_db = db_override()
+        _ensure_crm_once(resolved_db)
+        return resolved_db
+    svc_override = overrides.get(get_crm_service)
+    if svc_override is not None:
+        svc = svc_override()
+        db_attr = getattr(svc, "db", None)
+        if db_attr is not None:
+            _ensure_crm_once(db_attr)
+            return db_attr
+    resolved_db = get_crm_db()
+    _ensure_crm_once(resolved_db)
+    return resolved_db
 
 
 def _require_principal(request: Request) -> AuthPrincipal:
@@ -747,3 +777,101 @@ async def api_auto_link_delivery_workspace_files(
         return {"items": [f.model_dump() for f in files], "count": len(files)}
     except Exception as exc:
         raise _handle_exc(exc, single_resource=True) from exc
+
+
+# ---------------------------------------------------------------------------
+# Unified Account 360, BI Analytics & Admin SSOT Backfill
+# ---------------------------------------------------------------------------
+
+
+@router.get("/accounts/{account_id}/unified-360")
+async def api_get_unified_account_360(request: Request, account_id: str) -> dict[str, Any]:
+    """Lấy góc nhìn 360° hợp nhất (CRM + Sales + Delivery HITL + Trí nhớ dài hạn + Workspace)."""
+    principal = _require_principal(request)
+    try:
+        return await asyncio.to_thread(
+            lambda: get_unified_account_360(_resolve_crm_db(request), principal, account_id)
+        )
+    except Exception as exc:
+        raise _handle_exc(exc, single_resource=True) from exc
+
+
+@router.get("/analytics/overview")
+async def api_get_crm_analytics_overview(
+    request: Request,
+    year: str = Query(""),
+    owner_id: str = Query(""),
+) -> dict[str, Any]:
+    """Thống kê BI điều hành theo phân quyền RBAC (doanh thu tháng, thế mạnh ISO, HITL, phễu)."""
+    principal = _require_principal(request)
+    try:
+        return await asyncio.to_thread(
+            lambda: CrmAnalyticsService(_resolve_crm_db(request)).get_executive_overview(
+                principal, year=year, owner_filter=owner_id
+            )
+        )
+    except Exception as exc:
+        raise _handle_exc(exc) from exc
+
+
+@router.get("/analytics/export")
+async def api_export_crm_analytics_dataset(
+    request: Request,
+    dataset: str = Query("accounts_360"),
+    fmt: str = Query("csv"),
+) -> Response:
+    """Xuất dữ liệu BI & Marketing (CSV UTF-8-BOM cho Excel hoặc JSON) theo phân quyền RBAC."""
+    principal = _require_principal(request)
+    try:
+        payload_bytes, content_type, raw_filename = await asyncio.to_thread(
+            lambda: CrmAnalyticsService(_resolve_crm_db(request)).export_analytics_dataset(
+                principal, dataset=dataset, fmt=fmt
+            )
+        )
+        safe_filename = sanitize_workspace_filename(raw_filename).replace('"', "").replace("'", "")
+        return Response(
+            content=payload_bytes,
+            media_type=content_type,
+            headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
+        )
+    except Exception as exc:
+        raise _handle_exc(exc) from exc
+
+
+@router.get("/analytics/sql-views")
+async def api_list_crm_analytics_sql_views(request: Request) -> dict[str, Any]:
+    """Liệt kê danh mục 5 SQL Views BI sẵn sàng truy vấn."""
+    principal = _require_principal(request)
+    try:
+        views = await asyncio.to_thread(
+            lambda: CrmAnalyticsService(_resolve_crm_db(request)).list_sql_views_catalog(principal)
+        )
+        return {"items": views, "count": len(views)}
+    except Exception as exc:
+        raise _handle_exc(exc) from exc
+
+
+@router.post("/sync/backfill")
+async def api_run_ssot_backfill(
+    request: Request,
+    payload: SsotBackfillRequest | None = Body(default=None),
+) -> dict[str, Any]:
+    """Chạy đồng bộ SSOT Backfill Sales/Delivery/Memory/ISOCERT vào CRM 360 (chỉ Admin)."""
+    principal = _require_principal(request)
+    if not principal.is_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Chỉ Quản trị viên (Admin) mới được phép chạy đồng bộ SSOT Backfill.",
+        )
+    opts = payload if payload is not None else SsotBackfillRequest()
+    try:
+        return await asyncio.to_thread(
+            lambda: run_full_ssot_backfill(
+                _resolve_crm_db(request),
+                dry_run=opts.dry_run,
+                provision_local_folders=opts.provision_local_folders,
+                seed_pricing=opts.seed_pricing,
+            )
+        )
+    except Exception as exc:
+        raise _handle_exc(exc) from exc

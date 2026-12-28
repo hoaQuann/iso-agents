@@ -47,6 +47,10 @@
           <span class="sidebar-crm-nav-label">Kho Tri thức &amp; Drive</span>
           <span id="crmNavBadgeKnowledge" class="sidebar-crm-badge">0</span>
         </button>
+        <button type="button" class="sidebar-crm-nav-btn" data-crm-nav="analytics">
+          <span class="sidebar-crm-nav-label">Phân tích &amp; BI</span>
+          <span id="crmNavBadgeAnalytics" class="sidebar-crm-badge">BI</span>
+        </button>
       </nav>
 
       <button id="btnNewSession" class="btn btn-primary full-width">+ Phiên tư vấn mới</button>
@@ -175,12 +179,14 @@
             <button type="button" class="crm-subnav-btn" data-crm-view="capabilities" aria-pressed="false">Năng lực Đa Tổ chức</button>
             <button type="button" class="crm-subnav-btn" data-crm-view="pricing" aria-pressed="false">Bảng giá 4 Hoạt động</button>
             <button type="button" class="crm-subnav-btn" data-crm-view="knowledge" aria-pressed="false">Kho Tri thức &amp; Drive</button>
+            <button type="button" class="crm-subnav-btn" data-crm-view="analytics" aria-pressed="false">📊 Phân tích &amp; BI</button>
           </div>
 
           <div id="crmViewAccounts" class="crm-view-panel active" data-crm-panel="accounts"></div>
           <div id="crmViewCapabilities" class="crm-view-panel hidden" data-crm-panel="capabilities"></div>
           <div id="crmViewPricing" class="crm-view-panel hidden" data-crm-panel="pricing"></div>
           <div id="crmViewKnowledge" class="crm-view-panel hidden" data-crm-panel="knowledge"></div>
+          <div id="crmViewAnalytics" class="crm-view-panel hidden" data-crm-panel="analytics" role="tabpanel" aria-label="Phân tích &amp; BI"></div>
         </div>
       </section>
 
@@ -971,13 +977,14 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
   <div id="crmToastContainer" class="crm-toast-stack" aria-live="polite" aria-atomic="true"></div>
 
   <script src="/config.js"></script>
-  <script src="/app.js?v=crm-ui-1"></script>
+  <script src="/app.js?v=crm-ui-2"></script>
   <script src="/live_topology.js?v=live-topo-4" defer></script>
   <script src="/static/sales_console.js?v=sales-8"></script>
   <script src="/static/enterprise_hub.js?v=ent-2" defer></script>
-  <script src="/static/crm_accounts_workspace.js?v=crm-ui-1" defer></script>
+  <script src="/static/crm_accounts_workspace.js?v=crm-ssot-1" defer></script>
   <script src="/static/crm_capabilities_hub.js?v=crm-ui-1" defer></script>
   <script src="/static/crm_pricing_studio.js?v=crm-ui-1" defer></script>
+  <script src="/static/crm_analytics_dashboard.js?v=crm-bi-1" defer></script>
   <script src="/static/chibi_cast.js?v=crm-ui-1" defer></script>
 </body>
 </html>
