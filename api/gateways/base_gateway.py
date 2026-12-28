@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+from uuid import uuid4
 
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.core.llm_router import GeminiRouter, get_chat_router, get_gemini_router
@@ -39,6 +40,141 @@ _HITL1_LOCK_GUARD = threading.Lock()
 _HITL1_LOCKS: dict[str, threading.Lock] = {}
 _HITL1_LOCK_MAX = 256
 _HITL1_EXECUTED_MAX = 1024
+
+_KV_ACTIVE_SESSION_PREFIX = "tg_active_session:"
+_KV_SESSION_RENAME_PREFIX = "tg_session_rename:"
+DEFAULT_NEW_SESSION_TITLE = "Phiên mới"
+_DEFAULT_UNTITLED_SESSION_TITLES = frozenset(
+    {
+        "",
+        "Phiên mới",
+        "Phiên tư vấn ISO",
+        "Phiên tư vấn ISO mới",
+    }
+)
+
+
+def _normalize_thread_id(raw: Any) -> int | None:
+    """Chuẩn hóa `message_thread_id` Telegram: chỉ nhận số nguyên > 0 (loại bool và <= 0)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
+def scope_key(
+    chat_id: str | int | None,
+    thread_id: Any = None,
+    *,
+    user_id: str | int | None = None,
+) -> str:
+    """Tạo khóa phạm vi KV cho DM, Group hoặc từng Telegram Forum Topic."""
+    cid = str(chat_id if chat_id is not None else (user_id if user_id is not None else "")).strip()
+    tid = _normalize_thread_id(thread_id)
+    return f"{cid}:th:{tid}" if tid is not None else cid
+
+
+def principal_own_keys(
+    principal: Any,
+    user_id: str | int,
+    *,
+    is_admin: bool = False,
+    owner_ids: set[str] | None = None,
+    owner_id: str = "",
+) -> set[str]:
+    """Trả về tập `owner_keys` luôn không rỗng (NEVER None) để cô lập sở hữu phiên chat."""
+    if principal is not None and getattr(principal, "owner_keys", None) is not None:
+        keys = {str(x).strip() for x in principal.owner_keys if str(x).strip()}
+        if keys:
+            return keys
+    uid = str(user_id).strip()
+    keys = {f"tg:{uid}", f"TG-{uid}"}
+    if owner_ids is not None:
+        keys.update(str(x).strip() for x in owner_ids if str(x).strip())
+    if owner_id:
+        keys.add(str(owner_id).strip())
+    if is_admin:
+        keys.add("admin")
+    return keys
+
+
+def resolve_active_session(
+    user_id: str | int,
+    store: PersistentWebMemoryStore,
+    *,
+    principal: Any = None,
+    chat_id: str | int | None = None,
+    message_thread_id: int | None = None,
+    is_admin: bool = False,
+    owner_ids: set[str] | None = None,
+    owner_id: str = "",
+) -> tuple[str, dict[str, Any] | None]:
+    """Phân giải phiên chat đang hoạt động theo `(chat_id, message_thread_id)` kèm chống IDOR trong topic chung."""
+    uid = str(user_id).strip()
+    tid = _normalize_thread_id(message_thread_id)
+    cid = str(chat_id if chat_id is not None else uid).strip() or uid
+    sk = scope_key(cid, tid, user_id=uid)
+    own_keys = principal_own_keys(
+        principal,
+        uid,
+        is_admin=is_admin,
+        owner_ids=owner_ids,
+        owner_id=owner_id,
+    )
+
+    kv_sid = str(store.get_kv(f"{_KV_ACTIVE_SESSION_PREFIX}{sk}", "") or "").strip()
+    if kv_sid:
+        ses = store.get_session(kv_sid)
+        if ses is not None and ses.get("status") != "archived" and store.can_access_session(kv_sid, own_keys):
+            return kv_sid, ses
+
+    if tid is not None:
+        chat_tail = re.sub(r"[^0-9]", "", cid)[-8:] or "0"
+        topic_sid = f"TG-TH-{chat_tail}-{tid}"
+        topic_ses = store.get_session(topic_sid)
+        if topic_ses is None:
+            return topic_sid, None
+        if topic_ses.get("status") != "archived" and store.can_access_session(topic_sid, own_keys):
+            return topic_sid, topic_ses
+        user_topic_sid = f"TG-{uid}-T{tid}"
+        return user_topic_sid, store.get_session(user_topic_sid)
+
+    default_sid = f"TG-{uid}"
+    return default_sid, store.get_session(default_sid)
+
+
+def _build_auto_session_title(raw_text: str, *, max_len: int = 48) -> str:
+    """Rút gọn tin nhắn đầu tiên thành tiêu đề phiên sạch NFC (1 dòng, bỏ `#*>-`, <= 48 ký tự)."""
+    single = re.sub(r"[\r\n\t]+", " ", normalize_tcvn6909(str(raw_text or ""))).strip()
+    single = re.sub(r"^[#*>\-\s]+", "", single).strip()
+    single = re.sub(r"\s+", " ", single).strip()
+    if not single:
+        return ""
+    if len(single) <= max_len:
+        return single
+    clipped = single[: max_len - 1].rstrip()
+    if " " in clipped:
+        word_cut = clipped.rsplit(" ", 1)[0].strip()
+        if len(word_cut) >= max(8, max_len // 3):
+            clipped = word_cut
+    return f"{clipped}…"
+
+
+def _maybe_auto_title_session(store: PersistentWebMemoryStore, session_id: str, user_text: str) -> None:
+    ses = store.get_session(session_id)
+    if ses is None:
+        return
+    cur_title = normalize_tcvn6909(str(ses.get("title") or "")).strip()
+    if cur_title not in _DEFAULT_UNTITLED_SESSION_TITLES:
+        return
+    if store.count_session_messages([session_id]).get(session_id, 0) != 0:
+        return
+    new_title = _build_auto_session_title(user_text, max_len=48)
+    if new_title:
+        store.rename_session(session_id, new_title)
 
 
 def _get_hitl1_lock(task_id: str) -> threading.Lock:
@@ -247,10 +383,100 @@ class BaseMessagingGateway(ABC):
         owner_ids: set[str] | None = None,
         permissions: Any = None,
         principal: Any = None,
+        chat_id: str | int | None = None,
+        message_thread_id: int | None = None,
+        active_session_title: str = "",
     ) -> dict[str, Any] | None:
-        cmd = clean.lower().split()[0] if clean else ""
+        raw_cmd_tok = clean.split()[0] if clean else ""
+        cmd = raw_cmd_tok.lower().split("@", 1)[0] if raw_cmd_tok else ""
+        arg_text = clean[len(raw_cmd_tok) :].strip()
+        can_chat = is_admin or (True if permissions is None else bool(getattr(permissions, "can_use_chat", True)))
         can_delivery = is_admin or (True if permissions is None else bool(getattr(permissions, "can_use_delivery", True)))
         can_sales = is_admin or (True if permissions is None else bool(getattr(permissions, "can_use_sales", True)))
+        if cmd in ("/new", "/moi"):
+            if not can_chat:
+                return {
+                    "allowed": True,
+                    "ok": False,
+                    "session_id": session_id,
+                    "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI.",
+                }
+            from api.gateways.telegram_actions import create_new_chat_session
+
+            return create_new_chat_session(
+                user_id,
+                get_web_memory_store(),
+                self.config.hmac_secret,
+                title=arg_text,
+                principal=principal,
+                is_admin=is_admin,
+                owner_ids=owner_ids,
+                owner_id=(principal.canonical_owner_id if principal is not None else f"tg:{str(user_id).strip()}"),
+                chat_id=chat_id,
+                message_thread_id=message_thread_id,
+                edit_message=False,
+            )
+        if cmd in ("/sessions", "/phien"):
+            if not can_chat:
+                return {
+                    "allowed": True,
+                    "ok": False,
+                    "session_id": session_id,
+                    "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI.",
+                }
+            from api.gateways.telegram_actions import render_sessions_list_view
+
+            own_keys = principal_own_keys(principal, user_id, is_admin=is_admin, owner_ids=owner_ids)
+            return render_sessions_list_view(
+                user_id,
+                get_web_memory_store(),
+                self.config.hmac_secret,
+                page=0,
+                edit_message=False,
+                owner_ids=own_keys,
+                active_session_id=session_id,
+                chat_id=chat_id,
+                message_thread_id=message_thread_id,
+            )
+        if cmd == "/rename":
+            if not can_chat:
+                return {
+                    "allowed": True,
+                    "ok": False,
+                    "session_id": session_id,
+                    "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI.",
+                }
+            from api.gateways.telegram_actions import arm_session_rename, complete_session_rename
+
+            st = get_web_memory_store()
+            own_keys = principal_own_keys(principal, user_id, is_admin=is_admin, owner_ids=owner_ids)
+            eff_owner = principal.canonical_owner_id if principal is not None else f"tg:{str(user_id).strip()}"
+            sk = scope_key(chat_id if chat_id is not None else user_id, message_thread_id, user_id=user_id)
+            if not arg_text:
+                return arm_session_rename(
+                    user_id,
+                    session_id,
+                    st,
+                    self.config.hmac_secret,
+                    scope_k=sk,
+                    own_keys=own_keys,
+                    owner_id=eff_owner,
+                    active_session_id=session_id,
+                    edit_message=False,
+                )
+            return complete_session_rename(
+                user_id,
+                session_id,
+                arg_text,
+                st,
+                self.config.hmac_secret,
+                scope_k=sk,
+                own_keys=own_keys,
+                owner_id=eff_owner,
+                active_session_id=session_id,
+                chat_id=chat_id,
+                edit_message=False,
+            )
         if cmd in ("/sales", "/tuvan", "/quote", "/baogia", "/hs", "/crm"):
             if not can_sales:
                 return {
@@ -270,7 +496,6 @@ class BaseMessagingGateway(ABC):
                 render_sales_menu,
             )
 
-            arg_text = clean[len(cmd) :].strip()
             if cmd in ("/sales", "/tuvan"):
                 return render_sales_menu(principal, session_id, self.config.hmac_secret)
             if cmd == "/hs":
@@ -281,7 +506,7 @@ class BaseMessagingGateway(ABC):
         if cmd in ("/start", "/help", "/menu"):
             from api.gateways.telegram_ui import render_home_menu
 
-            return _call_with_supported_kwargs(
+            menu_res = _call_with_supported_kwargs(
                 render_home_menu,
                 user_id,
                 get_web_memory_store(),
@@ -289,7 +514,13 @@ class BaseMessagingGateway(ABC):
                 is_admin=is_admin,
                 owner_ids=owner_ids,
                 permissions=permissions,
+                active_session_id=session_id,
+                active_session_title=active_session_title,
+                chat_id=chat_id,
             )
+            if isinstance(menu_res, dict):
+                menu_res["session_id"] = session_id
+            return menu_res
         if cmd in ("/build", "/taohoso", "/xaydung", "/projects", "/hoso", "/duan", "/forms", "/bieumau") and not can_delivery:
             return {
                 "allowed": True,
@@ -305,7 +536,10 @@ class BaseMessagingGateway(ABC):
             from api.gateways.telegram_ui import _signed_btn, frame_box, pack_thumb_rows
             from api.gateways.telegram_wizard import clear_wizard_state
 
-            clear_wizard_state(user_id, get_web_memory_store())
+            st = get_web_memory_store()
+            clear_wizard_state(user_id, st)
+            sk = scope_key(chat_id if chat_id is not None else user_id, message_thread_id, user_id=user_id)
+            st.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "")
             msg = frame_box("ĐÃ HỦY QUY TRÌNH NHẬP HỒ SƠ", ["Đã thoát trình hướng dẫn nhập liệu. Bạn có thể hỏi đáp hoặc bắt đầu lại bất cứ lúc nào."])
             return {
                 "allowed": True,
@@ -387,14 +621,31 @@ class BaseMessagingGateway(ABC):
             return {"allowed": True, "session_id": session_id, "digest": digest, "reply": digest["digest_markdown"]}
         return None
 
-    def handle_incoming_text(self, user_id: str | int, text: str) -> dict[str, Any]:
+    def handle_incoming_text(
+        self,
+        user_id: str | int,
+        text: str,
+        *,
+        chat_id: str | int | None = None,
+        message_thread_id: int | None = None,
+    ) -> dict[str, Any]:
         """Xử lý tin nhắn văn bản từ người dùng trong danh sách trắng, đồng bộ chung DB phiên với Web SPA."""
         principal = self.get_user_principal(user_id)
         if principal is None:
             return {"allowed": False, "reply": ""}
         owner_ids = None if principal.is_admin else set(principal.owner_keys)
+        own_keys = set(principal.owner_keys)
 
-        session_id = f"TG-{str(user_id).strip()}"
+        st = get_web_memory_store()
+        tid = _normalize_thread_id(message_thread_id)
+        sk = scope_key(chat_id if chat_id is not None else user_id, tid, user_id=user_id)
+        session_id, active_ses = resolve_active_session(
+            user_id,
+            st,
+            principal=principal,
+            chat_id=chat_id,
+            message_thread_id=tid,
+        )
         clean = (text or "").strip()
         cmd_res = self._dispatch_slash_command(
             user_id,
@@ -404,9 +655,38 @@ class BaseMessagingGateway(ABC):
             owner_ids=owner_ids,
             permissions=principal.permissions,
             principal=principal,
+            chat_id=chat_id,
+            message_thread_id=tid,
+            active_session_title=str((active_ses or {}).get("title") or ""),
         )
         if cmd_res is not None:
             return cmd_res
+
+        pending_rename_sid = str(st.get_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "") or "").strip()
+        if pending_rename_sid and clean and not clean.startswith("/"):
+            if not principal.is_admin and not principal.permissions.can_use_chat:
+                st.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "")
+                return {
+                    "allowed": True,
+                    "ok": False,
+                    "session_id": session_id,
+                    "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI.",
+                }
+            from api.gateways.telegram_actions import complete_session_rename
+
+            return complete_session_rename(
+                user_id,
+                pending_rename_sid,
+                clean,
+                st,
+                self.config.hmac_secret,
+                scope_k=sk,
+                own_keys=own_keys,
+                owner_id=principal.canonical_owner_id,
+                active_session_id=session_id,
+                chat_id=chat_id,
+                edit_message=False,
+            )
 
         if not principal.is_admin and not principal.permissions.can_use_chat:
             return {
@@ -438,15 +718,16 @@ class BaseMessagingGateway(ABC):
         )
         from api.gateways.telegram_wizard import handle_wizard_text, has_active_wizard
 
-        st = get_web_memory_store()
-        st.ensure_session(session_id, owner_id=principal.primary_owner_id)
+        st.ensure_session(session_id, owner_id=principal.canonical_owner_id)
         if has_active_wizard(user_id, st):
             wiz_res = handle_wizard_text(user_id, clean, st, self.config.hmac_secret, owner_ids=owner_ids)
             wiz_res.setdefault("session_id", session_id)
             return wiz_res
 
+        _maybe_auto_title_session(st, session_id, clean)
         set_last_topic(user_id, clean, st)
-        res = run_chat_with_memory(
+        res = _call_with_supported_kwargs(
+            run_chat_with_memory,
             session_id=session_id,
             user_message=clean,
             store=st,
@@ -458,6 +739,7 @@ class BaseMessagingGateway(ABC):
             selected_task_id=get_selected_task(user_id, st),
             can_use_sales=bool(principal.is_admin or principal.permissions.can_use_sales),
             principal=principal,
+            channel="telegram",
         )
         artifacts = res.get("artifacts", [])
         out: dict[str, Any] = {
@@ -518,6 +800,8 @@ class BaseMessagingGateway(ABC):
         safe_transcript: str,
         *,
         owner_ids: set[str] | None,
+        chat_id: str | int | None = None,
+        message_thread_id: int | None = None,
     ) -> tuple[dict[str, Any], str]:
         from api.gateways.telegram_wizard import handle_wizard_voice_command, has_active_wizard
 
@@ -536,13 +820,17 @@ class BaseMessagingGateway(ABC):
             )
             if wiz_cmd_res is not None:
                 return wiz_cmd_res, "wizard"
-            return self.handle_incoming_text(user_id, safe_transcript), "wizard"
+            return self.handle_incoming_text(
+                user_id, safe_transcript, chat_id=chat_id, message_thread_id=message_thread_id
+            ), "wizard"
 
         first_tok = safe_transcript.split()[0].lower() if safe_transcript.split() else ""
         can_sales = bool(principal.is_admin or principal.permissions.can_use_sales)
         if first_tok in ("/sales", "/tuvan", "/quote", "/baogia", "/hs", "/crm"):
             route = "sales_hs" if first_tok == "/hs" else "sales"
-            return self.handle_incoming_text(user_id, safe_transcript), route
+            return self.handle_incoming_text(
+                user_id, safe_transcript, chat_id=chat_id, message_thread_id=message_thread_id
+            ), route
 
         m_hs = re.match(
             r"^(?:tra(?:\s+cứu)?|quét|tìm)\s+mã\s+hs\b[:\s-]*(.+)$",
@@ -550,7 +838,9 @@ class BaseMessagingGateway(ABC):
             flags=re.IGNORECASE,
         )
         if m_hs and can_sales and m_hs.group(1).strip():
-            return self.handle_incoming_text(user_id, f"/hs {m_hs.group(1).strip()}"), "sales_hs"
+            return self.handle_incoming_text(
+                user_id, f"/hs {m_hs.group(1).strip()}", chat_id=chat_id, message_thread_id=message_thread_id
+            ), "sales_hs"
 
         m_quote = re.match(
             r"^(?:báo\s+giá|tạo\s+báo\s+giá|lập\s+báo\s+giá|quote)\s+(.+\|.+)$",
@@ -558,9 +848,13 @@ class BaseMessagingGateway(ABC):
             flags=re.IGNORECASE,
         )
         if m_quote:
-            return self.handle_incoming_text(user_id, f"/quote {m_quote.group(1).strip()}"), "sales"
+            return self.handle_incoming_text(
+                user_id, f"/quote {m_quote.group(1).strip()}", chat_id=chat_id, message_thread_id=message_thread_id
+            ), "sales"
 
-        return self.handle_incoming_text(user_id, safe_transcript), "chat"
+        return self.handle_incoming_text(
+            user_id, safe_transcript, chat_id=chat_id, message_thread_id=message_thread_id
+        ), "chat"
 
     def handle_incoming_voice(
         self,
@@ -568,13 +862,22 @@ class BaseMessagingGateway(ABC):
         audio_bytes: bytes,
         *,
         mime_type: str = "audio/ogg",
+        chat_id: str | int | None = None,
+        message_thread_id: int | None = None,
     ) -> dict[str, Any]:
         """Voice-to-Action: Kiểm tra RBAC, kiểm định magic bytes ghi âm, phiên âm Gemini Audio, lọc SK-18 và định tuyến Chat/Wizard/Sales."""
         principal = self.get_user_principal(user_id)
         if principal is None:
             return {"allowed": False, "reply": "", "message": ""}
 
-        session_id = f"TG-{str(user_id).strip()}"
+        tid = _normalize_thread_id(message_thread_id)
+        session_id, _ = resolve_active_session(
+            user_id,
+            get_web_memory_store(),
+            principal=principal,
+            chat_id=chat_id,
+            message_thread_id=tid,
+        )
         owner_ids = None if principal.is_admin else set(principal.owner_keys)
 
         from api.gateways.telegram_media import check_telegram_prompt_injection, validate_voice_upload
@@ -632,6 +935,8 @@ class BaseMessagingGateway(ABC):
             user_id,
             safe_transcript,
             owner_ids=owner_ids,
+            chat_id=chat_id,
+            message_thread_id=tid,
         )
         routed_res.setdefault("session_id", session_id)
         return self._format_voice_response(routed_res, transcript=transcript, voice_route=voice_route)
@@ -880,10 +1185,11 @@ class BaseMessagingGateway(ABC):
 
         from api.gateways.telegram_ui import build_chat_next_step_buttons, get_selected_task, markdown_to_telegram_html
 
-        st.ensure_session(session_id, owner_id=principal.primary_owner_id)
+        st.ensure_session(session_id, owner_id=principal.canonical_owner_id)
         question = cap or f"Hãy tóm tắt ngắn gọn các ý chính trong tệp `{safe_leaf}` giúp tôi."
         combined_msg = f"{question}\n\n[Nội dung tệp đính kèm `{safe_leaf}`]:\n{normalize_tcvn6909(safe_raw)[:6000]}"
-        res = run_chat_with_memory(
+        res = _call_with_supported_kwargs(
+            run_chat_with_memory,
             session_id=session_id,
             user_message=combined_msg,
             store=st,
@@ -895,6 +1201,7 @@ class BaseMessagingGateway(ABC):
             selected_task_id=get_selected_task(user_id, st),
             can_use_sales=bool(principal.is_admin or principal.permissions.can_use_sales),
             principal=principal,
+            channel="telegram",
         )
         artifacts = res.get("artifacts", [])
         return {
@@ -980,6 +1287,8 @@ class BaseMessagingGateway(ABC):
         mime_type: str = "",
         save_copy: bool = True,
         store: PersistentWebMemoryStore | None = None,
+        chat_id: str | int | None = None,
+        message_thread_id: int | None = None,
     ) -> dict[str, Any]:
         principal = self.get_user_principal(user_id)
         if principal is None:
@@ -991,8 +1300,15 @@ class BaseMessagingGateway(ABC):
             return err_res
 
         owner_ids = None if principal.is_admin else set(principal.owner_keys)
-        session_id = f"TG-{str(user_id).strip()}"
         st = store or get_web_memory_store()
+        tid = _normalize_thread_id(message_thread_id)
+        session_id, _ = resolve_active_session(
+            user_id,
+            st,
+            principal=principal,
+            chat_id=chat_id,
+            message_thread_id=tid,
+        )
 
         if is_import:
             return self._handle_media_import(principal, file_bytes, safe_leaf, suffix, cap, save_copy)
@@ -1026,6 +1342,8 @@ class BaseMessagingGateway(ABC):
         mime_type: str = "image/jpeg",
         caption: str = "",
         store: PersistentWebMemoryStore | None = None,
+        chat_id: str | int | None = None,
+        message_thread_id: int | None = None,
     ) -> dict[str, Any]:
         """Xử lý ảnh gửi qua Telegram (`msg['photo']`), định tuyến Sales OCR / Delivery Wizard / Chat Vision."""
         return self._handle_media_intake(
@@ -1036,6 +1354,8 @@ class BaseMessagingGateway(ABC):
             mime_type=mime_type,
             save_copy=False,
             store=store,
+            chat_id=chat_id,
+            message_thread_id=message_thread_id,
         )
 
     def handle_incoming_document(
@@ -1048,6 +1368,8 @@ class BaseMessagingGateway(ABC):
         mime_type: str = "",
         save_copy: bool = True,
         store: PersistentWebMemoryStore | None = None,
+        chat_id: str | int | None = None,
+        message_thread_id: int | None = None,
     ) -> dict[str, Any]:
         """Xử lý tệp đính kèm (.md/.docx/.txt/.xlsx/.pdf/.jpg/.jpeg/.png/.webp) gửi qua Telegram."""
         return self._handle_media_intake(
@@ -1058,6 +1380,8 @@ class BaseMessagingGateway(ABC):
             mime_type=mime_type,
             save_copy=save_copy,
             store=store,
+            chat_id=chat_id,
+            message_thread_id=message_thread_id,
         )
 
     def _handle_hitl1_callback(
@@ -1123,6 +1447,8 @@ class BaseMessagingGateway(ABC):
         callback_data: str,
         *,
         now_ts: int | None = None,
+        chat_id: str | int | None = None,
+        message_thread_id: int | None = None,
     ) -> dict[str, Any]:
         """Xác thực Allowlist + chữ ký HMAC-SHA256 rồi thực thi lệnh duyệt HITL #1 hoặc Staging 7 ngày."""
         principal = self.get_user_principal(user_id)
@@ -1141,10 +1467,13 @@ class BaseMessagingGateway(ABC):
         kind = payload["kind"]
         entity_id = payload["entity_id"]
         action = payload["action"]
+        tid = _normalize_thread_id(message_thread_id)
 
-        if kind in {"m", "p", "d", "f", "r", "n", "w", "s"}:
+        if kind in {"m", "p", "d", "f", "r", "n", "w", "s", "c"}:
             if kind in {"p", "d", "f", "w"} and not principal.is_admin and not principal.permissions.can_use_delivery:
                 return {"ok": False, "error": "⛔ Tài khoản của bạn không có quyền truy cập chức năng Sản xuất hồ sơ ISO (Delivery)."}
+            if kind == "c" and not principal.is_admin and not principal.permissions.can_use_chat:
+                return {"ok": False, "error": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI."}
             if kind == "s" and not principal.is_admin:
                 return {"ok": False, "error": "⛔ Chỉ Quản trị viên mới được duyệt Hàng chờ Tự học (Staging / Tab 3)."}
             from api.gateways.telegram_actions import handle_interactive_callback
@@ -1160,6 +1489,8 @@ class BaseMessagingGateway(ABC):
                 owner_id=principal.primary_owner_id,
                 permissions=principal.permissions,
                 principal=principal,
+                chat_id=chat_id,
+                message_thread_id=tid,
             )
 
         if kind == "q":
@@ -1167,9 +1498,16 @@ class BaseMessagingGateway(ABC):
                 return {"ok": False, "error": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng phân hệ Tư vấn & Bán hàng (Sales)."}
             from api.gateways.telegram_sales import handle_sales_callback
 
+            active_session_id, _ = resolve_active_session(
+                user_id,
+                get_web_memory_store(),
+                principal=principal,
+                chat_id=chat_id,
+                message_thread_id=tid,
+            )
             return handle_sales_callback(
                 principal,
-                f"TG-{str(user_id).strip()}",
+                active_session_id,
                 entity_id,
                 action,
                 self.config.hmac_secret,

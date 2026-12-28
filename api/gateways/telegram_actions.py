@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import inspect
 import logging
 from pathlib import Path
@@ -10,21 +11,34 @@ import re
 import tempfile
 import threading
 from typing import Any
-
 from urllib.parse import quote
+from uuid import uuid4
 
+from api.gateways.base_gateway import (
+    DEFAULT_NEW_SESSION_TITLE,
+    _KV_ACTIVE_SESSION_PREFIX,
+    _KV_SESSION_RENAME_PREFIX,
+    _normalize_thread_id,
+    principal_own_keys,
+    resolve_active_session,
+    scope_key,
+)
+import api.gateways.telegram_ui as _tg_ui
 from api.gateways.telegram_ui import (
     _STATUS_LABELS,
     _find_bundle,
     _signed_btn,
     build_chat_next_step_buttons,
+    build_pagination_row,
     build_selected_task_context_prefix,
     escape_tg_html,
+    format_vn_datetime,
     frame_box,
     get_last_topic,
     get_selected_task,
     make_webapp_button,
     markdown_to_telegram_html,
+    pack_thumb_rows,
     render_bundle_detail,
     render_bundles_list,
     render_docs_page,
@@ -36,6 +50,7 @@ from api.gateways.telegram_ui import (
     render_stats_view,
     set_selected_task,
 )
+from src.formatting.tcvn6909_validator import normalize_tcvn6909
 
 try:
     from api.gateways.telegram_media import render_sk17_health_card
@@ -171,6 +186,10 @@ def _handle_menu_cb(
     is_admin: bool = True,
     owner_ids: set[str] | None = None,
     permissions: Any = None,
+    principal: Any = None,
+    owner_id: str = "",
+    chat_id: str | int | None = None,
+    message_thread_id: int | None = None,
 ) -> dict[str, Any]:
     if entity_id in {"rsrc", "stat", "dgst"} and not is_admin:
         return {"ok": False, "error": "⛔ Chức năng Tab 3 (Nghiên cứu, 7 Kho RAG & Staging) chỉ dành cho Quản trị viên."}
@@ -197,7 +216,17 @@ def _handle_menu_cb(
             set_selected_task(user_id, tid, store)
             return render_forms_page(tid, store, secret, page=0, edit_message=True)
         return render_bundles_list(user_id, store, secret, page=0, edit_message=True, is_admin=is_admin, owner_ids=owner_ids)
-    return _call_with_supported_kwargs(
+    active_sid, active_ses = resolve_active_session(
+        user_id,
+        store,
+        principal=principal,
+        chat_id=chat_id,
+        message_thread_id=message_thread_id,
+        is_admin=is_admin,
+        owner_ids=owner_ids,
+        owner_id=owner_id,
+    )
+    menu_res = _call_with_supported_kwargs(
         render_home_menu,
         user_id,
         store,
@@ -206,7 +235,13 @@ def _handle_menu_cb(
         is_admin=is_admin,
         owner_ids=owner_ids,
         permissions=permissions,
+        active_session_id=active_sid,
+        active_session_title=str((active_ses or {}).get("title") or ""),
+        chat_id=chat_id,
     )
+    if isinstance(menu_res, dict):
+        menu_res["session_id"] = active_sid
+    return menu_res
 
 
 def _generate_forms_for_task(task_id: str, store: PersistentWebMemoryStore, secret: str) -> dict[str, Any]:
@@ -786,6 +821,605 @@ def _handle_research_cb(
     return render_research_monitor(store, secret, selected_task_id=tid, edit_message=True)
 
 
+def _encode_session_cb_ref(session_id: str) -> str:
+    fn = getattr(_tg_ui, "encode_session_cb_ref", None)
+    if callable(fn):
+        return str(fn(session_id))
+    sid = str(session_id or "").strip()
+    if len(sid.encode("utf-8")) <= 28 and ":" not in sid:
+        return sid
+    return f"~{hashlib.sha256(sid.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _resolve_session_cb_ref(
+    ref: str,
+    store: PersistentWebMemoryStore,
+    *,
+    owner_ids: set[str],
+) -> str:
+    fn = getattr(_tg_ui, "resolve_session_cb_ref", None)
+    if callable(fn):
+        return str(fn(ref, store, owner_ids=owner_ids) or "")
+    clean_ref = str(ref or "").strip()
+    if not clean_ref:
+        return ""
+    if clean_ref.startswith("~"):
+        for ses in store.list_sessions(limit=200, owner_ids=owner_ids, include_archived=True):
+            sid = str(ses.get("session_id") or "")
+            if _encode_session_cb_ref(sid) == clean_ref:
+                return sid
+        return ""
+    return clean_ref
+
+
+def _sanitize_session_title(raw_title: str) -> tuple[bool, str, str]:
+    raw = str(raw_title or "").strip()
+    if not raw:
+        return True, "", ""
+    from api.gateways.telegram_media import check_telegram_prompt_injection
+
+    safe_ok, safe_clean, block_reason = check_telegram_prompt_injection(raw, for_rag_import=False)
+    if not safe_ok:
+        return False, "", block_reason
+    cleaned = re.sub(r"[\r\n]+", " ", normalize_tcvn6909(safe_clean)).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()[:60]
+    return True, cleaned, ""
+
+
+def render_sessions_list_view(
+    user_id: str | int,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    page: int = 0,
+    edit_message: bool = False,
+    owner_ids: set[str] | None = None,
+    active_session_id: str = "",
+    chat_id: str | int | None = None,
+    message_thread_id: int | None = None,
+    status_banner: str = "",
+) -> dict[str, Any]:
+    own_keys = set(owner_ids) if owner_ids is not None else {f"tg:{str(user_id).strip()}", f"TG-{str(user_id).strip()}"}
+    fn = getattr(_tg_ui, "render_sessions_list", None)
+    if callable(fn):
+        res = _call_with_supported_kwargs(
+            fn,
+            user_id,
+            store,
+            secret,
+            page=page,
+            edit_message=edit_message,
+            owner_ids=own_keys,
+            active_session_id=active_session_id,
+            chat_id=chat_id,
+            message_thread_id=message_thread_id,
+            status_banner=status_banner,
+        )
+        if isinstance(res, dict):
+            if status_banner and status_banner not in str(res.get("message") or ""):
+                res["message"] = f"{escape_tg_html(status_banner)}\n\n{res.get('message') or ''}"
+                res["reply"] = res["message"]
+            res.setdefault("session_id", active_session_id)
+            return res
+
+    sessions = store.list_sessions(limit=50, owner_ids=own_keys, include_archived=False)
+    counts = store.count_session_messages([str(s["session_id"]) for s in sessions])
+    per_page = 5
+    total_pages = max(1, (len(sessions) + per_page - 1) // per_page)
+    cur_page = max(0, min(int(page), total_pages - 1))
+    start = cur_page * per_page
+    slice_items = sessions[start : start + per_page]
+
+    lines: list[str] = []
+    if status_banner:
+        lines.extend([f"🔔 <b>{escape_tg_html(status_banner)}</b>", ""])
+    buttons: list[list[dict[str, Any]]] = []
+    if not slice_items:
+        lines.append("Bạn chưa có phiên trò chuyện nào. Bấm <b>➕ Phiên mới</b> để bắt đầu.")
+    for idx, ses in enumerate(slice_items, start=start + 1):
+        sid = str(ses["session_id"])
+        is_act = sid == active_session_id
+        badge = "🟢" if is_act else "💬"
+        origin = "🌐 Web" if sid.startswith("SES-") else "📱 TG"
+        title = str(ses.get("title") or sid)
+        msg_n = counts.get(sid, 0)
+        ts = format_vn_datetime(str(ses.get("updated_at") or ""))
+        lines.append(
+            f"{badge} <b>#{idx}. {escape_tg_html(title[:48])}</b> [{origin}]\n"
+            f"   <code>{escape_tg_html(sid)}</code> • {msg_n} tin • {escape_tg_html(ts)}"
+        )
+        ref = _encode_session_cb_ref(sid)
+        short_lbl = title[:16] + ("…" if len(title) > 16 else "")
+        row = [
+            b
+            for b in (
+                _signed_btn(f"{badge} #{idx} {short_lbl}", "c", ref, "sw", secret=secret),
+                _signed_btn("⚙️", "c", ref, "vw", secret=secret),
+            )
+            if isinstance(b, dict)
+        ]
+        if row:
+            buttons.append(row)
+
+    nav_row = build_pagination_row("c", "lst", page=cur_page, total_pages=total_pages, secret=secret, page_prefix="p")
+    if nav_row:
+        buttons.append(nav_row)
+    buttons.extend(
+        pack_thumb_rows(
+            [
+                _signed_btn("➕ Phiên mới", "c", "new", "go", secret=secret),
+                _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+            ],
+            max_per_row=2,
+        )
+    )
+    msg = frame_box(
+        f"DANH SÁCH PHIÊN CHAT ({cur_page + 1}/{total_pages})",
+        lines,
+        footer="Đồng bộ 2 chiều Web Tab 1 ↔ Telegram • Chọn phiên để chuyển ngữ cảnh",
+    )
+    return {
+        "ok": True,
+        "allowed": True,
+        "session_id": active_session_id,
+        "message": msg,
+        "reply": msg,
+        "parse_mode": "HTML",
+        "buttons": [r for r in buttons if r],
+        "edit_message": edit_message,
+    }
+
+
+def render_session_detail_view(
+    user_id: str | int,
+    target_sid: str,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    edit_message: bool = True,
+    owner_ids: set[str] | None = None,
+    active_session_id: str = "",
+    chat_id: str | int | None = None,
+) -> dict[str, Any]:
+    ses = store.get_session(target_sid)
+    if ses is None:
+        return {"ok": False, "error": f"Không tìm thấy phiên `{target_sid}`."}
+    msg_n = store.count_session_messages([target_sid]).get(target_sid, 0)
+    fn = getattr(_tg_ui, "render_session_detail", None)
+    if callable(fn):
+        res = _call_with_supported_kwargs(
+            fn,
+            ses,
+            secret,
+            active_session_id=active_session_id,
+            message_count=msg_n,
+            edit_message=edit_message,
+            chat_id=chat_id,
+        )
+        if isinstance(res, dict):
+            res.setdefault("session_id", active_session_id or target_sid)
+            return res
+
+    origin = "🌐 Web" if target_sid.startswith("SES-") else "📱 TG"
+    is_act = target_sid == active_session_id
+    lines = [
+        f"💬 <b>Tên phiên:</b> {escape_tg_html(ses.get('title') or target_sid)}",
+        f"🆔 <b>Mã phiên:</b> <code>{escape_tg_html(target_sid)}</code> ({origin})",
+        f"📌 <b>Trạng thái:</b> {'🟢 Đang hoạt động' if is_act else escape_tg_html(str(ses.get('status') or 'active'))}",
+        f"✉️ <b>Số tin nhắn:</b> {msg_n}  •  🕒 {escape_tg_html(format_vn_datetime(str(ses.get('updated_at') or '')))}",
+    ]
+    if ses.get("company_name"):
+        lines.append(f"🏢 <b>Công ty:</b> {escape_tg_html(str(ses['company_name']))}")
+    ref = _encode_session_cb_ref(target_sid)
+    btns: list[dict[str, Any] | None] = []
+    if not is_act and ses.get("status") != "archived":
+        btns.append(_signed_btn("✅ Chọn phiên này", "c", ref, "sw", secret=secret))
+    btns.extend(
+        [
+            _signed_btn("✏️ Đổi tên", "c", ref, "rn", secret=secret),
+            _signed_btn("🗄️ Lưu trữ", "c", ref, "ar", secret=secret),
+            _signed_btn("◀️ Danh sách phiên", "c", "lst", "p0", secret=secret),
+            _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+        ]
+    )
+    msg = frame_box(f"CHI TIẾT PHIÊN • {target_sid}", lines)
+    return {
+        "ok": True,
+        "allowed": True,
+        "session_id": active_session_id or target_sid,
+        "message": msg,
+        "reply": msg,
+        "parse_mode": "HTML",
+        "buttons": pack_thumb_rows(btns, max_per_row=2),
+        "edit_message": edit_message,
+    }
+
+
+def create_new_chat_session(
+    user_id: str | int,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    title: str = "",
+    principal: Any = None,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
+    owner_id: str = "",
+    chat_id: str | int | None = None,
+    message_thread_id: int | None = None,
+    edit_message: bool = False,
+) -> dict[str, Any]:
+    from api.gateways.telegram_wizard import clear_wizard_state
+
+    uid = str(user_id).strip()
+    tid = _normalize_thread_id(message_thread_id)
+    sk = scope_key(chat_id if chat_id is not None else uid, tid, user_id=uid)
+
+    ok_t, clean_title, err_t = _sanitize_session_title(title)
+    if not ok_t:
+        return {
+            "allowed": True,
+            "ok": False,
+            "reply": err_t,
+            "message": err_t,
+            "error": err_t,
+        }
+    init_title = clean_title or DEFAULT_NEW_SESSION_TITLE
+    new_sid = f"TG-{uid}-{uuid4().hex[:6].upper()}"
+    eff_owner = (
+        principal.canonical_owner_id
+        if principal is not None and getattr(principal, "canonical_owner_id", None)
+        else (owner_id or f"tg:{uid}")
+    )
+    store.create_session(
+        session_id=new_sid,
+        title=init_title,
+        company_name="",
+        tax_code="",
+        owner_id=eff_owner,
+    )
+    store.set_kv(f"{_KV_ACTIVE_SESSION_PREFIX}{sk}", new_sid)
+    store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "")
+    clear_wizard_state(user_id, store)
+    set_selected_task(user_id, "", store)
+
+    ref = _encode_session_cb_ref(new_sid)
+    msg = frame_box(
+        "PHIÊN TRÒ CHUYỆN MỚI",
+        [
+            f"💬 <b>Tên phiên:</b> {escape_tg_html(init_title)}",
+            f"🆔 <b>Mã phiên:</b> <code>{escape_tg_html(new_sid)}</code>",
+            "✨ Đã tách sạch ngữ cảnh khỏi phiên cũ (không kế thừa lịch sử hoặc hồ sơ công ty trước đó).",
+            "",
+            "Hãy gõ câu hỏi hoặc gửi tài liệu để bắt đầu trao đổi!",
+        ],
+    )
+    buttons = pack_thumb_rows(
+        [
+            _signed_btn("✏️ Đổi tên", "c", ref, "rn", secret=secret),
+            _signed_btn("🗂 Danh sách phiên", "c", "lst", "p0", secret=secret),
+            _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+        ],
+        max_per_row=2,
+    )
+    return {
+        "allowed": True,
+        "ok": True,
+        "session_id": new_sid,
+        "new_session_id": new_sid,
+        "title": init_title,
+        "message": msg,
+        "reply": msg,
+        "parse_mode": "HTML",
+        "buttons": buttons,
+        "edit_message": edit_message,
+    }
+
+
+def arm_session_rename(
+    user_id: str | int,
+    target_sid: str,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    scope_k: str,
+    own_keys: set[str],
+    owner_id: str = "",
+    active_session_id: str = "",
+    edit_message: bool = True,
+) -> dict[str, Any]:
+    if not store.can_access_session(target_sid, own_keys):
+        return {"ok": False, "allowed": True, "error": "⛔ Bạn không có quyền truy cập phiên trò chuyện của người dùng khác."}
+    ses = store.get_session(target_sid)
+    if ses is None:
+        if target_sid not in own_keys:
+            return {"ok": False, "allowed": True, "error": f"Không tìm thấy phiên `{target_sid}`."}
+        ses = store.ensure_session(target_sid, owner_id=owner_id or f"tg:{str(user_id).strip()}")
+
+    store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{scope_k}", target_sid)
+    ref = _encode_session_cb_ref(target_sid)
+    msg = frame_box(
+        "ĐỔI TÊN PHIÊN CHAT",
+        [
+            f"💬 <b>Phiên hiện tại:</b> {escape_tg_html(str(ses.get('title') or target_sid))}",
+            f"🆔 <b>Mã phiên:</b> <code>{escape_tg_html(target_sid)}</code>",
+            "",
+            "Hãy gửi <b>tên mới</b> cho phiên này (tối đa 60 ký tự), hoặc gõ <code>/cancel</code> để hủy.",
+        ],
+    )
+    return {
+        "allowed": True,
+        "ok": True,
+        "session_id": active_session_id or target_sid,
+        "pending_rename_session_id": target_sid,
+        "message": msg,
+        "reply": msg,
+        "parse_mode": "HTML",
+        "buttons": pack_thumb_rows(
+            [
+                _signed_btn("◀️ Chi tiết phiên", "c", ref, "vw", secret=secret),
+                _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+            ],
+            max_per_row=2,
+        ),
+        "edit_message": edit_message,
+    }
+
+
+def complete_session_rename(
+    user_id: str | int,
+    target_sid: str,
+    raw_new_title: str,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    scope_k: str,
+    own_keys: set[str],
+    owner_id: str = "",
+    active_session_id: str = "",
+    chat_id: str | int | None = None,
+    edit_message: bool = False,
+) -> dict[str, Any]:
+    if not store.can_access_session(target_sid, own_keys):
+        store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{scope_k}", "")
+        err = "⛔ Bạn không có quyền truy cập phiên trò chuyện của người dùng khác."
+        return {"allowed": True, "ok": False, "session_id": active_session_id, "error": err, "reply": err}
+
+    ok_t, clean_title, err_t = _sanitize_session_title(raw_new_title)
+    if not ok_t:
+        return {"allowed": True, "ok": False, "session_id": active_session_id, "reply": err_t, "message": err_t, "error": err_t}
+    if not clean_title:
+        err_empty = "Tên phiên không được để trống. Hãy nhập tên mới hoặc gõ `/cancel` để hủy."
+        return {"allowed": True, "ok": False, "session_id": active_session_id, "reply": err_empty, "message": err_empty, "error": err_empty}
+
+    if store.get_session(target_sid) is None:
+        store.ensure_session(target_sid, owner_id=owner_id or f"tg:{str(user_id).strip()}")
+    store.rename_session(target_sid, clean_title)
+    store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{scope_k}", "")
+
+    ref = _encode_session_cb_ref(target_sid)
+    msg = frame_box(
+        "ĐÃ ĐỔI TÊN PHIÊN CHAT",
+        [
+            f"✏️ <b>Tên mới:</b> {escape_tg_html(clean_title)}",
+            f"🆔 <b>Mã phiên:</b> <code>{escape_tg_html(target_sid)}</code>",
+        ],
+    )
+    return {
+        "allowed": True,
+        "ok": True,
+        "session_id": active_session_id or target_sid,
+        "renamed_session_id": target_sid,
+        "title": clean_title,
+        "message": msg,
+        "reply": msg,
+        "parse_mode": "HTML",
+        "buttons": pack_thumb_rows(
+            [
+                _signed_btn("⚙️ Chi tiết phiên", "c", ref, "vw", secret=secret),
+                _signed_btn("🗂 Danh sách phiên", "c", "lst", "p0", secret=secret),
+                _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+            ],
+            max_per_row=2,
+        ),
+        "edit_message": edit_message,
+    }
+
+
+def _handle_chat_session_cb(
+    user_id: str | int,
+    entity_id: str,
+    action: str,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
+    owner_id: str = "",
+    permissions: Any = None,
+    principal: Any = None,
+    chat_id: str | int | None = None,
+    message_thread_id: int | None = None,
+) -> dict[str, Any]:
+    if not is_admin and permissions is not None and not getattr(permissions, "can_use_chat", True):
+        return {"ok": False, "error": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI."}
+
+    own_keys = principal_own_keys(
+        principal,
+        user_id,
+        is_admin=is_admin,
+        owner_ids=owner_ids,
+        owner_id=owner_id,
+    )
+    uid = str(user_id).strip()
+    tid = _normalize_thread_id(message_thread_id)
+    sk = scope_key(chat_id if chat_id is not None else uid, tid, user_id=uid)
+    active_sid, _ = resolve_active_session(
+        user_id,
+        store,
+        principal=principal,
+        chat_id=chat_id,
+        message_thread_id=tid,
+        is_admin=is_admin,
+        owner_ids=owner_ids,
+        owner_id=owner_id,
+    )
+    eff_owner = (
+        principal.canonical_owner_id
+        if principal is not None and getattr(principal, "canonical_owner_id", None)
+        else (owner_id or f"tg:{uid}")
+    )
+
+    if entity_id == "lst" and action.startswith("p"):
+        page = int(action[1:]) if action[1:].isdigit() else 0
+        return render_sessions_list_view(
+            user_id,
+            store,
+            secret,
+            page=page,
+            edit_message=True,
+            owner_ids=own_keys,
+            active_session_id=active_sid,
+            chat_id=chat_id,
+            message_thread_id=tid,
+        )
+    if entity_id == "new" and action == "go":
+        return create_new_chat_session(
+            user_id,
+            store,
+            secret,
+            title="",
+            principal=principal,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+            owner_id=eff_owner,
+            chat_id=chat_id,
+            message_thread_id=tid,
+            edit_message=True,
+        )
+
+    target_sid = _resolve_session_cb_ref(entity_id, store, owner_ids=own_keys)
+    if not target_sid or not store.can_access_session(target_sid, own_keys):
+        return {"ok": False, "error": "⛔ Bạn không có quyền truy cập phiên trò chuyện của người dùng khác."}
+
+    target_ses = store.get_session(target_sid)
+    if action == "sw":
+        if target_ses is not None and target_ses.get("status") == "archived":
+            return {"ok": False, "error": "⛔ Phiên trò chuyện này đã được lưu trữ (archived), không thể chuyển vào."}
+        if target_ses is None:
+            target_ses = store.ensure_session(target_sid, owner_id=eff_owner)
+        store.set_kv(f"{_KV_ACTIVE_SESSION_PREFIX}{sk}", target_sid)
+        store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "")
+        next_tid = str(target_ses.get("active_task_id") or "").strip()
+        if next_tid and not store.can_access_task(next_tid, owner_ids):
+            next_tid = ""
+        set_selected_task(user_id, next_tid, store)
+
+        origin = "🌐 Web" if target_sid.startswith("SES-") else "📱 TG"
+        msg = frame_box(
+            "ĐÃ CHUYỂN PHIÊN TRÒ CHUYỆN",
+            [
+                f"🟢 <b>Phiên đang dùng:</b> {escape_tg_html(str(target_ses.get('title') or target_sid))} [{origin}]",
+                f"🆔 <b>Mã phiên:</b> <code>{escape_tg_html(target_sid)}</code>",
+                "Bạn có thể gõ câu hỏi để tiếp tục ngay trong ngữ cảnh của phiên này.",
+            ],
+        )
+        ref = _encode_session_cb_ref(target_sid)
+        return {
+            "ok": True,
+            "allowed": True,
+            "session_id": target_sid,
+            "switched_to": target_sid,
+            "message": msg,
+            "reply": msg,
+            "parse_mode": "HTML",
+            "buttons": pack_thumb_rows(
+                [
+                    _signed_btn("⚙️ Chi tiết phiên", "c", ref, "vw", secret=secret),
+                    _signed_btn("🗂 Danh sách phiên", "c", "lst", "p0", secret=secret),
+                    _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+                ],
+                max_per_row=2,
+            ),
+            "edit_message": True,
+        }
+
+    if action == "vw":
+        return render_session_detail_view(
+            user_id,
+            target_sid,
+            store,
+            secret,
+            edit_message=True,
+            owner_ids=own_keys,
+            active_session_id=active_sid,
+            chat_id=chat_id,
+        )
+
+    if action == "rn":
+        return arm_session_rename(
+            user_id,
+            target_sid,
+            store,
+            secret,
+            scope_k=sk,
+            own_keys=own_keys,
+            owner_id=eff_owner,
+            active_session_id=active_sid,
+            edit_message=True,
+        )
+
+    if action == "ar":
+        if target_ses is None:
+            return {"ok": False, "error": f"Không tìm thấy phiên `{target_sid}`."}
+        store.archive_session(target_sid)
+        if str(store.get_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "") or "").strip() == target_sid:
+            store.set_kv(f"{_KV_SESSION_RENAME_PREFIX}{sk}", "")
+
+        new_active_sid = active_sid
+        if target_sid == active_sid:
+            remaining = store.list_sessions(limit=10, owner_ids=own_keys, include_archived=False)
+            next_ses = next((s for s in remaining if str(s.get("session_id") or "") != target_sid), None)
+            if next_ses is not None:
+                new_active_sid = str(next_ses["session_id"])
+                store.set_kv(f"{_KV_ACTIVE_SESSION_PREFIX}{sk}", new_active_sid)
+                next_tid = str(next_ses.get("active_task_id") or "").strip()
+                if next_tid and not store.can_access_task(next_tid, owner_ids):
+                    next_tid = ""
+                set_selected_task(user_id, next_tid, store)
+            else:
+                store.set_kv(f"{_KV_ACTIVE_SESSION_PREFIX}{sk}", "")
+                set_selected_task(user_id, "", store)
+                new_active_sid, _ = resolve_active_session(
+                    user_id,
+                    store,
+                    principal=principal,
+                    chat_id=chat_id,
+                    message_thread_id=tid,
+                    is_admin=is_admin,
+                    owner_ids=owner_ids,
+                    owner_id=owner_id,
+                )
+
+        lst_res = render_sessions_list_view(
+            user_id,
+            store,
+            secret,
+            page=0,
+            edit_message=True,
+            owner_ids=own_keys,
+            active_session_id=new_active_sid,
+            chat_id=chat_id,
+            message_thread_id=tid,
+            status_banner=f"Đã lưu trữ phiên {target_sid}.",
+        )
+        lst_res["archived_session_id"] = target_sid
+        lst_res["session_id"] = new_active_sid
+        return lst_res
+
+    return {"ok": False, "error": f"Thao tác phiên chat không hợp lệ: {entity_id}:{action}"}
+
+
 def _handle_next_cb(
     gateway: Any,
     user_id: str | int,
@@ -798,6 +1432,8 @@ def _handle_next_cb(
     owner_id: str = "",
     permissions: Any = None,
     principal: Any = None,
+    chat_id: str | int | None = None,
+    message_thread_id: int | None = None,
 ) -> dict[str, Any]:
     from src.agents.chat_memory_agent import run_chat_with_memory
 
@@ -809,7 +1445,16 @@ def _handle_next_cb(
     ):
         return {"ok": False, "error": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI."}
 
-    session_id = f"TG-{str(user_id).strip()}"
+    session_id, active_ses = resolve_active_session(
+        user_id,
+        store,
+        principal=principal,
+        chat_id=chat_id,
+        message_thread_id=message_thread_id,
+        is_admin=is_admin,
+        owner_ids=owner_ids,
+        owner_id=owner_id,
+    )
     topic = get_last_topic(user_id, store) or "Quản lý chất lượng theo tiêu chuẩn ISO 9001:2026"
     ctx_prefix = build_selected_task_context_prefix(user_id, store, owner_ids=owner_ids)
     depth = "standard"
@@ -824,7 +1469,7 @@ def _handle_next_cb(
     elif entity_id == "tpl":
         prompt = "Hãy gọi tool kiểm tra cây thư mục Google Drive hiện có và liệt kê ngắn gọn các file mẫu chính sẵn sàng điền."
     else:
-        return _call_with_supported_kwargs(
+        menu_res = _call_with_supported_kwargs(
             render_home_menu,
             user_id,
             store,
@@ -833,11 +1478,18 @@ def _handle_next_cb(
             is_admin=is_admin,
             owner_ids=owner_ids,
             permissions=permissions,
+            active_session_id=session_id,
+            active_session_title=str((active_ses or {}).get("title") or ""),
+            chat_id=chat_id,
         )
+        if isinstance(menu_res, dict):
+            menu_res["session_id"] = session_id
+        return menu_res
 
     full_prompt = prompt if entity_id == "deep" else (f"{ctx_prefix}\n\n{prompt}" if ctx_prefix else prompt)
     can_sales = bool(is_admin or (True if permissions is None else getattr(permissions, "can_use_sales", True)))
-    res = run_chat_with_memory(
+    res = _call_with_supported_kwargs(
+        run_chat_with_memory,
         session_id=session_id,
         user_message=full_prompt,
         response_depth=depth,
@@ -850,11 +1502,13 @@ def _handle_next_cb(
         selected_task_id=get_selected_task(user_id, store),
         can_use_sales=can_sales,
         principal=principal,
+        channel="telegram",
     )
     html_reply = markdown_to_telegram_html(res["assistant_message"]["content"])
     artifacts = res.get("artifacts", [])
     return {
         "ok": True,
+        "session_id": session_id,
         "message": html_reply,
         "parse_mode": "HTML",
         "artifacts": artifacts,
@@ -886,8 +1540,10 @@ def handle_interactive_callback(
     owner_id: str = "",
     permissions: Any = None,
     principal: Any = None,
+    chat_id: str | int | None = None,
+    message_thread_id: int | None = None,
 ) -> dict[str, Any]:
-    """Điều phối mọi nút bấm tương tác Telegram (`m`, `p`, `d`, `f`, `r`, `s`, `w`, `n`)."""
+    """Điều phối mọi nút bấm tương tác Telegram (`m`, `p`, `d`, `f`, `r`, `s`, `w`, `n`, `c`)."""
     st = store or get_web_memory_store()
     secret = gateway.config.hmac_secret
     if kind == "m":
@@ -901,6 +1557,25 @@ def handle_interactive_callback(
             is_admin=is_admin,
             owner_ids=owner_ids,
             permissions=permissions,
+            principal=principal,
+            owner_id=owner_id,
+            chat_id=chat_id,
+            message_thread_id=message_thread_id,
+        )
+    if kind == "c":
+        return _handle_chat_session_cb(
+            user_id,
+            entity_id,
+            action,
+            st,
+            secret,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+            owner_id=owner_id,
+            permissions=permissions,
+            principal=principal,
+            chat_id=chat_id,
+            message_thread_id=message_thread_id,
         )
     if kind == "p":
         return _handle_project_cb(user_id, entity_id, action, st, secret, is_admin=is_admin, owner_ids=owner_ids)
@@ -942,6 +1617,8 @@ def handle_interactive_callback(
             owner_id=owner_id,
             permissions=permissions,
             principal=principal,
+            chat_id=chat_id,
+            message_thread_id=message_thread_id,
         )
     return {"ok": False, "error": f"Loại thao tác '{kind}' không được hỗ trợ."}
 
