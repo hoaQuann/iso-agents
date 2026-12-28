@@ -28,6 +28,12 @@ from src.core.user_auth import (
     assert_permission,
     normalize_permissions_for_role,
 )
+from src.crm.org_pricing_catalog_service import (
+    create_pricing_org_profile,
+    get_org_pricing_catalog,
+    list_pricing_catalog_orgs,
+    save_org_pricing_catalog,
+)
 from src.knowledge.db_adapter import DualDatabaseAdapter
 from src.knowledge.rag_pipeline import PartitionedAgenticRAG, allowed_buckets_for_principal
 from src.sales.agents.intake_and_classifier import analyze_business_license_document
@@ -321,6 +327,18 @@ class DiscountReviewRequest(BaseModel):
 class PricingCatalogUpdateRequest(BaseModel):
     catalog: dict[str, Any]
     reason: str = Field(default="Cập nhật bảng giá bởi Admin", max_length=500)
+    org_code: str = Field(default="ISOCERT", max_length=40)
+    org_name: str = Field(default="", max_length=120)
+    org_type: str = Field(default="CERT_BODY", max_length=40)
+    package_naming: dict[str, str] | None = None
+
+
+class CreatePricingOrgRequest(BaseModel):
+    org_code: str = Field(..., min_length=2, max_length=40)
+    org_name: str = Field(..., min_length=2, max_length=160)
+    org_type: str = Field(default="CERT_BODY", max_length=40)
+    clone_from_org: str = Field(default="ISOCERT", max_length=40)
+    package_naming: dict[str, str] | None = None
 
 
 class SalesMemoryFactRequest(BaseModel):
@@ -806,15 +824,80 @@ async def sales_review_discount_approval(
     return {"ok": True, "approval": reviewed}
 
 
+@sales_router.get("/sales/pricing-catalog/orgs")
+async def sales_list_pricing_orgs(request: Request) -> dict[str, Any]:
+    _require_sales_perm(request, "can_view_pricing_catalog")
+    db = DualDatabaseAdapter()
+    orgs = await asyncio.to_thread(list_pricing_catalog_orgs, db)
+    return {"ok": True, "organizations": orgs}
+
+
+@sales_router.post("/sales/pricing-catalog/orgs")
+async def sales_create_pricing_org(req: CreatePricingOrgRequest, request: Request) -> dict[str, Any]:
+    principal = _require_admin(request)
+    orch = _get_orchestrator()
+    try:
+        base_res = await asyncio.to_thread(orch.get_pricing_catalog, principal)
+        created = await asyncio.to_thread(
+            create_pricing_org_profile,
+            orch.db,
+            principal,
+            org_code=req.org_code,
+            org_name=req.org_name,
+            org_type=req.org_type,
+            clone_from_org=req.clone_from_org,
+            package_naming=req.package_naming,
+            base_catalog=base_res["catalog"],
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return created
+
+
 @sales_router.get("/sales/pricing-catalog")
-async def sales_get_pricing_catalog(request: Request) -> dict[str, Any]:
+async def sales_get_pricing_catalog(
+    request: Request,
+    org_code: str = Query(default="ISOCERT", max_length=40),
+) -> dict[str, Any]:
     principal = _require_sales_perm(request, "can_view_pricing_catalog")
     orch = _get_orchestrator()
     try:
         res = await asyncio.to_thread(orch.get_pricing_catalog, principal)
+        orgs = await asyncio.to_thread(list_pricing_catalog_orgs, orch.db)
+        clean_org = str(org_code or "ISOCERT").strip().upper() or "ISOCERT"
+        prof = await asyncio.to_thread(
+            get_org_pricing_catalog,
+            orch.db,
+            clean_org,
+            fallback_isocert_catalog=res["catalog"],
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    return {"ok": True, "catalog": res["catalog"], "audit_log": res["audit_logs"]}
+    if clean_org == "ISOCERT" and not prof["has_custom_catalog"]:
+        base_cat = dict(res["catalog"])
+        base_cat["package_naming"] = prof["package_naming"]
+        return {
+            "ok": True,
+            "org_code": "ISOCERT",
+            "org_name": prof["org_name"],
+            "org_type": prof["org_type"],
+            "package_naming": prof["package_naming"],
+            "organizations": orgs,
+            "catalog": base_cat,
+            "audit_log": res["audit_logs"],
+        }
+    return {
+        "ok": True,
+        "org_code": prof["org_code"],
+        "org_name": prof["org_name"],
+        "org_type": prof["org_type"],
+        "package_naming": prof["package_naming"],
+        "organizations": orgs,
+        "catalog": prof["catalog"],
+        "audit_log": res["audit_logs"],
+    }
 
 
 @sales_router.put("/sales/pricing-catalog")
@@ -823,8 +906,39 @@ async def sales_update_pricing_catalog(req: PricingCatalogUpdateRequest, request
     if not isinstance(req.catalog, dict) or not req.catalog:
         raise HTTPException(status_code=400, detail="Nội dung bảng giá phải là object YAML/JSON khác rỗng.")
     orch = _get_orchestrator()
+    clean_org = str(req.org_code or "ISOCERT").strip().upper() or "ISOCERT"
     try:
-        return await asyncio.to_thread(orch.update_pricing_catalog, principal, req.catalog, reason=req.reason)
+        if clean_org == "ISOCERT":
+            base_saved = await asyncio.to_thread(orch.update_pricing_catalog, principal, req.catalog, reason=req.reason)
+            mirror = await asyncio.to_thread(
+                save_org_pricing_catalog,
+                orch.db,
+                principal,
+                org_code="ISOCERT",
+                org_name=req.org_name or "ISOCERT",
+                org_type=req.org_type or "CERT_BODY",
+                catalog=base_saved.get("catalog") or req.catalog,
+                package_naming=req.package_naming,
+                reason=req.reason,
+            )
+            return {
+                **base_saved,
+                "org_code": "ISOCERT",
+                "synced_items": mirror["synced_items"],
+                "package_naming": mirror["package_naming"],
+                "catalog": mirror["catalog"],
+            }
+        return await asyncio.to_thread(
+            save_org_pricing_catalog,
+            orch.db,
+            principal,
+            org_code=clean_org,
+            org_name=req.org_name,
+            org_type=req.org_type,
+            catalog=req.catalog,
+            package_naming=req.package_naming,
+            reason=req.reason,
+        )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:

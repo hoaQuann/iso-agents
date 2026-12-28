@@ -547,13 +547,28 @@ function applyPrincipalUi(user) {
   if (userBox && userLbl) {
     if (user && (getAuthToken() || getAccessPassword())) {
       const roleTag = isAdmin ? "Admin" : "Member";
-      userLbl.textContent = `${user.display_name || user.username} (${roleTag})`;
+      const orgCode = String(user.organization_code || "").trim().toUpperCase();
+      userLbl.textContent = orgCode
+        ? `${user.display_name || user.username} (${roleTag} • ${orgCode})`
+        : `${user.display_name || user.username} (${roleTag})`;
       userBox.classList.remove("hidden");
       const canSelfChangePw = Boolean(user.user_id && user.user_id !== "admin");
       document.getElementById("btnOpenChangePassword")?.classList.toggle("hidden", !canSelfChangePw);
     } else {
       userBox.classList.add("hidden");
       document.getElementById("btnOpenChangePassword")?.classList.add("hidden");
+    }
+  }
+  const orgBanner = document.getElementById("chatAssignedOrgBanner");
+  if (orgBanner) {
+    const oc = String(user?.organization_code || "").trim().toUpperCase();
+    const on = String(user?.organization_name || oc).trim();
+    if (oc) {
+      orgBanner.textContent = `Chuyên gia / Nhân sự đại diện tổ chức: ${on} (${oc}) — AI tự động đồng nhất bối cảnh tư vấn & tài liệu theo tổ chức này.`;
+      orgBanner.classList.remove("hidden");
+    } else {
+      orgBanner.classList.add("hidden");
+      orgBanner.textContent = "";
     }
   }
 
@@ -1956,6 +1971,23 @@ async function loadChatBucketChips() {
 }
 
 let _adminUsersCache = [];
+let _adminAvailableOrgs = [];
+
+function _buildOrgSelectOptions(selectedCode) {
+  const want = String(selectedCode || "").trim().toUpperCase();
+  const base = ['<option value="">-- Chưa gán tổ chức --</option>'];
+  const seen = new Set();
+  for (const o of _adminAvailableOrgs) {
+    const code = String(o.org_code || "").trim().toUpperCase();
+    if (!code || seen.has(code)) continue;
+    seen.add(code);
+    base.push(`<option value="${escapeHtml(code)}" ${code === want ? "selected" : ""}>${escapeHtml(code)} — ${escapeHtml(o.org_name || code)}</option>`);
+  }
+  if (want && !seen.has(want)) {
+    base.push(`<option value="${escapeHtml(want)}" selected>${escapeHtml(want)}</option>`);
+  }
+  return base.join("");
+}
 
 async function loadAdminUsersTable() {
   const wrap = document.getElementById("adminUsersTableWrap");
@@ -1964,6 +1996,9 @@ async function loadAdminUsersTable() {
     const data = await api("/api/v1/admin/users");
     const users = data.users || [];
     _adminUsersCache = users;
+    _adminAvailableOrgs = Array.isArray(data.available_organizations) ? data.available_organizations : [];
+    const newOrgSel = document.getElementById("newUserOrg");
+    if (newOrgSel) newOrgSel.innerHTML = _buildOrgSelectOptions(newOrgSel.value);
     if (!users.length) {
       wrap.innerHTML = `<p class="hint-text">Chưa có tài khoản riêng trong DB (đang dùng tài khoản Admin mặc định <code>${escapeHtml(data.env_admin_username || "admin")}</code>).</p>`;
       return;
@@ -1979,10 +2014,14 @@ async function loadAdminUsersTable() {
         p.can_handoff_to_delivery !== false ? "Handoff" : "",
         `CK≤${Number(p.max_discount_pct ?? 10)}%`,
       ].filter(Boolean).join(" · ");
+      const orgBadge = u.organization_code
+        ? `<span class="pill pill-muted">${escapeHtml(u.organization_code)}</span>`
+        : `<span class="hint-text">—</span>`;
       return `<tr>
         <td><code>${escapeHtml(u.username)}</code></td>
         <td>${escapeHtml(u.display_name || "—")}</td>
         <td><span class="pill ${u.role === "admin" ? "pill-warn" : "pill-ok"}">${escapeHtml(u.role)}</span></td>
+        <td>${orgBadge}</td>
         <td><code>${escapeHtml(u.telegram_user_id || "—")}</code></td>
         <td><span class="hint-text">${escapeHtml(tags)}</span></td>
         <td>${u.is_active ? "Hoạt động" : "Đã khóa"}</td>
@@ -1993,7 +2032,7 @@ async function loadAdminUsersTable() {
         </td>
       </tr>`;
     }).join("");
-    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Username</th><th>Tên hiển thị</th><th>Vai trò</th><th>Telegram ID</th><th>Quyền hạn</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>${rows}</tbody></table>`;
+    wrap.innerHTML = `<table class="data-table"><thead><tr><th>Username</th><th>Tên hiển thị</th><th>Vai trò</th><th>Tổ chức</th><th>Telegram ID</th><th>Quyền hạn</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>${rows}</tbody></table>`;
   } catch (err) {
     wrap.innerHTML = `<p class="hint-text">Không tải được danh sách người dùng: ${escapeHtml(err?.message || err)}</p>`;
   }
@@ -4142,6 +4181,7 @@ document.addEventListener("DOMContentLoaded", async () => {
             display_name: document.getElementById("newUserDisplay").value.trim(),
             telegram_user_id: document.getElementById("newUserTgId").value.trim(),
             role: document.getElementById("newUserRole").value,
+            organization_code: String(document.getElementById("newUserOrg")?.value || "").trim().toUpperCase(),
             permissions: {
               can_use_chat: document.getElementById("newPermChat")?.checked ?? true,
               can_use_delivery: document.getElementById("newPermDelivery")?.checked ?? true,
@@ -4187,6 +4227,10 @@ document.addEventListener("DOMContentLoaded", async () => {
               <option value="admin" ${usr.role === "admin" ? "selected" : ""}>admin</option>
             </select>
           </label>
+          <label style="display:flex;flex-direction:column;gap:3px;min-width:190px;">
+            <span class="hint-text">Tổ chức trực thuộc</span>
+            <select id="edUsrOrg">${_buildOrgSelectOptions(usr.organization_code || "")}</select>
+          </label>
           <label style="display:flex;flex-direction:column;gap:3px;min-width:210px;">
             <span class="hint-text">Đặt lại mật khẩu (đè trực tiếp)</span>
             <input type="password" id="edUsrNewPassword" autocomplete="new-password" minlength="6" maxlength="128" placeholder="Để trống nếu giữ nguyên" />
@@ -4217,6 +4261,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           display_name: String(document.getElementById("edUsrDisplayName")?.value || "").trim(),
           telegram_user_id: String(document.getElementById("edUsrTelegramId")?.value || "").trim(),
           role: String(document.getElementById("edUsrRole")?.value || usr.role),
+          organization_code: String(document.getElementById("edUsrOrg")?.value || "").trim().toUpperCase(),
           permissions: {
             can_use_chat: document.getElementById("edPermChat")?.checked ?? true,
             can_use_delivery: document.getElementById("edPermDelivery")?.checked ?? true,

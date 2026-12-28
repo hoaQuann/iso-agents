@@ -118,6 +118,8 @@ class AuthPrincipal:
     owner_keys: frozenset[str]
     primary_owner_id: str
     permissions: UserPermissions = field(default_factory=UserPermissions)
+    organization_code: str = ""
+    organization_name: str = ""
 
     @property
     def is_admin(self) -> bool:
@@ -230,6 +232,8 @@ class UserAuthStore:
                 """
             )
         self.db.ensure_column("platform_users", "permissions_json", "TEXT NOT NULL DEFAULT '{}'")
+        self.db.ensure_column("platform_users", "organization_code", "TEXT NOT NULL DEFAULT ''")
+        self.db.ensure_column("platform_users", "organization_name", "TEXT NOT NULL DEFAULT ''")
         try:
             with self.db.connect() as conn:
                 conn.cursor().execute(
@@ -241,9 +245,29 @@ class UserAuthStore:
             logger.warning("Không thể tạo partial unique index idx_platform_users_tg_unique: %s", exc)
 
     @staticmethod
+    def _resolve_org_display(db: DualDatabaseAdapter, org_code: str | None, org_name: str | None) -> tuple[str, str]:
+        clean_code = re.sub(r"[^A-Z0-9_-]+", "", str(org_code or "").strip().upper())[:40]
+        clean_name = str(org_name or "").strip()[:120]
+        if not clean_code:
+            return "", ""
+        if not clean_name:
+            try:
+                row = db.fetchone(
+                    "SELECT org_name FROM provider_organizations WHERE UPPER(org_code) = ? LIMIT 1",
+                    (clean_code,),
+                )
+                if row and str(row[0] or "").strip():
+                    clean_name = str(row[0]).strip()
+            except Exception as exc:
+                logger.debug("Bỏ qua tra cứu tên tổ chức '%s': %s", clean_code, exc)
+        return clean_code, clean_name or clean_code
+
+    @staticmethod
     def _row_to_dict(row: tuple[Any, ...]) -> dict[str, Any]:
         role = str(row[3] or "member")
         raw_perm = row[8] if len(row) > 8 else "{}"
+        org_code = str(row[9] or "").strip().upper() if len(row) > 9 else ""
+        org_name = str(row[10] or "").strip() if len(row) > 10 else ""
         perms = normalize_permissions_for_role(role, raw_perm)
         return {
             "user_id": str(row[0]),
@@ -255,6 +279,8 @@ class UserAuthStore:
             "created_at": str(row[6] or ""),
             "updated_at": str(row[7] or ""),
             "permissions": perms.model_dump(),
+            "organization_code": org_code,
+            "organization_name": org_name,
         }
 
     @staticmethod
@@ -279,6 +305,8 @@ class UserAuthStore:
             owner_keys=frozenset(keys),
             primary_owner_id=canonical,
             permissions=perms,
+            organization_code=str(user_row.get("organization_code") or "").strip().upper(),
+            organization_name=str(user_row.get("organization_name") or "").strip(),
         )
 
     def has_any_users(self) -> bool:
@@ -288,7 +316,8 @@ class UserAuthStore:
     def get_user_by_id(self, user_id: str) -> dict[str, Any] | None:
         row = self.db.fetchone(
             """
-            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, COALESCE(permissions_json, '{}')
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at,
+                   COALESCE(permissions_json, '{}'), COALESCE(organization_code, ''), COALESCE(organization_name, '')
             FROM platform_users WHERE user_id = ?
             """,
             (str(user_id).strip(),),
@@ -298,7 +327,8 @@ class UserAuthStore:
     def get_user_by_username(self, username: str) -> dict[str, Any] | None:
         row = self.db.fetchone(
             """
-            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, COALESCE(permissions_json, '{}')
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at,
+                   COALESCE(permissions_json, '{}'), COALESCE(organization_code, ''), COALESCE(organization_name, '')
             FROM platform_users WHERE LOWER(username) = LOWER(?)
             """,
             (str(username or "").strip(),),
@@ -311,7 +341,8 @@ class UserAuthStore:
             return None
         row = self.db.fetchone(
             """
-            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, COALESCE(permissions_json, '{}')
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at,
+                   COALESCE(permissions_json, '{}'), COALESCE(organization_code, ''), COALESCE(organization_name, '')
             FROM platform_users WHERE telegram_user_id = ?
             ORDER BY updated_at DESC LIMIT 1
             """,
@@ -322,7 +353,8 @@ class UserAuthStore:
     def list_users(self) -> list[dict[str, Any]]:
         rows = self.db.fetchall(
             """
-            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, COALESCE(permissions_json, '{}')
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at,
+                   COALESCE(permissions_json, '{}'), COALESCE(organization_code, ''), COALESCE(organization_name, '')
             FROM platform_users
             ORDER BY role ASC, username ASC
             """
@@ -345,6 +377,8 @@ class UserAuthStore:
         telegram_user_id: str | int = "",
         is_active: bool = True,
         permissions: dict[str, Any] | UserPermissions | None = None,
+        organization_code: str = "",
+        organization_name: str = "",
     ) -> dict[str, Any]:
         uname = str(username or "").strip()
         if not _USERNAME_RE.fullmatch(uname):
@@ -360,16 +394,17 @@ class UserAuthStore:
 
         norm_perms = normalize_permissions_for_role(clean_role, permissions)
         perms_json = json.dumps(norm_perms.model_dump(), ensure_ascii=False)
+        org_code, org_name = self._resolve_org_display(self.db, organization_code, organization_name)
         pw_hash = hash_password(password)
         uid = f"USR-{uuid4().hex[:10].upper()}"
         now = datetime.now().isoformat(timespec="seconds")
         self.db.execute(
             """
             INSERT INTO platform_users
-            (user_id, username, display_name, password_hash, role, telegram_user_id, permissions_json, is_active, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (user_id, username, display_name, password_hash, role, telegram_user_id, permissions_json, organization_code, organization_name, is_active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (uid, uname, str(display_name or uname).strip(), pw_hash, clean_role, clean_tg, perms_json, 1 if is_active else 0, now, now),
+            (uid, uname, str(display_name or uname).strip(), pw_hash, clean_role, clean_tg, perms_json, org_code, org_name, 1 if is_active else 0, now, now),
         )
         created = self.get_user_by_id(uid)
         assert created is not None
@@ -426,10 +461,13 @@ class UserAuthStore:
         is_active: bool | None = None,
         new_password: str | None = None,
         permissions: dict[str, Any] | UserPermissions | None = None,
+        organization_code: str | None = None,
+        organization_name: str | None = None,
     ) -> dict[str, Any] | None:
         row = self.db.fetchone(
             """
-            SELECT username, display_name, role, telegram_user_id, is_active, password_hash, COALESCE(permissions_json, '{}')
+            SELECT username, display_name, role, telegram_user_id, is_active, password_hash,
+                   COALESCE(permissions_json, '{}'), COALESCE(organization_code, ''), COALESCE(organization_name, '')
             FROM platform_users WHERE user_id = ?
             """,
             (user_id,),
@@ -438,7 +476,7 @@ class UserAuthStore:
             return None
         next_name, next_role, next_tg, next_active, next_hash, next_perms_json = self._resolve_updated_fields(
             user_id,
-            row,
+            row[:7],
             display_name=display_name,
             role=role,
             telegram_user_id=telegram_user_id,
@@ -446,14 +484,22 @@ class UserAuthStore:
             new_password=new_password,
             permissions=permissions,
         )
+        cur_org_code, cur_org_name = str(row[7] or ""), str(row[8] or "")
+        if organization_code is not None:
+            next_org_code, next_org_name = self._resolve_org_display(self.db, organization_code, organization_name)
+        elif organization_name is not None:
+            next_org_code, next_org_name = self._resolve_org_display(self.db, cur_org_code, organization_name)
+        else:
+            next_org_code, next_org_name = cur_org_code, cur_org_name
         now = datetime.now().isoformat(timespec="seconds")
         self.db.execute(
             """
             UPDATE platform_users
-            SET display_name = ?, role = ?, telegram_user_id = ?, is_active = ?, password_hash = ?, permissions_json = ?, updated_at = ?
+            SET display_name = ?, role = ?, telegram_user_id = ?, is_active = ?, password_hash = ?,
+                permissions_json = ?, organization_code = ?, organization_name = ?, updated_at = ?
             WHERE user_id = ?
             """,
-            (next_name, next_role, next_tg, next_active, next_hash, next_perms_json, now, user_id),
+            (next_name, next_role, next_tg, next_active, next_hash, next_perms_json, next_org_code, next_org_name, now, user_id),
         )
         return self.get_user_by_id(user_id)
 
@@ -476,16 +522,17 @@ class UserAuthStore:
             return None
         row = self.db.fetchone(
             """
-            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at, COALESCE(permissions_json, '{}'), password_hash
+            SELECT user_id, username, display_name, role, telegram_user_id, is_active, created_at, updated_at,
+                   COALESCE(permissions_json, '{}'), COALESCE(organization_code, ''), COALESCE(organization_name, ''), password_hash
             FROM platform_users WHERE LOWER(username) = LOWER(?)
             """,
             (uname,),
         )
         if row is not None:
-            user_dict = self._row_to_dict(row[:9])
+            user_dict = self._row_to_dict(row[:11])
             if not user_dict["is_active"]:
                 return None
-            if not verify_password(pw, str(row[9] or "")):
+            if not verify_password(pw, str(row[11] or "")):
                 return None
             return self.to_principal(user_dict)
 
@@ -535,6 +582,8 @@ class UserAuthStore:
                 owner_keys=frozenset(keys),
                 primary_owner_id=canonical,
                 permissions=perms,
+                organization_code=str(db_user.get("organization_code") or "").strip().upper(),
+                organization_name=str(db_user.get("organization_name") or "").strip(),
             )
 
         is_admin = uid in admin_ids

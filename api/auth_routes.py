@@ -40,6 +40,8 @@ class CreateUserRequest(BaseModel):
     telegram_user_id: str = Field(default="", max_length=24)
     is_active: bool = True
     permissions: dict[str, Any] | None = None
+    organization_code: str = Field(default="", max_length=40)
+    organization_name: str = Field(default="", max_length=120)
 
 
 class UpdateUserRequest(BaseModel):
@@ -49,6 +51,8 @@ class UpdateUserRequest(BaseModel):
     is_active: bool | None = None
     new_password: str | None = Field(default=None, min_length=6, max_length=128)
     permissions: dict[str, Any] | None = None
+    organization_code: str | None = Field(default=None, max_length=40)
+    organization_name: str | None = Field(default=None, max_length=120)
 
 
 def _principal_to_json(p: AuthPrincipal) -> dict[str, Any]:
@@ -63,6 +67,8 @@ def _principal_to_json(p: AuthPrincipal) -> dict[str, Any]:
         "canonical_owner_id": p.canonical_owner_id,
         "allowed_owner_ids": sorted(p.allowed_owner_ids),
         "permissions": p.permissions.model_dump(),
+        "organization_code": p.organization_code,
+        "organization_name": p.organization_name,
     }
 
 
@@ -150,8 +156,16 @@ def admin_list_users(request: Request) -> dict[str, Any]:
     _require_admin(request)
     s = get_settings()
     store = get_user_auth_store()
+    available_orgs: list[dict[str, Any]] = []
+    try:
+        from src.crm.org_pricing_catalog_service import list_pricing_catalog_orgs
+
+        available_orgs = list_pricing_catalog_orgs(store.db)
+    except Exception as exc:
+        logger.debug("Bỏ qua tải danh sách tổ chức cho admin/users: %s", exc)
     return {
         "users": store.list_users(),
+        "available_organizations": available_orgs,
         "env_admin_username": (s.admin_username or "admin").strip() or "admin",
         "gateway_allowed_user_ids": [x.strip() for x in (s.gateway_allowed_user_ids or "").replace(";", ",").split(",") if x.strip()],
         "gateway_admin_user_ids": [x.strip() for x in (s.gateway_admin_user_ids or "").replace(";", ",").split(",") if x.strip()],
@@ -171,6 +185,8 @@ def admin_create_user(req: CreateUserRequest, request: Request) -> dict[str, Any
             telegram_user_id=req.telegram_user_id,
             is_active=req.is_active,
             permissions=req.permissions,
+            organization_code=req.organization_code,
+            organization_name=req.organization_name,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -201,6 +217,8 @@ def admin_update_user(user_id: str, req: UpdateUserRequest, request: Request) ->
             is_active=req.is_active,
             new_password=req.new_password,
             permissions=req.permissions,
+            organization_code=req.organization_code,
+            organization_name=req.organization_name,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

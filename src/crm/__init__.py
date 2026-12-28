@@ -89,6 +89,14 @@ from src.crm.pricing_service import (
     parse_item_meta,
     resolve_scale_tier,
 )
+from src.crm.org_pricing_catalog_service import (
+    DEFAULT_PACKAGE_NAMING,
+    create_pricing_org_profile,
+    ensure_org_pricing_profiles_table,
+    get_org_pricing_catalog,
+    list_pricing_catalog_orgs,
+    save_org_pricing_catalog,
+)
 from src.crm.unified_sync_service import (
     get_unified_account_360,
     run_full_ssot_backfill,
@@ -179,7 +187,13 @@ __all__ = [
     "VALID_ORG_TYPES",
     "VALID_PUBLISH_STATUSES",
     "VALID_VALIDITY_STATUSES",
+    "DEFAULT_PACKAGE_NAMING",
     "WORKSPACE_DRIVE_ROOT_LABEL",
+    "create_pricing_org_profile",
+    "ensure_org_pricing_profiles_table",
+    "get_org_pricing_catalog",
+    "list_pricing_catalog_orgs",
+    "save_org_pricing_catalog",
     "WorkspaceDriveBackend",
     "WorkspaceDriveService",
     "WorkspaceFileRecord",

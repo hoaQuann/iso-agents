@@ -835,6 +835,51 @@ def _maybe_consolidate_memory_async(
     threading.Thread(target=_job, daemon=True, name=f"ltm-consolidate-{memory_key[:16]}").start()
 
 
+def _build_assigned_org_context_block(db: DualDatabaseAdapter, principal: Any | None) -> str:
+    """Xây khối ngữ cảnh tổ chức đại diện khi Admin đã gán `organization_code` cho chuyên gia/Sales."""
+    if principal is None:
+        return ""
+    org_code = str(getattr(principal, "organization_code", "") or "").strip().upper()
+    if not org_code:
+        return ""
+    org_name = str(getattr(principal, "organization_name", "") or "").strip() or org_code
+    lines = [
+        f"## Tổ Chức Đại Diện Của Chuyên Gia / Tư Vấn Viên",
+        f"- Tài khoản này đã được Admin xác định là nhân sự/chuyên gia trực thuộc **{org_name}** (`{org_code}`).",
+        f"- Khi trò chuyện, tư vấn cho doanh nghiệp hoặc soạn thảo tài liệu/báo giá, hãy đứng trên vai trò chuyên gia của **{org_name}**, "
+        "ưu tiên dẫn chiếu đúng phạm vi năng lực và tên gói dịch vụ của tổ chức này; "
+        "không tự ý trộn tên tổ chức khác trừ khi người dùng chủ động yêu cầu so sánh đa tổ chức.",
+    ]
+    try:
+        prof = db.fetchone(
+            "SELECT package_naming_json FROM org_pricing_catalog_profiles WHERE UPPER(org_code) = ? LIMIT 1",
+            (org_code,),
+        )
+        if prof and str(prof[0] or "").strip():
+            naming = json.loads(str(prof[0]))
+            if isinstance(naming, dict):
+                pa1 = str(naming.get("option_1_label_vi") or "").strip()
+                pa2 = str(naming.get("option_2_label_vi") or "").strip()
+                if pa1 or pa2:
+                    lines.append(f"- Tên gói chuẩn của {org_code}: PA1=`{pa1}` | PA2=`{pa2}`.")
+    except Exception as exc:
+        logger.debug("Bỏ qua đọc package_naming_json cho %s: %s", org_code, exc)
+    try:
+        cnt_row = db.fetchone(
+            """
+            SELECT COUNT(*) FROM capability_certificates c
+            JOIN provider_organizations o ON o.org_id = c.org_id
+            WHERE UPPER(o.org_code) = ? AND c.validity_status IN ('ACTIVE', 'EXPIRING_SOON')
+            """,
+            (org_code,),
+        )
+        if cnt_row and int(cnt_row[0] or 0) > 0:
+            lines.append(f"- Số văn bản năng lực còn hiệu lực của {org_code} trong hệ thống: {int(cnt_row[0])}.")
+    except Exception as exc:
+        logger.debug("Bỏ qua đếm văn bản năng lực cho %s: %s", org_code, exc)
+    return "\n".join(lines)
+
+
 def _augment_kb_results_with_enterprise_hub(
     db: Any,
     principal: Any | None,
@@ -2238,6 +2283,9 @@ def run_chat_with_memory(
             context_parts.append(f"Các lưu ý/ưu tiên người dùng đã dặn:\n{hot_mem['user_preferences_block']}")
         if enterprise_examples_block:
             context_parts.append(enterprise_examples_block)
+        assigned_org_block = _build_assigned_org_context_block(mem.db, principal)
+        if assigned_org_block:
+            context_parts.append(assigned_org_block)
         if lineage["summary_block"]:
             context_parts.append(f"Tóm tắt các lượt trao đổi trước đó:\n{lineage['summary_block']}")
         if cold_session_hits:

@@ -193,6 +193,7 @@
       <!-- TAB 1: CHAT CÓ TRÍ NHỚ BỀN VỮNG -->
       <section id="tab-chat" class="tab-panel active" role="tabpanel" aria-labelledby="tabBtnChat" tabindex="0">
         <div class="chat-layout">
+          <div id="chatAssignedOrgBanner" class="hidden" style="margin:6px 12px 0;padding:8px 12px;border-radius:10px;border:1px solid rgba(56,189,248,0.45);background:rgba(56,189,248,0.12);font-size:0.86rem;font-weight:600;"></div>
           <div class="chat-toolbar">
             <div class="chat-bucket-bar">
               <span class="label-small">Phân luồng kho RAG (bỏ trống = AI tự định tuyến):</span>
@@ -474,6 +475,7 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
               <div class="field"><label for="newUserDisplay">Tên hiển thị</label><input id="newUserDisplay" type="text" placeholder="VD: Công ty ABC / Anh Minh" /></div>
               <div class="field"><label for="newUserTgId">Telegram User ID (tùy chọn)</label><input id="newUserTgId" type="text" placeholder="VD: 123456789" /></div>
               <div class="field"><label for="newUserRole">Vai trò</label><select id="newUserRole"><option value="member">Member (Chỉ Tab 1, 2 &amp; 5 + Hồ sơ riêng)</option><option value="admin">Admin (Toàn quyền kể cả Tab 3)</option></select></div>
+              <div class="field"><label for="newUserOrg">Tổ chức trực thuộc (Chuyên gia / Sales)</label><select id="newUserOrg"><option value="">-- Chưa gán tổ chức --</option></select></div>
               <div class="field"><label for="newPermMaxDiscount">Trần chiết khấu Sales (%)</label><input id="newPermMaxDiscount" type="number" min="0" max="50" value="10" /></div>
               <div class="field" style="grid-column: span 3;">
                 <div class="inline-checks" style="flex-wrap: wrap; gap: 10px;">
@@ -977,9 +979,9 @@ Phòng Quản lý Chất lượng (QA/QC)</textarea>
   <div id="crmToastContainer" class="crm-toast-stack" aria-live="polite" aria-atomic="true"></div>
 
   <script src="/config.js"></script>
-  <script src="/app.js?v=crm-ui-2"></script>
+  <script src="/app.js?v=crm-org-1"></script>
   <script src="/live_topology.js?v=live-topo-4" defer></script>
-  <script src="/static/sales_console.js?v=sales-8"></script>
+  <script src="/static/sales_console.js?v=sales-org-1"></script>
   <script src="/static/enterprise_hub.js?v=ent-2" defer></script>
   <script src="/static/crm_accounts_workspace.js?v=crm-ssot-1" defer></script>
   <script src="/static/crm_capabilities_hub.js?v=crm-ui-1" defer></script>

@@ -14,6 +14,12 @@
     activeApprovals: [],
     pricingCatalog: null,
     pricingAudit: [],
+    pricingOrgCode: "ISOCERT",
+    pricingOrgName: "ISOCERT",
+    pricingOrgType: "CERT_BODY",
+    pricingOrgs: [],
+    pricingPackageNaming: {},
+    pricingAddOrgOpen: false,
     discountApprovals: [],
     pricingDisplayMode: "BOTH",
     vcbRate: {
@@ -1677,9 +1683,51 @@
   // =========================================================================
   // SUB-TAB 4: PRICING 4x7 MATRIX, COMBOS, VCB FX, DISCOUNT APPROVALS & AUDIT
   // =========================================================================
+  function _defaultPkgNaming() {
+    return {
+      option_1_label_vi: "Phương án 1: Đào tạo & Tư vấn trọn gói + Chứng nhận",
+      option_2_label_vi: "Phương án 2: Chuẩn hóa tinh gọn + Chứng nhận",
+      standardization_label_vi: "Chuẩn hóa hệ thống (PA2)",
+      training_package_label_vi: "Đào tạo & Chuyển giao hệ thống",
+      certification_package_label_vi: "Chứng nhận Hệ thống & Sản phẩm",
+      combo_section_label_vi: "Gói Combo tích hợp ưu đãi",
+    };
+  }
+
+  async function _loadOrgPricingCatalog(orgCode) {
+    const targetOrg = String(orgCode || _state.pricingOrgCode || "ISOCERT").trim().toUpperCase() || "ISOCERT";
+    const r = await window.api(`/api/v1/sales/pricing-catalog?org_code=${encodeURIComponent(targetOrg)}`);
+    _state.pricingOrgCode = r.org_code || targetOrg;
+    _state.pricingOrgName = r.org_name || targetOrg;
+    _state.pricingOrgType = r.org_type || "CERT_BODY";
+    _state.pricingCatalog = r.catalog || {};
+    _state.pricingAudit = r.audit_log || r.audit_logs || [];
+    if (Array.isArray(r.organizations)) _state.pricingOrgs = r.organizations;
+    _state.pricingPackageNaming = Object.assign(_defaultPkgNaming(), r.package_naming || (_state.pricingCatalog && _state.pricingCatalog.package_naming) || {});
+    return r;
+  }
+
   function _renderPricing(body) {
     const editable = _isAdmin();
     const cat = _state.pricingCatalog || {};
+    const pkgNaming = Object.assign(_defaultPkgNaming(), _state.pricingPackageNaming || cat.package_naming || {});
+    const orgList = Array.isArray(_state.pricingOrgs) && _state.pricingOrgs.length
+      ? _state.pricingOrgs
+      : [{ org_code: "ISOCERT", org_name: "ISOCERT", org_type: "CERT_BODY", has_custom_catalog: false }];
+    const activeOrgCode = String(_state.pricingOrgCode || "ISOCERT").toUpperCase();
+    const orgOptsHtml = orgList
+      .map((o) => {
+        const oc = String(o.org_code || "").toUpperCase();
+        const tag = o.has_custom_catalog ? " [Đã tùy chỉnh]" : "";
+        return `<option value="${_esc(oc)}" ${oc === activeOrgCode ? "selected" : ""}>${_esc(oc)} — ${_esc(o.org_name || oc)}${_esc(tag)}</option>`;
+      })
+      .join("");
+    const cloneOptsHtml = orgList
+      .map((o) => {
+        const oc = String(o.org_code || "").toUpperCase();
+        return `<option value="${_esc(oc)}" ${oc === "ISOCERT" ? "selected" : ""}>${_esc(oc)} — ${_esc(o.org_name || oc)}</option>`;
+      })
+      .join("");
     const scales = ["SMALL", "SMALL_TO_MEDIUM", "MEDIUM_TO_LARGE", "LARGE"];
     const defaultAgri = {
       SMALL: "≤ 10 Ha",
@@ -1849,6 +1897,59 @@
       .join("");
 
     body.innerHTML = `
+      <div class="card" style="margin-bottom:12px;">
+        <div class="sub-box-header" style="flex-wrap:wrap;gap:8px;">
+          <div>
+            <h4 style="margin:0;">Tổ chức áp dụng Bảng giá: <code>${_esc(activeOrgCode)}</code> — ${_esc(_state.pricingOrgName || activeOrgCode)}</h4>
+            <p class="hint-text" style="margin:2px 0 0;">Chuyển đổi giữa ISOCERT, ISSQ, QUACERT, TQC hoặc tạo tổ chức mới; đổi tên gói phù hợp từng tổ chức và đồng bộ sang CRM Pricing Studio.</p>
+          </div>
+          <div class="inline-checks" style="gap:8px;flex-wrap:wrap;">
+            <select id="salesPricingOrgSelect" class="studio-select" aria-label="Chọn tổ chức bảng giá">${orgOptsHtml}</select>
+            ${editable ? `<button type="button" id="btnToggleAddPricingOrg" class="btn btn-primary btn-sm">+ Thêm tổ chức mới</button>` : ""}
+          </div>
+        </div>
+        ${
+          editable && _state.pricingAddOrgOpen
+            ? `<div id="addPricingOrgBox" class="sub-box" style="margin-top:10px;">
+                <div class="sub-box-title">Khởi tạo Bảng giá cho Tổ chức Mới</div>
+                <div class="grid-3" style="gap:8px;">
+                  <div class="field"><label for="newPrcOrgCode">Mã tổ chức *</label><input id="newPrcOrgCode" type="text" placeholder="VD: TQC, QUACERT, LAB_HN" /></div>
+                  <div class="field"><label for="newPrcOrgName">Tên đầy đủ tổ chức *</label><input id="newPrcOrgName" type="text" placeholder="VD: Trung tâm Kiểm nghiệm & CN TQC" /></div>
+                  <div class="field"><label for="newPrcOrgType">Loại hình</label>
+                    <select id="newPrcOrgType">
+                      <option value="CERT_BODY">Tổ chức chứng nhận</option>
+                      <option value="TESTING_LAB">Phòng thử nghiệm (Lab)</option>
+                      <option value="INSPECTION_BODY">Tổ chức giám định/kiểm định</option>
+                      <option value="TRAINING_CONSULTING">Đào tạo / Tư vấn</option>
+                      <option value="PARTNER">Đối tác khác</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="inline-checks" style="gap:8px;margin-top:8px;flex-wrap:wrap;">
+                  <label class="hint-text">Nhân bản cấu trúc giá từ: <select id="newPrcCloneFrom" class="studio-select">${cloneOptsHtml}</select></label>
+                  <button type="button" id="btnConfirmAddPricingOrg" class="btn btn-primary btn-sm">Tạo &amp; Mở bảng giá</button>
+                  <button type="button" id="btnCancelAddPricingOrg" class="btn btn-secondary btn-sm">Đóng</button>
+                </div>
+                <div id="addPricingOrgStatus" class="hint-text" style="margin-top:6px;"></div>
+              </div>`
+            : ""
+        }
+      </div>
+
+      <div class="card" style="margin-bottom:12px;">
+        <div class="sub-box-header">
+          <h4 style="margin:0;">0. Tên gọi Gói dịch vụ theo đặc thù Tổ chức (${_esc(activeOrgCode)})</h4>
+        </div>
+        <div class="grid-2" style="gap:10px;margin-top:6px;">
+          <div class="field"><label for="pkgNameOpt1">Tên Phương án 1 (PA1)</label><input id="pkgNameOpt1" class="pkg-name-input" data-pkgk="option_1_label_vi" type="text" value="${_esc(pkgNaming.option_1_label_vi)}" ${disAttr} /></div>
+          <div class="field"><label for="pkgNameOpt2">Tên Phương án 2 (PA2)</label><input id="pkgNameOpt2" class="pkg-name-input" data-pkgk="option_2_label_vi" type="text" value="${_esc(pkgNaming.option_2_label_vi)}" ${disAttr} /></div>
+          <div class="field"><label for="pkgNameStd">Tên gói Chuẩn hóa hệ thống (PA2)</label><input id="pkgNameStd" class="pkg-name-input" data-pkgk="standardization_label_vi" type="text" value="${_esc(pkgNaming.standardization_label_vi)}" ${disAttr} /></div>
+          <div class="field"><label for="pkgNameTrain">Tên gói Đào tạo &amp; Chuyển giao</label><input id="pkgNameTrain" class="pkg-name-input" data-pkgk="training_package_label_vi" type="text" value="${_esc(pkgNaming.training_package_label_vi)}" ${disAttr} /></div>
+          <div class="field"><label for="pkgNameCert">Tên gói Chứng nhận Hệ thống / SP</label><input id="pkgNameCert" class="pkg-name-input" data-pkgk="certification_package_label_vi" type="text" value="${_esc(pkgNaming.certification_package_label_vi)}" ${disAttr} /></div>
+          <div class="field"><label for="pkgNameCombo">Tên nhóm Gói Combo</label><input id="pkgNameCombo" class="pkg-name-input" data-pkgk="combo_section_label_vi" type="text" value="${_esc(pkgNaming.combo_section_label_vi)}" ${disAttr} /></div>
+        </div>
+      </div>
+
       <div class="card" style="margin-bottom:12px;">
         <div class="sub-box-header" style="flex-wrap:wrap;">
           <div>
@@ -2129,21 +2230,88 @@
       });
       body.querySelectorAll(".ps-unit").forEach((el) => { el.onchange = () => { pServices[Number(el.dataset.idx)].unit_label = el.value; }; });
 
+      body.querySelectorAll(".pkg-name-input").forEach((el) => {
+        el.onchange = () => {
+          _state.pricingPackageNaming = Object.assign(_defaultPkgNaming(), _state.pricingPackageNaming || {});
+          _state.pricingPackageNaming[el.dataset.pkgk] = el.value.trim();
+          cat.package_naming = _state.pricingPackageNaming;
+        };
+      });
+
+      document.getElementById("salesPricingOrgSelect")?.addEventListener("change", async (e) => {
+        const nextOrg = String(e.target.value || "ISOCERT").trim().toUpperCase();
+        try {
+          await _loadOrgPricingCatalog(nextOrg);
+          _renderPricing(body);
+        } catch (err) {
+          alert(`Không tải được bảng giá ${nextOrg}: ${err.message}`);
+        }
+      });
+
+      document.getElementById("btnToggleAddPricingOrg")?.addEventListener("click", () => {
+        _state.pricingAddOrgOpen = !_state.pricingAddOrgOpen;
+        _renderPricing(body);
+      });
+      document.getElementById("btnCancelAddPricingOrg")?.addEventListener("click", () => {
+        _state.pricingAddOrgOpen = false;
+        _renderPricing(body);
+      });
+      document.getElementById("btnConfirmAddPricingOrg")?.addEventListener("click", async () => {
+        const stAdd = document.getElementById("addPricingOrgStatus");
+        const orgCode = String(document.getElementById("newPrcOrgCode")?.value || "").trim().toUpperCase();
+        const orgName = String(document.getElementById("newPrcOrgName")?.value || "").trim();
+        const orgType = String(document.getElementById("newPrcOrgType")?.value || "CERT_BODY");
+        const cloneFrom = String(document.getElementById("newPrcCloneFrom")?.value || "ISOCERT");
+        if (!orgCode || !orgName) {
+          if (stAdd) stAdd.textContent = "Vui lòng nhập đầy đủ Mã tổ chức và Tên tổ chức.";
+          return;
+        }
+        if (stAdd) stAdd.textContent = `Đang khởi tạo bảng giá cho ${orgCode}...`;
+        try {
+          const res = await window.api("/api/v1/sales/pricing-catalog/orgs", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ org_code: orgCode, org_name: orgName, org_type: orgType, clone_from_org: cloneFrom }),
+          });
+          _state.pricingAddOrgOpen = false;
+          await _loadOrgPricingCatalog(res.org_code || orgCode);
+          _renderPricing(body);
+          const st2 = document.getElementById("salesPricingStatus");
+          if (st2) st2.textContent = `Đã tạo & mở bảng giá tổ chức ${res.org_code || orgCode} (đồng bộ ${res.synced_items || 0} mục sang CRM Pricing).`;
+        } catch (err) {
+          if (stAdd) stAdd.textContent = `Lỗi tạo tổ chức: ${err.message}`;
+        }
+      });
+
       document.getElementById("btnSavePricing")?.addEventListener("click", async () => {
         const st = document.getElementById("salesPricingStatus");
-        st.textContent = "Đang lưu bảng giá & ghi Audit Log...";
+        const curOrg = String(_state.pricingOrgCode || "ISOCERT").toUpperCase();
+        st.textContent = `Đang lưu bảng giá ${curOrg} & ghi Audit Log...`;
         try {
-          const reason = document.getElementById("prcAuditReason")?.value?.trim() || "Cập nhật từ Web Sales Studio";
+          const reason = document.getElementById("prcAuditReason")?.value?.trim() || `Cập nhật bảng giá ${curOrg} từ Web Sales Studio`;
+          const curNaming = Object.assign(_defaultPkgNaming(), _state.pricingPackageNaming || {});
+          body.querySelectorAll(".pkg-name-input").forEach((el) => {
+            curNaming[el.dataset.pkgk] = el.value.trim() || curNaming[el.dataset.pkgk];
+          });
+          cat.package_naming = curNaming;
           const res = await window.api("/api/v1/sales/pricing-catalog", {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ catalog: cat, reason }),
+            body: JSON.stringify({
+              org_code: curOrg,
+              org_name: _state.pricingOrgName || curOrg,
+              org_type: _state.pricingOrgType || "CERT_BODY",
+              package_naming: curNaming,
+              catalog: cat,
+              reason,
+            }),
           });
           _state.pricingCatalog = res.catalog || cat;
-          await loadSalesData();
+          _state.pricingPackageNaming = res.package_naming || curNaming;
+          await _loadOrgPricingCatalog(curOrg);
           _renderPricing(body);
           const st2 = document.getElementById("salesPricingStatus");
-          if (st2) st2.textContent = `Đã lưu bảng giá thành công (Audit: ${res.audit_id}).`;
+          if (st2) st2.textContent = `Đã lưu bảng giá cho tổ chức ${curOrg} (Audit: ${res.audit_id || "OK"} • Đồng bộ CRM: ${res.synced_items || 0} mục).`;
         } catch (err) {
           st.textContent = `Lỗi lưu bảng giá: ${err.message}`;
         }
@@ -2604,10 +2772,7 @@
     }
     if (_perm("can_view_pricing_catalog", true)) {
       tasks.push(
-        window.api("/api/v1/sales/pricing-catalog").then((r) => {
-          _state.pricingCatalog = r.catalog || {};
-          _state.pricingAudit = r.audit_log || r.audit_logs || [];
-        }).catch(() => {})
+        _loadOrgPricingCatalog(_state.pricingOrgCode).catch(() => {})
       );
     }
     await Promise.allSettled(tasks);
@@ -2618,6 +2783,9 @@
 
   window.initSalesConsole = function (principal) {
     _state.principal = principal || null;
+    if (principal && principal.organization_code && _state.pricingOrgCode === "ISOCERT" && !_state.pricingCatalog) {
+      _state.pricingOrgCode = String(principal.organization_code).trim().toUpperCase();
+    }
     const ch = _liveSalesTopoChannel();
     window.ISOLiveTopology?.setChannel("sales_pipeline", ch);
     _renderShell();
