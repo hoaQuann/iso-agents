@@ -773,7 +773,7 @@ def ssot_api_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
     owner_b = principals["member_b"].canonical_owner_id
     _insert_seed_companies(db, owner_a=owner_a, owner_b=owner_b)
     _insert_seed_sessions(db, files=files, owner_a=owner_a, owner_b=owner_b)
-    _insert_seed_projects(db, files=files, owner_a=owner_a, owner_e=owner_a)
+    _insert_seed_projects(db, files=files, owner_a=owner_a, owner_e="usr:ssot_exp_e")
     _insert_seed_memory(db, owner_a=owner_a)
     run_full_ssot_backfill(db, dry_run=False, seed_pricing=False, local_root=tmp_path / "api_ws")
 
