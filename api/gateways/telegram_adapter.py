@@ -35,9 +35,15 @@ except ImportError:  # pragma: no cover - isolated pre-merge fallback
     TelegramMediaClient = None  # type: ignore[assignment,misc]
 
 try:
-    from api.gateways.telegram_ui import split_telegram_html
+    from api.gateways.telegram_ui import (
+        resolve_telegram_webapp_url,
+        split_telegram_html,
+        strip_tg_html_safe,
+    )
 except ImportError:  # pragma: no cover - isolated pre-merge fallback
+    resolve_telegram_webapp_url = None  # type: ignore[assignment]
     split_telegram_html = None  # type: ignore[assignment]
+    strip_tg_html_safe = None  # type: ignore[assignment]
 
 logger = logging.getLogger("iso_agent.telegram_gateway")
 
@@ -45,6 +51,36 @@ TELEGRAM_API_ROOT = "https://api.telegram.org"
 _OFFSET_KV_KEY = "telegram_polling_offset"
 _TELEGRAM_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+", re.IGNORECASE)
 _MAX_CONCURRENT_UPDATES = 4
+_MAX_DOWNLOAD_FILE_BYTES = 20 * 1024 * 1024
+_ANSWER_CB_TIMEOUT_SEC = 2.0
+_MAX_INLINE_429_SLEEP_SEC = 5.0
+_MAX_DEFERRED_429_SEC = 60.0
+
+
+def _extract_adapter_retry_after(resp: Any, *, cap: float = _MAX_INLINE_429_SLEEP_SEC) -> float | None:
+    if getattr(resp, "status_code", 0) != 429:
+        return None
+    try:
+        params = (resp.json() or {}).get("parameters") or {}
+        val = float(params.get("retry_after") or 1.0)
+    except Exception:
+        val = 1.0
+    return min(cap, max(0.1, val))
+
+
+async def _post_json_with_429_retry(client: Any, url: str, payload: dict[str, Any]) -> Any:
+    resp = await client.post(url, json=payload)
+    ra = _extract_adapter_retry_after(resp, cap=_MAX_INLINE_429_SLEEP_SEC)
+    if ra is not None:
+        await asyncio.sleep(ra)
+        resp = await client.post(url, json=payload)
+    return resp
+
+
+def _plain_fallback_text(text: str) -> str:
+    if strip_tg_html_safe is not None:
+        return strip_tg_html_safe(text)
+    return re.sub(r"<[^>]+>", "", str(text or ""))
 
 
 def redact_telegram_token(text: Any) -> str:
@@ -207,12 +243,48 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         )
         return cls(cfg, **kwargs)
 
+    @staticmethod
+    def _is_group_chat_id(chat_id: str | int | None) -> bool:
+        return str(chat_id or "").strip().startswith("-")
+
+    @classmethod
+    def _sanitize_inline_keyboard_for_chat(
+        cls,
+        chat_id: str | int | None,
+        buttons: list[list[dict[str, Any]]] | None,
+    ) -> list[list[dict[str, Any]]] | None:
+        """Lọc bỏ nút `web_app` khi gửi tới group/supergroup (`chat_id < 0`) để tránh Telegram `400 BUTTON_TYPE_INVALID`."""
+        if not buttons:
+            return None
+        is_group = cls._is_group_chat_id(chat_id)
+        cleaned_rows: list[list[dict[str, Any]]] = []
+        for row in buttons:
+            if not isinstance(row, list):
+                continue
+            cleaned_row = [
+                btn
+                for btn in row
+                if isinstance(btn, dict) and not (is_group and "web_app" in btn)
+            ]
+            if cleaned_row:
+                cleaned_rows.append(cleaned_row)
+        return cleaned_rows or None
+
+    @classmethod
+    def _build_reply_markup(
+        cls,
+        chat_id: str | int | None,
+        buttons: list[list[dict[str, Any]]] | None,
+    ) -> dict[str, Any] | None:
+        sanitized = cls._sanitize_inline_keyboard_for_chat(chat_id, buttons)
+        return {"inline_keyboard": sanitized} if sanitized else None
+
     async def send_text(
         self,
         chat_id: str,
         text: str,
         *,
-        buttons: list[list[dict[str, str]]] | None = None,
+        buttons: list[list[dict[str, Any]]] | None = None,
         parse_mode: str | None = None,
     ) -> bool:
         if not self.config.bot_token:
@@ -223,6 +295,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             parts = _split_telegram_text(text or "", max_len=3850)
         if not parts:
             return True
+        markup = self._build_reply_markup(chat_id, buttons)
         all_ok = True
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
@@ -233,17 +306,17 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     }
                     if parse_mode:
                         payload["parse_mode"] = parse_mode
-                    if buttons and idx == len(parts) - 1:
-                        payload["reply_markup"] = {"inline_keyboard": buttons}
-                    resp = await client.post(f"{self._api_base}/sendMessage", json=payload)
+                    if markup and idx == len(parts) - 1:
+                        payload["reply_markup"] = markup
+                    resp = await _post_json_with_429_retry(client, f"{self._api_base}/sendMessage", payload)
                     if resp.status_code == 400 and parse_mode:
                         plain_payload = {
                             "chat_id": str(chat_id),
-                            "text": re.sub(r"<[^>]+>", "", part),
+                            "text": _plain_fallback_text(part)[:4096],
                         }
                         if "reply_markup" in payload:
                             plain_payload["reply_markup"] = payload["reply_markup"]
-                        resp = await client.post(f"{self._api_base}/sendMessage", json=plain_payload)
+                        resp = await _post_json_with_429_retry(client, f"{self._api_base}/sendMessage", plain_payload)
                     if resp.status_code != 200:
                         all_ok = False
                         logger.warning(
@@ -262,11 +335,12 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         message_id: int,
         text: str,
         *,
-        buttons: list[list[dict[str, str]]] | None = None,
+        buttons: list[list[dict[str, Any]]] | None = None,
         parse_mode: str | None = None,
     ) -> bool:
         if not self.config.bot_token or not message_id or len(text or "") > 3850:
             return await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+        markup = self._build_reply_markup(chat_id, buttons)
         payload: dict[str, Any] = {
             "chat_id": str(chat_id),
             "message_id": int(message_id),
@@ -274,11 +348,11 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         }
         if parse_mode:
             payload["parse_mode"] = parse_mode
-        if buttons:
-            payload["reply_markup"] = {"inline_keyboard": buttons}
+        if markup:
+            payload["reply_markup"] = markup
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(f"{self._api_base}/editMessageText", json=payload)
+                resp = await _post_json_with_429_retry(client, f"{self._api_base}/editMessageText", payload)
                 if resp.status_code == 200:
                     return True
                 if resp.status_code == 400 and "message is not modified" in resp.text.lower():
@@ -287,12 +361,12 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
                     fallback = {
                         "chat_id": str(chat_id),
                         "message_id": int(message_id),
-                        "text": re.sub(r"<[^>]+>", "", text),
+                        "text": _plain_fallback_text(text)[:4096],
                     }
-                    if buttons:
-                        fallback["reply_markup"] = {"inline_keyboard": buttons}
-                    resp2 = await client.post(f"{self._api_base}/editMessageText", json=fallback)
-                    if resp2.status_code == 200:
+                    if markup:
+                        fallback["reply_markup"] = markup
+                    resp2 = await _post_json_with_429_retry(client, f"{self._api_base}/editMessageText", fallback)
+                    if resp2.status_code == 200 or (resp2.status_code == 400 and "message is not modified" in resp2.text.lower()):
                         return True
         except Exception as exc:
             logger.debug("Telegram editMessageText fallback sang send_text: %s", redact_telegram_token(exc))
@@ -320,6 +394,21 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 await client.post(f"{self._api_base}/setMyCommands", json={"commands": commands})
+                webapp_url = resolve_telegram_webapp_url() if resolve_telegram_webapp_url is not None else ""
+                if webapp_url:
+                    try:
+                        await client.post(
+                            f"{self._api_base}/setChatMenuButton",
+                            json={
+                                "menu_button": {
+                                    "type": "web_app",
+                                    "text": "Mini App",
+                                    "web_app": {"url": webapp_url},
+                                }
+                            },
+                        )
+                    except Exception as menu_exc:
+                        logger.debug("Bỏ qua đăng ký Telegram setChatMenuButton: %s", redact_telegram_token(menu_exc))
         except Exception as exc:
             logger.debug("Bỏ qua đăng ký Telegram setMyCommands: %s", redact_telegram_token(exc))
 
@@ -448,7 +537,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         if not self.config.bot_token or not callback_query_id:
             return
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with httpx.AsyncClient(timeout=_ANSWER_CB_TIMEOUT_SEC) as client:
                 await client.post(
                     f"{self._api_base}/answerCallbackQuery",
                     json={"callback_query_id": callback_query_id, "text": text[:190]},
@@ -460,29 +549,55 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         async with httpx.AsyncClient(timeout=30.0) as client:
             info_resp = await client.get(f"{self._api_base}/getFile", params={"file_id": file_id})
             info_resp.raise_for_status()
-            file_path = (info_resp.json().get("result") or {}).get("file_path", "")
+            file_info = info_resp.json().get("result") or {}
+            info_size = int(file_info.get("file_size") or 0)
+            if info_size > _MAX_DOWNLOAD_FILE_BYTES:
+                raise ValueError("Tệp vượt quá giới hạn an toàn 20 MB của Telegram Gateway (đã từ chối trước khi tải).")
+            file_path = str(file_info.get("file_path") or "")
             if not file_path:
                 return b""
-            dl_resp = await client.get(f"{TELEGRAM_API_ROOT}/file/bot{self.config.bot_token}/{file_path}")
-            dl_resp.raise_for_status()
-            return dl_resp.content
+            url = f"{TELEGRAM_API_ROOT}/file/bot{self.config.bot_token}/{file_path}"
+            buf = bytearray()
+            async with client.stream("GET", url) as dl_resp:
+                dl_resp.raise_for_status()
+                async for chunk in dl_resp.aiter_bytes(65536):
+                    buf.extend(chunk)
+                    if len(buf) > _MAX_DOWNLOAD_FILE_BYTES:
+                        raise ValueError("Tệp vượt quá giới hạn an toàn 20 MB trong lúc tải (đã ngắt stream).")
+            return bytes(buf)
+
+    def _safe_signed_btn(self, text: str, kind: str, entity_id: str, action: str) -> dict[str, str] | None:
+        if not (self.config.hmac_secret or "").strip():
+            return None
+        try:
+            tok = sign_callback_payload(kind, entity_id, action, secret=self.config.hmac_secret)
+        except ValueError as exc:
+            logger.debug("Bỏ qua nút callback vượt 64 bytes (%s:%s:%s): %s", kind, entity_id, action, exc)
+            return None
+        return {"text": text, "callback_data": tok}
 
     def _combine_reply_buttons(self, res: dict[str, Any]) -> list[list[dict[str, str]]] | None:
         rows: list[list[dict[str, str]]] = []
         h1 = res.get("hitl_1_proposal")
         if isinstance(h1, dict) and h1.get("task_id"):
             tid = str(h1["task_id"])
-            rows.append(
-                [
-                    {"text": "✅ Duyệt chạy xuất hồ sơ", "callback_data": sign_callback_payload("h", tid, "ok", secret=self.config.hmac_secret)},
-                    {"text": "❌ Hủy kế hoạch", "callback_data": sign_callback_payload("h", tid, "no", secret=self.config.hmac_secret)},
-                ]
-            )
+            h_row = [
+                btn
+                for btn in (
+                    self._safe_signed_btn("✅ Duyệt chạy xuất hồ sơ", "h", tid, "ok"),
+                    self._safe_signed_btn("❌ Hủy kế hoạch", "h", tid, "no"),
+                )
+                if isinstance(btn, dict)
+            ]
+            if h_row:
+                rows.append(h_row)
         extra = res.get("buttons")
         if isinstance(extra, list):
             for r in extra:
-                if isinstance(r, list) and r:
-                    rows.append(r)
+                if isinstance(r, list):
+                    cleaned = [b for b in r if isinstance(b, dict)]
+                    if cleaned:
+                        rows.append(cleaned)
         return rows or None
 
     async def _send_digest_cards(self, chat_id: str, digest: dict[str, Any], summary_text: str) -> None:
@@ -490,17 +605,18 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         for it in (digest.get("items") or [])[:6]:
             cid = str(it["candidate_id"])
             is_skill = it.get("entry_type") == "skill_patch"
-            ok_tok = sign_callback_payload("s", cid, "ok", secret=self.config.hmac_secret)
-            no_tok = sign_callback_payload("s", cid, "no", secret=self.config.hmac_secret)
+            row = [
+                btn
+                for btn in (
+                    self._safe_signed_btn("Duyệt vá Skill" if is_skill else "Lưu vào Kho RAG", "s", cid, "ok"),
+                    self._safe_signed_btn("Loại bỏ", "s", cid, "no"),
+                )
+                if isinstance(btn, dict)
+            ]
             await self.send_text(
                 chat_id,
                 f"`{cid}` — {it['title']}\n{str(it.get('synthesized_content', ''))[:350]}",
-                buttons=[
-                    [
-                        {"text": "Duyệt vá Skill" if is_skill else "Lưu vào Kho RAG", "callback_data": ok_tok},
-                        {"text": "Loại bỏ", "callback_data": no_tok},
-                    ]
-                ],
+                buttons=[row] if row else None,
             )
 
     async def _send_html_safe(
@@ -508,20 +624,21 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         chat_id: str,
         text: str,
         *,
-        buttons: list[list[dict[str, str]]] | None = None,
+        buttons: list[list[dict[str, Any]]] | None = None,
         parse_mode: str | None = "HTML",
         media: Any = None,
     ) -> None:
+        safe_buttons = self._sanitize_inline_keyboard_for_chat(chat_id, buttons)
         if media is not None:
-            await media.send_message(chat_id, text, parse_mode=parse_mode, buttons=buttons)
+            await media.send_message(chat_id, text, parse_mode=parse_mode, buttons=safe_buttons)
             return
         if parse_mode:
             try:
-                await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+                await self.send_text(chat_id, text, buttons=safe_buttons, parse_mode=parse_mode)
                 return
             except TypeError as exc:
                 logger.debug("send_text fallback without parse_mode: %s", exc)
-        await self.send_text(chat_id, text, buttons=buttons)
+        await self.send_text(chat_id, text, buttons=safe_buttons)
 
     async def _send_photo_bytes(
         self,
@@ -537,7 +654,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         if media is not None:
             await media.send_photo(chat_id, raw_bytes, filename=fname, caption=caption, parse_mode="HTML")
         else:
-            await self.send_photo(chat_id, fname, raw_bytes, caption=caption[:950])
+            await self.send_photo(chat_id, fname, raw_bytes, caption=_plain_fallback_text(caption)[:950])
 
     async def _deliver_single_photo_item(
         self,
@@ -570,6 +687,50 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         elif fb and fb.strip() != body.strip():
             await self._send_html_safe(chat_id, fb, parse_mode="HTML", media=media)
 
+    def _schedule_deferred_send(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        delay_sec: float,
+        buttons: list[list[dict[str, str]]] | None = None,
+        parse_mode: str | None = None,
+    ) -> None:
+        wait_s = min(_MAX_DEFERRED_429_SEC, max(0.5, float(delay_sec)))
+
+        async def _deferred() -> None:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_s)
+                return
+            except asyncio.TimeoutError:
+                logger.debug("Hết thời gian chờ retry_after (%.2fs) cho chat %s — gửi deferred 429.", wait_s, chat_id)
+            try:
+                await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+            except Exception as exc:
+                logger.warning("Deferred 429 delivery lỗi cho chat %s: %s", chat_id, redact_telegram_token(exc))
+
+        task = asyncio.create_task(_deferred())
+        self._in_flight_tasks.add(task)
+        task.add_done_callback(self._in_flight_tasks.discard)
+
+    async def _finish_progress_or_deliver(
+        self,
+        chat_id: str,
+        progress_msg: Any,
+        text: str,
+        *,
+        buttons: list[list[dict[str, str]]] | None = None,
+        parse_mode: str | None = None,
+    ) -> None:
+        fin_res = await progress_msg.finish(text, buttons=buttons)
+        if getattr(fin_res, "ok", True):
+            return
+        if int(getattr(fin_res, "status_code", 0) or 0) == 429:
+            ra = float(getattr(fin_res, "retry_after", None) or 1.0)
+            self._schedule_deferred_send(chat_id, text, delay_sec=ra, buttons=buttons, parse_mode=parse_mode)
+            return
+        await self.send_text(chat_id, text, buttons=buttons, parse_mode=parse_mode)
+
     async def _deliver_text_body(
         self,
         chat_id: str,
@@ -579,18 +740,34 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         progress_msg: Any,
     ) -> str:
         body = redact_telegram_token(str(res.get("message") or res.get("reply") or ""))
-        buttons = self._combine_reply_buttons(res)
+        buttons = self._sanitize_inline_keyboard_for_chat(chat_id, self._combine_reply_buttons(res))
         parse_mode = res.get("parse_mode")
         has_prog = progress_msg is not None and getattr(progress_msg, "message_id", None) is not None
         if not body:
             if has_prog:
-                await progress_msg.finish("✅ Hoàn tất! Đang gửi nội dung bên dưới:")
+                await self._finish_progress_or_deliver(
+                    chat_id,
+                    progress_msg,
+                    "✅ Hoàn tất! Đang gửi nội dung bên dưới:",
+                    parse_mode="HTML",
+                )
             return ""
         if has_prog and len(body) <= 3850 and parse_mode in (None, "HTML"):
-            await progress_msg.finish(body, buttons=buttons)
+            await self._finish_progress_or_deliver(
+                chat_id,
+                progress_msg,
+                body,
+                buttons=buttons,
+                parse_mode=parse_mode,
+            )
             return body
         if has_prog:
-            await progress_msg.finish("✅ Hoàn tất! Đang gửi kết quả chi tiết bên dưới:")
+            await self._finish_progress_or_deliver(
+                chat_id,
+                progress_msg,
+                "✅ Hoàn tất! Đang gửi kết quả chi tiết bên dưới:",
+                parse_mode="HTML",
+            )
         if res.get("edit_message") and edit_message_id:
             await self.edit_message_text(chat_id, edit_message_id, body, buttons=buttons, parse_mode=parse_mode)
             return body
@@ -704,6 +881,8 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         if not ok_p:
             return None
         k_p, e_p, a_p = payload_p.get("kind"), payload_p.get("entity_id"), payload_p.get("action")
+        if k_p == "h" and a_p == "ok" and e_p in self._executed_hitl1_tasks:
+            return None
         is_long = (k_p == "h" and a_p == "ok") or (k_p == "r" and e_p in {"sk17", "run"} and a_p == "go") or (k_p == "q" and a_p == "exp")
         media_cli = self._make_media_client() if is_long else None
         if media_cli is None:
@@ -714,7 +893,7 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
 
     async def _deliver_callback_failure(self, chat_id: str, text: str, progress_msg: Any) -> None:
         if progress_msg is not None and getattr(progress_msg, "message_id", None) is not None:
-            await progress_msg.finish(text)
+            await self._finish_progress_or_deliver(chat_id, progress_msg, text, parse_mode=None)
         else:
             await self.send_text(chat_id, text)
 
@@ -757,8 +936,21 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
             return res
 
     async def _handle_document_update(self, uid: str, chat_id: str, msg: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
+        declared_size = int(doc.get("file_size") or 0)
+        if declared_size > _MAX_DOWNLOAD_FILE_BYTES:
+            res_big = {
+                "allowed": True,
+                "ok": False,
+                "reply": "⛔ Tệp vượt quá giới hạn an toàn 20 MB của Telegram Gateway (đã từ chối trước khi tải).",
+            }
+            await self._deliver_response_payload(chat_id, res_big)
+            return res_big
+
         async def _exec() -> dict[str, Any]:
-            file_bytes = await self._download_telegram_file(str(doc["file_id"]))
+            try:
+                file_bytes = await self._download_telegram_file(str(doc["file_id"]))
+            except ValueError as exc:
+                return {"allowed": True, "ok": False, "reply": f"⛔ {exc}"}
             fname = str(doc.get("file_name") or "document.md")
             caption = str(msg.get("caption") or "").strip()
             mime_type = str(doc.get("mime_type") or "").strip()
@@ -793,9 +985,21 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         if not valid_photos:
             return {"ignored": True}
         largest = valid_photos[-1]
+        declared_size = int(largest.get("file_size") or 0)
+        if declared_size > _MAX_DOWNLOAD_FILE_BYTES:
+            res_big = {
+                "allowed": True,
+                "ok": False,
+                "reply": "⛔ Ảnh vượt quá giới hạn an toàn 20 MB của Telegram Gateway (đã từ chối trước khi tải).",
+            }
+            await self._deliver_response_payload(chat_id, res_big)
+            return res_big
 
         async def _exec() -> dict[str, Any]:
-            photo_bytes = await self._download_telegram_file(str(largest["file_id"]))
+            try:
+                photo_bytes = await self._download_telegram_file(str(largest["file_id"]))
+            except ValueError as exc:
+                return {"allowed": True, "ok": False, "reply": f"⛔ {exc}"}
             caption = str(msg.get("caption") or "").strip()
             return await asyncio.to_thread(
                 self.handle_incoming_photo,
@@ -818,9 +1022,41 @@ class TelegramGatewayAdapter(BaseMessagingGateway):
         return res
 
     async def _handle_voice_update(self, uid: str, chat_id: str, voice: dict[str, Any]) -> dict[str, Any]:
+        v_obj = (
+            voice.get("voice")
+            if isinstance(voice.get("voice"), dict)
+            else (voice.get("audio") if isinstance(voice.get("audio"), dict) else voice)
+        )
+        try:
+            declared_size = int(v_obj.get("file_size") or 0)
+        except (TypeError, ValueError):
+            declared_size = 0
+        if declared_size > _MAX_DOWNLOAD_FILE_BYTES:
+            big_msg = "⛔ Tệp ghi âm vượt quá giới hạn an toàn 20 MB của Telegram Gateway (đã từ chối trước khi tải)."
+            res_big = {
+                "allowed": True,
+                "ok": False,
+                "reply": big_msg,
+                "message": big_msg,
+            }
+            await self._deliver_response_payload(chat_id, res_big)
+            return res_big
+
+        file_id = str(v_obj.get("file_id") or "").strip()
+        if not file_id:
+            bad_msg = "⛔ Không tìm thấy mã tệp ghi âm hợp lệ."
+            res_bad = {"allowed": True, "ok": False, "reply": bad_msg, "message": bad_msg}
+            await self._deliver_response_payload(chat_id, res_bad)
+            return res_bad
+
+        mime = str(v_obj.get("mime_type") or voice.get("mime_type") or "audio/ogg").strip() or "audio/ogg"
+
         async def _exec() -> dict[str, Any]:
-            audio_bytes = await self._download_telegram_file(str(voice["file_id"]))
-            mime = str(voice.get("mime_type") or "audio/ogg")
+            try:
+                audio_bytes = await self._download_telegram_file(file_id)
+            except ValueError as exc:
+                err_txt = f"⛔ {exc}"
+                return {"allowed": True, "ok": False, "reply": err_txt, "message": err_txt}
             return await asyncio.to_thread(self.handle_incoming_voice, uid, audio_bytes, mime_type=mime)
 
         res, _ = await self._run_with_typing(

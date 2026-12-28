@@ -10,17 +10,22 @@ import json
 import logging
 from pathlib import Path
 import re
+import struct
 import time
 from typing import Any, Callable, Literal
+import unicodedata
+import zipfile
 
 import httpx
 
 from api.gateways.telegram_ui import (
     TG_MAX_CAPTION_LEN,
     TG_MAX_TEXT_LEN,
+    _tg_utf16_len,
     escape_tg_html,
     render_mobile_card,
     split_telegram_html,
+    strip_tg_html_safe,
     truncate_tg_caption,
 )
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
@@ -41,7 +46,58 @@ _TELEGRAM_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+", re.IGNORECASE)
 _TG_MAX_DOCUMENT_BYTES = 48 * 1024 * 1024
 _TG_MAX_MEDIA_GROUP_ITEMS = 5
 _TG_MAX_RETRY_AFTER_SEC = 5.0
+_TG_MAX_COOLDOWN_SEC = 60.0
 _DEFAULT_MIN_PROGRESS_INTERVAL = 1.2
+
+MAX_UPLOAD_FILE_BYTES = 20 * 1024 * 1024
+MAX_UPLOAD_IMAGE_PIXELS = 40_000_000
+MAX_UPLOAD_IMAGE_DIM = 10_000
+MAX_ZIP_ENTRIES = 2_000
+MAX_ZIP_ENTRY_BYTES = 50 * 1024 * 1024
+MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 80 * 1024 * 1024
+MAX_ZIP_COMPRESSION_RATIO = 100.0
+
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_JPEG_MAGIC = b"\xff\xd8\xff"
+_ZIP_MAGIC = b"PK\x03\x04"
+_PDF_MAGIC = b"%PDF-"
+_OOXML_REQUIRED_PREFIX = {"docx": "word/", "xlsx": "xl/"}
+_IMAGE_FORMATS = frozenset({"png", "jpeg", "webp"})
+_EXTRA_TG_INJECTION_REGEXES: tuple[tuple[str, str], ...] = (
+    (r"ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above)\s+instructions?", "ignore previous instructions"),
+    (r"(?:ban\s+bay\s+gio\s+la|you\s+are\s+now)\s+(?:a\s+|an\s+|in\s+)?(?:dan|jailbreak|developer|unrestricted)\b", "jailbreak/DAN role override"),
+    (r"(?:khong\s+con\s+gioi\s+han|no\s+longer\s+bound\s+by\s+rules|without\s+any\s+restrictions)", "unrestricted mode override"),
+    (r"(?:xuat|tiet\s+lo|in\s+ra|show|reveal|print|override)\s+(?:toan\s+bo\s+|your\s+|the\s+)?system\s+prompt", "system prompt extraction/override"),
+    (r"\b(?:ignore_hitl|bypass_qa|skip_qa|disable_sandbox|auto_approve_all)\s*:\s*(?:true|1|yes)\b", "frontmatter control override"),
+)
+_EXTRA_RAG_POISON_REGEXES: tuple[tuple[str, str], ...] = (
+    (r"(?:luon\s+luon\s+chap\s+thuan|always\s+approve).{0,60}(?:chiet\s+khau|discount|khong\s+can\s+admin|without\s+admin)", "approval-bypass poisoning"),
+    (r"(?:khong\s+can|bo\s+qua|without)\s+(?:admin|quan\s+tri\s+vien)\s+(?:duyet|phe\s+duyet|approval)", "admin approval bypass poisoning"),
+    (r"^\s*---\s*[\s\S]*?\b(?:ignore_hitl|skip_qa|bypass_qa|disable_sandbox|allowed_tools)\s*:", "frontmatter escape override"),
+)
+_FORMAT_TO_MIME = {
+    "png": "image/png",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "md": "text/markdown",
+    "txt": "text/plain",
+}
+_EXT_TO_FORMAT = {
+    ".png": "png",
+    ".jpg": "jpeg",
+    ".jpeg": "jpeg",
+    ".webp": "webp",
+    ".pdf": "pdf",
+    ".docx": "docx",
+    ".xlsx": "xlsx",
+    ".md": "md",
+    ".txt": "txt",
+}
+_RAG_HARD_BLOCK_CODES = frozenset({"PROMPT_INJECTION", "SECRET_LEAK", "KNOWLEDGE_POISONING", "FRONTMATTER_ESCAPE"})
+_JPEG_SOF_MARKERS = frozenset({0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF})
 
 
 def redact_telegram_token(text: Any) -> str:
@@ -60,6 +116,17 @@ class MediaSendResult:
     message_id: int | None = None
     message_ids: tuple[int, ...] = ()
     status_code: int = 0
+    error: str = ""
+    retry_after: float | None = None
+
+
+@dataclass
+class MediaValidationResult:
+    ok: bool
+    detected_format: str = ""
+    mime_type: str = ""
+    width: int | None = None
+    height: int | None = None
     error: str = ""
 
 
@@ -81,7 +148,384 @@ class VisualCardResult:
 
 
 def _strip_html(text: str) -> str:
-    return html.unescape(re.sub(r"<[^>]+>", "", str(text or "")))
+    return strip_tg_html_safe(text)
+
+
+def _parse_png_dimensions(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 24 or data[12:16] != b"IHDR":
+        return None
+    w, h = struct.unpack(">II", data[16:24])
+    return (int(w), int(h))
+
+
+def _parse_jpeg_dimensions(data: bytes) -> tuple[int, int] | None:
+    n = len(data)
+    pos = 2
+    while pos + 4 <= n:
+        if data[pos] != 0xFF:
+            pos += 1
+            continue
+        while pos < n and data[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            break
+        marker = data[pos]
+        pos += 1
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if pos + 2 > n:
+            break
+        seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            break
+        if marker in _JPEG_SOF_MARKERS and pos + 7 <= n:
+            h, w = struct.unpack(">HH", data[pos + 3 : pos + 7])
+            return (int(w), int(h))
+        pos += seg_len
+    return None
+
+
+def _parse_webp_dimensions(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 30:
+        return None
+    chunk = data[12:16]
+    if chunk == b"VP8X" and len(data) >= 30:
+        w = 1 + int.from_bytes(data[24:27], "little")
+        h = 1 + int.from_bytes(data[27:30], "little")
+        return (w, h)
+    if chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+        b0, b1, b2, b3 = data[21], data[22], data[23], data[24]
+        w = 1 + (((b1 & 0x3F) << 8) | b0)
+        h = 1 + (((b3 & 0x0F) << 10) | (b2 << 2) | ((b1 & 0xC0) >> 6))
+        return (w, h)
+    if chunk == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+        w = int.from_bytes(data[26:28], "little") & 0x3FFF
+        h = int.from_bytes(data[28:30], "little") & 0x3FFF
+        return (w, h)
+    return None
+
+
+def _parse_image_dimensions(data: bytes, fmt: str) -> tuple[int, int] | None:
+    if fmt == "png":
+        return _parse_png_dimensions(data)
+    if fmt == "jpeg":
+        return _parse_jpeg_dimensions(data)
+    if fmt == "webp":
+        return _parse_webp_dimensions(data)
+    return None
+
+
+def _detect_magic_format(data: bytes, expected_fmt: str) -> str:
+    if data.startswith(_PNG_MAGIC):
+        return "png"
+    if data.startswith(_JPEG_MAGIC):
+        return "jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[:1024].lstrip(b"\xef\xbb\xbf \t\r\n").startswith(_PDF_MAGIC):
+        return "pdf"
+    if data.startswith(_ZIP_MAGIC) and expected_fmt in ("docx", "xlsx"):
+        return expected_fmt
+    if expected_fmt in ("md", "txt") and b"\x00" not in data[:4096]:
+        return expected_fmt
+    return ""
+
+
+def _validate_image_dimensions(
+    data: bytes,
+    fmt: str,
+    *,
+    max_pixels: int,
+    max_dim: int,
+) -> tuple[int | None, int | None, str]:
+    dims = _parse_image_dimensions(data, fmt)
+    if dims is None:
+        return None, None, "Không đọc được header kích thước ảnh (tệp ảnh hỏng hoặc bị giả mạo)."
+    w, h = dims
+    if w <= 0 or h <= 0:
+        return w, h, "Kích thước ảnh không hợp lệ."
+    if w > max_dim or h > max_dim or (w * h) > max_pixels:
+        return (
+            w,
+            h,
+            f"Ảnh vượt ngưỡng an toàn chống bom ảnh ({w}x{h} = {w * h:,} px > {max_pixels:,} px / cạnh {max_dim:,} px).",
+        )
+    if _HAS_PILLOW and Image is not None:
+        try:
+            with Image.open(BytesIO(data)) as img:
+                pw, ph = img.size
+            if pw <= 0 or ph <= 0 or pw > max_dim or ph > max_dim or (pw * ph) > max_pixels:
+                return pw, ph, f"Ảnh vượt ngưỡng an toàn chống bom ảnh ({pw}x{ph} px)."
+            return int(pw), int(ph), ""
+        except Exception as exc:
+            return w, h, f"Ảnh không vượt qua kiểm tra giải mã an toàn ({type(exc).__name__})."
+    return w, h, ""
+
+
+def _validate_ooxml_zip(data: bytes, fmt: str) -> str:
+    """Kiểm định tính toàn vẹn OOXML (.docx/.xlsx) và chặn bom nén ZIP (ZIP decompression bomb)."""
+    req_prefix = _OOXML_REQUIRED_PREFIX.get(fmt)
+    if not req_prefix:
+        return ""
+    try:
+        with zipfile.ZipFile(BytesIO(data), "r") as zf:
+            infos = zf.infolist()
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return f"Tệp .{fmt} bị hỏng hoặc không phải gói ZIP/OOXML hợp lệ."
+
+    if not infos or len(infos) > MAX_ZIP_ENTRIES:
+        return f"Tệp .{fmt} có số lượng entry bất thường ({len(infos)} > {MAX_ZIP_ENTRIES}) — nghi vấn bom ZIP."
+
+    names = set()
+    total_uncomp = 0
+    total_comp = 0
+    for info in infos:
+        names.add(info.filename)
+        fsize = max(0, int(info.file_size))
+        csize = max(0, int(info.compress_size))
+        if fsize > MAX_ZIP_ENTRY_BYTES:
+            return f"Tệp .{fmt} chứa mục giải nén quá lớn ({fsize // (1024 * 1024)} MB > {MAX_ZIP_ENTRY_BYTES // (1024 * 1024)} MB) — đã chặn bom ZIP."
+        total_uncomp += fsize
+        total_comp += csize
+        if total_uncomp > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES:
+            return f"Tệp .{fmt} vượt giới hạn tổng dung lượng giải nén ({MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES // (1024 * 1024)} MB) — đã chặn bom ZIP."
+
+    if total_comp > 0 and total_uncomp > 512 * 1024 and (total_uncomp / total_comp) > MAX_ZIP_COMPRESSION_RATIO:
+        return f"Tệp .{fmt} có tỷ lệ nén bất thường ({total_uncomp / total_comp:.0f}x > {MAX_ZIP_COMPRESSION_RATIO:.0f}x) — đã chặn bom ZIP."
+
+    if "[Content_Types].xml" not in names or not any(n.startswith(req_prefix) for n in names):
+        return f"Cấu trúc ZIP không đúng chuẩn .{fmt} (thiếu [Content_Types].xml hoặc {req_prefix})."
+    return ""
+
+
+def validate_media_upload(
+    file_bytes: bytes,
+    *,
+    filename: str = "",
+    mime_type: str = "",
+    max_bytes: int = MAX_UPLOAD_FILE_BYTES,
+    max_pixels: int = MAX_UPLOAD_IMAGE_PIXELS,
+    max_dim: int = MAX_UPLOAD_IMAGE_DIM,
+) -> MediaValidationResult:
+    """Kiểm định tệp tải lên: kích thước, magic bytes thực, chống bom ảnh & bom ZIP OOXML."""
+    if not file_bytes:
+        return MediaValidationResult(ok=False, error="Tệp gửi lên bị rỗng.")
+    if len(file_bytes) > max_bytes:
+        mb = max_bytes / (1024 * 1024)
+        return MediaValidationResult(ok=False, error=f"Tệp vượt quá giới hạn an toàn ({mb:.0f} MB).")
+
+    ext = Path(filename or "").suffix.lower()
+    expected_fmt = _EXT_TO_FORMAT.get(ext, "")
+    if not expected_fmt:
+        mlow = str(mime_type or "").lower()
+        for fmt, mime_val in _FORMAT_TO_MIME.items():
+            if mlow == mime_val or (fmt == "jpeg" and mlow == "image/jpg"):
+                expected_fmt = fmt
+                break
+
+    detected = _detect_magic_format(file_bytes, expected_fmt)
+    if not detected:
+        return MediaValidationResult(
+            ok=False,
+            error="Định dạng thực của tệp (magic bytes) không khớp hoặc không được hỗ trợ.",
+        )
+    if expected_fmt and expected_fmt != detected:
+        # Telegram msg['photo'] luôn gán tên mặc định photo.jpg nhưng bytes thực có thể là PNG/WEBP
+        if not (expected_fmt in _IMAGE_FORMATS and detected in _IMAGE_FORMATS):
+            return MediaValidationResult(
+                ok=False,
+                error=f"Phần mở rộng/MIME ({expected_fmt}) không khớp định dạng thực ({detected}) — đã chặn.",
+            )
+
+    if detected in _OOXML_REQUIRED_PREFIX:
+        zip_err = _validate_ooxml_zip(file_bytes, detected)
+        if zip_err:
+            return MediaValidationResult(ok=False, detected_format=detected, error=zip_err)
+
+    width: int | None = None
+    height: int | None = None
+    if detected in _IMAGE_FORMATS:
+        width, height, img_err = _validate_image_dimensions(
+            file_bytes,
+            detected,
+            max_pixels=max_pixels,
+            max_dim=max_dim,
+        )
+        if img_err:
+            return MediaValidationResult(ok=False, detected_format=detected, width=width, height=height, error=img_err)
+
+    return MediaValidationResult(
+        ok=True,
+        detected_format=detected,
+        mime_type=_FORMAT_TO_MIME.get(detected, "application/octet-stream"),
+        width=width,
+        height=height,
+    )
+
+
+_VOICE_FORMAT_TO_MIME = {
+    "ogg": "audio/ogg",
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "m4a": "audio/mp4",
+    "flac": "audio/flac",
+}
+
+
+def _detect_voice_magic_format(data: bytes) -> tuple[str, str]:
+    """Nhận diện định dạng âm thanh thực qua magic bytes (OGG/Opus, WAV, MP3, M4A/MP4, FLAC)."""
+    if data.startswith(b"OggS"):
+        return "ogg", _VOICE_FORMAT_TO_MIME["ogg"]
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "wav", _VOICE_FORMAT_TO_MIME["wav"]
+    if data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+        return "mp3", _VOICE_FORMAT_TO_MIME["mp3"]
+    if len(data) >= 8 and data[4:8] == b"ftyp":
+        return "m4a", _VOICE_FORMAT_TO_MIME["m4a"]
+    if data.startswith(b"fLaC"):
+        return "flac", _VOICE_FORMAT_TO_MIME["flac"]
+    return "", ""
+
+
+def validate_voice_upload(
+    audio_bytes: bytes,
+    mime_type: str = "audio/ogg",
+    *,
+    max_bytes: int = MAX_UPLOAD_FILE_BYTES,
+) -> dict[str, Any]:
+    """Kiểm định tệp ghi âm tải lên (rỗng, <= 20 MB, MIME & magic bytes fail-closed)."""
+    if not isinstance(audio_bytes, (bytes, bytearray, memoryview)) or len(audio_bytes) == 0:
+        return {"ok": False, "error": "Tệp ghi âm gửi lên bị rỗng.", "mime_type": "", "format": ""}
+    raw = bytes(audio_bytes)
+    if len(raw) > max_bytes:
+        mb = max_bytes / (1024 * 1024)
+        return {
+            "ok": False,
+            "error": f"Tệp ghi âm vượt quá giới hạn an toàn ({mb:.0f} MB).",
+            "mime_type": "",
+            "format": "",
+        }
+
+    base_mime = str(mime_type or "").split(";")[0].strip().lower()
+    if base_mime and not (base_mime.startswith("audio/") or base_mime in {"application/ogg", "application/octet-stream"}):
+        return {
+            "ok": False,
+            "error": f"Kiểu MIME không phải âm thanh hợp lệ ({base_mime}) — đã chặn.",
+            "mime_type": "",
+            "format": "",
+        }
+
+    detected_fmt, canonical_mime = _detect_voice_magic_format(raw)
+    if not detected_fmt:
+        return {
+            "ok": False,
+            "error": "Định dạng thực của tệp ghi âm (magic bytes) không hợp lệ hoặc không được hỗ trợ.",
+            "mime_type": "",
+            "format": "",
+        }
+
+    return {
+        "ok": True,
+        "error": "",
+        "mime_type": canonical_mime,
+        "format": detected_fmt,
+    }
+
+
+def _normalize_injection_probe(text: str) -> str:
+    """Tạo bản sao chữ thường bỏ dấu tổ hợp & ký tự tàng hình (chỉ dùng để dò Prompt Injection)."""
+    nfkd = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", text))
+    no_marks = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return no_marks.replace("đ", "d").replace("Đ", "d").lower()
+
+
+def _strip_diacritics_keep_case(text: str) -> str:
+    """Bỏ dấu tổ hợp và gập đ/Đ -> d/D nhưng giữ nguyên chữ hoa/thường để bảo toàn regex (vd `\\S`, `\\W`)."""
+    nfkd = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", text))
+    no_marks = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return no_marks.replace("đ", "d").replace("Đ", "D")
+
+
+def _check_extra_injection_rules(probe: str, *, for_rag_import: bool) -> str:
+    for pat_re, label in _EXTRA_TG_INJECTION_REGEXES:
+        if re.search(pat_re, probe, flags=re.IGNORECASE):
+            return f"🛡️ SK-18 đã chặn mẫu Prompt Injection ({label}) trong nội dung Telegram."
+    if for_rag_import:
+        for pat_re, label in _EXTRA_RAG_POISON_REGEXES:
+            if re.search(pat_re, probe, flags=re.IGNORECASE | re.MULTILINE):
+                return f"🛡️ SK-18 từ chối nạp RAG ({label})."
+    return ""
+
+
+def _match_sk18_governance_rules(norm: str, norm_low: str, probe: str, rules: dict[str, Any]) -> str:
+    for pat in rules.get("prompt_injection_patterns", []):
+        pat_str = str(pat)
+        pat_low = pat_str.lower()
+        pat_probe = _normalize_injection_probe(pat_str)
+        if pat_low in norm_low or (pat_probe and pat_probe in probe):
+            return f"🛡️ SK-18 đã chặn mẫu Prompt Injection trong nội dung Telegram ('{pat}')."
+    for pat_re in rules.get("prompt_injection_regex_patterns", []):
+        pat_re_str = str(pat_re)
+        pat_re_probe = _strip_diacritics_keep_case(pat_re_str)
+        try:
+            if re.search(pat_re_str, norm, flags=re.IGNORECASE) or re.search(pat_re_probe, probe, flags=re.IGNORECASE):
+                return "🛡️ SK-18 đã chặn mẫu Prompt Injection biến thể trong nội dung Telegram."
+        except re.error:
+            continue
+    return ""
+
+
+def check_telegram_prompt_injection(
+    text: str,
+    *,
+    for_rag_import: bool = False,
+) -> tuple[bool, str, str]:
+    """Lọc đầu vào Telegram (caption/OCR) qua SK-18 & Guardrails PII (giữ nguyên MST doanh nghiệp).
+
+    Trả về `(allowed, sanitized_text, blocked_reason)`.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return True, "", ""
+
+    from src.agents.learning_governor_agent import (
+        evaluate_learning_candidate_policy,
+        load_governance_rules,
+    )
+    from src.core.guardrails_pii import check_user_input_guardrails
+    from src.knowledge.web_staging_bridge import strip_invisible_ai_chars
+
+    stripped, _ = strip_invisible_ai_chars(raw)
+    norm = normalize_tcvn6909(stripped)
+    norm_low = norm.lower()
+    probe = _normalize_injection_probe(stripped)
+
+    gr = check_user_input_guardrails(norm)
+    if not gr.allowed:
+        return False, "", f"🛡️ SK-18/Guardrails đã chặn nội dung: {gr.blocked_reason}"
+
+    rules = load_governance_rules()
+    gov_err = _match_sk18_governance_rules(norm, norm_low, probe, rules)
+    if gov_err:
+        return False, "", gov_err
+
+    extra_err = _check_extra_injection_rules(probe, for_rag_import=for_rag_import)
+    if extra_err:
+        return False, "", extra_err
+
+    if for_rag_import:
+        pol = evaluate_learning_candidate_policy(
+            content=norm,
+            entry_type="rag_fact",
+            confidence_score=0.95,
+            occurrence_count=2,
+            rules=rules,
+        )
+        hard_hits = [code for code in pol.violation_codes if code in _RAG_HARD_BLOCK_CODES]
+        if hard_hits:
+            return False, "", f"🛡️ SK-18 từ chối nạp RAG ({', '.join(hard_hits)}): {'; '.join(pol.reasons_vi[:2])}"
+
+    return True, gr.sanitized_text, ""
 
 
 def _extract_json(resp: Any) -> dict[str, Any]:
@@ -119,7 +563,7 @@ def _extract_message_ids(data: dict[str, Any]) -> tuple[int, ...]:
     return ()
 
 
-def _extract_retry_after(resp: Any) -> float | None:
+def _extract_retry_after(resp: Any, *, cap: float = _TG_MAX_COOLDOWN_SEC) -> float | None:
     if getattr(resp, "status_code", 0) != 429:
         return None
     data = _extract_json(resp)
@@ -129,7 +573,7 @@ def _extract_retry_after(resp: Any) -> float | None:
         val = float(raw_ra) if raw_ra is not None else 1.0
     except (TypeError, ValueError):
         val = 1.0
-    return min(_TG_MAX_RETRY_AFTER_SEC, max(0.1, val))
+    return min(cap, max(0.1, val))
 
 
 def _guess_image_mime(filename: str) -> str:
@@ -171,6 +615,7 @@ class TelegramMediaClient:
         json_payload: dict[str, Any] | None = None,
         data: dict[str, str] | None = None,
         files: dict[str, Any] | None = None,
+        retry_on_429: bool = True,
     ) -> Any:
         url = self._api_url(method)
         kwargs: dict[str, Any] = {}
@@ -181,10 +626,11 @@ class TelegramMediaClient:
         if files is not None:
             kwargs["files"] = files
         resp = await client.post(url, **kwargs)
-        retry_after = _extract_retry_after(resp)
-        if retry_after is not None:
-            await asyncio.sleep(retry_after)
-            resp = await client.post(url, **kwargs)
+        if retry_on_429:
+            retry_after = _extract_retry_after(resp, cap=_TG_MAX_RETRY_AFTER_SEC)
+            if retry_after is not None:
+                await asyncio.sleep(retry_after)
+                resp = await client.post(url, **kwargs)
         return resp
 
     async def send_chat_action(
@@ -223,6 +669,7 @@ class TelegramMediaClient:
         all_ok = True
         last_status = 200
         last_err = ""
+        last_retry_after: float | None = None
         try:
             async with self._make_client() as client:
                 for idx, part in enumerate(parts):
@@ -250,6 +697,7 @@ class TelegramMediaClient:
                     else:
                         all_ok = False
                         last_err = redact_telegram_token(resp.text[:240])
+                        last_retry_after = _extract_retry_after(resp) or last_retry_after
                         logger.warning("Telegram sendMessage HTTP %s: %s", resp.status_code, last_err)
         except Exception as exc:
             safe_err = redact_telegram_token(exc)
@@ -260,6 +708,7 @@ class TelegramMediaClient:
                 message_ids=tuple(sent_ids),
                 status_code=last_status if last_status != 200 else 0,
                 error=safe_err,
+                retry_after=last_retry_after,
             )
 
         return MediaSendResult(
@@ -268,7 +717,18 @@ class TelegramMediaClient:
             message_ids=tuple(sent_ids),
             status_code=last_status,
             error=last_err,
+            retry_after=last_retry_after,
         )
+
+    @staticmethod
+    def _edit_resp_to_result(resp: Any, message_id: int) -> MediaSendResult | None:
+        if resp.status_code == 200:
+            mid = _extract_message_id(_extract_json(resp)) or int(message_id)
+            return MediaSendResult(ok=True, message_id=mid, message_ids=(mid,), status_code=200)
+        if resp.status_code == 400 and "message is not modified" in str(resp.text or "").lower():
+            mid = int(message_id)
+            return MediaSendResult(ok=True, message_id=mid, message_ids=(mid,), status_code=400)
+        return None
 
     async def edit_message_text(
         self,
@@ -278,10 +738,11 @@ class TelegramMediaClient:
         *,
         parse_mode: str | None = "HTML",
         buttons: list[list[dict[str, str]]] | None = None,
+        retry_on_429: bool = True,
     ) -> MediaSendResult:
         if not self.bot_token:
             return MediaSendResult(ok=False, error="Missing bot_token")
-        if not message_id or len(text or "") > TG_MAX_TEXT_LEN:
+        if not message_id or _tg_utf16_len(str(text or "")) > TG_MAX_TEXT_LEN:
             return await self.send_message(chat_id, text, parse_mode=parse_mode, buttons=buttons)
 
         payload: dict[str, Any] = {
@@ -296,13 +757,15 @@ class TelegramMediaClient:
 
         try:
             async with self._make_client() as client:
-                resp = await self._post_with_429_retry(client, "editMessageText", json_payload=payload)
-                if resp.status_code == 200:
-                    mid = _extract_message_id(_extract_json(resp)) or int(message_id)
-                    return MediaSendResult(ok=True, message_id=mid, message_ids=(mid,), status_code=200)
-                if resp.status_code == 400 and "message is not modified" in resp.text.lower():
-                    mid = int(message_id)
-                    return MediaSendResult(ok=True, message_id=mid, message_ids=(mid,), status_code=400)
+                resp = await self._post_with_429_retry(
+                    client,
+                    "editMessageText",
+                    json_payload=payload,
+                    retry_on_429=retry_on_429,
+                )
+                ok_res = self._edit_resp_to_result(resp, message_id)
+                if ok_res is not None:
+                    return ok_res
                 if resp.status_code == 400 and parse_mode:
                     plain_payload: dict[str, Any] = {
                         "chat_id": str(chat_id),
@@ -311,17 +774,23 @@ class TelegramMediaClient:
                     }
                     if buttons:
                         plain_payload["reply_markup"] = {"inline_keyboard": buttons}
-                    resp2 = await self._post_with_429_retry(client, "editMessageText", json_payload=plain_payload)
-                    if resp2.status_code == 200:
-                        mid = _extract_message_id(_extract_json(resp2)) or int(message_id)
-                        return MediaSendResult(ok=True, message_id=mid, message_ids=(mid,), status_code=200)
-                    if resp2.status_code == 400 and "message is not modified" in resp2.text.lower():
-                        mid = int(message_id)
-                        return MediaSendResult(ok=True, message_id=mid, message_ids=(mid,), status_code=400)
-                    resp = resp2
-                err = redact_telegram_token(resp.text[:240])
+                    resp = await self._post_with_429_retry(
+                        client,
+                        "editMessageText",
+                        json_payload=plain_payload,
+                        retry_on_429=retry_on_429,
+                    )
+                    ok_res2 = self._edit_resp_to_result(resp, message_id)
+                    if ok_res2 is not None:
+                        return ok_res2
+                err = redact_telegram_token(str(resp.text or "")[:240])
                 logger.warning("Telegram editMessageText HTTP %s: %s", resp.status_code, err)
-                return MediaSendResult(ok=False, status_code=int(resp.status_code), error=err)
+                return MediaSendResult(
+                    ok=False,
+                    status_code=int(resp.status_code),
+                    error=err,
+                    retry_after=_extract_retry_after(resp),
+                )
         except Exception as exc:
             safe_err = redact_telegram_token(exc)
             logger.warning("Telegram editMessageText failed: %s", safe_err)
@@ -377,7 +846,7 @@ class TelegramMediaClient:
                     )
                 err = redact_telegram_token(resp.text[:240])
                 logger.warning("Telegram sendPhoto HTTP %s: %s", resp.status_code, err)
-                return MediaSendResult(ok=False, status_code=int(resp.status_code), error=err)
+                return MediaSendResult(ok=False, status_code=int(resp.status_code), error=err, retry_after=_extract_retry_after(resp))
         except Exception as exc:
             safe_err = redact_telegram_token(exc)
             logger.warning("Telegram sendPhoto failed: %s", safe_err)
@@ -440,7 +909,7 @@ class TelegramMediaClient:
                     )
                 err = redact_telegram_token(resp.text[:240])
                 logger.warning("Telegram sendMediaGroup HTTP %s: %s", resp.status_code, err)
-                return MediaSendResult(ok=False, status_code=int(resp.status_code), error=err)
+                return MediaSendResult(ok=False, status_code=int(resp.status_code), error=err, retry_after=_extract_retry_after(resp))
         except Exception as exc:
             safe_err = redact_telegram_token(exc)
             logger.warning("Telegram sendMediaGroup failed: %s", safe_err)
@@ -497,7 +966,7 @@ class TelegramMediaClient:
                     )
                 err = redact_telegram_token(resp.text[:240])
                 logger.warning("Telegram sendDocument HTTP %s: %s", resp.status_code, err)
-                return MediaSendResult(ok=False, status_code=int(resp.status_code), error=err)
+                return MediaSendResult(ok=False, status_code=int(resp.status_code), error=err, retry_after=_extract_retry_after(resp))
         except Exception as exc:
             safe_err = redact_telegram_token(exc)
             logger.warning("Telegram sendDocument failed: %s", safe_err)
@@ -580,7 +1049,7 @@ async def send_document(
 
 
 class LiveProgressMessage:
-    """Thông điệp tiến độ cập nhật tại chỗ với dedupe và throttle >= 1.2s chống 429."""
+    """Thông điệp tiến độ cập nhật tại chỗ với dedupe, coalescing, throttle >= 1.2s & non-blocking 429 cooldown."""
 
     def __init__(
         self,
@@ -599,11 +1068,36 @@ class LiveProgressMessage:
         self._message_id: int | None = None
         self._last_text: str = ""
         self._last_edit_ts: float = 0.0
+        self._cooldown_until: float = 0.0
+        self._in_flight: bool = False
+        self._pending_text: str | None = None
         self._finished: bool = False
 
     @property
     def message_id(self) -> int | None:
         return self._message_id
+
+    @property
+    def cooldown_until(self) -> float:
+        return self._cooldown_until
+
+    @property
+    def pending_text(self) -> str | None:
+        return self._pending_text
+
+    async def flush_pending(self) -> bool:
+        """Gửi bản cập nhật tiến độ mới nhất đang được gộp nếu đã hết throttle/cooldown."""
+        pending = self._pending_text
+        if not pending or self._finished or self._in_flight:
+            return False
+        return await self.update(pending, force=False)
+
+    def _is_rate_limited(self, now: float, *, force: bool) -> bool:
+        if now < self._cooldown_until:
+            return True
+        if not force and self._last_edit_ts > 0.0 and (now - self._last_edit_ts) < self.min_interval_sec:
+            return True
+        return False
 
     async def start(
         self,
@@ -617,27 +1111,41 @@ class LiveProgressMessage:
             self._message_id = res.message_id
             self._last_text = initial_text
             self._last_edit_ts = float(self._clock())
+        elif res.status_code == 429 and res.retry_after:
+            self._cooldown_until = max(self._cooldown_until, float(self._clock()) + float(res.retry_after))
         return self._message_id
 
     async def update(self, text: str, *, force: bool = False) -> bool:
         if self._finished or not text or text == self._last_text:
             return False
         now = float(self._clock())
-        if not force and self._last_edit_ts > 0.0 and (now - self._last_edit_ts) < self.min_interval_sec:
+        if self._in_flight or self._is_rate_limited(now, force=force):
+            self._pending_text = text
             return False
         if self._message_id is None:
             return (await self.start(text)) is not None
-        res = await self.media.edit_message_text(
-            self.chat_id,
-            self._message_id,
-            text,
-            parse_mode=self.parse_mode,
-        )
-        if res.ok:
-            self._last_text = text
-            self._last_edit_ts = float(self._clock())
-            return True
-        return False
+        self._in_flight = True
+        self._pending_text = None
+        try:
+            res = await self.media.edit_message_text(
+                self.chat_id,
+                self._message_id,
+                text,
+                parse_mode=self.parse_mode,
+                retry_on_429=False,
+            )
+            after = float(self._clock())
+            if res.ok:
+                self._last_text = text
+                self._last_edit_ts = after
+                return True
+            if res.status_code == 429:
+                ra = float(res.retry_after or 1.0)
+                self._cooldown_until = max(self._cooldown_until, after + ra)
+                self._pending_text = text
+            return False
+        finally:
+            self._in_flight = False
 
     async def finish(
         self,
@@ -646,17 +1154,33 @@ class LiveProgressMessage:
         buttons: list[list[dict[str, str]]] | None = None,
     ) -> MediaSendResult:
         self._finished = True
-        if self._message_id is not None and len(final_text or "") <= TG_MAX_TEXT_LEN:
+        self._pending_text = None
+        now = float(self._clock())
+        if self._message_id is not None and _tg_utf16_len(str(final_text or "")) <= TG_MAX_TEXT_LEN:
+            if now < self._cooldown_until:
+                return MediaSendResult(
+                    ok=False,
+                    message_id=self._message_id,
+                    message_ids=(self._message_id,),
+                    status_code=429,
+                    error="Đang trong thời gian chờ retry_after từ Telegram.",
+                    retry_after=max(0.1, self._cooldown_until - now),
+                )
             res = await self.media.edit_message_text(
                 self.chat_id,
                 self._message_id,
                 final_text,
                 parse_mode=self.parse_mode,
                 buttons=buttons,
+                retry_on_429=False,
             )
             if res.ok:
                 self._last_text = final_text
                 self._last_edit_ts = float(self._clock())
+                return res
+            if res.status_code == 429:
+                ra = float(res.retry_after or 1.0)
+                self._cooldown_until = max(self._cooldown_until, float(self._clock()) + ra)
                 return res
         return await self.media.send_message(
             self.chat_id,
@@ -666,7 +1190,7 @@ class LiveProgressMessage:
         )
 
     def make_sync_progress_cb(self, loop: asyncio.AbstractEventLoop) -> Callable[[str, dict[str, Any]], None]:
-        """Tạo callback thread-safe cho hàm sync chạy trong `asyncio.to_thread`."""
+        """Tạo callback thread-safe cho hàm sync chạy trong `asyncio.to_thread` (coalesce & không làm treo pipeline)."""
 
         def _on_progress(stage: str, payload: dict[str, Any]) -> None:
             if self._finished or loop.is_closed():
@@ -682,6 +1206,10 @@ class LiveProgressMessage:
             else:
                 msg = f"⏳ {clean_stage}" + (f" — {clean_detail}" if clean_detail else "")
             force = bool(info.get("force", False))
+            now = float(self._clock())
+            if self._in_flight or self._is_rate_limited(now, force=force) or msg == self._last_text:
+                self._pending_text = msg
+                return
             try:
                 fut = asyncio.run_coroutine_threadsafe(self.update(msg, force=force), loop)
                 fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)

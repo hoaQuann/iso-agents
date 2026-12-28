@@ -5,7 +5,7 @@ Hệ thống Multi-Agent AI xây dựng theo **Kiến trúc 6 Lớp (Blueprint v
 - **Công cụ cải tiến NSCL:** 5S, Kaizen, Lean, KPI, MFCA, TPM, Six Sigma, 7 QC Tools (tính toán chính xác qua **Sandbox Python AST/Docker** & **Python Tool Vault v2**).
 - **Đa Hợp chuẩn / Hợp quy & Pháp luật VN:** TCVN, QCVN, phương thức đánh giá PT1–PT8, **SQL Multi-CTE pháp lý** & danh mục **HS-Code FTS5 (`2.424` đoạn)**.
 - **Đào tạo – Đánh giá nội bộ & Biểu mẫu vận hành:** ISO 19011:2018, quy trình **HITL #1 → #2 → #3**, xuất Word/Excel chuẩn **TCVN 6909:2001 (Unicode NFC)**.
-- **Tự động hóa & Giao diện thân thiện:** Giao diện **Day ↔ Night Chibi Sky Studio** (100% phông chữ `Nunito`, đồng hồ số Việt Nam, 5 khung cảnh động), **22 Chat Tools**, **25 Markdown Skills**, **OCR 500+ trang (`tesseract_ocr_mcp`)**, và **Telegram Bot** tương tác toàn diện.
+- **Tự động hóa & Giao diện thân thiện:** Giao diện **Day ↔ Night Chibi Sky Studio** (100% phông chữ `Nunito`, đồng hồ số Việt Nam, 5 khung cảnh động), **22 Chat Tools**, **25 Markdown Skills**, **OCR 500+ trang (`tesseract_ocr_mcp`)**, và **Telegram Super-App** (Native Bot UX, ảnh/biểu đồ PNG hai chiều, Voice tiếng Việt `.ogg`, và **Telegram Mini App `/tg-app`** xác thực `initData` HMAC + Granular RBAC).
 
 ---
 
@@ -106,21 +106,29 @@ Tại thư mục gốc của dự án, chỉ cần nhấn đúp chuột vào 4 t
 | **4** | **`4. Skills Lists`** | Admin & Member | Tra cứu danh mục **25 Skills** đang nạp (kèm phiên bản, mô hình, kho RAG) và kiểm tra trí nhớ dài hạn (`client_long_term_memory`) AI đã lưu theo từng doanh nghiệp. |
 | **5** | **`5. Sales`** | Admin & Member *(có `can_use_sales`)* | 4 sub-tab tư vấn & bán hàng ISO:<br>• **Intake & Quét mã:** Nhập 6 nhóm thông tin (chọn quy mô **Nhân sự/Phòng ban** hoặc **Diện tích `Ha`**), OCR ảnh ĐKKD, quét mã **HS / VSIC / IAF**.<br>• **Chat, Demo & 8 Tệp:** Tinh chỉnh báo giá 2 PA (live tỷ giá USD Vietcombank) + Pitch Deck 10 slide, xuất bộ **8 tệp** (`MD`, `HTML`, `DOCX`, `PPTX`, `3 SVG`, QC `8/8`).<br>• **CRM & Chuyển giao:** Theo dõi lộ trình `M1–M10`, Admin duyệt chiết khấu vượt trần, bấm **Chuyển giao `HITL #1`** sang Tab 2.<br>• **Bảng Giá Khung:** Member chỉ xem; Admin chỉnh trực tiếp kèm nhật ký. |
 
-## 1.5. Sử dụng trên Telegram Bot
+## 1.5. Sử dụng trên Telegram Bot & Telegram Mini App (`/tg-app`)
 
 Mở bot Telegram đã kết nối của hệ thống (phải được Admin cấp quyền Telegram User ID trước đó):
 
-- `/menu`, `/start`, `/help` — Mở **Bảng điều khiển đóng khung trực quan** với các nút chọn nhanh.
-- `/build` *(hủy bằng `/cancel`)* — **Guided Intake Wizard**: tạo hồ sơ cho công ty mới hoặc xây thêm cho công ty cũ ngay trên Telegram theo từng ô bấm/nhập thông tin → nối thẳng **HITL #1 → #2 → #3**.
-- `/projects` (`/hoso`) — Xem từng đợt hồ sơ **tách riêng theo Công ty · Thời gian · Hệ thống ISO**, tải `.docx` lẻ hoặc **trọn bộ `.zip`**.
-- `/forms` (`/bieumau`) — Rà soát, duyệt từng biểu mẫu hoặc bấm **`✅ Duyệt tất cả`** ở HITL #3 và nhận file `.docx` + `.xlsx`.
-- `/sales`, `/hs`, `/quote`, `/crm` — Phân hệ **Sales** trên di động (kèm nút **Admin duyệt chiết khấu vượt trần** ký HMAC).
-- `/research` (`/nghiencuu`) — *(Admin)* Giám sát hàng chờ nghiên cứu, RAG, `SK-18` và kích hoạt chạy ngay 1 lượt.
-- `/stats` — Thống kê số tài liệu / chunks trên từng kho RAG.
-- `/memory` | `/memory del <số>` | `/memory clear` — Xem / xóa trí nhớ dài hạn của riêng bạn.
-- `/import` *(kèm file đính kèm)* — Nạp tài liệu thẳng vào kho RAG *(gửi file không kèm `/import` sẽ hỏi đáp ngay trên nội dung file đó)*.
-- `/digest` — *(Admin)* Xem & duyệt nhanh các bản vá `skill_patch` đang chờ.
-- **Voice-to-Action & Next-Step:** Gửi tin nhắn thoại hoặc nhận các nút đề xuất bước tiếp theo (`Xuất Word .docx`, `Vẽ biểu đồ`, `Phân tích sâu`, `Biểu mẫu HITL #3`) ngay dưới câu trả lời chat.
+- **Lệnh nhanh & điều hướng:**
+  - `/menu`, `/start`, `/help` — Mở **bảng điều khiển mobile HTML Card** sắc nét với bàn phím thân thiện ngón cái (tối đa 2 nút/hàng, ký HMAC `≤ 64 bytes`, tự lọc theo `UserPermissions`).
+  - `/build` *(hủy bằng `/cancel`)* — **Guided Intake Wizard** (hỗ trợ bước lùi `w:step:back`): tạo hồ sơ cho công ty mới hoặc xây thêm cho công ty cũ → nối thẳng **HITL #1 → #2 → #3**.
+  - `/projects` (`/hoso`) — Xem từng đợt hồ sơ **tách riêng theo Công ty · Thời gian · Hệ thống ISO**, tải `.docx` lẻ hoặc **trọn bộ `.zip`**.
+  - `/forms` (`/bieumau`) — Rà soát, duyệt từng biểu mẫu hoặc bấm **`✅ Duyệt tất cả`** ở HITL #3 (khóa chống bấm đúp lũy đẳng) và nhận file `.docx` + `.xlsx`.
+  - `/sales`, `/hs`, `/quote`, `/crm` — Phân hệ **Sales** trên di động (thẻ ảnh so sánh báo giá 2 PA kèm tỷ giá VCB, album biểu đồ `sendMediaGroup`, nút **Admin duyệt chiết khấu vượt trần**, và **Chuyển giao HITL #1** chống bấm đúp).
+  - `/research` (`/nghiencuu`) — *(Admin)* Giám sát hàng chờ nghiên cứu, RAG, **duyệt phân trang `SK-18` Staging** và xem thẻ ảnh sức khỏe `SK-17` 4 trụ cột.
+  - `/stats` — Thống kê số tài liệu / chunks trên từng kho RAG kèm thẻ ảnh `SK-17`.
+  - `/memory` | `/memory del <số>` | `/memory clear` — Xem / xóa trí nhớ dài hạn của riêng bạn.
+  - `/import` *(kèm file đính kèm)* — *(Admin)* Nạp tài liệu thẳng vào kho RAG *(gửi file không kèm `/import` sẽ hỏi đáp ngay trên nội dung file đó)*.
+  - `/digest` — *(Admin)* Xem & duyệt nhanh các bản vá `skill_patch` đang chờ.
+- **Hội thoại tự nhiên & đa phương thức (Chat + Ảnh + Voice `.ogg`):**
+  - Trợ lý phản hồi theo giọng **chuyên gia ISO thân thiện** (*"mình"/"em"* – *"anh/chị"* hoặc tên hiển thị), súc tích cho màn hình di động; nội dung dài `> 2.500` ký tự tự động xuất kèm file **Word `.docx`** và gợi ý nút **Next-Step** động.
+  - **Hai chiều hình ảnh:** Bot tự gửi thẻ ảnh PNG (`HITL #2`, báo giá 2 PA, sức khỏe `SK-17`), biểu đồ `render_chart_artifact` và album `sendMediaGroup` (tự fallback HTML khi thiếu Pillow); người dùng gửi ảnh chụp ĐKKD, lưu đồ hoặc hiện trường để **OCR & tư vấn trực tiếp** (giới hạn `≤ 20 MB`, kiểm tra magic bytes & chống ZIP/image bomb).
+  - **Tin nhắn thoại tiếng Việt (`.ogg`):** Xác thực magic bytes/kích thước `≤ 20 MB` và kiểm tra RBAC/thu hồi trước STT, lọc chống Prompt Injection **`SK-18`** trên transcript, rồi tự định tuyến theo ưu tiên **Wizard → Sales `/hs` & lệnh cấu trúc → Chat**.
+- **Telegram Mini App (`/tg-app`):**
+  - Mở trực tiếp trong Telegram qua nút **`web_app`** hoặc **Menu Button** *(tự ẩn trong group để tránh lỗi Telegram `BUTTON_TYPE_INVALID`)*. Xác thực chuẩn **Telegram `initData` HMAC**, ánh xạ **Granular RBAC `UserPermissions`** và thu hồi tức thì khi `is_active=False`.
+  - Tối ưu cho các thao tác nặng trên điện thoại: duyệt tuần tự **76 tài liệu HITL #2**, duyệt lẻ / 1-tap `approve-all` **50 biểu mẫu HITL #3**, xem **10–12 slide Sales Pitch Deck** (kèm speaker notes & xuất file theo quyền `can_export_sales_files`), và **quản trị Admin RBAC** (CRUD tài khoản, sửa quyền, chỉnh trần chiết khấu, chặn tự khóa/xóa admin cuối).
+- **Bảo vệ vận hành 24/7:** `LiveProgressMessage` chống Flood Control (`429` `retry_after`, bỏ qua `400 message is not modified`, xếp lịch gửi bù kết quả cuối), chia chuỗi HTML an toàn theo **UTF-16** (`≤ 4096` / `≤ 1024`), lọc `SK-18` tiếng Việt có/không dấu & zero-width, và giữ RAM gọn với cache có hạn mức.
 
 ## 1.6. Xử lý nhanh các tình huống thường gặp (FAQ)
 
@@ -257,7 +265,7 @@ flowchart TD
 ## 2.4. Cấu trúc Mã nguồn & Cơ sở dữ liệu (42 bảng)
 
 - `ISO_ON.bat`, `ISO_OFF.bat`, `ISO_TOGGLE.bat`, `ISO_TUNNEL.bat` — Bộ 4 nút nhấn 1 chạm trên Windows.
-- `api/` — `main.py` (**83 FastAPI endpoints** + RBAC middleware + `_SelectiveGZipMiddleware` bỏ qua SSE/nhị phân + `_CachedStaticFiles`), `auth_routes.py` (login/logout/đổi mật khẩu/quản trị user `400`/`503` handling), `ocr_routes.py` (upload 250 MB & 5 endpoints job OCR), `forms_bulk_routes.py`, `sales_routes.py` (16 endpoints `/api/v1/sales/*` + webhook fail-closed), `index.py` (Vercel), `scheduler.py`, `gateways/` (`base_gateway.py`, `telegram_adapter.py`, `telegram_ui.py`, `telegram_actions.py`, `telegram_wizard.py`, `telegram_sales.py`).
+- `api/` — `main.py` (**83 FastAPI endpoints** + RBAC middleware + `_SelectiveGZipMiddleware` bỏ qua SSE/nhị phân + `_CachedStaticFiles`), `auth_routes.py` (login/logout/đổi mật khẩu/quản trị user `400`/`503` handling), `ocr_routes.py` (upload 250 MB & 5 endpoints job OCR), `forms_bulk_routes.py`, `sales_routes.py` (16 endpoints `/api/v1/sales/*` + webhook fail-closed), **`telegram_webapp_routes.py`** (`/api/v1/tg-webapp/*`), `index.py` (Vercel), `scheduler.py`, `gateways/` (`base_gateway.py`, `telegram_adapter.py`, **`telegram_media.py`**, `telegram_ui.py`, `telegram_actions.py`, `telegram_wizard.py`, `telegram_sales.py`).
 - `configs/` — `models.yaml`, `knowledge_buckets.yaml` *(2 tầng: Tổng quát vs Nghiệp vụ)*, `formatting_tcvn6909.yaml`, `field_applicability.yaml`, `mcp_servers.yaml`, `learning_governance_rules.yaml`, `authorized_web_sources.yaml`, `research_syllabus.yaml`, `sales_kb/`.
 - `skills/` — **25 Markdown Skills** (`SK-01` → `SK-25`); backup tại `skills/_history/` (gitignored).
 - `src/sales/` — Phân hệ Sales (`repository.py`, `hs_catalog_fts.py`, `schemas.py`, `exchange_rate.py`, `pricing_calculator.py`, `orchestrator.py`, `golden_evals.py`, `delivery_handoff.py`, `agents/`, `exporters/`).
@@ -269,8 +277,8 @@ flowchart TD
 - `src/formatting/` — `docx_template_tailor.py`, `operational_form_renderer.py`, `docx_edit_delta.py`, `tcvn6909_validator.py`, `tcvn6909_docx_engine.py`, `chart_renderer.py`, `org_chart_renderer.py`, `visual_preview.py`.
 - `src/protocols/` — `a2a_server.py`, `mcp_client.py`, `gdrive_mcp_server.py`, **`tesseract_ocr_mcp_server.py`**.
 - `scripts/` — `deploy_vps.sh`, `start_local_tunnel.ps1`, `install_autostart_task.ps1`, `import_curated_kb.py`, `reindex_embeddings.py`, `run_coherence_review.py`, `run_learning_governor.py`, `seed_legal_matrix.py`, `ingest_sales_rag_docs.py`, **`generate_qr.py`**, **`tunnel_redirector.py`**.
-- `public/` — Web SPA 5 tab (`index.html`, `styles.css`, **`sky_studio.css`**, **`chibi_cast.js`**, `app.js`, `sales_console.js`, `config.js`, `live_topology.js`, `live_topology.css`).
-- `evals/` — `test_suite.py`, `sales_eval_suite.py`, `test_rbac_web_telegram.py`, `test_legal_cte.py`, `test_knowledge_taxonomy_rbac.py`, `golden_qa.yaml`, `rag_eval.py`.
+- `public/` — Web SPA 5 tab (`index.html`, `styles.css`, **`sky_studio.css`**, **`chibi_cast.js`**, `app.js`, `sales_console.js`, `config.js`, `live_topology.js`, `live_topology.css`) + **`tg-app/`** (Telegram Mini App ES Module thuần gắn tại `/tg-app`: `index.html`, `styles.css`, `api.js`, `app.js`, `hitl2.js`, `hitl3.js`, `pitch_deck.js`, `admin_rbac.js`).
+- `evals/` — `test_suite.py`, `sales_eval_suite.py`, `test_rbac_web_telegram.py`, `test_legal_cte.py`, `test_knowledge_taxonomy_rbac.py`, **`test_telegram_ux_media_persona.py`** (`21` tests), **`test_telegram_miniapp_rbac_hitl.py`** (`9` tests), `golden_qa.yaml`, `rag_eval.py`.
 - `services/crawler-worker/` — Sidecar Node.js/TS tách biệt (không nằm trong bundle Python `< 120 MB`).
 - **Cơ sở dữ liệu kép (`DualDatabaseAdapter` — 39 bảng chính + 3 bảng ảo SQLite FTS5 = 42 bảng):** gồm 26 bảng lõi + 6 bảng ma trận pháp lý (`migrations/001_add_legal_cte_matrix.sql`) + 8 bảng `sales_*` (`migrations/002_add_sales_domain_and_rbac.sql`) + `sales_hs_catalog_fts`.
 
@@ -296,6 +304,7 @@ node --check public\app.js
 node --check public\live_topology.js
 node --check public\sales_console.js
 node --check public\chibi_cast.js
+Get-ChildItem public\tg-app\*.js | ForEach-Object { node --check $_.FullName }
 uv run python -m compileall -q src api scripts evals
 uv run --extra dev pytest -q
 uv run python evals/rag_eval.py --use-vector
@@ -312,6 +321,7 @@ uv run python scripts/run_learning_governor.py --trigger cli --no-auto-reject
   - Sửa lỗi `500 Internal Server Error` (`sqlite3.OperationalError: database is locked`) khi tạo tài khoản / quét nền do truy vấn FTS5 `WHERE NOT EXISTS` trên cột `UNINDEXED` ($O(N^2)$) → chuyển sang đồng bộ $O(N)$ + fast-path `COUNT(*)` trong `ingestion.py` & `persistent_store.py`.
   - Mở rộng `tesseract_ocr_mcp` đa luồng + checkpoint/resume (đã kiểm chứng thực tế quét **1.744 trang** PDF đạt `100%` độ phủ trong 11 phút).
   - Bổ sung `_SelectiveGZipMiddleware` & `_CachedStaticFiles` (`api/main.py`), giao diện Day ↔ Night Chibi Sky Studio (`sky_studio.css`, `chibi_cast.js`, 100% `Nunito`, sửa lỗi `prefers-reduced-motion` làm đứng animation trên Windows 11).
+  - Nâng cấp **Telegram Super-App & Red-Team Hardening**: giọng chuyên gia thân thiện (`SK-11`), chia chuỗi HTML theo **UTF-16**, thẻ ảnh PNG Pillow có fallback, chống `429` (`LiveProgressMessage` + gửi bù không chặn pipeline), chặn **OOXML ZIP/image bomb** & stream tải `≤ 20 MB`, lọc **`SK-18`** tiếng Việt có/không dấu & zero-width, `_EXPORT_CACHE` tái tạo nút theo RBAC & `agreed_revision`, nhận **Voice `.ogg`** (`≤ 20 MB`), và **Telegram Mini App `/tg-app`** xác thực `initData` HMAC + `UserPermissions`.
 
 ---
 

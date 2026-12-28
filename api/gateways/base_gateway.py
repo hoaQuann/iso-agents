@@ -17,6 +17,7 @@ import logging
 from pathlib import Path
 import re
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -32,6 +33,24 @@ from src.knowledge.persistent_store import PersistentWebMemoryStore, get_web_mem
 from src.knowledge.rag_pipeline import get_rag_pipeline
 from src.knowledge.staging_memory import KnowledgeStagingStore, get_staging_store
 from src.tools.markdown_converter import build_frontmatter_markdown, convert_file_to_structured_markdown
+
+
+_HITL1_LOCK_GUARD = threading.Lock()
+_HITL1_LOCKS: dict[str, threading.Lock] = {}
+_HITL1_LOCK_MAX = 256
+_HITL1_EXECUTED_MAX = 1024
+
+
+def _get_hitl1_lock(task_id: str) -> threading.Lock:
+    with _HITL1_LOCK_GUARD:
+        lock = _HITL1_LOCKS.get(task_id)
+        if lock is None:
+            if len(_HITL1_LOCKS) >= _HITL1_LOCK_MAX:
+                for old_k in [k for k, lk in _HITL1_LOCKS.items() if not lk.locked()][:64]:
+                    _HITL1_LOCKS.pop(old_k, None)
+            lock = threading.Lock()
+            _HITL1_LOCKS[task_id] = lock
+        return lock
 
 
 def _call_with_supported_kwargs(fn: Any, *args: Any, **kwargs: Any) -> Any:
@@ -158,6 +177,7 @@ class BaseMessagingGateway(ABC):
         self._orchestrator = orchestrator
         self._staging = staging_store
         self._router = router
+        self._executed_hitl1_tasks: set[str] = set()
 
     def get_user_principal(self, user_id: str | int):
         from src.core.user_auth import get_user_auth_store
@@ -282,7 +302,7 @@ class BaseMessagingGateway(ABC):
 
             return render_wizard_start(user_id, get_web_memory_store(), self.config.hmac_secret, edit_message=False)
         if cmd in ("/cancel", "/huy"):
-            from api.gateways.telegram_ui import _signed_btn, frame_box
+            from api.gateways.telegram_ui import _signed_btn, frame_box, pack_thumb_rows
             from api.gateways.telegram_wizard import clear_wizard_state
 
             clear_wizard_state(user_id, get_web_memory_store())
@@ -294,7 +314,7 @@ class BaseMessagingGateway(ABC):
                 "reply": msg,
                 "message": msg,
                 "parse_mode": "HTML",
-                "buttons": [[_signed_btn("📝 Bắt đầu Wizard", "w", "start", "go", secret=self.config.hmac_secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=self.config.hmac_secret)]],
+                "buttons": pack_thumb_rows([_signed_btn("📝 Bắt đầu Wizard", "w", "start", "go", secret=self.config.hmac_secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=self.config.hmac_secret)]),
             }
         if cmd in ("/projects", "/hoso", "/duan"):
             from api.gateways.telegram_ui import render_bundles_list
@@ -315,7 +335,7 @@ class BaseMessagingGateway(ABC):
                 else render_bundles_list(user_id, st, self.config.hmac_secret, page=0, is_admin=is_admin, owner_ids=owner_ids)
             )
         if cmd in ("/research", "/nghiencuu", "/stats", "/import", "/digest") and not is_admin:
-            from api.gateways.telegram_ui import _signed_btn, frame_box
+            from api.gateways.telegram_ui import _signed_btn, frame_box, pack_thumb_rows
 
             msg = frame_box(
                 "CHỨC NĂNG DÀNH RIÊNG CHO QUẢN TRỊ VIÊN",
@@ -331,7 +351,7 @@ class BaseMessagingGateway(ABC):
                 "reply": msg,
                 "message": msg,
                 "parse_mode": "HTML",
-                "buttons": [[_signed_btn("🏠 Menu chính", "m", "home", "go", secret=self.config.hmac_secret)]],
+                "buttons": pack_thumb_rows([_signed_btn("🏠 Menu chính", "m", "home", "go", secret=self.config.hmac_secret)]),
             }
         if cmd in ("/research", "/nghiencuu"):
             from api.gateways.telegram_ui import get_selected_task, render_research_monitor
@@ -396,6 +416,20 @@ class BaseMessagingGateway(ABC):
                 "reply": "⛔ Tài khoản của bạn chưa được cấp quyền sử dụng Chat AI.",
             }
 
+        from api.gateways.telegram_media import check_telegram_prompt_injection
+
+        safe_ok, safe_clean, block_reason = check_telegram_prompt_injection(clean, for_rag_import=False)
+        if not safe_ok:
+            return {
+                "allowed": True,
+                "ok": False,
+                "session_id": session_id,
+                "reply": block_reason,
+                "message": block_reason,
+                "error": block_reason,
+            }
+        clean = safe_clean
+
         from api.gateways.telegram_ui import (
             build_chat_next_step_buttons,
             get_selected_task,
@@ -450,6 +484,84 @@ class BaseMessagingGateway(ABC):
             out["hitl_1_proposal"] = res["hitl_1_proposal"]
         return out
 
+    @staticmethod
+    def _format_voice_response(
+        res: dict[str, Any],
+        *,
+        transcript: str,
+        voice_route: str,
+    ) -> dict[str, Any]:
+        out = dict(res)
+        if out.get("edit_message"):
+            out["edit_message"] = False
+        is_html = out.get("parse_mode") == "HTML"
+        if is_html:
+            from api.gateways.telegram_ui import escape_tg_html
+
+            prefix = f"<b>Nội dung ghi âm</b>\n🎙️ <i>Nghe được:</i> {escape_tg_html(transcript)}\n\n"
+        else:
+            prefix = f"[Nội dung ghi âm]: {transcript}\n\n"
+
+        raw_reply = str(out.get("reply") or "")
+        raw_msg = str(out.get("message") or "")
+        base = raw_reply or raw_msg
+        out["reply"] = f"{prefix}{raw_reply}" if raw_reply else prefix.rstrip()
+        out["message"] = f"{prefix}{raw_msg}" if raw_msg else (f"{prefix}{base}" if base else prefix.rstrip())
+        out["transcript"] = transcript
+        out["voice_route"] = voice_route
+        return out
+
+    def _route_voice_transcript(
+        self,
+        principal: Any,
+        user_id: str | int,
+        safe_transcript: str,
+        *,
+        owner_ids: set[str] | None,
+    ) -> tuple[dict[str, Any], str]:
+        from api.gateways.telegram_wizard import handle_wizard_voice_command, has_active_wizard
+
+        st = get_web_memory_store()
+        can_delivery = bool(principal.is_admin or principal.permissions.can_use_delivery)
+        if can_delivery and has_active_wizard(user_id, st):
+            wiz_cmd_res = handle_wizard_voice_command(
+                self,
+                user_id,
+                safe_transcript,
+                st,
+                self.config.hmac_secret,
+                is_admin=principal.is_admin,
+                owner_ids=owner_ids,
+                owner_id=principal.primary_owner_id,
+            )
+            if wiz_cmd_res is not None:
+                return wiz_cmd_res, "wizard"
+            return self.handle_incoming_text(user_id, safe_transcript), "wizard"
+
+        first_tok = safe_transcript.split()[0].lower() if safe_transcript.split() else ""
+        can_sales = bool(principal.is_admin or principal.permissions.can_use_sales)
+        if first_tok in ("/sales", "/tuvan", "/quote", "/baogia", "/hs", "/crm"):
+            route = "sales_hs" if first_tok == "/hs" else "sales"
+            return self.handle_incoming_text(user_id, safe_transcript), route
+
+        m_hs = re.match(
+            r"^(?:tra(?:\s+cứu)?|quét|tìm)\s+mã\s+hs\b[:\s-]*(.+)$",
+            safe_transcript,
+            flags=re.IGNORECASE,
+        )
+        if m_hs and can_sales and m_hs.group(1).strip():
+            return self.handle_incoming_text(user_id, f"/hs {m_hs.group(1).strip()}"), "sales_hs"
+
+        m_quote = re.match(
+            r"^(?:báo\s+giá|tạo\s+báo\s+giá|lập\s+báo\s+giá|quote)\s+(.+\|.+)$",
+            safe_transcript,
+            flags=re.IGNORECASE,
+        )
+        if m_quote:
+            return self.handle_incoming_text(user_id, f"/quote {m_quote.group(1).strip()}"), "sales"
+
+        return self.handle_incoming_text(user_id, safe_transcript), "chat"
+
     def handle_incoming_voice(
         self,
         user_id: str | int,
@@ -457,21 +569,72 @@ class BaseMessagingGateway(ABC):
         *,
         mime_type: str = "audio/ogg",
     ) -> dict[str, Any]:
-        """Voice-to-Action: Phiên âm ghi âm bằng Gemini Audio -> đưa thẳng vào Chat Memory Agent."""
-        if not self.is_user_allowed(user_id):
-            return {"allowed": False, "reply": ""}
+        """Voice-to-Action: Kiểm tra RBAC, kiểm định magic bytes ghi âm, phiên âm Gemini Audio, lọc SK-18 và định tuyến Chat/Wizard/Sales."""
+        principal = self.get_user_principal(user_id)
+        if principal is None:
+            return {"allowed": False, "reply": "", "message": ""}
 
-        transcript = self._get_router().transcribe_audio_bytes(audio_bytes, mime_type=mime_type)
-        if not transcript.strip():
+        session_id = f"TG-{str(user_id).strip()}"
+        owner_ids = None if principal.is_admin else set(principal.owner_keys)
+
+        from api.gateways.telegram_media import check_telegram_prompt_injection, validate_voice_upload
+        from api.gateways.telegram_ui import escape_tg_html
+
+        val = validate_voice_upload(audio_bytes, mime_type=mime_type)
+        if not val.get("ok"):
+            err_txt = str(val.get("error") or "Tệp ghi âm không hợp lệ.")
+            err_html = f"⛔ {escape_tg_html(err_txt)}"
             return {
                 "allowed": True,
+                "ok": False,
+                "session_id": session_id,
                 "transcript": "",
-                "reply": "Không thể phiên âm đoạn ghi âm (hãy đảm bảo đã cấu hình GEMINI_API_KEY để dùng Gemini Audio).",
+                "voice_route": "invalid",
+                "reply": err_html,
+                "message": err_html,
+                "error": err_txt,
+                "parse_mode": "HTML",
             }
-        chat_res = self.handle_incoming_text(user_id, transcript)
-        chat_res["transcript"] = transcript
-        chat_res["reply"] = f"[Nội dung ghi âm]: {transcript}\n\n{chat_res['reply']}"
-        return chat_res
+
+        eff_mime = str(val.get("mime_type") or mime_type or "audio/ogg")
+        transcript_raw = self._get_router().transcribe_audio_bytes(audio_bytes, mime_type=eff_mime)
+        transcript = normalize_tcvn6909(str(transcript_raw or "")).strip()
+        if not transcript:
+            err_msg = "Không thể phiên âm đoạn ghi âm (hãy đảm bảo đã cấu hình GEMINI_API_KEY để dùng Gemini Audio)."
+            return {
+                "allowed": True,
+                "ok": False,
+                "session_id": session_id,
+                "transcript": "",
+                "voice_route": "empty",
+                "reply": err_msg,
+                "message": err_msg,
+                "parse_mode": "HTML",
+            }
+
+        safe_ok, safe_transcript, block_reason = check_telegram_prompt_injection(transcript, for_rag_import=False)
+        if not safe_ok:
+            safe_block = escape_tg_html(block_reason)
+            return {
+                "allowed": True,
+                "ok": False,
+                "session_id": session_id,
+                "transcript": transcript,
+                "voice_route": "blocked",
+                "reply": safe_block,
+                "message": safe_block,
+                "error": block_reason,
+                "parse_mode": "HTML",
+            }
+
+        routed_res, voice_route = self._route_voice_transcript(
+            principal,
+            user_id,
+            safe_transcript,
+            owner_ids=owner_ids,
+        )
+        routed_res.setdefault("session_id", session_id)
+        return self._format_voice_response(routed_res, transcript=transcript, voice_route=voice_route)
 
     def _extract_attachment_text(self, file_bytes: bytes, safe_leaf: str, suffix: str) -> tuple[str, str]:
         with tempfile.TemporaryDirectory(prefix="tg_doc_") as td:
@@ -627,7 +790,12 @@ class BaseMessagingGateway(ABC):
             engine = "vision_ocr"
         if not raw_text.strip():
             return {"allowed": True, "reply": f"Không trích xuất được nội dung chữ từ `{safe_leaf}`."}
-        return self._import_attachment_to_rag(raw_text, safe_leaf, cap, engine, save_copy)
+        from api.gateways.telegram_media import check_telegram_prompt_injection
+
+        safe_ok, safe_text, block_reason = check_telegram_prompt_injection(raw_text, for_rag_import=True)
+        if not safe_ok:
+            return {"allowed": True, "ok": False, "imported": False, "reply": block_reason, "error": block_reason}
+        return self._import_attachment_to_rag(safe_text, safe_leaf, cap, engine, save_copy)
 
     def _handle_media_sales_ocr(
         self,
@@ -697,12 +865,24 @@ class BaseMessagingGateway(ABC):
             raw_text = self._extract_image_text_with_vision(file_bytes, safe_leaf, caption=cap)
         if not raw_text.strip():
             return {"allowed": True, "reply": f"Không trích xuất được nội dung chữ từ `{safe_leaf}`."}
+        from api.gateways.telegram_media import check_telegram_prompt_injection
+
+        safe_ok, safe_raw, block_reason = check_telegram_prompt_injection(raw_text, for_rag_import=False)
+        if not safe_ok:
+            return {
+                "allowed": True,
+                "ok": False,
+                "imported": False,
+                "session_id": session_id,
+                "reply": block_reason,
+                "error": block_reason,
+            }
 
         from api.gateways.telegram_ui import build_chat_next_step_buttons, get_selected_task, markdown_to_telegram_html
 
         st.ensure_session(session_id, owner_id=principal.primary_owner_id)
         question = cap or f"Hãy tóm tắt ngắn gọn các ý chính trong tệp `{safe_leaf}` giúp tôi."
-        combined_msg = f"{question}\n\n[Nội dung tệp đính kèm `{safe_leaf}`]:\n{normalize_tcvn6909(raw_text)[:6000]}"
+        combined_msg = f"{question}\n\n[Nội dung tệp đính kèm `{safe_leaf}`]:\n{normalize_tcvn6909(safe_raw)[:6000]}"
         res = run_chat_with_memory(
             session_id=session_id,
             user_message=combined_msg,
@@ -739,6 +919,57 @@ class BaseMessagingGateway(ABC):
             ),
         }
 
+    def _validate_incoming_media_and_caption(
+        self,
+        user_id: str | int,
+        file_bytes: bytes,
+        file_name: str,
+        mime_type: str,
+        caption: str,
+    ) -> tuple[bool, str, str, str, str, bool, dict[str, Any] | None]:
+        if not file_bytes:
+            return False, "", "", "", "", False, {"allowed": True, "reply": "Tệp gửi lên bị rỗng."}
+        if len(file_bytes) > 20 * 1024 * 1024:
+            return False, "", "", "", "", False, {"allowed": True, "reply": "Tệp vượt quá giới hạn 20 MB của Telegram Gateway."}
+        safe_leaf, suffix, eff_mime = self._resolve_media_leaf_and_mime(file_name, mime_type)
+        if suffix not in self._SUPPORTED_MEDIA_SUFFIXES:
+            return (
+                False,
+                "",
+                "",
+                "",
+                "",
+                False,
+                {
+                    "allowed": True,
+                    "reply": (
+                        f"Chưa hỗ trợ định dạng `{suffix or 'unknown'}`. "
+                        "Hãy gửi `.md`, `.docx`, `.txt`, `.xlsx`, `.pdf`, `.jpg`, `.jpeg`, `.png` hoặc `.webp`."
+                    ),
+                },
+            )
+        from api.gateways.telegram_media import check_telegram_prompt_injection, validate_media_upload
+
+        val = validate_media_upload(file_bytes, filename=safe_leaf, mime_type=eff_mime)
+        if not val.ok:
+            return False, "", "", "", "", False, {"allowed": True, "ok": False, "imported": False, "reply": f"⛔ {val.error}", "error": val.error}
+        cap = (caption or "").strip()
+        cap_low = cap.lower()
+        is_import = cap_low.startswith("/import") or ("nạp kho" in cap_low) or ("nap kho" in cap_low)
+        if cap:
+            cap_ok, cap_san, cap_err = check_telegram_prompt_injection(cap, for_rag_import=is_import)
+            if not cap_ok:
+                return False, "", "", "", "", False, {
+                    "allowed": True,
+                    "ok": False,
+                    "imported": False,
+                    "session_id": f"TG-{str(user_id).strip()}",
+                    "reply": cap_err,
+                    "error": cap_err,
+                }
+            cap = cap_san
+        return True, safe_leaf, suffix, val.mime_type or eff_mime, cap, is_import, None
+
     def _handle_media_intake(
         self,
         user_id: str | int,
@@ -753,28 +984,17 @@ class BaseMessagingGateway(ABC):
         principal = self.get_user_principal(user_id)
         if principal is None:
             return {"allowed": False, "reply": ""}
-        if not file_bytes:
-            return {"allowed": True, "reply": "Tệp gửi lên bị rỗng."}
-        if len(file_bytes) > 20 * 1024 * 1024:
-            return {"allowed": True, "reply": "Tệp vượt quá giới hạn 20 MB của Telegram Gateway."}
-
-        safe_leaf, suffix, eff_mime = self._resolve_media_leaf_and_mime(file_name, mime_type)
-        if suffix not in self._SUPPORTED_MEDIA_SUFFIXES:
-            return {
-                "allowed": True,
-                "reply": (
-                    f"Chưa hỗ trợ định dạng `{suffix or 'unknown'}`. "
-                    "Hãy gửi `.md`, `.docx`, `.txt`, `.xlsx`, `.pdf`, `.jpg`, `.jpeg`, `.png` hoặc `.webp`."
-                ),
-            }
+        ok_m, safe_leaf, suffix, eff_mime, cap, is_import, err_res = self._validate_incoming_media_and_caption(
+            user_id, file_bytes, file_name, mime_type, caption
+        )
+        if not ok_m and err_res is not None:
+            return err_res
 
         owner_ids = None if principal.is_admin else set(principal.owner_keys)
         session_id = f"TG-{str(user_id).strip()}"
         st = store or get_web_memory_store()
-        cap = (caption or "").strip()
-        cap_low = cap.lower()
 
-        if cap_low.startswith("/import") or ("nạp kho" in cap_low) or ("nap kho" in cap_low):
+        if is_import:
             return self._handle_media_import(principal, file_bytes, safe_leaf, suffix, cap, save_copy)
         if self._is_sales_ocr_intent(cap, st, user_id):
             return self._handle_media_sales_ocr(principal, user_id, session_id, file_bytes, safe_leaf, eff_mime, cap, st)
@@ -840,6 +1060,63 @@ class BaseMessagingGateway(ABC):
             store=store,
         )
 
+    def _handle_hitl1_callback(
+        self,
+        principal: Any,
+        user_id: str | int,
+        entity_id: str,
+        action: str,
+        owner_ids: set[str] | None,
+    ) -> dict[str, Any]:
+        if not principal.is_admin and not principal.permissions.can_use_delivery:
+            return {"ok": False, "error": "⛔ Tài khoản của bạn không có quyền thực thi kế hoạch HITL #1."}
+        st_h = get_web_memory_store()
+        if not st_h.can_access_task(entity_id, owner_ids):
+            return {"ok": False, "error": "⛔ Bạn không có quyền thực thi kế hoạch HITL #1 của người dùng khác."}
+        if action != "ok":
+            return {
+                "ok": True,
+                "kind": "hitl_1",
+                "entity_id": entity_id,
+                "decision": "cancel",
+                "message": f"Đã hủy thực thi kế hoạch HITL #1 `{entity_id}` theo yêu cầu của bạn.",
+            }
+        from api.gateways.telegram_ui import escape_tg_html, frame_box, set_selected_task
+        from api.gateways.telegram_wizard import render_hitl2_result_card
+
+        with _get_hitl1_lock(entity_id):
+            loaded_ws = st_h.load_workflow_state_by_task(entity_id)
+            ws_status = str((loaded_ws[1] or {}).get("status") or "").lower() if loaded_ws else ""
+            if entity_id in self._executed_hitl1_tasks or ws_status == "completed":
+                msg_dup = frame_box(
+                    f"ĐÃ THỰC THI HITL #1 • {entity_id}",
+                    [
+                        f"Kế hoạch <code>{escape_tg_html(entity_id)}</code> đã được duyệt &amp; thực thi trước đó.",
+                        "Hệ thống bỏ qua thao tác bấm trùng để tránh chạy lặp pipeline.",
+                    ],
+                )
+                return {
+                    "ok": True,
+                    "kind": "hitl_1",
+                    "entity_id": entity_id,
+                    "decision": "approve",
+                    "already_executed": True,
+                    "message": msg_dup,
+                    "reply": msg_dup,
+                    "parse_mode": "HTML",
+                }
+            res = self._get_orchestrator().approve_and_execute(entity_id)
+            if len(self._executed_hitl1_tasks) >= _HITL1_EXECUTED_MAX:
+                self._executed_hitl1_tasks.clear()
+            self._executed_hitl1_tasks.add(entity_id)
+        set_selected_task(user_id, entity_id, st_h)
+        card = render_hitl2_result_card(entity_id, res, self.config.hmac_secret, store=st_h)
+        card["kind"] = "hitl_1"
+        card["entity_id"] = entity_id
+        card["decision"] = "approve"
+        card["already_executed"] = False
+        return card
+
     def handle_signed_callback(
         self,
         user_id: str | int,
@@ -899,29 +1176,7 @@ class BaseMessagingGateway(ABC):
             )
 
         if kind == "h":
-            if not principal.is_admin and not principal.permissions.can_use_delivery:
-                return {"ok": False, "error": "⛔ Tài khoản của bạn không có quyền thực thi kế hoạch HITL #1."}
-            st_h = get_web_memory_store()
-            if not st_h.can_access_task(entity_id, owner_ids):
-                return {"ok": False, "error": "⛔ Bạn không có quyền thực thi kế hoạch HITL #1 của người dùng khác."}
-            if action == "ok":
-                from api.gateways.telegram_ui import set_selected_task
-                from api.gateways.telegram_wizard import render_hitl2_result_card
-
-                res = self._get_orchestrator().approve_and_execute(entity_id)
-                set_selected_task(user_id, entity_id, st_h)
-                card = render_hitl2_result_card(entity_id, res, self.config.hmac_secret, store=st_h)
-                card["kind"] = "hitl_1"
-                card["entity_id"] = entity_id
-                card["decision"] = "approve"
-                return card
-            return {
-                "ok": True,
-                "kind": "hitl_1",
-                "entity_id": entity_id,
-                "decision": "cancel",
-                "message": f"Đã hủy thực thi kế hoạch HITL #1 `{entity_id}` theo yêu cầu của bạn.",
-            }
+            return self._handle_hitl1_callback(principal, user_id, entity_id, action, owner_ids)
 
         return {"ok": False, "error": f"Loại callback '{kind}' không được hỗ trợ."}
 

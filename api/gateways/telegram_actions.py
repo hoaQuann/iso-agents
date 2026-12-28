@@ -11,6 +11,8 @@ import tempfile
 import threading
 from typing import Any
 
+from urllib.parse import quote
+
 from api.gateways.telegram_ui import (
     _STATUS_LABELS,
     _find_bundle,
@@ -21,6 +23,7 @@ from api.gateways.telegram_ui import (
     frame_box,
     get_last_topic,
     get_selected_task,
+    make_webapp_button,
     markdown_to_telegram_html,
     render_bundle_detail,
     render_bundles_list,
@@ -56,12 +59,16 @@ logger = logging.getLogger("iso_agent.telegram_actions")
 _ZIP_TELEGRAM_LIMIT_BYTES = 48 * 1024 * 1024
 _BULK_APPROVE_GUARD = threading.Lock()
 _BULK_APPROVE_LOCKS: dict[str, threading.Lock] = {}
+_BULK_APPROVE_LOCK_MAX = 256
 
 
 def _get_bulk_approve_lock(task_id: str) -> threading.Lock:
     with _BULK_APPROVE_GUARD:
         lock = _BULK_APPROVE_LOCKS.get(task_id)
         if lock is None:
+            if len(_BULK_APPROVE_LOCKS) >= _BULK_APPROVE_LOCK_MAX:
+                for old_k in [k for k, lk in _BULK_APPROVE_LOCKS.items() if not lk.locked()][:64]:
+                    _BULK_APPROVE_LOCKS.pop(old_k, None)
             lock = threading.Lock()
             _BULK_APPROVE_LOCKS[task_id] = lock
         return lock
@@ -235,11 +242,15 @@ def _export_task_zip(task_id: str, store: PersistentWebMemoryStore, secret: str)
             f"GÓI ZIP QUÁ GIỚI HẠN TELEGRAM ({round(len(zip_bytes) / 1048576, 1)} MB)",
             ["Telegram Bot giới hạn gửi file ≤ 50 MB.", "Bạn hãy chọn tải từng tài liệu .docx hoặc tải .zip trên giao diện Web."],
         )
+        zip_btns: list[list[dict[str, Any]]] = [
+            [b for b in [_signed_btn("📄 Chọn tải từng file", "p", task_id, "d0", secret=secret), make_webapp_button("📄 Duyệt 76 TL (Mini App)", f"?view=hitl2&task_id={quote(str(task_id), safe='')}")] if isinstance(b, dict)],
+            [b for b in [_signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)] if isinstance(b, dict)],
+        ]
         return {
             "ok": True,
             "message": msg,
             "parse_mode": "HTML",
-            "buttons": [[_signed_btn("📄 Chọn tải từng file", "p", task_id, "d0", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]],
+            "buttons": [r for r in zip_btns if r],
         }
     msg = frame_box(
         f"ĐÃ ĐÓNG GÓI TRỌN BỘ • {task_id}",

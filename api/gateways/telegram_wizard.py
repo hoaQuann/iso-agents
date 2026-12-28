@@ -585,6 +585,157 @@ def handle_wizard_text(user_id: str | int, text: str, store: PersistentWebMemory
     return render_wizard_step(state, store, secret, user_id=user_id)
 
 
+_VOICE_WIZARD_CANCEL_PHRASES = frozenset(
+    {
+        "hủy",
+        "huỷ",
+        "hủy bỏ",
+        "huỷ bỏ",
+        "hủy wizard",
+        "huỷ wizard",
+        "hủy quy trình",
+        "huỷ quy trình",
+        "thoát",
+        "thoát wizard",
+        "/cancel",
+        "/huy",
+    }
+)
+_VOICE_WIZARD_BACK_PHRASES = frozenset(
+    {
+        "quay lại",
+        "quay lai",
+        "bước trước",
+        "buoc truoc",
+        "lùi lại",
+        "lui lai",
+        "trở lại",
+        "tro lai",
+        "/back",
+    }
+)
+_VOICE_WIZARD_SKIP_PHRASES = frozenset(
+    {
+        "bỏ qua",
+        "bo qua",
+        "mặc định",
+        "mac dinh",
+        "/skip",
+    }
+)
+_VOICE_WIZARD_PLAN_PHRASES = frozenset(
+    {
+        "lập kế hoạch",
+        "lap ke hoach",
+        "tạo kế hoạch",
+        "tao ke hoach",
+        "xác nhận",
+        "xac nhan",
+        "đồng ý",
+        "dong y",
+    }
+)
+
+
+def handle_wizard_voice_command(
+    gateway: Any,
+    user_id: str | int,
+    transcript: str,
+    store: PersistentWebMemoryStore,
+    secret: str,
+    *,
+    is_admin: bool = True,
+    owner_ids: set[str] | None = None,
+    owner_id: str = "",
+) -> dict[str, Any] | None:
+    """Ánh xạ khẩu lệnh tiếng Việt khi Delivery Wizard đang mở (`hủy`, `quay lại`, `bỏ qua`/`mặc định`)."""
+    state = get_wizard_state(user_id, store)
+    if state is None:
+        return None
+    low = normalize_tcvn6909((transcript or "").strip()).strip(" .,!?;:\"'").lower()
+    if not low:
+        return None
+
+    if low in _VOICE_WIZARD_CANCEL_PHRASES:
+        res = handle_wizard_callback(
+            gateway,
+            user_id,
+            "cancel",
+            "go",
+            store,
+            secret,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+            owner_id=owner_id,
+        )
+        res["edit_message"] = False
+        return res
+
+    if low in _VOICE_WIZARD_BACK_PHRASES:
+        res = handle_wizard_callback(
+            gateway,
+            user_id,
+            "step",
+            "back",
+            store,
+            secret,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+            owner_id=owner_id,
+        )
+        res["edit_message"] = False
+        return res
+
+    cur_step = str(state.get("step") or "mode")
+    if low in _VOICE_WIZARD_SKIP_PHRASES:
+        skip_map: dict[str, tuple[str, str]] = {
+            "a_depts": ("step", "skip"),
+            "c_trn_input": ("step", "skip"),
+            "b_nscl": ("nscl", "ok"),
+            "b_conf_yn": ("conf", "n"),
+            "b_intg": ("intg", "y"),
+            "c_trn_yn": ("trn", "n"),
+            "c_tpl": ("tpl", "cln"),
+        }
+        target = skip_map.get(cur_step)
+        if target is None:
+            return _resp(
+                "⚠️ Bước hiện tại là thông tin bắt buộc, chưa thể bỏ qua. Anh/chị vui lòng đọc hoặc nhập giá trị hợp lệ (hoặc nói <b>Hủy</b> để thoát).",
+                _wizard_nav_rows(secret),
+                edit_message=False,
+            )
+        res = handle_wizard_callback(
+            gateway,
+            user_id,
+            target[0],
+            target[1],
+            store,
+            secret,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+            owner_id=owner_id,
+        )
+        res["edit_message"] = False
+        return res
+
+    if cur_step == "review" and low in _VOICE_WIZARD_PLAN_PHRASES:
+        res = handle_wizard_callback(
+            gateway,
+            user_id,
+            "plan",
+            "go",
+            store,
+            secret,
+            is_admin=is_admin,
+            owner_ids=owner_ids,
+            owner_id=owner_id,
+        )
+        res["edit_message"] = False
+        return res
+
+    return None
+
+
 def _toggle_list_item(state: dict[str, Any], field: str, options: tuple[str, ...], action: str, cur_step: str, next_step: str) -> None:
     if action == "ok":
         if field == "management_systems" and not (state.get(field) or []):
@@ -695,11 +846,16 @@ def _handle_delivery_pdf_org_chart(
     secret: str,
     router: Any,
 ) -> dict[str, Any]:
+    from api.gateways.telegram_media import check_telegram_prompt_injection
     from src.tools.multimodal_parsers import parse_org_chart_pdf
 
     org_tree = parse_org_chart_pdf(tmp_path, router=router)
-    existing = [str(d).strip() for d in (state.get("departments_raw") or []) if str(d).strip()]
     parsed = [str(n.name).strip() for n in (org_tree.nodes or []) if int(getattr(n, "level", 1)) >= 1 and str(n.name).strip()]
+    if parsed:
+        safe_ok, _, block_err = check_telegram_prompt_injection("\n".join(parsed), for_rag_import=False)
+        if not safe_ok:
+            return {"ok": False, "allowed": True, "error": block_err, "message": frame_box("CHẶN NỘI DUNG KHÔNG AN TOÀN (SK-18)", [escape_tg_html(block_err)]), "reply": block_err, "parse_mode": "HTML"}
+    existing = [str(d).strip() for d in (state.get("departments_raw") or []) if str(d).strip()]
     depts = list(dict.fromkeys([*existing, *parsed]))
     if depts:
         state["departments_raw"] = depts[:25]
@@ -727,10 +883,16 @@ def _handle_delivery_flowchart_image(
     secret: str,
     router: Any,
 ) -> dict[str, Any]:
+    from api.gateways.telegram_media import check_telegram_prompt_injection
     from src.tools.multimodal_parsers import extract_production_flowchart
 
     flow = extract_production_flowchart(tmp_path, router=router)
     steps = list(flow.steps or [])
+    flow_txt = "\n".join([str(flow.title or ""), *[str(s.name or "") for s in steps]]).strip()
+    if flow_txt:
+        safe_ok, _, block_err = check_telegram_prompt_injection(flow_txt, for_rag_import=False)
+        if not safe_ok:
+            return {"ok": False, "allowed": True, "error": block_err, "message": frame_box("CHẶN NỘI DUNG KHÔNG AN TOÀN (SK-18)", [escape_tg_html(block_err)]), "reply": block_err, "parse_mode": "HTML"}
     if state.get("step") == "a_scope" and not str(state.get("assessment_scope") or "").strip() and flow.title:
         state["assessment_scope"] = normalize_tcvn6909(flow.title)
         state["step"] = "a_depts"
@@ -767,6 +929,29 @@ def handle_delivery_media_intake(
         return render_wizard_start(user_id, st, secret)
 
     safe_leaf, suffix = _normalize_delivery_media_name(filename, mime_type)
+    from api.gateways.telegram_media import check_telegram_prompt_injection, validate_media_upload
+
+    val = validate_media_upload(file_bytes, filename=safe_leaf, mime_type=mime_type)
+    if not val.ok:
+        return {
+            "ok": False,
+            "allowed": True,
+            "error": val.error,
+            "message": frame_box("TỆP DELIVERY KHÔNG HỢP LỆ", [escape_tg_html(val.error)]),
+            "reply": val.error,
+            "parse_mode": "HTML",
+        }
+    cap_ok, cap_san, cap_err = check_telegram_prompt_injection(caption, for_rag_import=False)
+    if not cap_ok:
+        return {
+            "ok": False,
+            "allowed": True,
+            "error": cap_err,
+            "message": frame_box("CHẶN NỘI DUNG KHÔNG AN TOÀN (SK-18)", [escape_tg_html(cap_err)]),
+            "reply": cap_err,
+            "parse_mode": "HTML",
+        }
+
     router = gateway._get_router()
     with tempfile.TemporaryDirectory(prefix="tg_deliv_media_") as td:
         tmp_path = Path(td) / safe_leaf
@@ -774,6 +959,6 @@ def handle_delivery_media_intake(
         if suffix == ".pdf":
             return _handle_delivery_pdf_org_chart(tmp_path, safe_leaf, user_id, state, st, secret, router)
         if suffix in {".jpg", ".jpeg", ".png", ".webp"}:
-            return _handle_delivery_flowchart_image(tmp_path, safe_leaf, caption, user_id, state, st, secret, router)
+            return _handle_delivery_flowchart_image(tmp_path, safe_leaf, cap_san, user_id, state, st, secret, router)
 
     return render_wizard_step(state, st, secret, user_id=user_id, edit_message=False)

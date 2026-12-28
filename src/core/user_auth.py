@@ -13,6 +13,7 @@ import re
 import secrets
 import time
 from typing import Any
+from urllib.parse import parse_qsl
 from uuid import uuid4
 
 from pydantic import BaseModel
@@ -655,10 +656,123 @@ def verify_session_token(
             primary_owner_id="admin",
             permissions=normalize_permissions_for_role("admin", None),
         )
+    if uid.startswith("tg:"):
+        tg_id = uid[3:].strip()
+        if not tg_id:
+            return None
+        s = get_settings()
+        allowed_ids = _parse_gateway_id_set(s.gateway_allowed_user_ids) | _parse_gateway_id_set(
+            s.gateway_admin_user_ids
+        )
+        admin_ids = _resolve_gateway_admin_ids(s.gateway_admin_user_ids, allowed_ids)
+        return store.resolve_telegram_principal(
+            tg_id,
+            admin_ids=admin_ids,
+            allowed_ids=allowed_ids,
+        )
     row = store.get_user_by_id(uid)
     if row is None or not row["is_active"]:
         return None
     return store.to_principal(row)
+
+
+def _parse_gateway_id_set(raw: str) -> set[str]:
+    return {p.strip() for p in (raw or "").replace(";", ",").split(",") if p.strip()}
+
+
+def _resolve_gateway_admin_ids(raw_admin_ids: str, allowed_ids: set[str]) -> set[str]:
+    explicit = _parse_gateway_id_set(raw_admin_ids)
+    return explicit if explicit else set(allowed_ids)
+
+
+def verify_telegram_webapp_init_data(
+    init_data: str,
+    bot_token: str,
+    *,
+    max_age_seconds: int = 3600,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Xác thực chữ ký HMAC-SHA256 `WebAppData` của Telegram Mini App (fail-closed)."""
+    raw_init = str(init_data or "").strip()
+    clean_token = str(bot_token or "").strip()
+    if not raw_init or not clean_token:
+        raise ValueError("Thiếu initData hoặc bot_token để xác thực Telegram Mini App.")
+
+    raw_pairs = parse_qsl(raw_init, keep_blank_values=True)
+    if not raw_pairs:
+        raise ValueError("Telegram initData rỗng hoặc không đúng định dạng query string.")
+
+    seen_keys: set[str] = set()
+    supplied_hash = ""
+    pairs: list[tuple[str, str]] = []
+    param_map: dict[str, str] = {}
+    for k, v in raw_pairs:
+        if k in seen_keys:
+            raise ValueError("Telegram initData chứa tham số trùng lặp.")
+        seen_keys.add(k)
+        if k == "hash":
+            supplied_hash = str(v or "").strip().lower()
+        else:
+            pairs.append((k, v))
+            param_map[k] = v
+
+    if not supplied_hash:
+        raise ValueError("Thiếu tham số hash trong Telegram initData.")
+
+    # Chỉ loại bỏ `hash`, giữ nguyên `signature` và mọi trường khác theo chuẩn Telegram WebAppData
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs, key=lambda kv: kv[0]))
+    secret_key = hmac.new(b"WebAppData", clean_token.encode("utf-8"), hashlib.sha256).digest()
+    expected_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(supplied_hash, expected_hash):
+        raise ValueError("Chữ ký HMAC Telegram initData không hợp lệ.")
+
+    raw_auth_date = param_map.get("auth_date")
+    if raw_auth_date is None or not str(raw_auth_date).strip():
+        raise ValueError("Thiếu auth_date trong Telegram initData.")
+    try:
+        auth_date = int(str(raw_auth_date).strip())
+    except ValueError as exc:
+        raise ValueError("auth_date trong Telegram initData không hợp lệ.") from exc
+
+    now = int(now_ts if now_ts is not None else time.time())
+    bounded_max_age = max(60, min(86400, int(max_age_seconds)))
+    if auth_date > now + 60:
+        raise ValueError("auth_date trong Telegram initData không hợp lệ (ở tương lai).")
+    if now - auth_date > bounded_max_age:
+        raise ValueError("Telegram initData đã hết hạn.")
+
+    raw_user = param_map.get("user")
+    if not raw_user:
+        raise ValueError("Thiếu thông tin user trong Telegram initData.")
+    try:
+        user_obj = json.loads(raw_user)
+    except Exception as exc:
+        raise ValueError("Dữ liệu user JSON trong Telegram initData không hợp lệ.") from exc
+    if not isinstance(user_obj, dict):
+        raise ValueError("Dữ liệu user trong Telegram initData phải là object.")
+
+    raw_uid = user_obj.get("id")
+    if raw_uid is None or isinstance(raw_uid, bool) or isinstance(raw_uid, float):
+        raise ValueError("user.id trong Telegram initData không hợp lệ.")
+    if isinstance(raw_uid, str):
+        clean_uid = raw_uid.strip()
+        if not re.fullmatch(r"[0-9]+", clean_uid):
+            raise ValueError("user.id trong Telegram initData phải là số nguyên dương.")
+        int_id = int(clean_uid)
+    elif isinstance(raw_uid, int):
+        int_id = raw_uid
+    else:
+        raise ValueError("user.id trong Telegram initData không hợp lệ.")
+    if int_id <= 0:
+        raise ValueError("user.id trong Telegram initData phải lớn hơn 0.")
+    tg_user_id = str(int_id)
+
+    return {
+        "tg_user_id": tg_user_id,
+        "user": user_obj,
+        "auth_date": auth_date,
+        "start_param": str(param_map.get("start_param") or ""),
+    }
 
 
 _MEMBER_ANY_PATHS = {
@@ -667,6 +781,8 @@ _MEMBER_ANY_PATHS = {
     "/api/v1/auth/logout",
     "/api/v1/auth/me",
     "/api/v1/auth/change-password",
+    "/api/v1/tg-webapp/auth",
+    "/api/v1/tg-webapp/bootstrap",
 }
 _MEMBER_CHAT_GET_PATHS = {"/api/v1/rag/buckets", "/api/v1/memory/clients"}
 _MEMBER_DELIVERY_GET_PATHS = {"/api/v1/projects"}
@@ -743,6 +859,12 @@ def is_member_route_allowed(
         return perms.can_use_chat
     if _is_delivery_member_path(m, p):
         return perms.can_use_delivery
+    if p == "/api/v1/tg-webapp/hitl2" or p.startswith("/api/v1/tg-webapp/hitl2/"):
+        return perms.can_use_delivery
+    if p == "/api/v1/tg-webapp/hitl3" or p.startswith("/api/v1/tg-webapp/hitl3/"):
+        return perms.can_use_delivery
+    if p == "/api/v1/tg-webapp/sales" or p.startswith("/api/v1/tg-webapp/sales/"):
+        return perms.can_use_sales
     if p.startswith("/api/v1/sales/"):
         return _is_sales_member_allowed(m, p, perms)
     return False

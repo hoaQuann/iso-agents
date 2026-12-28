@@ -28,6 +28,7 @@ from api.auth_routes import auth_router
 from api.forms_bulk_routes import forms_bulk_router
 from api.ocr_routes import ocr_router
 from api.sales_routes import sales_router
+from api.telegram_webapp_routes import tg_webapp_router
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
@@ -157,6 +158,7 @@ app.include_router(auth_router)
 app.include_router(forms_bulk_router)
 app.include_router(ocr_router)
 app.include_router(sales_router)
+app.include_router(tg_webapp_router)
 
 
 def _safe_upload_target(
@@ -286,7 +288,7 @@ async def optional_access_password_guard(request: Request, call_next: Any) -> An
     expected_pw = (get_settings().access_password or "").strip()
     auth_required = bool(expected_pw) or get_user_auth_store().has_any_users()
     path = request.url.path
-    if path in ("/api/v1/auth/status", "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/webhooks/lead"):
+    if path in ("/api/v1/auth/status", "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/tg-webapp/auth", "/api/v1/webhooks/lead"):
         return await call_next(request)
 
     principal = _resolve_request_principal(request)
@@ -2380,12 +2382,21 @@ def list_recent_projects(request: Request) -> list[dict[str, Any]]:
 
 
 class _CachedStaticFiles(StaticFiles):
-    """StaticFiles có kèm Cache-Control hợp lý cho tài nguyên tĩnh dưới /static."""
+    """StaticFiles có kèm Cache-Control hợp lý cho tài nguyên tĩnh dưới /static và /tg-app."""
+
+    def __init__(self, *args: Any, no_cache_index: bool = False, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._no_cache_index = no_cache_index
 
     async def get_response(self, path: str, scope: Any) -> Response:
         response = await super().get_response(path, scope)
-        if response.status_code == 200 and "cache-control" not in response.headers:
-            response.headers["Cache-Control"] = "public, max-age=3600, must-revalidate"
+        if response.status_code == 200:
+            clean_path = str(path or "").strip("/").lower()
+            scope_path = str((scope or {}).get("path") or "").rstrip("/").lower()
+            if self._no_cache_index and (clean_path in ("", ".", "index.html") or scope_path.endswith("/tg-app")):
+                response.headers["Cache-Control"] = "no-cache, must-revalidate"
+            elif "cache-control" not in response.headers:
+                response.headers["Cache-Control"] = "public, max-age=3600, must-revalidate"
         return response
 
 
@@ -2437,6 +2448,12 @@ if _PUBLIC_DIR.exists():
         return _static_file_response(_PUBLIC_DIR / "live_topology.css", media_type="text/css", version=v)
 
     app.mount("/static", _CachedStaticFiles(directory=str(_PUBLIC_DIR)), name="static")
+    if (_PUBLIC_DIR / "tg-app").is_dir():
+        app.mount(
+            "/tg-app",
+            _CachedStaticFiles(directory=str(_PUBLIC_DIR / "tg-app"), html=True, no_cache_index=True),
+            name="tg-app",
+        )
 
 
 @app.get("/api/v1/topology/{task_id}")

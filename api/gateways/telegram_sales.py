@@ -23,7 +23,10 @@ import html as _html
 import logging
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any
+from urllib.parse import quote
 
 import api.gateways.telegram_ui as _tg_ui
 from api.gateways.telegram_ui import _signed_btn, escape_tg_html, format_vn_datetime, frame_box
@@ -60,6 +63,87 @@ _MAX_OCR_FILE_BYTES = 20 * 1024 * 1024
 _MAX_DOC_TELEGRAM_BYTES = 48 * 1024 * 1024
 _CRM_PAGE_SIZE = 5
 _TG_HTML_TAGS = ("b", "i", "code", "pre", "u", "s", "a", "blockquote")
+_SALES_ACTION_LOCK_GUARD = threading.Lock()
+_SALES_ACTION_LOCKS: dict[str, threading.Lock] = {}
+_EXPORT_CACHE_GUARD = threading.Lock()
+_EXPORT_CACHE: dict[str, tuple[float, tuple[Any, ...], dict[str, Any]]] = {}
+_EXPORT_CACHE_TTL_SEC = 30.0
+_EXPORT_CACHE_MAX_ITEMS = 16
+_EXPORT_CACHE_MAX_PAYLOAD_BYTES = 20 * 1024 * 1024
+
+
+_SALES_ACTION_LOCK_MAX = 256
+
+
+def _get_sales_action_lock(key: str) -> threading.Lock:
+    with _SALES_ACTION_LOCK_GUARD:
+        lock = _SALES_ACTION_LOCKS.get(key)
+        if lock is None:
+            if len(_SALES_ACTION_LOCKS) >= _SALES_ACTION_LOCK_MAX:
+                for old_k in [k for k, lk in _SALES_ACTION_LOCKS.items() if not lk.locked()][:64]:
+                    _SALES_ACTION_LOCKS.pop(old_k, None)
+            lock = threading.Lock()
+            _SALES_ACTION_LOCKS[key] = lock
+        return lock
+
+
+def _estimate_export_bytes(payload: dict[str, Any]) -> int:
+    total = 0
+    for item in payload.get("documents_to_send") or ():
+        if isinstance(item, (tuple, list)) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+            total += len(item[1])
+    for m_item in payload.get("media_group_to_send") or ():
+        pb = getattr(m_item, "photo_bytes", None)
+        if isinstance(pb, (bytes, bytearray)):
+            total += len(pb)
+    return total
+
+
+def _get_cached_export(cache_key: str, signature: tuple[Any, ...]) -> dict[str, Any] | None:
+    now = time.monotonic()
+    with _EXPORT_CACHE_GUARD:
+        entry = _EXPORT_CACHE.get(cache_key)
+        if entry is None:
+            return None
+        ts, sig, payload = entry
+        if sig != signature or (now - ts) > _EXPORT_CACHE_TTL_SEC:
+            _EXPORT_CACHE.pop(cache_key, None)
+            return None
+        return {**payload, "deduplicated": True}
+
+
+def _store_cached_export(cache_key: str, signature: tuple[Any, ...], payload: dict[str, Any]) -> None:
+    if _estimate_export_bytes(payload) > _EXPORT_CACHE_MAX_PAYLOAD_BYTES:
+        return
+    now = time.monotonic()
+    with _EXPORT_CACHE_GUARD:
+        expired = [k for k, (ts, _, _) in _EXPORT_CACHE.items() if (now - ts) > _EXPORT_CACHE_TTL_SEC]
+        for k in expired:
+            _EXPORT_CACHE.pop(k, None)
+        while len(_EXPORT_CACHE) >= _EXPORT_CACHE_MAX_ITEMS:
+            oldest_key = min(_EXPORT_CACHE, key=lambda k: _EXPORT_CACHE[k][0])
+            _EXPORT_CACHE.pop(oldest_key, None)
+        cached_copy = {k: v for k, v in payload.items() if k != "buttons"}
+        _EXPORT_CACHE[cache_key] = (now, signature, cached_copy)
+
+
+def _check_sales_ocr_safety(ocr_res: OCRBusinessLicenseResult) -> tuple[bool, str]:
+    from api.gateways.telegram_media import check_telegram_prompt_injection
+
+    chunks = [
+        ocr_res.company_name,
+        ocr_res.tax_code,
+        ocr_res.legal_entity_type,
+        ocr_res.business_scope,
+        ocr_res.headquarters_address,
+        ocr_res.legal_representative,
+        ocr_res.confidence_note,
+    ]
+    combined = "\n".join(str(c).strip() for c in chunks if str(c or "").strip())
+    if not combined:
+        return True, ""
+    ok, _san, err = check_telegram_prompt_injection(combined, for_rag_import=False)
+    return ok, err
 
 # ---------------------------------------------------------------------------
 # Guarded cross-module UI/Media imports (#84 Sections 1-3 contract)
@@ -144,12 +228,16 @@ def _fallback_render_mobile_card(
 
 
 def _fallback_pack_thumb_rows(
-    buttons: list[dict[str, str] | None],
+    buttons: list[dict[str, Any] | None],
     *,
     max_per_row: int = 2,
-) -> list[list[dict[str, str]]]:
+) -> list[list[dict[str, Any]]]:
     cap = max(1, min(2, int(max_per_row or 2)))
-    valid = [b for b in buttons if isinstance(b, dict) and b.get("text") and b.get("callback_data")]
+    valid = [
+        b
+        for b in buttons
+        if isinstance(b, dict) and b.get("text") and (b.get("callback_data") or b.get("web_app") or b.get("url"))
+    ]
     return [valid[i : i + cap] for i in range(0, len(valid), cap)]
 
 
@@ -212,6 +300,19 @@ def _make_btn(text: str, kind: str, entity_id: str, action: str, *, secret: str)
     except ValueError as exc:
         logger.debug("Bỏ qua nút vượt 64 byte (%s:%s:%s): %s", kind, entity_id, action, exc)
         return None
+
+
+def _make_sales_webapp_btn(
+    text: str = "🎯 Pitch Deck (Mini App)",
+    session_id: str = "",
+    *,
+    chat_id: str | int | None = None,
+) -> dict[str, Any] | None:
+    fn = getattr(_tg_ui, "make_webapp_button", None)
+    if not callable(fn):
+        return None
+    query = f"?view=sales&session_id={quote(str(session_id), safe='')}" if str(session_id or "").strip() else "?view=sales"
+    return fn(text, query, chat_id=chat_id)
 
 
 def _build_pagination_row(
@@ -593,6 +694,78 @@ def _render_intake_confirmation_card(
 # ---------------------------------------------------------------------------
 # Public Slash Commands & Media Intake Hook (#84 Section 5)
 # ---------------------------------------------------------------------------
+def _validate_sales_ocr_upload(
+    session_id: str,
+    file_bytes: bytes,
+    filename: str,
+    mime_type: str,
+    caption: str,
+) -> tuple[str, str, str, dict[str, Any] | None]:
+    """Kiểm định tệp ĐKKD (rỗng, kích thước, magic bytes, bom ảnh/ZIP) & lọc SK-18 cho caption."""
+    if not file_bytes:
+        msg = frame_box("TỆP ĐKKD RỖNG", ["Không đọc được dữ liệu từ tệp gửi lên. Vui lòng gửi lại ảnh/PDF rõ nét."])
+        return "", "", "", {"allowed": True, "ok": False, "session_id": session_id, "reply": msg, "message": msg, "error": "Tệp gửi lên bị rỗng.", "parse_mode": "HTML"}
+    if len(file_bytes) > _MAX_OCR_FILE_BYTES:
+        msg = frame_box("TỆP QUÁ GIỚI HẠN", ["Telegram Sales OCR hỗ trợ tối đa 20 MB."])
+        return "", "", "", {"allowed": True, "ok": False, "session_id": session_id, "reply": msg, "message": msg, "error": "Tệp vượt quá 20 MB.", "parse_mode": "HTML"}
+
+    safe_leaf = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(filename or "dkkd.jpg").name).strip(". ") or "dkkd.jpg"
+    ext = Path(safe_leaf).suffix.lower()
+    eff_mime = (mime_type or "").strip().lower()
+    if not eff_mime or eff_mime == "application/octet-stream":
+        eff_mime = {".pdf": "application/pdf", ".png": "image/png", ".webp": "image/webp"}.get(ext, "image/jpeg")
+
+    from api.gateways.telegram_media import check_telegram_prompt_injection, validate_media_upload
+
+    val = validate_media_upload(file_bytes, filename=safe_leaf, mime_type=eff_mime, max_bytes=_MAX_OCR_FILE_BYTES)
+    if not val.ok:
+        msg = frame_box("TỆP ĐKKD KHÔNG HỢP LỆ", [escape_tg_html(val.error)])
+        return "", "", "", {"allowed": True, "ok": False, "session_id": session_id, "reply": msg, "message": msg, "error": val.error, "parse_mode": "HTML"}
+    eff_mime = val.mime_type or eff_mime
+
+    cap_ok, cap_sanitized, cap_err = check_telegram_prompt_injection(caption, for_rag_import=False)
+    if not cap_ok:
+        msg = frame_box("CHẶN NỘI DUNG KHÔNG AN TOÀN (SK-18)", [escape_tg_html(cap_err)])
+        return "", "", "", {"allowed": True, "ok": False, "session_id": session_id, "reply": msg, "message": msg, "error": cap_err, "parse_mode": "HTML"}
+    return safe_leaf, eff_mime, cap_sanitized, None
+
+
+def _build_sales_ocr_intake(
+    ocr_res: OCRBusinessLicenseResult,
+    safe_leaf: str,
+    caption: str,
+    ocr_fallback_note: str,
+) -> tuple[CustomerIntakeInput, float, str]:
+    """Gộp kết quả OCR ĐKKD và caption thành `CustomerIntakeInput` cùng chiết khấu & ghi chú fallback."""
+    clean_cap = _nfc(caption)
+    stripped_cap = re.sub(r"^/(?:ocr|dkkd|sales|quote)\b", "", clean_cap, flags=re.IGNORECASE).strip()
+    cap_company, cap_scope, cap_emp, cap_disc, cap_ha = (
+        _parse_quick_quote_args(stripped_cap) if stripped_cap else ("", "", 30, 0.0, None)
+    )
+    ocr_company = _nfc(ocr_res.company_name)
+    company_name = ocr_company or (cap_company if "|" in stripped_cap else "") or "Doanh nghiệp (từ ĐKKD)"
+    business_scope = _nfc(ocr_res.business_scope) or cap_scope or "Tư vấn chứng nhận hệ thống quản lý ISO"
+    req_stds = _extract_standards_from_text(f"{business_scope} {stripped_cap}")
+    note = ocr_fallback_note
+    if not ocr_company and not note:
+        note = "Chưa nhận diện rõ tên DN trên ảnh/PDF — đang dùng khung mặc định, bạn có thể bổ sung bằng /quote."
+
+    intake = CustomerIntakeInput(
+        company_name=company_name,
+        tax_code=_nfc(ocr_res.tax_code) or None,
+        legal_entity_type=_nfc(ocr_res.legal_entity_type) or None,
+        headquarters_address=_nfc(ocr_res.headquarters_address) or None,
+        business_scope=business_scope,
+        estimated_total_employees=cap_emp,
+        department_count=max(2, min(12, cap_emp // 10 + 2)),
+        farming_area_ha=cap_ha,
+        requested_standards=req_stds,
+        include_iaf_mark=True,
+        ocr_source_file=safe_leaf,
+    )
+    return intake, cap_disc, note
+
+
 def handle_sales_media_intake(
     principal: AuthPrincipal,
     session_id: str,
@@ -610,25 +783,15 @@ def handle_sales_media_intake(
 
     _set_await_ocr_flag(principal, session_id, False)
 
-    if not file_bytes:
-        msg = frame_box("TỆP ĐKKD RỖNG", ["Không đọc được dữ liệu từ tệp gửi lên. Vui lòng gửi lại ảnh/PDF rõ nét."])
-        return {"allowed": True, "ok": False, "session_id": session_id, "reply": msg, "message": msg, "error": "Tệp gửi lên bị rỗng.", "parse_mode": "HTML"}
-    if len(file_bytes) > _MAX_OCR_FILE_BYTES:
-        msg = frame_box("TỆP QUÁ GIỚI HẠN", ["Telegram Sales OCR hỗ trợ tối đa 20 MB."])
-        return {"allowed": True, "ok": False, "session_id": session_id, "reply": msg, "message": msg, "error": "Tệp vượt quá 20 MB.", "parse_mode": "HTML"}
-
-    safe_leaf = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(filename or "dkkd.jpg").name).strip(". ") or "dkkd.jpg"
-    ext = Path(safe_leaf).suffix.lower()
-    eff_mime = (mime_type or "").strip().lower()
-    if not eff_mime or eff_mime == "application/octet-stream":
-        if ext == ".pdf":
-            eff_mime = "application/pdf"
-        elif ext == ".png":
-            eff_mime = "image/png"
-        elif ext == ".webp":
-            eff_mime = "image/webp"
-        else:
-            eff_mime = "image/jpeg"
+    safe_leaf, eff_mime, safe_caption, err_resp = _validate_sales_ocr_upload(
+        session_id,
+        file_bytes,
+        filename,
+        mime_type,
+        caption,
+    )
+    if err_resp is not None:
+        return err_resp
 
     orch = _get_sales_orch(db)
     ocr_res = OCRBusinessLicenseResult()
@@ -644,39 +807,12 @@ def handle_sales_media_intake(
         logger.warning("Sales ĐKKD OCR fallback cho %s: %s", safe_leaf, exc)
         ocr_fallback_note = f"OCR fallback ({type(exc).__name__}): dùng mô tả kèm theo."
 
-    clean_cap = _nfc(caption)
-    stripped_cap = re.sub(r"^/(?:ocr|dkkd|sales|quote)\b", "", clean_cap, flags=re.IGNORECASE).strip()
-    cap_company = ""
-    cap_scope = ""
-    cap_emp = 30
-    cap_disc = 0.0
-    cap_ha: float | None = None
-    if stripped_cap:
-        cap_company, cap_scope, cap_emp, cap_disc, cap_ha = _parse_quick_quote_args(stripped_cap)
+    ocr_safe, ocr_err = _check_sales_ocr_safety(ocr_res)
+    if not ocr_safe:
+        msg = frame_box("CHẶN PROMPT INJECTION TRONG ẢNH ĐKKD (SK-18)", [escape_tg_html(ocr_err)])
+        return {"allowed": True, "ok": False, "session_id": session_id, "reply": msg, "message": msg, "error": ocr_err, "parse_mode": "HTML"}
 
-    company_name = _nfc(ocr_res.company_name) or (cap_company if "|" in stripped_cap else "") or "Doanh nghiệp (từ ĐKKD)"
-    business_scope = _nfc(ocr_res.business_scope) or cap_scope or "Tư vấn chứng nhận hệ thống quản lý ISO"
-    tax_code = _nfc(ocr_res.tax_code)
-    legal_type = _nfc(ocr_res.legal_entity_type) or None
-    hq_addr = _nfc(ocr_res.headquarters_address) or None
-    req_stds = _extract_standards_from_text(f"{business_scope} {stripped_cap}")
-
-    if not _nfc(ocr_res.company_name) and not ocr_fallback_note:
-        ocr_fallback_note = "Chưa nhận diện rõ tên DN trên ảnh/PDF — đang dùng khung mặc định, bạn có thể bổ sung bằng /quote."
-
-    intake = CustomerIntakeInput(
-        company_name=company_name,
-        tax_code=tax_code or None,
-        legal_entity_type=legal_type,
-        headquarters_address=hq_addr,
-        business_scope=business_scope,
-        estimated_total_employees=cap_emp,
-        department_count=max(2, min(12, cap_emp // 10 + 2)),
-        farming_area_ha=cap_ha,
-        requested_standards=req_stds,
-        include_iaf_mark=True,
-        ocr_source_file=safe_leaf,
-    )
+    intake, cap_disc, ocr_fallback_note = _build_sales_ocr_intake(ocr_res, safe_leaf, safe_caption, ocr_fallback_note)
     try:
         res = orch.create_and_analyze_session(
             principal,
@@ -770,6 +906,13 @@ def handle_hs_command(
     if len(query) < 2:
         msg = frame_box("QUÉT MÃ HS / VSIC / IAF", ["Cú pháp: <code>/hs nước yến sào đóng lọ</code>"])
         return {"allowed": True, "ok": True, "session_id": session_id, "reply": msg, "message": msg, "parse_mode": "HTML"}
+    from api.gateways.telegram_media import check_telegram_prompt_injection
+
+    safe_ok, safe_query, block_err = check_telegram_prompt_injection(query, for_rag_import=False)
+    if not safe_ok:
+        msg = frame_box("CHẶN NỘI DUNG KHÔNG AN TOÀN (SK-18)", [escape_tg_html(block_err)])
+        return {"allowed": True, "ok": False, "session_id": session_id, "reply": msg, "message": msg, "error": block_err, "parse_mode": "HTML"}
+    query = safe_query
     orch = _get_sales_orch(db)
     scan = orch.analyze_product_codes(query)
     lines = [
@@ -803,44 +946,14 @@ def handle_hs_command(
     }
 
 
-def handle_quote_command(
-    principal: AuthPrincipal,
-    session_id: str,
-    arg_text: str,
-    secret: str,
+def _format_quick_quote_lines(
+    orch: SalesAdvisorOrchestrator,
+    res: Any,
     *,
-    db: DualDatabaseAdapter | None = None,
-) -> dict[str, Any]:
-    if not _has_sales_access(principal):
-        return _deny_sales(session_id, "Tài khoản của bạn chưa được cấp quyền sử dụng phân hệ Sales.")
-    clean = _nfc(arg_text)
-    if len(clean) < 3:
-        msg = frame_box(
-            "BÁO GIÁ NHANH ISO",
-            ["Cú pháp: <code>/quote Công ty ABC | Gia công cơ khí | 45 NV | 5%</code>"],
-        )
-        return {"allowed": True, "ok": True, "session_id": session_id, "reply": msg, "message": msg, "parse_mode": "HTML"}
-
-    company, scope, emp, disc, farming_ha = _parse_quick_quote_args(clean)
-    req_stds = _extract_standards_from_text(clean)
-    if not req_stds and farming_ha is None:
-        req_stds = ["ISO 9001:2015"]
-    intake = CustomerIntakeInput(
-        company_name=company,
-        business_scope=scope,
-        estimated_total_employees=emp,
-        department_count=max(2, min(12, emp // 10 + 2)),
-        farming_area_ha=farming_ha,
-        requested_standards=req_stds,
-        include_iaf_mark=True,
-    )
-    orch = _get_sales_orch(db)
-    res = orch.create_and_analyze_session(
-        principal,
-        intake,
-        pricing_cfg=SessionPricingConfig(discount_pct=disc, currency_mode="BOTH", include_iaf_mark=True),
-        auto_build_demo=True,
-    )
+    emp: int,
+    farming_ha: float | None,
+    principal: AuthPrincipal,
+) -> list[str]:
     t1 = res.quotation.option_1_totals if res.quotation else None
     t2 = res.quotation.option_2_totals if res.quotation else None
     scale_metric = f"{farming_ha:g} ha" if farming_ha is not None else f"{emp} NV"
@@ -866,16 +979,20 @@ def handle_quote_command(
     banner_17025 = _iso_17025_banner_html(res.analysis, res.customer_profile)
     if banner_17025:
         lines.append(banner_17025)
+    return lines
 
-    card, photos_to_send, _ = _build_visual_quote_payload(orch, res)
-    msg = frame_box("BÁO GIÁ NHANH ĐÃ KHỞI TẠO", lines)
-    if not card.png_bytes and card.fallback_html:
-        msg = f"{msg}\n\n{card.fallback_html}"
 
-    raw_btns: list[dict[str, str] | None] = [
+def _build_quick_quote_buttons(
+    res: Any,
+    principal: AuthPrincipal,
+    *,
+    secret: str,
+) -> list[list[dict[str, Any]]]:
+    raw_btns: list[dict[str, Any] | None] = [
         _make_btn("🔎 Xem chi tiết", "q", res.session_id, "det", secret=secret),
         _make_btn("📊 Thẻ 2 Phương án", "q", res.session_id, "cmp", secret=secret),
         _make_btn("📈 3 Biểu đồ Sales", "q", res.session_id, "cht", secret=secret),
+        _make_sales_webapp_btn("🎯 Pitch Deck (Mini App)", res.session_id),
         _make_btn("📂 Danh sách CRM", "q", "all", "crm", secret=secret),
     ]
     if res.lifecycle_status == "PENDING_DISCOUNT_APPROVAL" and principal.is_admin and res.discount_approval_id:
@@ -885,6 +1002,60 @@ def handle_quote_command(
                 _make_btn("❌ Từ chối CK", "q", res.discount_approval_id, "rej", secret=secret),
             ]
         )
+    return _pack_thumb_rows(raw_btns, max_per_row=2)
+
+
+def handle_quote_command(
+    principal: AuthPrincipal,
+    session_id: str,
+    arg_text: str,
+    secret: str,
+    *,
+    db: DualDatabaseAdapter | None = None,
+) -> dict[str, Any]:
+    if not _has_sales_access(principal):
+        return _deny_sales(session_id, "Tài khoản của bạn chưa được cấp quyền sử dụng phân hệ Sales.")
+    clean = _nfc(arg_text)
+    if len(clean) < 3:
+        msg = frame_box(
+            "BÁO GIÁ NHANH ISO",
+            ["Cú pháp: <code>/quote Công ty ABC | Gia công cơ khí | 45 NV | 5%</code>"],
+        )
+        return {"allowed": True, "ok": True, "session_id": session_id, "reply": msg, "message": msg, "parse_mode": "HTML"}
+
+    from api.gateways.telegram_media import check_telegram_prompt_injection
+
+    safe_ok, safe_clean, block_err = check_telegram_prompt_injection(clean, for_rag_import=False)
+    if not safe_ok:
+        msg = frame_box("CHẶN NỘI DUNG KHÔNG AN TOÀN (SK-18)", [escape_tg_html(block_err)])
+        return {"allowed": True, "ok": False, "session_id": session_id, "reply": msg, "message": msg, "error": block_err, "parse_mode": "HTML"}
+    clean = safe_clean
+
+    company, scope, emp, disc, farming_ha = _parse_quick_quote_args(clean)
+    req_stds = _extract_standards_from_text(clean)
+    if not req_stds and farming_ha is None:
+        req_stds = ["ISO 9001:2015"]
+    intake = CustomerIntakeInput(
+        company_name=company,
+        business_scope=scope,
+        estimated_total_employees=emp,
+        department_count=max(2, min(12, emp // 10 + 2)),
+        farming_area_ha=farming_ha,
+        requested_standards=req_stds,
+        include_iaf_mark=True,
+    )
+    orch = _get_sales_orch(db)
+    res = orch.create_and_analyze_session(
+        principal,
+        intake,
+        pricing_cfg=SessionPricingConfig(discount_pct=disc, currency_mode="BOTH", include_iaf_mark=True),
+        auto_build_demo=True,
+    )
+    lines = _format_quick_quote_lines(orch, res, emp=emp, farming_ha=farming_ha, principal=principal)
+    card, photos_to_send, _ = _build_visual_quote_payload(orch, res)
+    msg = frame_box("BÁO GIÁ NHANH ĐÃ KHỞI TẠO", lines)
+    if not card.png_bytes and card.fallback_html:
+        msg = f"{msg}\n\n{card.fallback_html}"
 
     out: dict[str, Any] = {
         "allowed": True,
@@ -895,7 +1066,7 @@ def handle_quote_command(
         "reply": msg,
         "message": msg,
         "parse_mode": "HTML",
-        "buttons": _pack_thumb_rows(raw_btns, max_per_row=2),
+        "buttons": _build_quick_quote_buttons(res, principal, secret=secret),
     }
     if photos_to_send:
         out["photos_to_send"] = photos_to_send
@@ -958,9 +1129,10 @@ def render_crm_view(
                 )
                 rows.extend(apv_row)
 
-    footer_btns: list[dict[str, str] | None] = [_make_btn("📸 Quét ĐKKD (OCR)", "q", "all", "ocr", secret=secret)]
+    footer_btns: list[dict[str, Any] | None] = [_make_btn("📸 Quét ĐKKD (OCR)", "q", "all", "ocr", secret=secret)]
     if principal.is_admin or principal.permissions.can_view_pricing_catalog:
         footer_btns.append(_make_btn("💰 Bảng giá ISO", "q", "all", "cat", secret=secret))
+    footer_btns.append(_make_sales_webapp_btn("🎯 Pitch Deck (Mini App)", ""))
     footer_btns.append(_make_btn("🏠 Menu chính", "m", "home", "go", secret=secret))
     rows.extend(_pack_thumb_rows(footer_btns, max_per_row=2))
 
@@ -1053,11 +1225,12 @@ def _handle_detail_callback(
     if linked_tid:
         lines.append(f"• Đã bàn giao HITL #1: <code>{escape_tg_html(linked_tid)}</code>")
 
-    raw_btns: list[dict[str, str] | None] = [
+    raw_btns: list[dict[str, Any] | None] = [
         _make_btn("📊 Thẻ 2 PA (PNG)", "q", entity_id, "cmp", secret=secret),
         _make_btn("📈 3 Biểu đồ Sales", "q", entity_id, "cht", secret=secret),
         _make_btn("✅ 👥 Theo NV" if not is_ha_mode else "👥 Theo NV", "q", entity_id, "scemp", secret=secret),
         _make_btn("✅ 🌾 Theo ha" if is_ha_mode else "🌾 Theo ha", "q", entity_id, "scha", secret=secret),
+        _make_sales_webapp_btn("🎯 Pitch Deck (Mini App)", entity_id),
     ]
     if is_locked:
         if principal.is_admin and result.discount_approval_id:
@@ -1174,56 +1347,70 @@ def _handle_charts_album_callback(
     entity_id: str,
     secret: str,
 ) -> dict[str, Any]:
-    sess, err = _load_owned_session(orch, principal, entity_id)
-    if err is not None or sess is None:
-        return err or {"ok": False, "error": "Không tải được phiên Sales."}
+    with _get_sales_action_lock(f"cht:{entity_id}"):
+        sess, err = _load_owned_session(orch, principal, entity_id)
+        if err is not None or sess is None:
+            return err or {"ok": False, "error": "Không tải được phiên Sales."}
 
-    result = SalesSessionResult.model_validate(sess["payload"])
-    if result.roadmap is None:
-        from src.sales.agents.proposal_agents import run_roadmap_agent
-
-        result.roadmap = run_roadmap_agent(
-            result.customer_profile,
-            result.analysis,
-            selected_option=result.selected_option,
-            selected_standards=result.analysis.recommended_standards,
-            session_id=entity_id,
-            pricing_cfg=result.pricing_config,
-            catalog=orch.catalog,
+        sig = (
+            entity_id,
+            str(sess.get("lifecycle_status") or ""),
+            float(sess.get("discount_pct") or 0.0),
+            float(sess.get("total_vnd") or 0.0),
+            str(sess.get("updated_at") or ""),
         )
+        cached = _get_cached_export(f"cht:{entity_id}", sig)
+        if cached is not None:
+            return cached
 
-    media_items, fallback_docs, note_html = _build_session_charts_media(result)
-    msg = _render_mobile_card(
-        f"BỘ 3 BIỂU ĐỒ TƯ VẤN SALES • {entity_id}",
-        [
-            f"🏢 <b>{escape_tg_html(result.customer_profile.company_name)}</b>",
-            note_html,
-            "1️⃣ Lưu đồ 4 giai đoạn • 2️⃣ Phân bổ Mandays &amp; Độc lập 3 bên • 3️⃣ Gantt 36 tháng",
-        ],
-    )
-    btns = _pack_thumb_rows(
-        [
-            _make_btn("📊 Thẻ 2 Phương án", "q", entity_id, "cmp", secret=secret),
-            _make_btn("🔎 Chi tiết phiên", "q", entity_id, "det", secret=secret),
-            _make_btn("📂 Danh sách CRM", "q", "all", "crm", secret=secret),
-            _make_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
-        ],
-        max_per_row=2,
-    )
-    out: dict[str, Any] = {
-        "ok": True,
-        "kind": "sales_charts",
-        "entity_id": entity_id,
-        "message": msg,
-        "reply": msg,
-        "parse_mode": "HTML",
-        "buttons": btns,
-    }
-    if media_items:
-        out["media_group_to_send"] = media_items
-    if fallback_docs:
-        out["documents_to_send"] = fallback_docs
-    return out
+        result = SalesSessionResult.model_validate(sess["payload"])
+        if result.roadmap is None:
+            from src.sales.agents.proposal_agents import run_roadmap_agent
+
+            result.roadmap = run_roadmap_agent(
+                result.customer_profile,
+                result.analysis,
+                selected_option=result.selected_option,
+                selected_standards=result.analysis.recommended_standards,
+                session_id=entity_id,
+                pricing_cfg=result.pricing_config,
+                catalog=orch.catalog,
+            )
+
+        media_items, fallback_docs, note_html = _build_session_charts_media(result)
+        msg = _render_mobile_card(
+            f"BỘ 3 BIỂU ĐỒ TƯ VẤN SALES • {entity_id}",
+            [
+                f"🏢 <b>{escape_tg_html(result.customer_profile.company_name)}</b>",
+                note_html,
+                "1️⃣ Lưu đồ 4 giai đoạn • 2️⃣ Phân bổ Mandays &amp; Độc lập 3 bên • 3️⃣ Gantt 36 tháng",
+            ],
+        )
+        btns = _pack_thumb_rows(
+            [
+                _make_btn("📊 Thẻ 2 Phương án", "q", entity_id, "cmp", secret=secret),
+                _make_btn("🔎 Chi tiết phiên", "q", entity_id, "det", secret=secret),
+                _make_btn("📂 Danh sách CRM", "q", "all", "crm", secret=secret),
+                _make_btn("🏠 Menu chính", "m", "home", "go", secret=secret),
+            ],
+            max_per_row=2,
+        )
+        out: dict[str, Any] = {
+            "ok": True,
+            "kind": "sales_charts",
+            "entity_id": entity_id,
+            "message": msg,
+            "reply": msg,
+            "parse_mode": "HTML",
+            "buttons": btns,
+            "deduplicated": False,
+        }
+        if media_items:
+            out["media_group_to_send"] = media_items
+        if fallback_docs:
+            out["documents_to_send"] = fallback_docs
+        _store_cached_export(f"cht:{entity_id}", sig, out)
+        return out
 
 
 def _handle_scale_toggle_callback(
@@ -1362,12 +1549,71 @@ def _handle_export_callback(
     except PermissionError as exc:
         return {"ok": False, "error": f"⛔ {exc}"}
 
-    sess, err = _load_owned_session(orch, principal, entity_id)
-    if err is not None or sess is None:
-        return err or {"ok": False, "error": "Không tải được phiên Sales."}
-    if sess["lifecycle_status"] == "PENDING_DISCOUNT_APPROVAL":
-        return {"ok": False, "error": "🔒 Phiên đang chờ Admin duyệt chiết khấu vượt trần — chưa thể xuất hồ sơ Sales."}
+    with _get_sales_action_lock(f"exp:{entity_id}"):
+        sess, err = _load_owned_session(orch, principal, entity_id)
+        if err is not None or sess is None:
+            return err or {"ok": False, "error": "Không tải được phiên Sales."}
+        if sess["lifecycle_status"] == "PENDING_DISCOUNT_APPROVAL":
+            return {"ok": False, "error": "🔒 Phiên đang chờ Admin duyệt chiết khấu vượt trần — chưa thể xuất hồ sơ Sales."}
 
+        sig = (
+            entity_id,
+            str(sess.get("lifecycle_status") or ""),
+            float(sess.get("discount_pct") or 0.0),
+            float(sess.get("total_vnd") or 0.0),
+            str(sess.get("linked_delivery_task_id") or ""),
+            int(sess.get("agreed_revision") or 0),
+        )
+        cached = _get_cached_export(f"exp:{entity_id}", sig)
+        if cached is not None:
+            has_delivery = bool(str(sess.get("linked_delivery_task_id") or "").strip())
+            cached["buttons"] = _build_export_buttons(has_delivery, entity_id, principal, secret=secret)
+            return cached
+
+        return _run_export_and_cache(orch, principal, entity_id, secret, sig)
+
+
+def _collect_export_docs(
+    exported_files: dict[str, Any],
+    base_dir: Path,
+    entity_id: str,
+    keys: tuple[tuple[str, str], ...],
+) -> list[tuple[str, bytes, str]]:
+    docs: list[tuple[str, bytes, str]] = []
+    for fkey, label in keys:
+        raw_path = str(exported_files.get(fkey) or "").strip()
+        if not raw_path:
+            continue
+        p = Path(raw_path).resolve()
+        if not p.is_relative_to(base_dir) or not p.is_file():
+            continue
+        data = p.read_bytes()
+        if 0 < len(data) <= _MAX_DOC_TELEGRAM_BYTES:
+            docs.append((p.name, data, f"{entity_id} • {label}"))
+    return docs
+
+
+def _build_export_buttons(
+    has_delivery_task: bool,
+    entity_id: str,
+    principal: AuthPrincipal,
+    *,
+    secret: str,
+) -> list[list[dict[str, str]]]:
+    raw_btns: list[dict[str, str] | None] = [_make_btn("🔎 Chi tiết phiên", "q", entity_id, "det", secret=secret)]
+    if not has_delivery_task and (principal.is_admin or principal.permissions.can_handoff_to_delivery):
+        raw_btns.append(_make_btn("🚀 Chuyển giao HITL #1", "q", entity_id, "hand", secret=secret))
+    raw_btns.append(_make_btn("📂 Danh sách CRM", "q", "all", "crm", secret=secret))
+    return _pack_thumb_rows(raw_btns, max_per_row=2)
+
+
+def _run_export_and_cache(
+    orch: SalesAdvisorOrchestrator,
+    principal: AuthPrincipal,
+    entity_id: str,
+    secret: str,
+    sig: tuple[Any, ...],
+) -> dict[str, Any]:
     try:
         res = orch.finalize_session(
             principal,
@@ -1377,34 +1623,19 @@ def _handle_export_callback(
     except (PermissionError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
 
-    docs_to_send: list[tuple[str, bytes, str]] = []
     base_dir = (orch.output_root / entity_id).resolve()
     preferred_keys = (
         ("methodology_docx", "Phương pháp luận (.docx)"),
         ("quotation_docx", "Báo giá dịch vụ (.docx)"),
         ("presentation_pptx", "Slide thuyết trình (.pptx)"),
     )
-    for fkey, label in preferred_keys:
-        raw_path = str(res.exported_files.get(fkey) or "").strip()
-        if not raw_path:
-            continue
-        p = Path(raw_path).resolve()
-        if not p.is_relative_to(base_dir) or not p.is_file():
-            continue
-        data = p.read_bytes()
-        if 0 < len(data) <= _MAX_DOC_TELEGRAM_BYTES:
-            docs_to_send.append((p.name, data, f"{entity_id} • {label}"))
-
+    fallback_keys = (
+        ("methodology_html", "Phương pháp luận (.html)"),
+        ("quotation_html", "Báo giá (.html)"),
+    )
+    docs_to_send = _collect_export_docs(res.exported_files, base_dir, entity_id, preferred_keys)
     if not docs_to_send:
-        for fkey, label in (("methodology_html", "Phương pháp luận (.html)"), ("quotation_html", "Báo giá (.html)")):
-            raw_path = str(res.exported_files.get(fkey) or "").strip()
-            if not raw_path:
-                continue
-            p = Path(raw_path).resolve()
-            if p.is_relative_to(base_dir) and p.is_file():
-                data = p.read_bytes()
-                if 0 < len(data) <= _MAX_DOC_TELEGRAM_BYTES:
-                    docs_to_send.append((p.name, data, f"{entity_id} • {label}"))
+        docs_to_send = _collect_export_docs(res.exported_files, base_dir, entity_id, fallback_keys)
 
     media_items, fallback_svg_docs, _ = _build_session_charts_media(res)
     if not media_items and fallback_svg_docs:
@@ -1420,11 +1651,6 @@ def _handle_export_callback(
             f"📎 Đính kèm: <b>{len(docs_to_send)}</b> tài liệu &amp; <b>{len(media_items)}</b> biểu đồ.",
         ],
     )
-    raw_btns: list[dict[str, str] | None] = [_make_btn("🔎 Chi tiết phiên", "q", entity_id, "det", secret=secret)]
-    if not res.linked_delivery_task_id and (principal.is_admin or principal.permissions.can_handoff_to_delivery):
-        raw_btns.append(_make_btn("🚀 Chuyển giao HITL #1", "q", entity_id, "hand", secret=secret))
-    raw_btns.append(_make_btn("📂 Danh sách CRM", "q", "all", "crm", secret=secret))
-
     out: dict[str, Any] = {
         "ok": True,
         "kind": "sales_export",
@@ -1434,10 +1660,12 @@ def _handle_export_callback(
         "message": msg,
         "reply": msg,
         "parse_mode": "HTML",
-        "buttons": _pack_thumb_rows(raw_btns, max_per_row=2),
+        "buttons": _build_export_buttons(bool(res.linked_delivery_task_id), entity_id, principal, secret=secret),
+        "deduplicated": False,
     }
     if media_items:
         out["media_group_to_send"] = media_items
+    _store_cached_export(f"exp:{entity_id}", sig, out)
     return out
 
 
@@ -1624,45 +1852,46 @@ def _handle_handoff_callback(
     except PermissionError as exc:
         return {"ok": False, "error": str(exc)}
 
-    sess, err = _load_owned_session(orch, principal, entity_id)
-    if err is not None or sess is None:
-        return err or {"ok": False, "error": "Không tải được phiên Sales."}
+    with _get_sales_action_lock(f"hand:{entity_id}"):
+        sess, err = _load_owned_session(orch, principal, entity_id)
+        if err is not None or sess is None:
+            return err or {"ok": False, "error": "Không tải được phiên Sales."}
 
-    # Double-click protection: if already handed off, do NOT re-create Delivery task
-    existing_tid = str(sess.get("linked_delivery_task_id") or "").strip()
-    if existing_tid or sess["lifecycle_status"] in ("PROJECT_ACTIVE", "HANDED_OFF_TO_DELIVERY", "COMPLETED"):
-        raw_btns: list[dict[str, str] | None] = []
-        if existing_tid and (principal.is_admin or principal.permissions.can_use_delivery):
-            raw_btns.append(_make_btn(f"📂 Mở dự án {existing_tid}", "p", existing_tid, "sel", secret=secret))
-        raw_btns.extend(
-            [
-                _make_btn("🔎 Chi tiết Sales", "q", entity_id, "det", secret=secret),
-                _make_btn("📂 Danh sách CRM", "q", "all", "crm", secret=secret),
-            ]
-        )
-        msg = _render_mobile_card(
-            f"ĐÃ BÀN GIAO TRƯỚC ĐÓ • {entity_id}",
-            [
-                f"Phiên Sales <code>{escape_tg_html(entity_id)}</code> đã được chuyển giao sang Delivery trước đó.",
-                f"🆔 Mã dự án Delivery: <code>{escape_tg_html(existing_tid or '—')}</code>",
-            ],
-        )
-        return {
-            "ok": True,
-            "kind": "sales_handoff",
-            "already_handed_off": True,
-            "entity_id": entity_id,
-            "delivery_task_id": existing_tid,
-            "message": msg,
-            "reply": msg,
-            "parse_mode": "HTML",
-            "buttons": _pack_thumb_rows(raw_btns, max_per_row=2),
-        }
+        # Double-click protection: if already handed off, do NOT re-create Delivery task
+        existing_tid = str(sess.get("linked_delivery_task_id") or "").strip()
+        if existing_tid or sess["lifecycle_status"] in ("PROJECT_ACTIVE", "HANDED_OFF_TO_DELIVERY", "COMPLETED"):
+            raw_btns: list[dict[str, str] | None] = []
+            if existing_tid and (principal.is_admin or principal.permissions.can_use_delivery):
+                raw_btns.append(_make_btn(f"📂 Mở dự án {existing_tid}", "p", existing_tid, "sel", secret=secret))
+            raw_btns.extend(
+                [
+                    _make_btn("🔎 Chi tiết Sales", "q", entity_id, "det", secret=secret),
+                    _make_btn("📂 Danh sách CRM", "q", "all", "crm", secret=secret),
+                ]
+            )
+            msg = _render_mobile_card(
+                f"ĐÃ BÀN GIAO TRƯỚC ĐÓ • {entity_id}",
+                [
+                    f"Phiên Sales <code>{escape_tg_html(entity_id)}</code> đã được chuyển giao sang Delivery trước đó.",
+                    f"🆔 Mã dự án Delivery: <code>{escape_tg_html(existing_tid or '—')}</code>",
+                ],
+            )
+            return {
+                "ok": True,
+                "kind": "sales_handoff",
+                "already_handed_off": True,
+                "entity_id": entity_id,
+                "delivery_task_id": existing_tid,
+                "message": msg,
+                "reply": msg,
+                "parse_mode": "HTML",
+                "buttons": _pack_thumb_rows(raw_btns, max_per_row=2),
+            }
 
-    try:
-        res = handoff_sales_session_to_delivery(principal, entity_id, sales_repo=orch.repo)
-    except (PermissionError, ValueError) as exc:
-        return {"ok": False, "error": str(exc)}
+        try:
+            res = handoff_sales_session_to_delivery(principal, entity_id, sales_repo=orch.repo)
+        except (PermissionError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
 
     raw_btns = []
     if res.delivery_task_id and (principal.is_admin or principal.permissions.can_use_delivery):

@@ -5,11 +5,14 @@ from __future__ import annotations
 from datetime import datetime
 import html
 import logging
+import os
 import re
 from typing import Any
+from urllib.parse import quote, urlparse
 
 from api.gateways.base_gateway import sign_callback_payload
 from src.core.live_graph_bus import live_graph_bus
+from src.core.settings import get_settings
 from src.core.state import OperationalFormDraft
 from src.core.user_auth import UserPermissions
 from src.formatting.tcvn6909_validator import normalize_tcvn6909
@@ -38,11 +41,11 @@ _TG_HTML_TAGS = frozenset(
         "tg-spoiler",
     }
 )
-_HTML_TOKEN_RE = re.compile(
-    r"</?([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>|&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);|.",
-    re.DOTALL,
-)
-_TAG_TOKEN_RE = re.compile(r"^<(/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^>]*)?>$", re.DOTALL)
+_TAG_START_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9-]*)(\s[^>]*)?>", re.DOTALL)
+_ENTITY_RE = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);")
+_A_HREF_ATTR_RE = re.compile(r'^\s+href\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)\s*$', re.IGNORECASE | re.DOTALL)
+_CODE_LANG_ATTR_RE = re.compile(r'^\s+class\s*=\s*(?:"language-[a-zA-Z0-9_+-]+"|\'language-[a-zA-Z0-9_+-]+\')\s*$', re.IGNORECASE)
+_BLOCKQUOTE_ATTR_RE = re.compile(r"^\s+expandable\s*$", re.IGNORECASE)
 
 _KV_TASK_PREFIX = "tg_selected_task:"
 _KV_TOPIC_PREFIX = "tg_last_topic:"
@@ -77,37 +80,91 @@ def escape_tg_html(text: Any) -> str:
     return html.escape(str(text or ""), quote=False)
 
 
+def strip_tg_html_safe(text: Any) -> str:
+    """Loại bỏ chỉ các thẻ HTML hợp lệ của Telegram và giải mã entity, bảo toàn biểu thức như `< 50 ms & >= 85`."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    tokens = _tokenize_tg_html(raw)
+    plain = "".join(tok_raw for kind, tok_raw, _ in tokens if kind not in ("open_tag", "close_tag"))
+    return html.unescape(plain)
+
+
 def _esc_nfc(text: Any) -> str:
     return escape_tg_html(normalize_tcvn6909(str(text or "")))
+
+
+def _tg_utf16_len(text: str) -> int:
+    """Đếm độ dài theo UTF-16 code unit đúng chuẩn giới hạn 4096/1024 của Telegram Bot API."""
+    if not text:
+        return 0
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _is_valid_tg_tag(is_close: bool, tag_name: str, attr_str: str) -> bool:
+    if tag_name not in _TG_HTML_TAGS:
+        return False
+    if is_close:
+        return not attr_str.strip()
+    if not attr_str:
+        return tag_name != "a"
+    if tag_name == "a":
+        return bool(_A_HREF_ATTR_RE.match(attr_str))
+    if tag_name == "code":
+        return bool(_CODE_LANG_ATTR_RE.match(attr_str))
+    if tag_name == "blockquote":
+        return bool(_BLOCKQUOTE_ATTR_RE.match(attr_str))
+    return False
 
 
 def _tokenize_tg_html(text: str) -> list[tuple[str, str, str]]:
     """Tách chuỗi HTML Telegram thành token nguyên tử `(kind, raw, tag_name)` để không cắt giữa thẻ/entity."""
     tokens: list[tuple[str, str, str]] = []
-    for match in _HTML_TOKEN_RE.finditer(text):
-        tok = match.group(0)
-        tag_m = _TAG_TOKEN_RE.match(tok)
-        if tag_m:
-            tname = tag_m.group(2).lower()
-            if tname in _TG_HTML_TAGS:
-                kind = "close_tag" if tag_m.group(1) else "open_tag"
-                tokens.append((kind, tok, tname))
+    n = len(text)
+    pos = 0
+    while pos < n:
+        ch = text[pos]
+        if ch == "<":
+            tag_m = _TAG_START_RE.match(text, pos)
+            if tag_m:
+                is_close = bool(tag_m.group(1))
+                tname = tag_m.group(2).lower()
+                attr_str = tag_m.group(3) or ""
+                if _is_valid_tg_tag(is_close, tname, attr_str):
+                    kind = "close_tag" if is_close else "open_tag"
+                    tokens.append((kind, tag_m.group(0), tname))
+                    pos = tag_m.end()
+                    continue
+        elif ch == "&":
+            ent_m = _ENTITY_RE.match(text, pos)
+            if ent_m:
+                tokens.append(("entity", ent_m.group(0), ""))
+                pos = ent_m.end()
                 continue
-        if tok.startswith("&") and tok.endswith(";") and len(tok) > 2:
-            tokens.append(("entity", tok, ""))
-        else:
-            tokens.append(("char", tok, ""))
+        tokens.append(("char", ch, ""))
+        pos += 1
     return tokens
 
 
-def _apply_tag_token(stack: list[tuple[str, str]], kind: str, raw: str, tag_name: str) -> None:
+def _apply_tag_token(stack: list[tuple[str, str]], kind: str, raw: str, tag_name: str) -> str:
+    """Cập nhật stack thẻ LIFO và trả về chuỗi HTML an toàn (tự chữa thẻ đóng lồng chéo/thừa)."""
     if kind == "open_tag":
         stack.append((tag_name, raw))
-    elif kind == "close_tag":
-        for idx in range(len(stack) - 1, -1, -1):
-            if stack[idx][0] == tag_name:
-                del stack[idx]
-                break
+        return raw
+    if kind == "close_tag":
+        pos = next((i for i in range(len(stack) - 1, -1, -1) if stack[i][0] == tag_name), -1)
+        if pos < 0:
+            return ""
+        if pos == len(stack) - 1:
+            stack.pop()
+            return raw
+        intervening = stack[pos + 1 :]
+        del stack[pos:]
+        close_mid = "".join(f"</{t}>" for t, _ in reversed(intervening))
+        reopen_mid = "".join(o for _, o in intervening)
+        stack.extend(intervening)
+        return f"{close_mid}</{tag_name}>{reopen_mid}"
+    return raw
 
 
 def _closing_suffix(stack: list[tuple[str, str]]) -> str:
@@ -118,142 +175,190 @@ def _reopen_prefix(stack: list[tuple[str, str]]) -> str:
     return "".join(full_open for _, full_open in stack)
 
 
+def _find_preferred_cut(idx: int, last_safe: int, n_tok: int, best_para: int, best_line: int, best_space: int) -> int:
+    if last_safe >= n_tok:
+        return last_safe
+    min_pref = idx + max(1, int((last_safe - idx) * 0.35))
+    for cand in (best_para, best_line, best_space):
+        if cand >= min_pref:
+            return cand
+    return last_safe
+
+
+def _scan_chunk_window(
+    tokens: list[tuple[str, str, str]],
+    idx: int,
+    stack: list[tuple[str, str]],
+    budget: int,
+    prefix_len: int,
+) -> int:
+    sim_stack = list(stack)
+    consumed_len = 0
+    best_para = best_line = best_space = -1
+    last_safe = idx
+    n_tok = len(tokens)
+    j = idx
+    while j < n_tok:
+        kind, tok_raw, tname = tokens[j]
+        cand_stack = list(sim_stack)
+        emitted = _apply_tag_token(cand_stack, kind, tok_raw, tname)
+        projected = prefix_len + consumed_len + _tg_utf16_len(emitted) + _tg_utf16_len(_closing_suffix(cand_stack))
+        if projected > budget and j > idx:
+            break
+        sim_stack = cand_stack
+        consumed_len += _tg_utf16_len(emitted)
+        j += 1
+        last_safe = j
+        if kind == "char":
+            if tok_raw == "\n":
+                if j >= 2 and tokens[j - 2][1] == "\n":
+                    best_para = j
+                else:
+                    best_line = j
+            elif tok_raw in (" ", "\t"):
+                best_space = j
+    if last_safe <= idx:
+        last_safe = idx + 1
+    return _find_preferred_cut(idx, last_safe, n_tok, best_para, best_line, best_space)
+
+
+def _emit_chunk_from_tokens(
+    tokens: list[tuple[str, str, str]],
+    idx: int,
+    cut: int,
+    stack: list[tuple[str, str]],
+    limit: int,
+) -> tuple[str, list[tuple[str, str]], int]:
+    """Dựng 1 chunk HTML cân bằng tuyệt đối theo ranh giới token (không bao giờ cắt giữa thẻ/entity)."""
+    prefix = _reopen_prefix(stack)
+    emitted_tokens: list[tuple[str, list[tuple[str, str]], int]] = []
+    cur_stack = list(stack)
+    for k in range(idx, cut):
+        kind, tok_raw, tname = tokens[k]
+        emitted = _apply_tag_token(cur_stack, kind, tok_raw, tname)
+        if emitted:
+            emitted_tokens.append((emitted, list(cur_stack), k + 1))
+
+    while emitted_tokens:
+        body = "".join(e for e, _, _ in emitted_tokens).rstrip()
+        end_stack = emitted_tokens[-1][1]
+        next_idx = emitted_tokens[-1][2]
+        closing = _closing_suffix(end_stack)
+        chunk = f"{prefix}{body}{closing}".strip()
+        if _tg_utf16_len(chunk) <= limit:
+            return chunk, end_stack, next_idx
+        emitted_tokens.pop()
+
+    return "", list(stack), idx
+
+
+def _advance_after_cut(tokens: list[tuple[str, str, str]], cut: int, stack: list[tuple[str, str]]) -> int:
+    inside_pre = any(t == "pre" for t, _ in stack)
+    idx = cut
+    n_tok = len(tokens)
+    while idx < n_tok and tokens[idx][0] == "char":
+        ch = tokens[idx][1]
+        if ch in ("\r", "\n") or (not inside_pre and ch in (" ", "\t")):
+            idx += 1
+        else:
+            break
+    return idx
+
+
+def _normalize_unclosed_html(tokens: list[tuple[str, str, str]]) -> str:
+    stack: list[tuple[str, str]] = []
+    parts: list[str] = []
+    for kind, tok_raw, tname in tokens:
+        emitted = _apply_tag_token(stack, kind, tok_raw, tname)
+        if emitted:
+            parts.append(emitted)
+    return "".join(parts) + _closing_suffix(stack)
+
+
 def split_telegram_html(text: str, max_len: int = 3900) -> list[str]:
     """Tách HTML Telegram dài theo ranh giới sạch, đóng thẻ LIFO cuối đoạn và mở lại FIFO đầu đoạn sau."""
     raw = str(text or "").strip()
     if not raw:
         return []
     budget = min(max(32, int(max_len)), TG_MAX_TEXT_LEN)
-    if len(raw) <= budget:
-        return [raw]
-
     tokens = _tokenize_tg_html(raw)
+    if _tg_utf16_len(raw) <= budget:
+        balanced = _normalize_unclosed_html(tokens)
+        if _tg_utf16_len(balanced) <= budget:
+            return [balanced]
+
     chunks: list[str] = []
     stack: list[tuple[str, str]] = []
     idx = 0
     n_tok = len(tokens)
-
     while idx < n_tok:
         prefix = _reopen_prefix(stack)
-        sim_stack = list(stack)
-        consumed_len = 0
-        best_para = -1
-        best_line = -1
-        best_space = -1
-        last_safe = idx
-
-        j = idx
-        while j < n_tok:
-            kind, tok_raw, tname = tokens[j]
-            cand_stack = list(sim_stack)
-            _apply_tag_token(cand_stack, kind, tok_raw, tname)
-            close_len = len(_closing_suffix(cand_stack))
-            projected = len(prefix) + consumed_len + len(tok_raw) + close_len
-            if projected > budget and j > idx:
-                break
-
-            sim_stack = cand_stack
-            consumed_len += len(tok_raw)
-            j += 1
-            last_safe = j
-
-            if kind == "char":
-                if tok_raw == "\n":
-                    prev_is_nl = j >= 2 and tokens[j - 2][1] == "\n"
-                    if prev_is_nl:
-                        best_para = j
-                    else:
-                        best_line = j
-                elif tok_raw in (" ", "\t"):
-                    best_space = j
-
-        if last_safe <= idx:
-            # Token đơn lẻ quá dài (hiếm gặp): buộc lấy 1 token để tiến lên
-            last_safe = idx + 1
-
-        span = last_safe - idx
-        if last_safe < n_tok:
-            min_pref = idx + max(1, int(span * 0.35))
-            if best_para >= min_pref:
-                cut = best_para
-            elif best_line >= min_pref:
-                cut = best_line
-            elif best_space >= min_pref:
-                cut = best_space
-            else:
-                cut = last_safe
-        else:
-            cut = last_safe
-
-        body_parts: list[str] = []
-        for k in range(idx, cut):
-            kind, tok_raw, tname = tokens[k]
-            _apply_tag_token(stack, kind, tok_raw, tname)
-            body_parts.append(tok_raw)
-
-        body = "".join(body_parts).rstrip()
-        closing = _closing_suffix(stack)
-        chunk = f"{prefix}{body}{closing}".strip()
-        if len(chunk) > TG_MAX_TEXT_LEN:
-            overflow = len(chunk) - TG_MAX_TEXT_LEN
-            if overflow < len(body):
-                chunk = f"{prefix}{body[: len(body) - overflow].rstrip()}{closing}".strip()
+        if _tg_utf16_len(prefix) + _tg_utf16_len(_closing_suffix(stack)) + 16 >= budget:
+            stack = []
+            prefix = ""
+        cut = _scan_chunk_window(tokens, idx, stack, budget, _tg_utf16_len(prefix))
+        chunk, next_stack, next_idx = _emit_chunk_from_tokens(tokens, idx, cut, stack, TG_MAX_TEXT_LEN)
+        if not chunk:
+            # Token đơn lẻ quá dài (VD <a href="..."> > 4096) hoặc thẻ đóng mồ côi: bỏ qua an toàn, giữ stack ngoài
+            kind, tok_raw, _ = tokens[idx]
+            if kind in ("open_tag", "close_tag"):
+                idx += 1
+                continue
+            avail = max(1, TG_MAX_TEXT_LEN - _tg_utf16_len(prefix) - _tg_utf16_len(_closing_suffix(stack)))
+            plain_part = tok_raw[:avail]
+            chunk = f"{prefix}{plain_part}{_closing_suffix(stack)}".strip()
+            next_stack = list(stack)
+            next_idx = idx + 1
+        stack = next_stack
         if chunk:
             chunks.append(chunk)
-
-        inside_pre = any(t == "pre" for t, _ in stack)
-        idx = cut
-        while idx < n_tok and tokens[idx][0] == "char":
-            ch = tokens[idx][1]
-            if ch in ("\r", "\n") or (not inside_pre and ch in (" ", "\t")):
-                idx += 1
-            else:
-                break
-
+        idx = _advance_after_cut(tokens, max(next_idx, idx + 1), stack)
     return [c for c in chunks if c]
 
 
 def truncate_tg_caption(text: str, max_len: int = TG_MAX_CAPTION_LEN) -> str:
-    """Cắt ngắn caption HTML an toàn (<= max_len), đóng đủ thẻ mở và thêm hậu tố `…`."""
+    """Cắt ngắn caption HTML an toàn (<= max_len UTF-16 units), đóng đủ thẻ mở và thêm hậu tố `…`."""
     raw = str(text or "").strip()
     limit = max(1, int(max_len))
-    if len(raw) <= limit:
-        return raw
+    if not raw:
+        return ""
     if limit == 1:
         return "…"
 
     tokens = _tokenize_tg_html(raw)
-    stack: list[tuple[str, str]] = []
-    consumed_len = 0
-    last_fit = 0
-    last_space = -1
+    if _tg_utf16_len(raw) <= limit:
+        balanced = _normalize_unclosed_html(tokens)
+        if _tg_utf16_len(balanced) <= limit:
+            return balanced
 
-    for idx, (kind, tok_raw, tname) in enumerate(tokens):
+    stack: list[tuple[str, str]] = []
+    emitted_steps: list[tuple[str, str, list[tuple[str, str]]]] = []
+    consumed_len = 0
+    last_space_idx = -1
+
+    for kind, tok_raw, tname in tokens:
         cand_stack = list(stack)
-        _apply_tag_token(cand_stack, kind, tok_raw, tname)
-        close_len = len(_closing_suffix(cand_stack))
-        if consumed_len + len(tok_raw) + 1 + close_len > limit:
+        emitted = _apply_tag_token(cand_stack, kind, tok_raw, tname)
+        close_len = _tg_utf16_len(_closing_suffix(cand_stack))
+        emitted_len = _tg_utf16_len(emitted)
+        if consumed_len + emitted_len + 1 + close_len > limit:
             break
         stack = cand_stack
-        consumed_len += len(tok_raw)
-        last_fit = idx + 1
+        consumed_len += emitted_len
+        emitted_steps.append((kind, emitted, list(stack)))
         if kind == "char" and tok_raw in (" ", "\n", "\t"):
-            last_space = idx + 1
+            last_space_idx = len(emitted_steps)
 
-    cut = last_space if last_space >= max(1, int(last_fit * 0.5)) else last_fit
-    final_stack: list[tuple[str, str]] = []
-    kept_parts: list[str] = []
-    for kind, tok_raw, tname in tokens[:cut]:
-        _apply_tag_token(final_stack, kind, tok_raw, tname)
-        kept_parts.append(tok_raw)
-
-    kept = "".join(kept_parts).rstrip()
-    closing = _closing_suffix(final_stack)
-    out = f"{kept}…{closing}"
-    if len(out) > limit:
-        max_kept = max(0, limit - 1 - len(closing))
-        out = f"{kept[:max_kept].rstrip()}…{closing}"
-    return out
+    cut = last_space_idx if last_space_idx >= max(1, int(len(emitted_steps) * 0.5)) else len(emitted_steps)
+    kept_steps = emitted_steps[:cut]
+    while kept_steps:
+        kept = "".join(em for _, em, _ in kept_steps).rstrip()
+        closing = _closing_suffix(kept_steps[-1][2])
+        out = f"{kept}…{closing}"
+        if _tg_utf16_len(out) <= limit:
+            return out
+        kept_steps.pop()
+    return "…"
 
 
 def markdown_to_telegram_html(text: str) -> str:
@@ -277,8 +382,13 @@ def markdown_to_telegram_html(text: str) -> str:
 
     src = re.sub(r"`([^`\n]+)`", _stash_inline, src)
     escaped = escape_tg_html(src)
-    escaped = re.sub(r"(?m)^#{1,4}\s+(.+)$", r"<b>▪ \1</b>", escaped)
     escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+
+    def _wrap_heading(match: re.Match[str]) -> str:
+        inner = re.sub(r"</?b>", "", match.group(1))
+        return f"<b>▪ {inner}</b>"
+
+    escaped = re.sub(r"(?m)^#{1,4}\s+(.+)$", _wrap_heading, escaped)
     escaped = re.sub(r"(?m)^\s*[-*]\s+", "• ", escaped)
 
     for idx, val in enumerate(inlines):
@@ -336,6 +446,71 @@ def _short_time(iso_str: str) -> str:
         return raw[:10]
 
 
+_WEBAPP_URL_ENV_KEYS = (
+    "CLOUDFLARE_PUBLIC_URL",
+    "PUBLIC_URL",
+    "FIXED_PUBLIC_URL",
+    "WEBAPP_BASE_URL",
+)
+
+
+def resolve_telegram_webapp_url(query_or_path: str = "") -> str:
+    """Trả về URL HTTPS chuẩn `/tg-app/` cho Telegram Mini App (rỗng nếu chưa cấu hình HTTPS)."""
+    raw_base = ""
+    for key in _WEBAPP_URL_ENV_KEYS:
+        val = str(os.environ.get(key, "") or "").strip()
+        if val:
+            raw_base = val
+            break
+    if not raw_base:
+        try:
+            settings = get_settings()
+            for key in _WEBAPP_URL_ENV_KEYS:
+                val = str(getattr(settings, key.lower(), "") or "").strip()
+                if val:
+                    raw_base = val
+                    break
+        except Exception as exc:
+            logger.debug("Bỏ qua đọc settings cho WebApp URL: %s", exc)
+    if not raw_base:
+        return ""
+
+    parsed = urlparse(raw_base)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        return ""
+
+    clean_path = (parsed.path or "").rstrip("/")
+    if clean_path.endswith("/tg-app"):
+        app_path = f"{clean_path}/"
+    else:
+        app_path = f"{clean_path}/tg-app/"
+    base_app_url = f"https://{parsed.netloc}{app_path}"
+
+    suffix = str(query_or_path or "").strip()
+    if not suffix:
+        return base_app_url
+    if suffix.startswith("?"):
+        return f"{base_app_url}{suffix}"
+    if "=" in suffix and not suffix.startswith("/"):
+        return f"{base_app_url}?{suffix}"
+    return f"{base_app_url}{suffix.lstrip('/')}"
+
+
+def make_webapp_button(
+    text: str,
+    query_or_path: str = "",
+    *,
+    chat_id: str | int | None = None,
+) -> dict[str, Any] | None:
+    """Tạo nút inline `web_app` (chỉ khi có URL HTTPS hợp lệ và không phải group/supergroup `chat_id < 0`)."""
+    if chat_id is not None and str(chat_id).strip().startswith("-"):
+        return None
+    url = resolve_telegram_webapp_url(query_or_path)
+    if not url:
+        return None
+    return {"text": normalize_tcvn6909(str(text)), "web_app": {"url": url}}
+
+
 def make_signed_button(
     text: str,
     kind: str,
@@ -346,7 +521,11 @@ def make_signed_button(
 ) -> dict[str, str] | None:
     if not (secret or "").strip():
         return None
-    tok = sign_callback_payload(kind, entity_id, action, secret=secret)
+    try:
+        tok = sign_callback_payload(kind, entity_id, action, secret=secret)
+    except ValueError as exc:
+        logger.debug("Bỏ qua nút callback vượt 64 bytes/không hợp lệ (%s:%s:%s): %s", kind, entity_id, action, exc)
+        return None
     return {"text": normalize_tcvn6909(str(text)), "callback_data": tok}
 
 
@@ -355,10 +534,10 @@ def _signed_btn(text: str, kind: str, entity_id: str, action: str, *, secret: st
 
 
 def pack_thumb_rows(
-    buttons: list[dict[str, str] | None],
+    buttons: list[dict[str, Any] | None],
     *,
     max_per_row: int = 2,
-) -> list[list[dict[str, str]]]:
+) -> list[list[dict[str, Any]]]:
     """Xếp nút bấm thân thiện ngón tay cái (tối đa 2 nút mỗi hàng)."""
     cap = max(1, min(2, int(max_per_row)))
     cleaned = [btn for btn in (buttons or []) if isinstance(btn, dict)]
@@ -387,8 +566,8 @@ def build_pagination_row(
     return row
 
 
-def _clean_rows(rows: list[list[dict[str, str] | None]]) -> list[list[dict[str, str]]]:
-    out: list[list[dict[str, str]]] = []
+def _clean_rows(rows: list[list[dict[str, Any] | None]]) -> list[list[dict[str, Any]]]:
+    out: list[list[dict[str, Any]]] = []
     for row in rows:
         cleaned = [btn for btn in row if isinstance(btn, dict)]
         if cleaned:
@@ -487,11 +666,13 @@ def render_home_menu(
     is_admin: bool = True,
     owner_ids: set[str] | None = None,
     permissions: UserPermissions | None = None,
+    chat_id: str | int | None = None,
 ) -> dict[str, Any]:
     perms = _effective_permissions(is_admin, permissions)
     can_delivery = is_admin or bool(perms.can_use_delivery)
     can_sales = is_admin or bool(perms.can_use_sales)
     can_pricing = is_admin or bool(perms.can_view_pricing_catalog)
+    eff_chat = chat_id if chat_id is not None else user_id
 
     bundles = store.list_document_bundles(limit=20, owner_ids=owner_ids) if can_delivery else []
     selected_tid = get_selected_task(user_id, store) if can_delivery else ""
@@ -535,7 +716,7 @@ def render_home_menu(
 
     msg = frame_box("ISO AGENT PLATFORM — TRẠM ĐIỀU HÀNH TELEGRAM", lines, footer="Chọn chức năng bên dưới")
     form_target = selected_tid if selected_tid else "none"
-    action_btns: list[dict[str, str] | None] = []
+    action_btns: list[dict[str, Any] | None] = []
     if can_delivery:
         action_btns.extend(
             [
@@ -562,6 +743,9 @@ def render_home_menu(
                 make_signed_button("🩺 Sức khỏe SK-17", "r", "sk17", "go", secret=secret),
             ]
         )
+    action_btns.append(make_webapp_button("📱 Mở Mini App", "", chat_id=eff_chat))
+    if is_admin:
+        action_btns.append(make_webapp_button("🔐 Quản trị RBAC", "?view=admin", chat_id=eff_chat))
 
     return {
         "ok": True,
@@ -702,12 +886,14 @@ def render_bundle_detail(
     edit_message: bool = True,
     is_admin: bool = True,
     owner_ids: set[str] | None = None,
+    chat_id: str | int | None = None,
 ) -> dict[str, Any]:
     bundle = _find_bundle(task_id, store, owner_ids=owner_ids)
     if bundle is None:
         return render_bundles_list(user_id, store, secret, edit_message=edit_message, is_admin=is_admin, owner_ids=owner_ids)
 
     set_selected_task(user_id, task_id, store)
+    eff_chat = chat_id if chat_id is not None else user_id
     sys_txt = ", ".join(bundle.get("systems") or ["ISO"])
     lines = [
         f"🏢 <b>Công ty:</b> {_esc_nfc(bundle.get('company_name') or 'N/A')}",
@@ -722,6 +908,7 @@ def render_bundle_detail(
         ),
     ]
     msg = frame_box(f"CHI TIẾT BỘ HỒ SƠ • {task_id}", lines, footer="Đã chọn bộ này làm ngữ cảnh cho chat & xuất file")
+    q_tid = quote(str(task_id), safe="")
     buttons = _clean_rows(
         [
             [
@@ -731,6 +918,10 @@ def render_bundle_detail(
             [
                 _signed_btn(f"📋 Biểu mẫu HITL #3 ({bundle.get('form_count', 0)})", "p", task_id, "f0", secret=secret),
                 _signed_btn("✨ Đề xuất biểu mẫu mới", "p", task_id, "fgen", secret=secret),
+            ],
+            [
+                make_webapp_button("📄 Duyệt 76 TL (Mini App)", f"?view=hitl2&task_id={q_tid}", chat_id=eff_chat),
+                make_webapp_button("📋 Duyệt 50 BM (Mini App)", f"?view=hitl3&task_id={q_tid}", chat_id=eff_chat),
             ],
             [
                 _signed_btn("💬 Hỏi AI về bộ này", "p", task_id, "ask", secret=secret),
@@ -755,15 +946,22 @@ def render_docs_page(
     *,
     page: int = 0,
     edit_message: bool = True,
+    chat_id: str | int | None = None,
 ) -> dict[str, Any]:
     docs = store.list_generated_docs(task_id)
+    q_tid = quote(str(task_id), safe="")
     if not docs:
         msg = frame_box(f"TÀI LIỆU WORD • {task_id}", ["Chưa có tệp .docx nào được lưu trong đợt này."])
         return {
             "ok": True,
             "message": msg,
             "parse_mode": "HTML",
-            "buttons": _clean_rows([[_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)]]),
+            "buttons": _clean_rows(
+                [
+                    [make_webapp_button("📄 Duyệt 76 TL (Mini App)", f"?view=hitl2&task_id={q_tid}", chat_id=chat_id)],
+                    [_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
+                ]
+            ),
             "edit_message": edit_message,
         }
 
@@ -774,7 +972,7 @@ def render_docs_page(
     slice_docs = docs[start : start + per_page]
 
     lines: list[str] = []
-    doc_btns: list[dict[str, str] | None] = []
+    doc_btns: list[dict[str, Any] | None] = []
     for offset, doc in enumerate(slice_docs):
         g_idx = start + offset
         icon = "✅" if doc.get("qa_passed") else "⚠️"
@@ -785,15 +983,15 @@ def render_docs_page(
         short_lbl = f"📄 {g_idx + 1}. {str(doc.get('doc_code') or fname)[:14]}"
         doc_btns.append(make_signed_button(short_lbl, "d", f"{task_id}|{g_idx}", "dl", secret=secret))
 
-    buttons = pack_thumb_rows(doc_btns, max_per_row=2)
+    buttons: list[list[dict[str, Any]]] = pack_thumb_rows(doc_btns, max_per_row=2)
     nav_row = build_pagination_row("p", task_id, page=cur_page, total_pages=total_pages, secret=secret, page_prefix="d")
     if nav_row:
         buttons.append(nav_row)
     buttons.extend(
         _clean_rows(
             [
-                [_signed_btn("📦 Xuất cả .zip", "p", task_id, "zip", secret=secret), _signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret)],
-                [_signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
+                [_signed_btn("📦 Xuất cả .zip", "p", task_id, "zip", secret=secret), make_webapp_button("📄 Duyệt 76 TL (Mini App)", f"?view=hitl2&task_id={q_tid}", chat_id=chat_id)],
+                [_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
             ]
         )
     )
@@ -819,8 +1017,10 @@ def render_forms_page(
     *,
     page: int = 0,
     edit_message: bool = True,
+    chat_id: str | int | None = None,
 ) -> dict[str, Any]:
     forms = store.list_operational_forms(task_id)
+    q_tid = quote(str(task_id), safe="")
     if not forms:
         msg = frame_box(
             f"BIỂU MẪU HITL #3 • {task_id}",
@@ -837,7 +1037,7 @@ def render_forms_page(
             "parse_mode": "HTML",
             "buttons": _clean_rows(
                 [
-                    [_signed_btn("✨ Đề xuất biểu mẫu mới", "p", task_id, "fgen", secret=secret)],
+                    [_signed_btn("✨ Đề xuất biểu mẫu mới", "p", task_id, "fgen", secret=secret), make_webapp_button("📋 Duyệt 50 BM (Mini App)", f"?view=hitl3&task_id={q_tid}", chat_id=chat_id)],
                     [_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)],
                 ]
             ),
@@ -851,7 +1051,7 @@ def render_forms_page(
     slice_forms = forms[start : start + per_page]
 
     lines: list[str] = []
-    form_btns: list[dict[str, str] | None] = []
+    form_btns: list[dict[str, Any] | None] = []
     for offset, form in enumerate(slice_forms, start=start + 1):
         ic = _STATUS_ICONS.get(form.status, "⏳")
         lines.append(
@@ -860,17 +1060,24 @@ def render_forms_page(
         )
         form_btns.append(make_signed_button(f"📋 {offset}. {form.form_code[:12]} {ic}", "f", form.form_id, "vw", secret=secret))
 
-    buttons = pack_thumb_rows(form_btns, max_per_row=2)
+    buttons: list[list[dict[str, Any]]] = pack_thumb_rows(form_btns, max_per_row=2)
     nav_row = build_pagination_row("p", task_id, page=cur_page, total_pages=total_pages, secret=secret, page_prefix="f")
     if nav_row:
         buttons.append(nav_row)
 
     pending_n = sum(1 for f in forms if f.status == "pending_review")
-    extra_rows: list[list[dict[str, str] | None]] = [
+    extra_rows: list[list[dict[str, Any] | None]] = [
         [_signed_btn("✨ Làm mới HITL #3", "p", task_id, "fgen", secret=secret), _signed_btn("📦 Tải trọn bộ .zip (gồm BM)", "p", task_id, "zip", secret=secret)],
     ]
     if pending_n > 0:
-        extra_rows.append([_signed_btn(f"✅ Duyệt tất cả ({pending_n} biểu mẫu)", "p", task_id, "fall", secret=secret)])
+        extra_rows.append(
+            [
+                _signed_btn(f"✅ Duyệt tất cả ({pending_n} biểu mẫu)", "p", task_id, "fall", secret=secret),
+                make_webapp_button("📋 Duyệt 50 BM (Mini App)", f"?view=hitl3&task_id={q_tid}", chat_id=chat_id),
+            ]
+        )
+    else:
+        extra_rows.append([make_webapp_button("📋 Duyệt 50 BM (Mini App)", f"?view=hitl3&task_id={q_tid}", chat_id=chat_id)])
     extra_rows.append([_signed_btn("◀️ Chi tiết đợt", "p", task_id, "sel", secret=secret), _signed_btn("🏠 Menu chính", "m", "home", "go", secret=secret)])
     buttons.extend(_clean_rows(extra_rows))
 

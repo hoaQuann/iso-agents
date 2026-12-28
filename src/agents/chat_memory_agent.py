@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -103,16 +105,35 @@ BANNED_ROBOTIC_OPENINGS_VI: tuple[str, ...] = (
 )
 
 
-def build_telegram_persona_guidance() -> str:
+def _sanitize_display_name(display_name: str | None) -> str:
+    """Chuẩn hóa tên hiển thị người dùng để xưng hô thân thiện (chỉ gắn vào system_instruction, không chứa RBAC)."""
+    raw = re.sub(r"[\r\n\t<>`*_]+", " ", normalize_tcvn6909(str(display_name or ""))).strip()
+    raw = re.sub(r"\s+", " ", raw)
+    if not raw or len(raw) < 2:
+        return ""
+    low = raw.lower()
+    if low in {"admin", "member", "user", "_chat", "khách", "anonymous"} or low.startswith(("tg:", "usr:", "tg-")):
+        return ""
+    return raw[:48]
+
+
+def build_telegram_persona_guidance(display_name: str = "") -> str:
     """Chỉ dẫn phong cách tiếng Việt tự nhiên & điều phối đa phương tiện riêng cho Telegram (chỉ gắn vào system_instruction)."""
     banned = ", ".join(f'"{p}..."' for p in BANNED_ROBOTIC_OPENINGS_VI)
+    safe_name = _sanitize_display_name(display_name)
+    addressing = (
+        f"xưng **\"mình\"** hoặc **\"em\"** và gọi người dùng là **\"anh/chị\"** hoặc thân mật theo tên **`{safe_name}`** (tuyệt đối không nhắc vai trò hay RBAC)"
+        if safe_name
+        else "xưng **\"mình\"** hoặc **\"em\"** và gọi người dùng thân thiện là **\"anh/chị\"**"
+    )
     return (
         "## Phong Cách Giao Tiếp & Đa Phương Tiện Trên Telegram (Mobile UX)\n"
-        "- **Giọng văn tự nhiên như chuyên gia ISO Việt Nam:** đi thẳng vào trọng tâm ngay từ câu đầu tiên (chuẩn TCVN 6909:2001 NFC). "
+        f"- **Giọng văn chuyên gia ISO Việt Nam gần gũi:** {addressing}; "
+        "trả lời thẳng vào trọng tâm ngay trong **1–2 câu đầu tiên** (chuẩn TCVN 6909:2001 NFC). "
         f"**CẤM TUYỆT ĐỐI** các câu mở đầu máy móc: {banned}.\n"
-        "- **Nhịp đọc trên màn hình điện thoại:** chia đoạn ngắn 2–3 dòng, gạch đầu dòng rõ ràng, **in đậm** các con số/điều khoản/kết luận then chốt, "
-        "và tránh kẻ bảng Markdown quá rộng nhiều cột (ưu tiên danh sách gạch đầu dòng theo cặp khóa–giá trị).\n"
-        "- **Khi câu hỏi còn mơ hồ:** trả lời rõ phần đã chắc chắn **trước**, sau đó chỉ hỏi lại **1–2 câu ngắn gọn, cụ thể** (không đoán mò và không liệt kê bảng hỏi dài).\n"
+        "- **Nhịp đọc trên màn hình điện thoại:** chia đoạn ngắn **2–3 dòng**, dùng gạch đầu dòng rõ ràng, **in đậm** các con số/điều khoản/kết luận then chốt, "
+        "và tránh kẻ bảng Markdown quá rộng nhiều cột trên Telegram (ưu tiên danh sách gạch đầu dòng theo cặp khóa–giá trị).\n"
+        "- **Khi câu hỏi còn mơ hồ hoặc thiếu dữ kiện:** trả lời rõ phần đã chắc chắn **trước**, sau đó chỉ hỏi lại **1–2 câu ngắn gọn, cụ thể** (không đoán mò và không liệt kê bảng hỏi dài).\n"
         "- **Chủ động vẽ biểu đồ (`render_chart_artifact`):** gợi ý và gọi `render_chart_artifact` khi so sánh >= 2 phương án / KPI / tiêu chuẩn, "
         "khi trình bày xu hướng, Pareto, phân bố rủi ro / lỗ hổng tuân thủ, hoặc khi trực quan hóa kết quả từ `python_tool_vault` (`run_saved_python_tool` / `run_python_analysis`). "
         "Luôn tính chính xác số liệu bằng Python Tool Vault trước khi vẽ.\n"
@@ -450,6 +471,80 @@ def _export_chat_docx_core(
     embedded_chart_ids_json: str = "[]",
 ) -> dict[str, Any]:
     """Triển khai lõi xuất file Word (.docx) trong Chat (dùng chung cho tool `export_chat_docx` và auto-overflow Telegram)."""
+    clean_title = normalize_tcvn6909(title.strip() or "Tài liệu tư vấn ISO")
+    safe_code = _safe_chat_slug(doc_code.strip() or clean_title, "CHAT-DOC").upper()
+    aid = f"ART-{uuid4().hex[:10].upper()}"
+    fname = f"{_safe_chat_slug(safe_code, 'doc')}_{aid[-6:]}.docx"
+    is_telegram_doc = str(session_id or "").startswith("TG-")
+    temp_dir = Path(tempfile.mkdtemp(prefix="chat_docx_"))
+    if is_telegram_doc:
+        out_path = temp_dir / fname
+    else:
+        persist_dir = get_settings().resolved_output_dir / "chat_artifacts"
+        persist_dir.mkdir(parents=True, exist_ok=True)
+        out_path = persist_dir / fname
+    try:
+        return _render_and_store_chat_docx(
+            mem=mem,
+            session_id=session_id,
+            client_key=client_key,
+            mem_company_name=mem_company_name,
+            profile=profile,
+            rag_dicts_acc=rag_dicts_acc,
+            llm_router=llm_router,
+            long_term_facts=long_term_facts,
+            artifacts_acc=artifacts_acc,
+            progress_cb=progress_cb,
+            clean_title=clean_title,
+            safe_code=safe_code,
+            aid=aid,
+            art_dir=temp_dir,
+            fname=fname,
+            out_path=out_path,
+            persist_file_path=not is_telegram_doc,
+            sections_json=sections_json,
+            template_keyword_or_id=template_keyword_or_id,
+            custom_instructions=custom_instructions,
+            company_name=company_name,
+            tax_code=tax_code,
+            hq_address=hq_address,
+            scope=scope,
+            include_signature_block=include_signature_block,
+            embedded_chart_ids_json=embedded_chart_ids_json,
+        )
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def _render_and_store_chat_docx(
+    *,
+    mem: PersistentWebMemoryStore,
+    session_id: str,
+    client_key: str,
+    mem_company_name: str,
+    profile: CompanyProfile | None,
+    rag_dicts_acc: list[dict[str, Any]],
+    llm_router: GeminiRouter | None,
+    long_term_facts: list[str] | None,
+    artifacts_acc: list[dict[str, Any]] | None,
+    progress_cb: Any = None,
+    clean_title: str,
+    safe_code: str,
+    aid: str,
+    art_dir: Path,
+    fname: str,
+    out_path: Path,
+    persist_file_path: bool = False,
+    sections_json: str = "[]",
+    template_keyword_or_id: str = "",
+    custom_instructions: str = "",
+    company_name: str = "",
+    tax_code: str = "",
+    hq_address: str = "",
+    scope: str = "",
+    include_signature_block: bool = True,
+    embedded_chart_ids_json: str = "[]",
+) -> dict[str, Any]:
     from docx import Document
     from src.formatting.docx_template_tailor import (
         build_template_edit_plan,
@@ -458,14 +553,6 @@ def _export_chat_docx_core(
         extract_full_text_from_docx,
     )
     from src.formatting.tcvn6909_docx_engine import TCVN6909DocxEngine, audit_docx_xml_compliance
-
-    clean_title = normalize_tcvn6909(title.strip() or "Tài liệu tư vấn ISO")
-    safe_code = _safe_chat_slug(doc_code.strip() or clean_title, "CHAT-DOC").upper()
-    aid = f"ART-{uuid4().hex[:10].upper()}"
-    art_dir = get_settings().resolved_output_dir / "chat_artifacts"
-    art_dir.mkdir(parents=True, exist_ok=True)
-    fname = f"{_safe_chat_slug(safe_code, 'doc')}_{aid[-6:]}.docx"
-    out_path = art_dir / fname
 
     eff_profile = _build_effective_company_profile(
         profile,
@@ -602,7 +689,7 @@ def _export_chat_docx_core(
         filename=fname,
         mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         artifact_bytes=docx_bytes,
-        file_path=str(out_path),
+        file_path=str(out_path) if persist_file_path else "",
         qa_passed=qa_passed,
         metadata={
             "doc_code": safe_code,
@@ -1410,10 +1497,7 @@ def _build_chat_tools(
         clean_title = normalize_tcvn6909(title.strip() or "Biểu đồ phân tích")
         clean_unit = normalize_tcvn6909(unit.strip())
         aid = f"ART-{uuid4().hex[:10].upper()}"
-        art_dir = get_settings().resolved_output_dir / "chat_artifacts"
-        art_dir.mkdir(parents=True, exist_ok=True)
         fname = f"{_safe_chat_slug(clean_title, 'bieu-do')}_{aid[-6:]}.png"
-        out_path = art_dir / fname
 
         try:
             png_bytes = render_chart_png(
@@ -1422,7 +1506,7 @@ def _build_chat_tools(
                 labels=[str(x) for x in labels_raw],
                 datasets=datasets_raw,
                 unit=clean_unit,
-                output_path=out_path,
+                output_path=None,
             )
         except Exception as exc:
             return {"ok": False, "error": f"Không vẽ được biểu đồ: {exc}"}
@@ -1442,7 +1526,7 @@ def _build_chat_tools(
             filename=fname,
             mime_type="image/png",
             artifact_bytes=png_bytes,
-            file_path=str(out_path),
+            file_path="",
             qa_passed=True,
             metadata={"chart_spec": chart_spec},
             artifact_id=aid,
@@ -1663,15 +1747,18 @@ def _build_offline_memory_reply(
     rag_hits: list[dict[str, Any]],
     drive_tree_preview: str,
     cold_session_hits: list[dict[str, Any]] | None = None,
+    display_name: str = "",
 ) -> str:
-    """Phản hồi thông minh có trí nhớ ngay cả khi chạy chế độ dry-run (chưa gắn GEMINI_API_KEY)."""
+    """Phản hồi tư vấn ISO thân thiện, có trí nhớ khi chạy chế độ dry-run (chưa gắn GEMINI_API_KEY)."""
     low = user_message.lower()
     lines: list[str] = []
+    safe_name = _sanitize_display_name(display_name)
+    caller_label = f"anh/chị {safe_name}" if safe_name else "anh/chị"
 
     # 1. Nếu người dùng hỏi lại trí nhớ / ngữ cảnh phiên trước
     if any(k in low for k in ("nhớ", "vừa nói", "lịch sử", "thông tin công ty", "tóm tắt", "mã số thuế", "mst", "địa chỉ", "phạm vi")):
         if profile is not None:
-            lines.append(f"Tôi vẫn ghi nhớ đầy đủ hồ sơ của **{profile.company_full_name}** (MST: `{profile.tax_code}`):")
+            lines.append(f"Mình vẫn ghi nhớ đầy đủ hồ sơ của **{profile.company_full_name}** (MST: `{profile.tax_code}`) để hỗ trợ {caller_label}:")
             lines.append(f"- **Trụ sở chính:** {profile.hq_address}")
             lines.append(f"- **Địa chỉ thực hiện (ĐG/ĐT/TV):** {'; '.join(profile.execution_addresses)}")
             lines.append(f"- **Phạm vi:** {profile.scopes.certification_scope}")
@@ -1685,19 +1772,22 @@ def _build_offline_memory_reply(
         else:
             prev_user_msgs = [m["content"] for m in history if m["role"] == "user"][:-1]
             if prev_user_msgs:
-                lines.append("Tôi vẫn lưu đầy đủ nội dung các lượt trò chuyện trước trong phiên này:")
+                lines.append(f"Mình vẫn lưu đầy đủ nội dung {len(prev_user_msgs)} lượt trao đổi trước của {caller_label} trong phiên này:")
                 for idx, pm in enumerate(prev_user_msgs[-5:], start=1):
                     lines.append(f"{idx}. {pm[:160]}")
             else:
-                lines.append("Phiên trò chuyện này đã được kích hoạt bộ nhớ bền vững. Hiện chưa có hồ sơ công ty nào được nhập trong phiên — bạn có thể điền ở tab **Biểu mẫu 3 Khối** hoặc gửi thông tin trực tiếp tại đây.")
+                lines.append(
+                    f"Mình đã bật trí nhớ phiên bền vững cho {caller_label}, hiện chưa có hồ sơ công ty nào được nhập. "
+                    "Anh/chị có thể gửi thông tin doanh nghiệp trực tiếp tại đây hoặc điền nhanh ở biểu mẫu để mình hỗ trợ ngay nhé."
+                )
 
         if long_term_facts:
-            lines.append("\n**Các ghi nhớ dài hạn đã lưu:**")
+            lines.append("\n**Các ghi nhớ dài hạn mình đã lưu:**")
             for f in long_term_facts[-5:]:
                 lines.append(f"- {f}")
 
         if cold_session_hits:
-            lines.append("\n**Trích xuất từ kho lưu trữ phiên cũ (Cold Session FTS5):**")
+            lines.append("\n**Trích xuất từ các phiên trước (FTS5):**")
             for h in cold_session_hits[:3]:
                 lines.append(f"- `[Phiên {h['session_id']}]` {h['content'][:180]}")
 
@@ -1719,10 +1809,10 @@ def _build_offline_memory_reply(
             if isinstance(d, dict):
                 lines.append(f"- `{d.get('doc_code', '')}` — {d.get('doc_title', '')} (`{d.get('action', '')}`)")
 
-    # 4. Bổ sung tri thức truy xuất từ 7 kho RAG phân luồng
+    # 4. Bổ sung tri thức truy xuất từ các kho RAG phân luồng
     if rag_hits:
         buckets_used = list(dict.fromkeys(h["bucket"] for h in rag_hits))
-        lines.append(f"\n**Tri thức đối chiếu từ kho RAG phân luồng** (`{', '.join(buckets_used)}`):")
+        lines.append(f"\n**Thông tin đối chiếu từ kho tri thức nội bộ** (`{', '.join(buckets_used)}`):")
         for hit in rag_hits[:3]:
             snippet = re.sub(r"\s+", " ", hit["content"]).strip()[:280]
             lines.append(f"- **[{hit['bucket']} / {hit['source_file']}]**: {snippet}...")
@@ -1730,8 +1820,8 @@ def _build_offline_memory_reply(
     if not lines:
         prev_count = max(0, len(history) - 1)
         lines.append(
-            f"Đã ghi nhận yêu cầu của bạn vào bộ nhớ phiên (tổng {prev_count} lượt trước đó đã được lưu bền vững). "
-            "Để AI trả lời chuyên sâu bằng mô hình ngôn ngữ Gemini, hãy điền `GEMINI_API_KEY` vào cấu hình môi trường (`.env` hoặc Vercel Environment Variables)."
+            f"Mình đã ghi nhận trao đổi của {caller_label} vào bộ nhớ phiên (đã lưu bền vững {prev_count} lượt trước đó). "
+            "Để mình tư vấn chuyên sâu tự nhiên bằng Gemini, anh/chị cấu hình thêm `GEMINI_API_KEY` trong `.env` hoặc Environment Variables nhé."
         )
 
     return normalize_tcvn6909("\n".join(lines))
@@ -2050,10 +2140,19 @@ def run_chat_with_memory(
         selected_task_id=selected_task_id,
     )
 
+    safe_display_name = _sanitize_display_name(
+        getattr(principal, "display_name", "") if principal is not None else ""
+    )
+
     # 4. Sinh câu trả lời tự nhiên bằng hội thoại nhiều lượt chuẩn (multi-turn messages) trên Gemini/Ollama hoặc bộ tổng hợp offline
     if not llm.is_dry_run:
         # Gắn ngữ cảnh dự án / sở thích / tóm tắt cũ / ví dụ doanh nghiệp được cấp quyền vào system_instruction CHỈ KHI có dữ liệu thực
         context_parts: list[str] = []
+        if safe_display_name and not is_telegram:
+            context_parts.append(
+                f"Tên hiển thị của người dùng trong phiên này: {safe_display_name} "
+                "(gọi anh/chị hoặc theo tên một cách tự nhiên, không nhắc thông tin phân quyền)."
+            )
         if project_rule_lines:
             context_parts.append(f"Thông tin dự án/hồ sơ hiện tại:\n{hot_mem['project_rules_block']}")
         if long_term_facts:
@@ -2071,7 +2170,7 @@ def run_chat_with_memory(
         full_system = skill.build_system_prompt()
         full_system += "\n\n" + build_dispatch_guidance_block(dispatch_plan)
         if is_telegram:
-            full_system += "\n\n" + build_telegram_persona_guidance()
+            full_system += "\n\n" + build_telegram_persona_guidance(display_name=safe_display_name)
         if depth_key == "deep":
             full_system += (
                 "\n\n## Chế Độ Trả Lời Chuyên Sâu (`deep`)\n"
@@ -2259,6 +2358,7 @@ def run_chat_with_memory(
             rag_hits=rag_dicts,
             drive_tree_preview=drive_tree_preview,
             cold_session_hits=cold_session_hits,
+            display_name=safe_display_name,
         )
 
     reply_text = _maybe_apply_telegram_docx_overflow(
