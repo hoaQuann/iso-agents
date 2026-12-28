@@ -3,12 +3,65 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 from src.core.state import CompanyProfile, DeliverableMode, IntegrationPreference, ScopeInfo
 from src.core.user_auth import AuthPrincipal, assert_owner_access, assert_permission
+from src.crm.crm_service import CrmService, ensure_crm_360_schema
+from src.crm.workspace_drive_service import WorkspaceDriveService
 from src.sales.repository import SalesRepository
 from src.sales.schemas import HandoffResult, SalesSessionResult
+
+
+def _collect_existing_export_paths(exported_files: dict[str, str] | None) -> list[Path]:
+    seen: set[Path] = set()
+    paths: list[Path] = []
+    for raw in (exported_files or {}).values():
+        if not raw:
+            continue
+        cand = Path(str(raw))
+        if cand.is_file():
+            resolved = cand.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                paths.append(resolved)
+    return paths
+
+
+def _link_crm_on_handoff(
+    principal: AuthPrincipal,
+    *,
+    sales_repo: SalesRepository,
+    session_id: str,
+    task_id: str,
+    sess: dict[str, Any],
+    sales_res: SalesSessionResult,
+    profile: CompanyProfile,
+) -> dict[str, str]:
+    sales_db = getattr(sales_repo, "db", None)
+    if sales_db is None:
+        return {"account_id": "", "engagement_id": "", "workspace_folder_id": "", "workspace_folder_link": ""}
+    ensure_crm_360_schema(sales_db)
+    ws = WorkspaceDriveService(sales_db)
+    linked = CrmService(sales_db).link_sales_and_delivery_handoff(
+        principal,
+        company_name=profile.company_full_name,
+        tax_code=sales_res.customer_profile.tax_code or "",
+        sales_session_id=session_id,
+        delivery_task_id=task_id,
+        standards=list(profile.management_systems),
+        sales_company_key=str(sess.get("company_key") or ""),
+        workspace_service=ws,
+        sales_export_files=_collect_existing_export_paths(sales_res.exported_files),
+        business_line="CONSULTING",
+    )
+    return {
+        "account_id": str(linked.get("account_id") or ""),
+        "engagement_id": str(linked.get("engagement_id") or ""),
+        "workspace_folder_id": str(linked.get("workspace_folder_id") or ""),
+        "workspace_folder_link": str(linked.get("workspace_folder_link") or ""),
+    }
 
 
 def _build_company_profile_from_sales(sales_res: SalesSessionResult) -> CompanyProfile:
@@ -124,6 +177,15 @@ def handoff_sales_session_to_delivery(
         fact=summary_fact,
         source_stage="sales_handoff",
     )
+    crm_links = _link_crm_on_handoff(
+        principal,
+        sales_repo=sales_repo,
+        session_id=session_id,
+        task_id=task_id,
+        sess=sess,
+        sales_res=sales_res,
+        profile=profile,
+    )
     return HandoffResult(
         ok=True,
         sales_session_id=session_id,
@@ -133,6 +195,10 @@ def handoff_sales_session_to_delivery(
         memory_fact_saved=mem_saved,
         hitl1_status=hitl1_status,
         message_vi=f"Đã chuyển giao phiên Sales {session_id} sang dự án HITL #1 ({task_id}) thành công.",
+        crm_account_id=crm_links["account_id"],
+        crm_engagement_id=crm_links["engagement_id"],
+        workspace_folder_id=crm_links["workspace_folder_id"],
+        workspace_folder_link=crm_links["workspace_folder_link"],
     )
 
 

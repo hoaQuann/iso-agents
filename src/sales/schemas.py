@@ -902,3 +902,7 @@ class HandoffResult(BaseModel):
     memory_fact_saved: bool = False
     hitl1_status: str = "awaiting-hitl-1"
     message_vi: str = ""
+    crm_account_id: str = ""
+    crm_engagement_id: str = ""
+    workspace_folder_id: str = ""
+    workspace_folder_link: str = ""

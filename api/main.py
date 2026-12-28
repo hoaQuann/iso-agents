@@ -32,6 +32,7 @@ from api.telegram_webapp_routes import tg_webapp_router
 from api.enterprise_routes import enterprise_router
 from api.capability_routes import router as capability_router
 from api.pricing_routes import router as pricing_router
+from api.crm_routes import router as crm_router
 from src import __version__
 from src.agents.chat_memory_agent import run_chat_with_memory
 from src.agents.form_builder_agent import document_ast_sha256, extract_operational_form_drafts
@@ -165,6 +166,7 @@ app.include_router(tg_webapp_router)
 app.include_router(enterprise_router)
 app.include_router(capability_router)
 app.include_router(pricing_router)
+app.include_router(crm_router)
 
 
 def _safe_upload_target(
@@ -306,6 +308,8 @@ def _resolve_member_authz_path(method: str, path: str) -> str:
         ) and m != "GET":
             return "/api/v1/enterprise/pricing/items"
         return "/api/v1/enterprise" + norm_path[len("/api/v1"):]
+    if norm_path == "/api/v1/crm" or norm_path.startswith("/api/v1/crm/"):
+        return "/api/v1/enterprise/crm/" if norm_path == "/api/v1/crm" else "/api/v1/enterprise" + norm_path[len("/api/v1"):]
     return path
 
 
