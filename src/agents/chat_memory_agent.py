@@ -469,13 +469,14 @@ def _export_chat_docx_core(
     scope: str = "",
     include_signature_block: bool = True,
     embedded_chart_ids_json: str = "[]",
+    is_telegram: bool | None = None,
 ) -> dict[str, Any]:
     """Triển khai lõi xuất file Word (.docx) trong Chat (dùng chung cho tool `export_chat_docx` và auto-overflow Telegram)."""
     clean_title = normalize_tcvn6909(title.strip() or "Tài liệu tư vấn ISO")
     safe_code = _safe_chat_slug(doc_code.strip() or clean_title, "CHAT-DOC").upper()
     aid = f"ART-{uuid4().hex[:10].upper()}"
     fname = f"{_safe_chat_slug(safe_code, 'doc')}_{aid[-6:]}.docx"
-    is_telegram_doc = str(session_id or "").startswith("TG-")
+    is_telegram_doc = bool(is_telegram) if is_telegram is not None else str(session_id or "").startswith("TG-")
     temp_dir = Path(tempfile.mkdtemp(prefix="chat_docx_"))
     if is_telegram_doc:
         out_path = temp_dir / fname
@@ -760,6 +761,7 @@ def _maybe_apply_telegram_docx_overflow(
                 custom_instructions=reply_text,
                 include_signature_block=False,
                 embedded_chart_ids_json=json.dumps(chart_ids, ensure_ascii=False),
+                is_telegram=is_telegram,
             )
             docx_meta = next((a for a in reversed(artifacts_acc) if a.get("kind") == "docx"), None)
             if not any(t.get("tool") == "export_chat_docx" for t in tool_trace):
@@ -854,6 +856,7 @@ def _build_chat_tools(
     owner_ids: set[str] | None = None,
     can_use_sales: bool = True,
     principal: Any | None = None,
+    is_telegram: bool | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Khai báo 22 công cụ tự chủ an toàn (RAG, SQL Multi-CTE Pháp lý, Sales Multi-Agent, Trí nhớ dài hạn, Drive Tree/Template, Sandbox & Python Tool Vault, HITL #1, SK-18, SK-19, Biểu đồ PNG & Xuất Word .docx) cho Gemini Native Function Calling."""
     valid_buckets = list(rag_engine.list_buckets().keys())
@@ -1354,7 +1357,7 @@ def _build_chat_tools(
         except Exception as exc:
             return {"ok": False, "error": f"Hồ sơ doanh nghiệp chưa hợp lệ: {str(exc)[:240]}"}
 
-        eff_owner = (owner_id or (f"tg:{session_id[3:].strip()}" if session_id.startswith("TG-") else "admin")).strip()
+        eff_owner = (owner_id or _infer_tg_owner_from_session_id(session_id) or "admin").strip()
         orch = ISOAgentOrchestrator(web_store=mem)
         res = orch.create_plan_hitl1(prof, session_id=session_id or client_key, owner_id=eff_owner)
         mp = res.get("master_plan")
@@ -1579,6 +1582,7 @@ def _build_chat_tools(
             scope=scope,
             include_signature_block=include_signature_block,
             embedded_chart_ids_json=embedded_chart_ids_json,
+            is_telegram=is_telegram,
         )
 
     def _tool_query_legal_vertical_and_matrix(
@@ -1827,6 +1831,17 @@ def _build_offline_memory_reply(
     return normalize_tcvn6909("\n".join(lines))
 
 
+def _infer_tg_owner_from_session_id(session_id: str) -> str:
+    """Suy ra owner_id Telegram chuẩn `tg:<uid>` từ `TG-<uid>` hoặc `TG-<uid>-<suffix>` (giữ tương thích ID cũ như `TG-USER-1`)."""
+    sid = str(session_id or "").strip()
+    if not sid.startswith("TG-"):
+        return ""
+    match = re.match(r"^TG-(\d+)(?:-|$)", sid)
+    if match:
+        return f"tg:{match.group(1)}"
+    return f"tg:{sid[3:].strip()}"
+
+
 def _resolve_chat_owner_scope(
     user_role: str,
     owner_id: str,
@@ -1842,7 +1857,9 @@ def _resolve_chat_owner_scope(
     if owner_id.startswith("tg:"):
         keys.add(f"TG-{owner_id[3:]}")
     elif session_id.startswith("TG-"):
-        keys.add(f"tg:{session_id[3:]}")
+        inferred_tg = _infer_tg_owner_from_session_id(session_id)
+        if inferred_tg:
+            keys.add(inferred_tg)
     return keys or {"__anonymous__"}
 
 
@@ -1943,6 +1960,7 @@ def run_chat_with_memory(
     selected_task_id: str = "",
     can_use_sales: bool = True,
     principal: Any | None = None,
+    channel: str | None = None,
 ) -> dict[str, Any]:
     """Xử lý 1 lượt trò chuyện có đầy đủ trí nhớ phiên (DB), trí nhớ dài hạn, 7 kho RAG, biểu đồ, xuất Word và Native Tool-Calling."""
     t_start = time.perf_counter()
@@ -1956,7 +1974,8 @@ def run_chat_with_memory(
     fallback_usage_delta: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     settings = get_settings()
     skill = get_skill_registry().get("SK-11")
-    is_telegram = session_id.startswith("TG-")
+    eff_channel = str(channel or "").strip().lower()
+    is_telegram = (eff_channel == "telegram") if eff_channel else str(session_id or "").startswith("TG-")
 
     _emit_chat_progress(progress_cb, "status", {"stage": "memory", "text": "Đang nạp trí nhớ dài hạn & ngữ cảnh phiên..."})
     emit_agent_flow(session_id, "gateway", "done", view="chat_research", meta={"channel": "telegram" if is_telegram else "web"})
@@ -2297,6 +2316,7 @@ def run_chat_with_memory(
                     owner_ids=owner_ids,
                     can_use_sales=can_use_sales,
                     principal=principal,
+                    is_telegram=is_telegram,
                 )
                 raw_reply, tool_trace = llm.generate_chat_with_tools(
                     chat_turns,
@@ -2480,7 +2500,7 @@ def run_chat_with_memory(
     record_trace_event(
         "chat_turn",
         payload={
-            "channel": "telegram" if session_id.startswith("TG-") else "web",
+            "channel": "telegram" if is_telegram else "web",
             "session_id": session_id,
             "provider": active_provider,
             "model": active_model,
