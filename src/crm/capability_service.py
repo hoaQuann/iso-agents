@@ -212,11 +212,11 @@ def sync_capability_fts(db: DualDatabaseAdapter) -> dict[str, int]:
     with db.connect() as conn:
         cur = conn.cursor()
         if not db.is_postgres:
-            cur.execute(f"INSERT INTO {CAPABILITY_FTS_TABLE}({CAPABILITY_FTS_TABLE}) VALUES('rebuild')")
+            cur.execute("INSERT INTO capability_scopes_fts(capability_scopes_fts) VALUES('rebuild')")
         base_cnt = int((cur.execute("SELECT COUNT(*) FROM capability_scopes").fetchone() or (0,))[0] or 0)
         if db.is_postgres:
             return {"base_count": base_cnt, "fts_count": base_cnt, "in_sync": 1, "rebuilt": 0}
-        fts_cnt = int((cur.execute(f"SELECT COUNT(*) FROM {CAPABILITY_FTS_TABLE}").fetchone() or (0,))[0] or 0)
+        fts_cnt = int((cur.execute("SELECT COUNT(*) FROM capability_scopes_fts").fetchone() or (0,))[0] or 0)
         return {
             "base_count": base_cnt,
             "fts_count": fts_cnt,
