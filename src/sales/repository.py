@@ -323,7 +323,33 @@ class SalesRepository:
                 now,
             ),
         )
-        return self.get_session(principal, sid) or {}
+        session_record = self.get_session(principal, sid) or {}
+        self._sync_session_to_crm_safe(session_record)
+        return session_record
+
+    def _sync_session_to_crm_safe(self, session_record: dict[str, Any]) -> None:
+        """Non-fatal local-first write-through sync into CRM SSOT."""
+        if not session_record:
+            return
+        try:
+            from src.crm.unified_sync_service import sync_sales_session_to_crm
+
+            sync_payload = dict(session_record)
+            ckey = str(sync_payload.get("company_key") or "").strip().upper()
+            if ckey:
+                comp_row = self.db.fetchone(
+                    "SELECT tax_code, primary_group_key, scale_tier FROM sales_companies WHERE company_key = ?",
+                    (ckey,),
+                )
+                if comp_row is not None:
+                    sync_payload.setdefault("tax_code", str(comp_row[0] or ""))
+                    if comp_row[1]:
+                        sync_payload.setdefault("primary_group_key", str(comp_row[1]))
+                    if comp_row[2]:
+                        sync_payload.setdefault("scale_tier", str(comp_row[2]))
+            sync_sales_session_to_crm(self.db, sync_payload, provision_local_folders=True)
+        except Exception as exc:
+            logger.debug("Skip CRM SSOT sync on upsert_session (%s): %s", session_record.get("session_id"), exc)
 
     def get_session(self, principal: AuthPrincipal, session_id: str) -> dict[str, Any] | None:
         sid = _nfc(session_id)
