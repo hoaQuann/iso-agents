@@ -1,5 +1,11 @@
 """Enterprise CRM Multi-Org Capability Registry, Pricing Engine, CRM 360 & Workspace Package."""
 
+from src.crm.analytics_service import (
+    ANALYTICS_VIEW_NAMES,
+    VALID_EXPORT_DATASETS,
+    CrmAnalyticsService,
+    ensure_crm_analytics_views,
+)
 from src.crm.capability_service import (
     CAPABILITY_FTS_TABLE,
     CAPABILITY_FTS_TABLE_MAPPING,
@@ -83,6 +89,15 @@ from src.crm.pricing_service import (
     parse_item_meta,
     resolve_scale_tier,
 )
+from src.crm.unified_sync_service import (
+    get_unified_account_360,
+    run_full_ssot_backfill,
+    seed_isocert_pricing_from_yaml,
+    sync_client_memory_to_crm,
+    sync_crm_account_to_downstream,
+    sync_delivery_project_to_crm,
+    sync_sales_session_to_crm,
+)
 from src.crm.workspace_drive_service import (
     BUSINESS_LINE_TO_FOLDER_KEY,
     STANDARD_WORKSPACE_FOLDERS,
@@ -97,6 +112,7 @@ from src.crm.workspace_drive_service import (
 )
 
 __all__ = [
+    "ANALYTICS_VIEW_NAMES",
     "ActivityPriceBreakdown",
     "ActivityType",
     "BUSINESS_LINE_TO_FOLDER_KEY",
@@ -125,6 +141,7 @@ __all__ = [
     "CrmAccountUpdate",
     "CrmActivityLogCreate",
     "CrmActivityLogRecord",
+    "CrmAnalyticsService",
     "CrmContactCreate",
     "CrmContactRecord",
     "CrmContactUpdate",
@@ -156,6 +173,7 @@ __all__ = [
     "VALID_CONSULTING_PACKAGES",
     "VALID_DELIVERY_MODES",
     "VALID_DISPLAY_CURRENCIES",
+    "VALID_EXPORT_DATASETS",
     "VALID_HITL_STAGES",
     "VALID_LIFECYCLE_STATUSES",
     "VALID_ORG_TYPES",
@@ -173,15 +191,23 @@ __all__ = [
     "compute_certificate_validity_status",
     "encode_item_meta",
     "ensure_crm_360_schema",
+    "ensure_crm_analytics_views",
     "ensure_registry_ready",
+    "get_unified_account_360",
     "normalize_nfc",
     "normalize_standard_code",
     "normalize_tax_code",
     "parse_date_iso",
     "parse_item_meta",
     "resolve_scale_tier",
+    "run_full_ssot_backfill",
     "sanitize_fts5_query",
     "sanitize_workspace_filename",
+    "seed_isocert_pricing_from_yaml",
     "sync_capability_fts",
+    "sync_client_memory_to_crm",
+    "sync_crm_account_to_downstream",
+    "sync_delivery_project_to_crm",
+    "sync_sales_session_to_crm",
     "validate_safe_url",
 ]
